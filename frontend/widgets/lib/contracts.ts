@@ -260,3 +260,154 @@ export interface BalanceHistoryFullSeries {
   points: { date: string; balance: string; delta: string; transaction_id: string }[];
   truncated: boolean;
 }
+
+/* Budgets (#706): budget_status's structuredContent. Inline rows are
+ * compact (#706 polish round): category, budget, actual, left, state, the
+ * markers that apply (kind, period, parent, carved_from, covered_from/to)
+ * and scheduled_remaining when something is still expected; over and
+ * projected-over rows add the pace and year-to-date keys while the response
+ * budget allows. The complete table behind status_uri carries every key on
+ * every row (kind/period too). A row's own figures are absent when the call
+ * withheld amounts. */
+
+/** Expense lines: on_track, over, projected_over. Income lines: on_track or
+ * above_plan (more received than planned: never an overage). */
+export type BudgetState = "on_track" | "over" | "projected_over" | "above_plan";
+
+export interface BudgetStatusLine {
+  category: string;
+  /** "income" for an income line; absent (or "expense") otherwise. */
+  kind?: string;
+  /** Present outside the month view (and always in the full table). */
+  period?: string;
+  /** A sub-allocation's nearest budgeted ancestor. */
+  parent?: string | null;
+  /** The ancestor a line of another period is carved out of. */
+  carved_from?: string | null;
+  /** On that ancestor: the lines carved out of it. */
+  carved_out?: string[];
+  /** When the line has a target on only part of the period. */
+  covered_from?: string | null;
+  covered_to?: string | null;
+  budget?: string;
+  actual: string;
+  scheduled_remaining?: string | null;
+  left?: string;
+  state: BudgetState;
+  vs_expected?: string | null;
+  per_day?: string | null;
+  ytd_variance?: string;
+  ytd_covered_from?: string;
+  everything_else?: { budget?: string; actual: string } | null;
+}
+
+export interface BudgetStatusTotals {
+  income: { budget: string; actual: string };
+  expense: {
+    budget: string;
+    actual: string;
+    scheduled_remaining?: string | null;
+    left: string;
+    days_remaining?: number | null;
+    per_day?: string | null;
+    actual_with_unbudgeted?: string;
+  };
+  net: { budget: string; actual: string };
+}
+
+export interface BudgetStatusResult {
+  /** starts_on: when the budget starts inside the view (its lines' own
+   * covered_from is then left out when it is the same day). */
+  budget: { id: string; name?: string; is_active: boolean; starts_on?: string };
+  view: "month" | "year" | "range";
+  period: string | null;
+  start: string;
+  end: string;
+  ledger_day: string;
+  paced: boolean;
+  prorated?: boolean;
+  category?: string | null;
+  totals: BudgetStatusTotals;
+  /** Inline: income and net only when a yearly income line exists. */
+  yearly_totals?: (Omit<BudgetStatusTotals, "income" | "net"> & Partial<Pick<BudgetStatusTotals, "income" | "net">>) | null;
+  lines: BudgetStatusLine[];
+  yearly_lines: BudgetStatusLine[];
+  unbudgeted: { total: string; categories: { category: string; actual: string }[]; category_count: number };
+  covering_line?: {
+    category: string;
+    kind?: string;
+    period: string;
+    budget?: string;
+    actual: string;
+    line_actual: string;
+    left?: string;
+    state: BudgetState;
+  } | null;
+  /** Inline only when there are any (the full table always has the list). */
+  warnings?: { code: string; category: string; budget?: string; allocated?: string }[];
+  warning_count?: number;
+  counts: { lines: number; over: number; projected_over: number; above_plan?: number };
+  truncated: boolean;
+  status_uri: string;
+  history_uri: string;
+  withheld?: string[];
+}
+
+/* needs_attention (#719, decision 148; purser/mcp/tools_attention.py). */
+
+/** One decision an item accepts: a complete call of an existing tool, with
+ * `needs` naming arguments the person still supplies. */
+export interface AttentionAction {
+  label: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+  needs?: string[];
+}
+
+export interface AttentionItem {
+  id: string;
+  url: string;
+  actions: AttentionAction[];
+  headline?: string;
+  payee?: string;
+  description?: string;
+  account?: string | null;
+  amount?: string | null;
+  date?: string;
+  aging_days?: number;
+  estimated?: boolean;
+  paused?: boolean;
+  reason?: string;
+  category?: string | null;
+  label?: string;
+  posted_date?: string;
+  posted_amount?: string | null;
+  variance?: string | null;
+}
+
+export interface AttentionGroup {
+  key: string;
+  title: string;
+  count: number;
+  url: string;
+  items: AttentionItem[];
+  more?: { tool: string; arguments: Record<string, unknown> };
+  by_reason?: { uncategorized: number; reconciliation_adjustments: number };
+  agent_pending?: number;
+  accounts?: { id: string; name: string; count: number; url?: string; agent_pending?: number; proposals_url?: string }[];
+  account_count?: number;
+}
+
+export interface NeedsAttentionResult {
+  total: number;
+  agent_pending: number;
+  groups: AttentionGroup[];
+  truncated: boolean;
+  withheld?: string[];
+}
+
+/** attention_details (#720): an item's withholdable fields, app-only. */
+export type AttentionDetail = Pick<
+  AttentionItem,
+  "id" | "headline" | "payee" | "description" | "amount" | "label" | "posted_amount" | "variance"
+>;

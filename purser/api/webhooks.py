@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -184,8 +184,56 @@ def list_deliveries(
 @router.post("/deliver")
 def run_delivery(token: AdminToken, session: DbSession) -> dict[str, int]:
     """Run one late-bill + fan-out + delivery cycle now (also scheduled)."""
-    late = service.emit_late_bills(session)
-    fanned = service.fan_out(session)
-    stats = service.process_due(session)
-    session.commit()
-    return {"late_bills_emitted": late, "deliveries_created": fanned, **stats}
+    return service.run_cycle(session)
+
+
+# -- MCP Events webhook subscriptions (#721, decision 150) --------------------
+
+
+class EventSubscriptionOut(BaseModel):
+    id: uuid.UUID
+    handle: str = Field(description="The subscription id the agent was given (sub_...).")
+    event: str
+    arguments: dict[str, Any] = Field(description="The subscription's filters and withhold.")
+    origin: str = Field(description="Where it delivers: the callback URL's origin.")
+    token_id: uuid.UUID
+    token_name: str = Field(description="The API token that subscribed (its owner).")
+    status: str = Field(description="active or ended")
+    end_reason: str | None = Field(
+        description="unsubscribed, expired, revoked, removed, destination_not_allowed, "
+        "retired (the event type or its arguments are no longer served) or faulted "
+        "(the stored subscription could not be read)"
+    )
+    created_at: datetime
+    expires_at: datetime = Field(description="When the lease ends unless the agent renews it.")
+    last_delivery_at: datetime | None
+    last_error: str | None = Field(description="A category, e.g. timeout or http_4xx.")
+
+
+@events_router.get("/subscriptions", dependencies=[disclose(NOTHING)])
+def list_event_subscriptions(
+    token: AdminToken,
+    session: DbSession,
+    include_ended: Annotated[bool, Query()] = False,
+) -> list[EventSubscriptionOut]:
+    """Agents' MCP event subscriptions (webhook delivery), newest first:
+    which token subscribed to which event, where it delivers and how it is
+    doing. Live ones only unless include_ended."""
+    from purser import event_subscriptions
+
+    rows = event_subscriptions.list_for_admin(session, include_ended=include_ended)
+    return [EventSubscriptionOut.model_validate(r) for r in rows]
+
+
+@events_router.delete("/subscriptions/{subscription_id}")
+def remove_event_subscription(
+    subscription_id: uuid.UUID, token: AdminToken, session: DbSession
+) -> dict[str, str]:
+    """End an agent's subscription now: no more deliveries, and the receiver
+    gets a signed terminated notice. The agent subscribing again starts a new
+    one (it needs an allowed origin and a token that can read)."""
+    from purser import event_subscriptions
+
+    if not event_subscriptions.remove(session, subscription_id, actor_token_id=token.id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no live subscription with that id")
+    return {"status": "ended"}

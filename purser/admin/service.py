@@ -188,14 +188,20 @@ def authenticate_token(session: Session, raw: str) -> ApiToken | None:
     if token is None:
         return None
     now = datetime.now(UTC)
-    if token.expires_at is not None and token.expires_at <= now:
-        return None
-    # Sessions also die after an inactivity window (sliding — every
-    # authenticated request refreshes last_used_at below).
-    if token.kind == "session" and _last_seen(token) <= now - session_idle():
+    if not token_is_live(token, now):
         return None
     token.last_used_at = now
     return token
+
+
+def token_is_live(token: ApiToken, now: datetime) -> bool:
+    """The liveness rule every use of a token applies: not past its absolute
+    expiry, and a session not idle for longer than the inactivity window
+    (sliding: every authenticated request refreshes ``last_used_at``). The
+    MCP Events delivery job applies it before each delivery too (#740)."""
+    if token.expires_at is not None and token.expires_at <= now:
+        return False
+    return not (token.kind == "session" and _last_seen(token) <= now - session_idle())
 
 
 def login_with_password(session: Session, *, email: str, password: str) -> tuple[User, str] | None:

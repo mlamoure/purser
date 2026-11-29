@@ -33,6 +33,8 @@ SUGGESTION_AMOUNTS = (
     "items[].draft.expected_amount",
     "items[].draft.posted_amount",
     "items[].draft.variance",
+    "items[].draft.from_amount",
+    "items[].draft.to_amount",
     "items[].draft.template_amount",
     "items[].draft.lines[].amount",
     "items[].evidence_summary.amount_range",
@@ -58,6 +60,7 @@ async def list_suggestions(
     include_snoozed: bool = False,
     limit: int = 10,
     offset: int = 0,
+    sort: str = "confidence",
 ) -> dict[str, Any]:
     """What Purser thinks you should decide. kind='schedule': detected
     recurring bills and transfers, agent-proposed schedules, payments for a
@@ -76,7 +79,10 @@ async def list_suggestions(
     line's one exact backing row when there is exactly one). kind='trade_rule':
     a rule proposed because a row was marked a securities trade — it would
     mark rows like it on that brokerage account the same way (draft =
-    account, match_field, match_mode, match_text, direction). Omit kind for
+    account, match_field, match_mode, match_text, direction).
+    kind='price_change': a fixed-amount schedule's latest charges posted at a
+    new price (draft = schedule_id, label, from_amount, to_amount); accept
+    sets the schedule's amount, reject dismisses that price. Omit kind for
     all. Each row carries a
     one-line headline naming accounts as people know them (the draft keeps
     their paths, which other tools take), the typed draft accept would apply
@@ -88,6 +94,9 @@ async def list_suggestions(
     scored). Snoozed rows are hidden until their date. `open` counts every
     open row and `open_by_kind` each kind's, so `limit` never hides how
     many wait; `offset` skips the rows of earlier pages to reach the rest.
+    sort: confidence (scored first, the default), oldest (the Dashboard's
+    and needs_attention's order), or difference (match cards with the
+    largest difference from the scheduled amount first).
     Decide with decide_suggestion; GET /suggestions/{id} has the
     full evidence."""
 
@@ -101,6 +110,7 @@ async def list_suggestions(
             include_snoozed=include_snoozed,
             limit=limit,
             offset=offset,
+            sort=sort,
         )
         names = service.AccountNames(session)
         return {

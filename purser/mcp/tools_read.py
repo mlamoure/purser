@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from purser import clock, ledger
 from purser.mcp._registry import _amount, _principal, _run, audited_tool
+from purser.mcp.tools_skills import skill_index
 from purser.privacy import NOTHING, Emits
 
 
@@ -132,6 +133,15 @@ async def describe() -> dict[str, Any]:
                     "shows the user details without you repeating them. Aggregates "
                     "are always exact"
                 ),
+                "sync": (
+                    "SimpleFIN Bridge allows 24 fetches a day: call trigger_sync "
+                    "when the user asks for fresh data, not on every question"
+                ),
+                "skills": (
+                    "step-by-step how-tos for the jobs in `skills`: load one only "
+                    "when the task needs it, with read_skill(name) or through the "
+                    "MCP Skills extension (skills/list)"
+                ),
                 "transfers": (
                     "one transaction with two real-account postings; "
                     "update_transaction category='[account path]' converts a row "
@@ -159,6 +169,8 @@ async def describe() -> dict[str, Any]:
             # Pointers, not payloads: a count plus the tool that serves it.
             "review": _review_summary(session),
             **_memories_summary(session),
+            # Name and description only (#723): the text loads on demand.
+            "skills": skill_index(),
             "aggregate_tools": [
                 "spending_summary",
                 "net_worth",
@@ -167,6 +179,7 @@ async def describe() -> dict[str, Any]:
                 "list_recurring",
                 "whats_new",
                 "list_unmatched",
+                "budget_status",
             ],
         }
 
@@ -660,6 +673,8 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
                 ),
                 "category": str(s.category_path) if s.category_path else None,
                 "next_due": s.next_due.isoformat() if s.next_due else None,
+                "auto_confirm": s.auto_confirm,
+                "on_price_change": s.on_price_change,
                 "status": s.status,
                 "source": s.source,
             }

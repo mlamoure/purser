@@ -2229,6 +2229,40 @@
         "title": "AuditSessionPage",
         "type": "object"
       },
+      "AutoConfirmOfferOut": {
+        "description": "After a person confirms a match of a schedule that still asks (#705):\noffer to confirm its occurrences automatically from now on (PATCH\n/schedules/{schedule_id} with auto_confirm).",
+        "properties": {
+          "confirmed": {
+            "description": "the schedule's confirmed matches, this one included",
+            "title": "Confirmed",
+            "type": "integer"
+          },
+          "schedule_id": {
+            "format": "uuid",
+            "title": "Schedule Id",
+            "type": "string"
+          },
+          "suggested_percent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the smallest of 1, 2, 5, 10 and 25 percent its last six differences all fit inside; null when one was larger (offer any amount)",
+            "title": "Suggested Percent"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "confirmed",
+          "suggested_percent"
+        ],
+        "title": "AutoConfirmOfferOut",
+        "type": "object"
+      },
       "AwardCaptureBody": {
         "properties": {
           "as_of": {
@@ -3537,6 +3571,2010 @@
         "title": "BreakdownItem",
         "type": "object"
       },
+      "BudgetAmountsOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "variance": {
+            "description": "budget less actual.",
+            "title": "Variance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual",
+          "variance"
+        ],
+        "title": "BudgetAmountsOut",
+        "type": "object"
+      },
+      "BudgetCountsOut": {
+        "properties": {
+          "above_plan": {
+            "default": 0,
+            "description": "Income lines above plan (not an overage).",
+            "title": "Above Plan",
+            "type": "integer"
+          },
+          "lines": {
+            "title": "Lines",
+            "type": "integer"
+          },
+          "over": {
+            "description": "Expense lines over budget.",
+            "title": "Over",
+            "type": "integer"
+          },
+          "projected_over": {
+            "title": "Projected Over",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lines",
+          "over",
+          "projected_over"
+        ],
+        "title": "BudgetCountsOut",
+        "type": "object"
+      },
+      "BudgetCoveringLineOut": {
+        "description": "With ``category``: the budgeted line above the subtree that covers it.",
+        "properties": {
+          "actual": {
+            "description": "Its activity inside the filtered subtree.",
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "description": "The covering line's own budget: a target for the whole line, not for the filtered subtree.",
+            "title": "Budget",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "category_id": {
+            "format": "uuid",
+            "title": "Category Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "left": {
+            "description": "The whole line's left.",
+            "title": "Left",
+            "type": "string"
+          },
+          "line_actual": {
+            "description": "Its actual over the whole line.",
+            "title": "Line Actual",
+            "type": "string"
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "state": {
+            "description": "The whole line's state.",
+            "enum": [
+              "on_track",
+              "over",
+              "projected_over",
+              "above_plan"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "category_id",
+          "kind",
+          "period",
+          "budget",
+          "actual",
+          "line_actual",
+          "left",
+          "state"
+        ],
+        "title": "BudgetCoveringLineOut",
+        "type": "object"
+      },
+      "BudgetCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "activate": {
+            "default": false,
+            "description": "Make it the active budget (the previous active one stays as a scenario).",
+            "title": "Activate",
+            "type": "boolean"
+          },
+          "copy_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Start as a copy of this budget (id, exact name or `active`): each line's version in effect at starts_on, re-dated to it, and every later dated change.",
+            "title": "Copy From"
+          },
+          "lines": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BudgetLineIn"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Lines to start with. An undated line takes effect from starts_on (January 1 of its year for a yearly line).",
+            "title": "Lines"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "starts_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first of a month; default the current ledger month (a copy: its source's start). Monthly lines have no budget before it. It never changes later.",
+            "title": "Starts On"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "BudgetCreate",
+        "type": "object"
+      },
+      "BudgetDetailOut": {
+        "properties": {
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "copied_from_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copied From Id"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "line_count": {
+            "description": "Lines with an amount in effect now (a line that has not started yet is not counted).",
+            "title": "Line Count",
+            "type": "integer"
+          },
+          "lines": {
+            "description": "Current lines; amounts to cents.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineOut"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "monthly_equivalent": {
+            "$ref": "#/components/schemas/BudgetMonthlyEquivalentOut",
+            "description": "The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net."
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "starts_on": {
+            "format": "date",
+            "title": "Starts On",
+            "type": "string"
+          },
+          "upcoming_lines": {
+            "description": "Lines whose versions all lie ahead: the first version (effective_from is when the line starts) and the change after it.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineOut"
+            },
+            "title": "Upcoming Lines",
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "warnings": {
+            "description": "Sub-allocations of the same period adding up to more than their ancestor, now. A warning, never an error.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetWarningOut"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "notes",
+          "starts_on",
+          "is_active",
+          "archived_at",
+          "copied_from_id",
+          "line_count",
+          "monthly_equivalent",
+          "created_at",
+          "updated_at",
+          "lines",
+          "warnings"
+        ],
+        "title": "BudgetDetailOut",
+        "type": "object"
+      },
+      "BudgetExpenseTotalsOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "actual_with_unbudgeted": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actual With Unbudgeted"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "days_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days Remaining"
+          },
+          "left": {
+            "title": "Left",
+            "type": "string"
+          },
+          "per_day": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Day"
+          },
+          "scheduled_remaining": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduled Remaining"
+          },
+          "variance": {
+            "title": "Variance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual",
+          "variance",
+          "scheduled_remaining",
+          "left",
+          "days_remaining",
+          "per_day"
+        ],
+        "title": "BudgetExpenseTotalsOut",
+        "type": "object"
+      },
+      "BudgetHeaderOut": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "starts_on": {
+            "format": "date",
+            "title": "Starts On",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "is_active",
+          "starts_on"
+        ],
+        "title": "BudgetHeaderOut",
+        "type": "object"
+      },
+      "BudgetHistoryAmountsOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual"
+        ],
+        "title": "BudgetHistoryAmountsOut",
+        "type": "object"
+      },
+      "BudgetHistoryLineOut": {
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetHistoryPointOut"
+            },
+            "title": "Series",
+            "type": "array"
+          }
+        },
+        "required": [
+          "category",
+          "kind",
+          "parent",
+          "series"
+        ],
+        "title": "BudgetHistoryLineOut",
+        "type": "object"
+      },
+      "BudgetHistoryMonthOut": {
+        "properties": {
+          "expense": {
+            "$ref": "#/components/schemas/BudgetHistoryAmountsOut"
+          },
+          "income": {
+            "$ref": "#/components/schemas/BudgetHistoryAmountsOut"
+          },
+          "month": {
+            "title": "Month",
+            "type": "string"
+          },
+          "net": {
+            "$ref": "#/components/schemas/BudgetHistoryAmountsOut"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "month",
+          "partial",
+          "income",
+          "expense",
+          "net"
+        ],
+        "title": "BudgetHistoryMonthOut",
+        "type": "object"
+      },
+      "BudgetHistoryOut": {
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetHeaderOut"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetHistoryLineOut"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "months": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetHistoryMonthOut"
+            },
+            "title": "Months",
+            "type": "array"
+          }
+        },
+        "required": [
+          "budget",
+          "months",
+          "lines"
+        ],
+        "title": "BudgetHistoryOut",
+        "type": "object"
+      },
+      "BudgetHistoryPointOut": {
+        "properties": {
+          "actual": {
+            "description": "0.00 in a month the line has no target (not covered).",
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "covered": {
+            "default": true,
+            "description": "The line has a target that month.",
+            "title": "Covered",
+            "type": "boolean"
+          },
+          "month": {
+            "title": "Month",
+            "type": "string"
+          }
+        },
+        "required": [
+          "month",
+          "budget",
+          "actual"
+        ],
+        "title": "BudgetHistoryPointOut",
+        "type": "object"
+      },
+      "BudgetLineChangeOut": {
+        "description": "What one line of the batch did: confirm it to the user from this.",
+        "properties": {
+          "action": {
+            "description": "added (no target was in effect on that date), changed, ended (no target from effective_from; earlier months keep theirs) or removed (deleted outright: it was removed on or before its first month).",
+            "enum": [
+              "added",
+              "changed",
+              "ended",
+              "removed"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The target now set from effective_from; null when the line ended or was removed.",
+            "title": "Amount"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "effective_from": {
+            "format": "date",
+            "title": "Effective From",
+            "type": "string"
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "seasonal": {
+            "description": "The version carries month_amounts.",
+            "title": "Seasonal",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "category",
+          "period",
+          "amount",
+          "seasonal",
+          "effective_from",
+          "action"
+        ],
+        "title": "BudgetLineChangeOut",
+        "type": "object"
+      },
+      "BudgetLineIn": {
+        "additionalProperties": false,
+        "description": "One line of a batch: only the listed lines change.",
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The target per period, never negative (an income line is money received). Required unless remove.",
+            "title": "Amount"
+          },
+          "category": {
+            "description": "A category path (expenses.dining) or id, at any level.",
+            "title": "Category",
+            "type": "string"
+          },
+          "effective_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first of a month (monthly, never before the budget's start) or January 1 (yearly, never before the start's year). Default: for a line given when the budget is created, the budget's start (January 1 of its year for a yearly line); for a later edit, the current ledger month (January 1 of the current year for a yearly line); for a line that has not started yet, its start. An existing date updates that version; an earlier date restates history on purpose.",
+            "title": "Effective From"
+          },
+          "month_amounts": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "maxItems": 12,
+                "minItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Monthly lines only: twelve per-calendar-month amounts, January first; null falls back to amount. Left out, an edit keeps the seasonal amounts the line already has; an explicit null clears them.",
+            "title": "Month Amounts"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "enum": [
+                  "monthly",
+                  "yearly"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Default: the line's current period, monthly for a new line. A change between monthly and yearly takes effect on a January 1 only.",
+            "title": "Period"
+          },
+          "remove": {
+            "default": false,
+            "description": "End the line from effective_from (later versions go; a line removed on or before its first version is deleted). Undated, a yearly line ends from January 1 of the current year, so this year's target goes too; to keep this year's and end it after, pass effective_from as next January 1.",
+            "title": "Remove",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "category"
+        ],
+        "title": "BudgetLineIn",
+        "type": "object"
+      },
+      "BudgetLineOut": {
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "null: the line ends from effective_from.",
+            "title": "Amount"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "category_id": {
+            "format": "uuid",
+            "title": "Category Id",
+            "type": "string"
+          },
+          "effective_from": {
+            "format": "date",
+            "title": "Effective From",
+            "type": "string"
+          },
+          "ended": {
+            "title": "Ended",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "month_amounts": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Month Amounts"
+          },
+          "next_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetLineVersionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "versions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BudgetLineVersionOut"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Every version, with history=true.",
+            "title": "Versions"
+          }
+        },
+        "required": [
+          "effective_from",
+          "period",
+          "amount",
+          "month_amounts",
+          "category",
+          "category_id",
+          "kind",
+          "ended",
+          "next_change",
+          "versions"
+        ],
+        "title": "BudgetLineOut",
+        "type": "object"
+      },
+      "BudgetLineVersionOut": {
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "null: the line ends from effective_from.",
+            "title": "Amount"
+          },
+          "effective_from": {
+            "format": "date",
+            "title": "Effective From",
+            "type": "string"
+          },
+          "month_amounts": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Month Amounts"
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          }
+        },
+        "required": [
+          "effective_from",
+          "period",
+          "amount",
+          "month_amounts"
+        ],
+        "title": "BudgetLineVersionOut",
+        "type": "object"
+      },
+      "BudgetLinesIn": {
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineIn"
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Lines",
+            "type": "array"
+          }
+        },
+        "required": [
+          "lines"
+        ],
+        "title": "BudgetLinesIn",
+        "type": "object"
+      },
+      "BudgetMonthlyEquivalentOut": {
+        "properties": {
+          "expense": {
+            "title": "Expense",
+            "type": "string"
+          },
+          "income": {
+            "title": "Income",
+            "type": "string"
+          },
+          "net": {
+            "title": "Net",
+            "type": "string"
+          }
+        },
+        "required": [
+          "income",
+          "expense",
+          "net"
+        ],
+        "title": "BudgetMonthlyEquivalentOut",
+        "type": "object"
+      },
+      "BudgetNetOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual"
+        ],
+        "title": "BudgetNetOut",
+        "type": "object"
+      },
+      "BudgetOut": {
+        "properties": {
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "copied_from_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copied From Id"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "line_count": {
+            "description": "Lines with an amount in effect now (a line that has not started yet is not counted).",
+            "title": "Line Count",
+            "type": "integer"
+          },
+          "monthly_equivalent": {
+            "$ref": "#/components/schemas/BudgetMonthlyEquivalentOut",
+            "description": "The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net."
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "starts_on": {
+            "format": "date",
+            "title": "Starts On",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "notes",
+          "starts_on",
+          "is_active",
+          "archived_at",
+          "copied_from_id",
+          "line_count",
+          "monthly_equivalent",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "BudgetOut",
+        "type": "object"
+      },
+      "BudgetSavedOut": {
+        "properties": {
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "changes": {
+            "description": "Per line of the batch, what now applies from when.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineChangeOut"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "copied_from_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copied From Id"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "line_count": {
+            "description": "Lines with an amount in effect now (a line that has not started yet is not counted).",
+            "title": "Line Count",
+            "type": "integer"
+          },
+          "lines": {
+            "description": "Current lines; amounts to cents.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineOut"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "monthly_equivalent": {
+            "$ref": "#/components/schemas/BudgetMonthlyEquivalentOut",
+            "description": "The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net."
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "starts_on": {
+            "format": "date",
+            "title": "Starts On",
+            "type": "string"
+          },
+          "upcoming_lines": {
+            "description": "Lines whose versions all lie ahead: the first version (effective_from is when the line starts) and the change after it.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetLineOut"
+            },
+            "title": "Upcoming Lines",
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "warnings": {
+            "description": "Sub-allocations of the same period adding up to more than their ancestor, now. A warning, never an error.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetWarningOut"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "notes",
+          "starts_on",
+          "is_active",
+          "archived_at",
+          "copied_from_id",
+          "line_count",
+          "monthly_equivalent",
+          "created_at",
+          "updated_at",
+          "lines",
+          "warnings"
+        ],
+        "title": "BudgetSavedOut",
+        "type": "object"
+      },
+      "BudgetStatusLineOut": {
+        "properties": {
+          "actual": {
+            "description": "Category-leg postings in the subtree, pending and posted, dated in the window on days the line covers, less carved-out subtrees: spending positive for an expense line, money received for an income line.",
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "carved_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The nearest budgeted ancestor this line is carved out of (its period differs): judged on its own, counted beside the ancestor in totals.",
+            "title": "Carved From"
+          },
+          "carved_out": {
+            "description": "Lines carved out of this one: their subtrees leave this line's actual, scheduled_remaining and everything_else; its budget stays as set.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Carved Out",
+            "type": "array"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "category_id": {
+            "format": "uuid",
+            "title": "Category Id",
+            "type": "string"
+          },
+          "covered_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the line has a target on only part of the window (it started or ended inside it): the first day it covers. Its actual counts only on covered days; the subtree's activity outside them is unbudgeted. null when it covers the window.",
+            "title": "Covered From"
+          },
+          "covered_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last day it covers.",
+            "title": "Covered To"
+          },
+          "days_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days Remaining"
+          },
+          "everything_else": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetAmountsOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A line with sub-allocations: its budget and actual less theirs."
+          },
+          "expected_to_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Paced periods: the budget for the elapsed part of the period (today included).",
+            "title": "Expected To Date"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "left": {
+            "description": "budget less actual less scheduled_remaining.",
+            "title": "Left",
+            "type": "string"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The nearest budgeted ancestor when this line is a sub-allocation of it (same period).",
+            "title": "Parent"
+          },
+          "per_day": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Month view only: left over days_remaining (monthly lines).",
+            "title": "Per Day"
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          },
+          "scheduled_remaining": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Paced periods: this period's occurrences still to come of active schedules in the subtree, as the forecast counts them.",
+            "title": "Scheduled Remaining"
+          },
+          "state": {
+            "description": "Expense: over (actual above budget), projected_over (actual plus scheduled_remaining above it) or on_track. Income: above_plan (more received than planned; good news, never an overage) or on_track.",
+            "enum": [
+              "on_track",
+              "over",
+              "projected_over",
+              "above_plan"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "top_most": {
+            "description": "Counted in totals: no parent, or carved out.",
+            "title": "Top Most",
+            "type": "boolean"
+          },
+          "variance": {
+            "title": "Variance",
+            "type": "string"
+          },
+          "vs_expected": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "actual less expected_to_date: positive means spent (or received) more than an even pace would have by today.",
+            "title": "Vs Expected"
+          },
+          "ytd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetYtdOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Month view: January 1 to the month's end (a yearly line's budget prorated)."
+          }
+        },
+        "required": [
+          "category",
+          "category_id",
+          "kind",
+          "period",
+          "parent",
+          "top_most",
+          "budget",
+          "actual",
+          "variance",
+          "expected_to_date",
+          "vs_expected",
+          "scheduled_remaining",
+          "left",
+          "days_remaining",
+          "per_day",
+          "state",
+          "ytd",
+          "everything_else"
+        ],
+        "title": "BudgetStatusLineOut",
+        "type": "object"
+      },
+      "BudgetStatusOut": {
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetHeaderOut"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/BudgetCountsOut"
+          },
+          "covering_line": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetCoveringLineOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With category: the line above the subtree that covers it, limited to the subtree. Its spending there is covered, never unbudgeted; totals leave it out."
+          },
+          "end": {
+            "format": "date",
+            "title": "End",
+            "type": "string"
+          },
+          "headline": {
+            "title": "Headline",
+            "type": "string"
+          },
+          "ledger_day": {
+            "format": "date",
+            "title": "Ledger Day",
+            "type": "string"
+          },
+          "lines": {
+            "description": "Month view: monthly lines on the month. Year and range: every line.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetStatusLineOut"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "paced": {
+            "title": "Paced",
+            "type": "boolean"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Period"
+          },
+          "prorated": {
+            "title": "Prorated",
+            "type": "boolean"
+          },
+          "start": {
+            "format": "date",
+            "title": "Start",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/BudgetTotalsOut",
+            "description": "Over the top-most `lines`: the sum of the rounded rows shown."
+          },
+          "unbudgeted": {
+            "$ref": "#/components/schemas/BudgetUnbudgetedOut"
+          },
+          "view": {
+            "enum": [
+              "month",
+              "year",
+              "range"
+            ],
+            "title": "View",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetWarningOut"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "yearly_lines": {
+            "description": "Month view: yearly lines judged on the year to date.",
+            "items": {
+              "$ref": "#/components/schemas/BudgetStatusLineOut"
+            },
+            "title": "Yearly Lines",
+            "type": "array"
+          },
+          "yearly_totals": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetTotalsOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "budget",
+          "view",
+          "period",
+          "start",
+          "end",
+          "ledger_day",
+          "paced",
+          "prorated",
+          "category",
+          "headline",
+          "lines",
+          "yearly_lines",
+          "totals",
+          "yearly_totals",
+          "unbudgeted",
+          "warnings",
+          "counts"
+        ],
+        "title": "BudgetStatusOut",
+        "type": "object"
+      },
+      "BudgetSuggestOut": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          },
+          "lookback_months": {
+            "title": "Lookback Months",
+            "type": "integer"
+          },
+          "months": {
+            "description": "Complete months read (bounded by the history available).",
+            "title": "Months",
+            "type": "integer"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when no month is complete yet.",
+            "title": "Note"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetSuggestionRowOut"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          }
+        },
+        "required": [
+          "lookback_months",
+          "months",
+          "start",
+          "end",
+          "category",
+          "rows"
+        ],
+        "title": "BudgetSuggestOut",
+        "type": "object"
+      },
+      "BudgetSuggestedOut": {
+        "properties": {
+          "amount": {
+            "title": "Amount",
+            "type": "string"
+          },
+          "basis": {
+            "description": "median_month, scheduled_monthly_equivalent, trailing_12_months, or annualized_from_N_months (a yearly figure from fewer than twelve complete months).",
+            "pattern": "^(median_month|scheduled_monthly_equivalent|trailing_12_months|annualized_from_\\d+_months)$",
+            "title": "Basis",
+            "type": "string"
+          },
+          "period": {
+            "enum": [
+              "monthly",
+              "yearly"
+            ],
+            "title": "Period",
+            "type": "string"
+          }
+        },
+        "required": [
+          "period",
+          "amount",
+          "basis"
+        ],
+        "title": "BudgetSuggestedOut",
+        "type": "object"
+      },
+      "BudgetSuggestionRowOut": {
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "category_id": {
+            "format": "uuid",
+            "title": "Category Id",
+            "type": "string"
+          },
+          "depth": {
+            "title": "Depth",
+            "type": "integer"
+          },
+          "high": {
+            "title": "High",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "expense",
+              "income"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "low": {
+            "title": "Low",
+            "type": "string"
+          },
+          "mean": {
+            "title": "Mean",
+            "type": "string"
+          },
+          "median": {
+            "title": "Median",
+            "type": "string"
+          },
+          "months_active": {
+            "title": "Months Active",
+            "type": "integer"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent"
+          },
+          "rollup": {
+            "description": "Its figures include child categories listed too.",
+            "title": "Rollup",
+            "type": "boolean"
+          },
+          "scheduled_monthly": {
+            "description": "Active schedules in the subtree as a monthly figure (as list_recurring).",
+            "title": "Scheduled Monthly",
+            "type": "string"
+          },
+          "suggested": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetSuggestedOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "title": "Total",
+            "type": "string"
+          },
+          "trailing_12_total": {
+            "description": "The last twelve complete months, whatever the lookback (fewer when history is shorter: trailing_months).",
+            "title": "Trailing 12 Total",
+            "type": "string"
+          },
+          "trailing_months": {
+            "default": 12,
+            "description": "Months trailing_12_total covers.",
+            "title": "Trailing Months",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "category",
+          "category_id",
+          "kind",
+          "depth",
+          "parent",
+          "rollup",
+          "months_active",
+          "total",
+          "mean",
+          "median",
+          "low",
+          "high",
+          "trailing_12_total",
+          "scheduled_monthly",
+          "suggested"
+        ],
+        "title": "BudgetSuggestionRowOut",
+        "type": "object"
+      },
+      "BudgetTotalsOut": {
+        "properties": {
+          "expense": {
+            "$ref": "#/components/schemas/BudgetExpenseTotalsOut"
+          },
+          "income": {
+            "$ref": "#/components/schemas/BudgetTotalsSideOut"
+          },
+          "net": {
+            "$ref": "#/components/schemas/BudgetNetOut",
+            "description": "income less expenses."
+          }
+        },
+        "required": [
+          "income",
+          "expense",
+          "net"
+        ],
+        "title": "BudgetTotalsOut",
+        "type": "object"
+      },
+      "BudgetTotalsSideOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "left": {
+            "title": "Left",
+            "type": "string"
+          },
+          "scheduled_remaining": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduled Remaining"
+          },
+          "variance": {
+            "title": "Variance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual",
+          "variance",
+          "scheduled_remaining",
+          "left"
+        ],
+        "title": "BudgetTotalsSideOut",
+        "type": "object"
+      },
+      "BudgetUnbudgetedCategoryOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "actual"
+        ],
+        "title": "BudgetUnbudgetedCategoryOut",
+        "type": "object"
+      },
+      "BudgetUnbudgetedOut": {
+        "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetUnbudgetedCategoryOut"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "category_count": {
+            "title": "Category Count",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Expense activity outside every line's subtree.",
+            "title": "Total",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total",
+          "categories",
+          "category_count",
+          "truncated"
+        ],
+        "title": "BudgetUnbudgetedOut",
+        "type": "object"
+      },
+      "BudgetUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "true makes it the active budget (deactivating the previous one); false leaves no budget active.",
+            "title": "Active"
+          },
+          "archived": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "true archives it (an archived budget is never active); false restores it, refused (409) while another budget has its name: rename it first, or send name with the restore.",
+            "title": "Archived"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "null clears the notes.",
+            "title": "Notes"
+          }
+        },
+        "title": "BudgetUpdate",
+        "type": "object"
+      },
+      "BudgetWarningOut": {
+        "properties": {
+          "allocated": {
+            "title": "Allocated",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "code": {
+            "const": "over_allocated",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "category",
+          "budget",
+          "allocated",
+          "message"
+        ],
+        "title": "BudgetWarningOut",
+        "type": "object"
+      },
+      "BudgetYtdOut": {
+        "properties": {
+          "actual": {
+            "title": "Actual",
+            "type": "string"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "string"
+          },
+          "covered_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the line covers only part of January 1 to the month's end: the first day it has a target (the coverage rule); null when it covers it all.",
+            "title": "Covered From"
+          },
+          "covered_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last such day.",
+            "title": "Covered To"
+          },
+          "variance": {
+            "description": "budget less actual.",
+            "title": "Variance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget",
+          "actual",
+          "variance"
+        ],
+        "title": "BudgetYtdOut",
+        "type": "object"
+      },
       "CaptureAwardIn": {
         "properties": {
           "cancelled_quantity": {
@@ -4347,6 +6385,23 @@
             "description": "Seconds to wait for one provider answer.",
             "title": "Ai Timeout Seconds"
           },
+          "ask_before": {
+            "anyOf": [
+              {
+                "enum": [
+                  "never",
+                  "when_supported",
+                  "always"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Ask the person, through the agent's app, before a consequential write (closing an asset, a reconciliation adjustment, a starting balance, replacing the active budget). never: never ask. when_supported: ask when the agent's app can show a question, otherwise go ahead. always: ask, and refuse when the app cannot. DELETE /config/ask_before returns to never.",
+            "title": "Ask Before"
+          },
           "audit_retention_days": {
             "anyOf": [
               {
@@ -4359,6 +6414,21 @@
               }
             ],
             "title": "Audit Retention Days"
+          },
+          "event_callback_origins": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact https origins (scheme, host and port) MCP event webhooks may be delivered to, e.g. https://agent-gateway.example.com; an empty list turns webhook delivery off",
+            "title": "Event Callback Origins"
           },
           "feed_stale_days": {
             "anyOf": [
@@ -4438,6 +6508,70 @@
               }
             ],
             "title": "Price Api Key"
+          },
+          "price_change_confirm_after": {
+            "anyOf": [
+              {
+                "maximum": 6.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many latest charges must agree on a new price before it alerts",
+            "title": "Price Change Confirm After"
+          },
+          "price_change_default": {
+            "anyOf": [
+              {
+                "enum": [
+                  "alert",
+                  "ask",
+                  "ignore"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "on_price_change for schedules created without one",
+            "title": "Price Change Default"
+          },
+          "price_change_min_amount": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A fixed schedule's charge differs when the difference reaches this amount or price_change_min_percent of the scheduled amount, whichever is smaller",
+            "title": "Price Change Min Amount"
+          },
+          "price_change_min_percent": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 100.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "See min_amount",
+            "title": "Price Change Min Percent"
           },
           "price_fallback_api_key": {
             "anyOf": [
@@ -4599,9 +6733,26 @@
             "title": "Ai Timeout Seconds",
             "type": "integer"
           },
+          "ask_before": {
+            "enum": [
+              "never",
+              "when_supported",
+              "always"
+            ],
+            "title": "Ask Before",
+            "type": "string"
+          },
           "audit_retention_days": {
             "title": "Audit Retention Days",
             "type": "integer"
+          },
+          "event_callback_origins": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Event Callback Origins",
+            "type": "array"
           },
           "feed_stale_days": {
             "title": "Feed Stale Days",
@@ -4647,6 +6798,27 @@
               }
             ],
             "title": "Oidc Issuer"
+          },
+          "price_change_confirm_after": {
+            "title": "Price Change Confirm After",
+            "type": "integer"
+          },
+          "price_change_default": {
+            "enum": [
+              "alert",
+              "ask",
+              "ignore"
+            ],
+            "title": "Price Change Default",
+            "type": "string"
+          },
+          "price_change_min_amount": {
+            "title": "Price Change Min Amount",
+            "type": "string"
+          },
+          "price_change_min_percent": {
+            "title": "Price Change Min Percent",
+            "type": "string"
           },
           "price_fallback_provider": {
             "default": "none",
@@ -4705,7 +6877,12 @@
           "price_provider",
           "price_stale_days",
           "feed_stale_days",
-          "timezone"
+          "price_change_min_amount",
+          "price_change_min_percent",
+          "price_change_confirm_after",
+          "price_change_default",
+          "timezone",
+          "ask_before"
         ],
         "title": "ConfigValues",
         "type": "object"
@@ -4982,6 +7159,17 @@
       },
       "DecisionOut": {
         "properties": {
+          "auto_confirm_offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoConfirmOfferOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "match accepts: the schedule may now confirm its occurrences on its own (decision 142); null when it already does, or has fewer than two confirmed matches"
+          },
           "match": {
             "anyOf": [
               {
@@ -4992,6 +7180,17 @@
               }
             ],
             "description": "match decisions: the match the decision produced (confirmed or rejected)"
+          },
+          "price_change_offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PriceChangeOfferOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "match accepts on a fixed schedule whose bank row differs by enough to count (decision 146), unless it ignores price changes"
           },
           "projected_links": {
             "anyOf": [
@@ -5835,6 +8034,114 @@
           "payload"
         ],
         "title": "EventOut",
+        "type": "object"
+      },
+      "EventSubscriptionOut": {
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "description": "The subscription's filters and withhold.",
+            "title": "Arguments",
+            "type": "object"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "end_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "unsubscribed, expired, revoked, removed, destination_not_allowed, retired (the event type or its arguments are no longer served) or faulted (the stored subscription could not be read)",
+            "title": "End Reason"
+          },
+          "event": {
+            "title": "Event",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the lease ends unless the agent renews it.",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "handle": {
+            "description": "The subscription id the agent was given (sub_...).",
+            "title": "Handle",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "last_delivery_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Delivery At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A category, e.g. timeout or http_4xx.",
+            "title": "Last Error"
+          },
+          "origin": {
+            "description": "Where it delivers: the callback URL's origin.",
+            "title": "Origin",
+            "type": "string"
+          },
+          "status": {
+            "description": "active or ended",
+            "title": "Status",
+            "type": "string"
+          },
+          "token_id": {
+            "format": "uuid",
+            "title": "Token Id",
+            "type": "string"
+          },
+          "token_name": {
+            "description": "The API token that subscribed (its owner).",
+            "title": "Token Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "handle",
+          "event",
+          "arguments",
+          "origin",
+          "token_id",
+          "token_name",
+          "status",
+          "end_reason",
+          "created_at",
+          "expires_at",
+          "last_delivery_at",
+          "last_error"
+        ],
+        "title": "EventSubscriptionOut",
         "type": "object"
       },
       "FetchFailedOut": {
@@ -10943,6 +13250,33 @@
         "title": "PresentOut",
         "type": "object"
       },
+      "PriceChangeOfferOut": {
+        "description": "After a person confirms a match whose bank row differs from a fixed\nschedule's amount (#715): offer to make it the schedule's amount (PATCH\n/schedules/{schedule_id} with amount).",
+        "properties": {
+          "from_amount": {
+            "description": "the schedule's amount now",
+            "title": "From Amount",
+            "type": "string"
+          },
+          "schedule_id": {
+            "format": "uuid",
+            "title": "Schedule Id",
+            "type": "string"
+          },
+          "to_amount": {
+            "description": "what the bank posted, from the schedule's account",
+            "title": "To Amount",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "from_amount",
+          "to_amount"
+        ],
+        "title": "PriceChangeOfferOut",
+        "type": "object"
+      },
       "PriceCreate": {
         "properties": {
           "close": {
@@ -11915,6 +14249,34 @@
         "title": "RejectTransferCandidateRequest",
         "type": "object"
       },
+      "ReturnedToReviewOut": {
+        "properties": {
+          "match_id": {
+            "description": "the new proposal, review_reason=returned",
+            "format": "uuid",
+            "title": "Match Id",
+            "type": "string"
+          },
+          "suggestion_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "its open kind=match card in the suggestions inbox",
+            "title": "Suggestion Id"
+          }
+        },
+        "required": [
+          "match_id"
+        ],
+        "title": "ReturnedToReviewOut",
+        "type": "object"
+      },
       "ReviewAccountSummary": {
         "properties": {
           "account_id": {
@@ -12210,6 +14572,100 @@
           "end"
         ],
         "title": "RollupOut",
+        "type": "object"
+      },
+      "RuleConfirmedOut": {
+        "description": "A match a schedule's auto-confirm rule settled (#705, decision 142),\nfrom the schedule account's side.",
+        "properties": {
+          "account_id": {
+            "format": "uuid",
+            "title": "Account Id",
+            "type": "string"
+          },
+          "account_name": {
+            "title": "Account Name",
+            "type": "string"
+          },
+          "decided_at": {
+            "format": "date-time",
+            "title": "Decided At",
+            "type": "string"
+          },
+          "expected_amount": {
+            "title": "Expected Amount",
+            "type": "string"
+          },
+          "expected_date": {
+            "format": "date",
+            "title": "Expected Date",
+            "type": "string"
+          },
+          "label": {
+            "description": "the payee, else a transfer's other account",
+            "title": "Label",
+            "type": "string"
+          },
+          "match_id": {
+            "format": "uuid",
+            "title": "Match Id",
+            "type": "string"
+          },
+          "posted_amount": {
+            "title": "Posted Amount",
+            "type": "string"
+          },
+          "posted_date": {
+            "format": "date",
+            "title": "Posted Date",
+            "type": "string"
+          },
+          "posted_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the bank's text for its row",
+            "title": "Posted Description"
+          },
+          "rule": {
+            "enum": [
+              "within",
+              "any"
+            ],
+            "title": "Rule",
+            "type": "string"
+          },
+          "schedule_id": {
+            "format": "uuid",
+            "title": "Schedule Id",
+            "type": "string"
+          },
+          "variance": {
+            "description": "posted - expected",
+            "title": "Variance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "match_id",
+          "schedule_id",
+          "label",
+          "account_id",
+          "account_name",
+          "expected_date",
+          "expected_amount",
+          "posted_date",
+          "posted_amount",
+          "posted_description",
+          "variance",
+          "rule",
+          "decided_at"
+        ],
+        "title": "RuleConfirmedOut",
         "type": "object"
       },
       "RuleCreate": {
@@ -12964,8 +15420,67 @@
             "title": "Amount Type",
             "type": "string"
           },
+          "auto_confirm": {
+            "default": "ask",
+            "description": "when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days",
+            "enum": [
+              "ask",
+              "within",
+              "any"
+            ],
+            "title": "Auto Confirm",
+            "type": "string"
+          },
+          "auto_confirm_amount": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within only",
+            "title": "Auto Confirm Amount"
+          },
+          "auto_confirm_days": {
+            "anyOf": [
+              {
+                "maximum": 5.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "default 3",
+            "title": "Auto Confirm Days"
+          },
+          "auto_confirm_percent": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 100.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within only",
+            "title": "Auto Confirm Percent"
+          },
           "autopost_policy": {
             "default": "wait_for_match",
+            "description": "stored, not enacted; the auto_confirm rule decides what happens when it posts",
             "enum": [
               "auto_post",
               "wait_for_match",
@@ -13106,6 +15621,23 @@
             "description": "with propose=true: evidence for the person deciding the proposal, such as the statement line it came from; kept encrypted with the suggestion and shown on its card. A direct create has no suggestion and keeps no note.",
             "title": "Note"
           },
+          "on_price_change": {
+            "anyOf": [
+              {
+                "enum": [
+                  "alert",
+                  "ask",
+                  "ignore"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*. Omitted: the price_change_default setting",
+            "title": "On Price Change"
+          },
           "payee": {
             "anyOf": [
               {
@@ -13177,7 +15709,49 @@
             "title": "Amount Type",
             "type": "string"
           },
+          "auto_confirm": {
+            "default": "ask",
+            "description": "when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days",
+            "enum": [
+              "ask",
+              "within",
+              "any"
+            ],
+            "title": "Auto Confirm",
+            "type": "string"
+          },
+          "auto_confirm_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within: the largest difference confirmed, in money",
+            "title": "Auto Confirm Amount"
+          },
+          "auto_confirm_days": {
+            "default": 3,
+            "description": "the largest date difference a rule confirms (0 to 5)",
+            "title": "Auto Confirm Days",
+            "type": "integer"
+          },
+          "auto_confirm_percent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within: the largest difference confirmed, in percent",
+            "title": "Auto Confirm Percent"
+          },
           "autopost_policy": {
+            "description": "stored, not enacted; the auto_confirm rule decides what happens when it posts",
             "title": "Autopost Policy",
             "type": "string"
           },
@@ -13325,6 +15899,17 @@
             ],
             "title": "Next Due"
           },
+          "on_price_change": {
+            "default": "alert",
+            "description": "a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*",
+            "enum": [
+              "alert",
+              "ask",
+              "ignore"
+            ],
+            "title": "On Price Change",
+            "type": "string"
+          },
           "payee": {
             "anyOf": [
               {
@@ -13410,7 +15995,49 @@
             "title": "Amount Type",
             "type": "string"
           },
+          "auto_confirm": {
+            "default": "ask",
+            "description": "when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days",
+            "enum": [
+              "ask",
+              "within",
+              "any"
+            ],
+            "title": "Auto Confirm",
+            "type": "string"
+          },
+          "auto_confirm_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within: the largest difference confirmed, in money",
+            "title": "Auto Confirm Amount"
+          },
+          "auto_confirm_days": {
+            "default": 3,
+            "description": "the largest date difference a rule confirms (0 to 5)",
+            "title": "Auto Confirm Days",
+            "type": "integer"
+          },
+          "auto_confirm_percent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within: the largest difference confirmed, in percent",
+            "title": "Auto Confirm Percent"
+          },
           "autopost_policy": {
+            "description": "stored, not enacted; the auto_confirm rule decides what happens when it posts",
             "title": "Autopost Policy",
             "type": "string"
           },
@@ -13543,6 +16170,17 @@
             ],
             "title": "Next Due"
           },
+          "on_price_change": {
+            "default": "alert",
+            "description": "a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*",
+            "enum": [
+              "alert",
+              "ask",
+              "ignore"
+            ],
+            "title": "On Price Change",
+            "type": "string"
+          },
           "payee": {
             "anyOf": [
               {
@@ -13637,6 +16275,70 @@
             ],
             "title": "Amount Type"
           },
+          "auto_confirm": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ask",
+                  "within",
+                  "any"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days. Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once",
+            "title": "Auto Confirm"
+          },
+          "auto_confirm_amount": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within only",
+            "title": "Auto Confirm Amount"
+          },
+          "auto_confirm_days": {
+            "anyOf": [
+              {
+                "maximum": 5.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "default 3; sent alone it adjusts the current rule",
+            "title": "Auto Confirm Days"
+          },
+          "auto_confirm_percent": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 100.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "within only",
+            "title": "Auto Confirm Percent"
+          },
           "autopost_policy": {
             "anyOf": [
               {
@@ -13651,6 +16353,7 @@
                 "type": "null"
               }
             ],
+            "description": "stored, not enacted; the auto_confirm rule decides what happens when it posts",
             "title": "Autopost Policy"
           },
           "category": {
@@ -13774,6 +16477,23 @@
             ],
             "description": "deprecated (#534): send payee and memo",
             "title": "Name"
+          },
+          "on_price_change": {
+            "anyOf": [
+              {
+                "enum": [
+                  "alert",
+                  "ask",
+                  "ignore"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*",
+            "title": "On Price Change"
           },
           "payee": {
             "anyOf": [
@@ -14914,6 +17634,11 @@
             "title": "Match",
             "type": "integer"
           },
+          "price_change": {
+            "default": 0,
+            "title": "Price Change",
+            "type": "integer"
+          },
           "schedule": {
             "title": "Schedule",
             "type": "integer"
@@ -15013,14 +17738,15 @@
             "type": "string"
           },
           "kind": {
-            "description": "schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: proposed by a manual transfer confirm (draft = a transfer_link rule for that account pair, scoped to the payee and its aliases). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee whose last split a person or an agent made (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade).",
+            "description": "schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: proposed by a manual transfer confirm (draft = a transfer_link rule for that account pair, scoped to the payee and its aliases). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee whose last split a person or an agent made (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). price_change: a fixed-amount schedule's latest charges posted at a new price (draft = schedule_id, from_amount, to_amount; accept sets the schedule's amount, reject dismisses that price).",
             "enum": [
               "schedule",
               "transfer_link",
               "match",
               "transfer_pair",
               "split",
-              "trade_rule"
+              "trade_rule",
+              "price_change"
             ],
             "title": "Kind",
             "type": "string"
@@ -17768,7 +20494,7 @@
     },
     "summary": "The privately hosted finance back-end, designed for use by your personal AI Agent.",
     "title": "Purser",
-    "version": "2026.11.7"
+    "version": "2026.11.8"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -20809,6 +23535,638 @@
         ]
       }
     },
+    "/budgets": {
+      "get": {
+        "description": "Every unarchived budget (archived ones with include_archived), the\nactive one first, with monthly-equivalent totals for comparing scenarios.",
+        "operationId": "list_budgets_budgets_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BudgetOut"
+                  },
+                  "title": "Response List Budgets Budgets Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Budgets",
+        "tags": [
+          "budgets"
+        ]
+      },
+      "post": {
+        "description": "Create a budget: blank or a copy (copy_from, starting when its source\ndoes unless starts_on is given), with optional lines. Not active unless\nactivate.",
+        "operationId": "create_budget_budgets_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetSavedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Budget",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
+    "/budgets/suggest": {
+      "get": {
+        "description": "Per-category facts from complete months of history and a suggested\nperiod and amount for each: monthly at the median month for a category\nactive in more than half of the complete months, otherwise yearly at the\nlast twelve months' total (annualized from fewer); never below the\nscheduled monthly equivalent.",
+        "operationId": "suggest_budget_budgets_suggest_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "lookback_months",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "maximum": 36,
+              "minimum": 3,
+              "title": "Lookback Months",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetSuggestOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Suggest Budget",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
+    "/budgets/{budget_id}": {
+      "delete": {
+        "description": "Delete a budget and its lines; refused while it is active.",
+        "operationId": "delete_budget_budgets__budget_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Budget",
+        "tags": [
+          "budgets"
+        ]
+      },
+      "get": {
+        "description": "A budget with its current lines and the lines that have not started\nyet (upcoming_lines); history=true adds every version and the lines\nthat have ended.",
+        "operationId": "get_budget_budgets__budget_id__get",
+        "parameters": [
+          {
+            "description": "A budget id, or `active` for the active budget.",
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "description": "A budget id, or `active` for the active budget.",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "history",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "History",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetDetailOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Budget",
+        "tags": [
+          "budgets"
+        ]
+      },
+      "patch": {
+        "description": "Rename, change notes, make active or not, archive or restore.",
+        "operationId": "update_budget_budgets__budget_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetDetailOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Budget",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
+    "/budgets/{budget_id}/history": {
+      "get": {
+        "description": "Monthly budget against actual for the months ending with the current\none: totals over the top-most lines and each line's series.",
+        "operationId": "budget_history_budgets__budget_id__history_get",
+        "parameters": [
+          {
+            "description": "A budget id, or `active` for the active budget.",
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "description": "A budget id, or `active` for the active budget.",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "months",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "maximum": 60,
+              "minimum": 1,
+              "title": "Months",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetHistoryOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Budget History",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
+    "/budgets/{budget_id}/lines": {
+      "put": {
+        "description": "Add, change or end lines in one atomic batch: one invalid line refuses\nthe call and names it. Returns the budget with any over-allocation\nwarnings and `changes`: per line, the amount now set, from when, and\nwhether it was added, changed, ended or removed.",
+        "operationId": "save_lines_budgets__budget_id__lines_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetLinesIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetSavedOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Lines",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
+    "/budgets/{budget_id}/status": {
+      "get": {
+        "description": "Budget against actual for a month, a year or a prorated range, with\npacing when the period holds the ledger day, totals that add up the\nrows shown, unbudgeted spending and warnings. A line's actual counts on\nthe days it has a target (covered_from/covered_to when that is less than\nthe window); a line whose period differs from its ancestor's is carved\nout of it (carved_from, carved_out).",
+        "operationId": "budget_status_budgets__budget_id__status_get",
+        "parameters": [
+          {
+            "description": "A budget id, or `active` for the active budget.",
+            "in": "path",
+            "name": "budget_id",
+            "required": true,
+            "schema": {
+              "description": "A budget id, or `active` for the active budget.",
+              "title": "Budget Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "YYYY-MM (default the current ledger month) or YYYY.",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "YYYY-MM (default the current ledger month) or YYYY.",
+              "title": "Period"
+            }
+          },
+          {
+            "description": "A range's first day, with end.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A range's first day, with end.",
+              "title": "Start"
+            }
+          },
+          {
+            "description": "A range's last day, with start.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A range's last day, with start.",
+              "title": "End"
+            }
+          },
+          {
+            "description": "Keep the lines inside this category subtree.",
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Keep the lines inside this category subtree.",
+              "title": "Category"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetStatusOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Budget Status",
+        "tags": [
+          "budgets"
+        ]
+      }
+    },
     "/categories": {
       "get": {
         "operationId": "list_categories_categories_get",
@@ -20875,7 +24233,7 @@
     },
     "/categories/{category_id}": {
       "delete": {
-        "description": "Delete an UNUSED category (no children, postings, or schedule\ntemplates). Used categories are ledger history \u2014 rename instead.",
+        "description": "Delete an UNUSED category (no children, postings, schedule templates\nor budget lines). Used categories are ledger history \u2014 rename instead.",
         "operationId": "delete_category_categories__category_id__delete",
         "parameters": [
           {
@@ -21893,6 +25251,102 @@
         ]
       }
     },
+    "/events/subscriptions": {
+      "get": {
+        "description": "Agents' MCP event subscriptions (webhook delivery), newest first:\nwhich token subscribed to which event, where it delivers and how it is\ndoing. Live ones only unless include_ended.",
+        "operationId": "list_event_subscriptions_events_subscriptions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_ended",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Ended",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/EventSubscriptionOut"
+                  },
+                  "title": "Response List Event Subscriptions Events Subscriptions Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Event Subscriptions",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/events/subscriptions/{subscription_id}": {
+      "delete": {
+        "description": "End an agent's subscription now: no more deliveries, and the receiver\ngets a signed terminated notice. The agent subscribing again starts a new\none (it needs an allowed origin and a token that can read).",
+        "operationId": "remove_event_subscription_events_subscriptions__subscription_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "subscription_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Subscription Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Remove Event Subscription Events Subscriptions  Subscription Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Event Subscription",
+        "tags": [
+          "events"
+        ]
+      }
+    },
     "/forecast": {
       "get": {
         "description": "Deterministic daily balance projection with annotated events \u2014\n'checking goes negative on the 19th' is answerable in this one call.\nInstances beyond the materialized horizon are expanded from the rules\n(`projected`), so `days` is honoured up to 365; `coverage` says what the\nline is made of. Every event names its `basis`; an estimated one carries\na `range` band (min/max of its schedule's newest settled amounts and its\nown), and then each day carries `low`/`high` \u2014 the balance with every\nranged event at its worst / best \u2014 and `pessimistic_low`/`optimistic_low`\ntheir minimums. `first_shortfall` stays on the point series.",
@@ -22455,6 +25909,98 @@
         ]
       }
     },
+    "/matching/auto-confirmed": {
+      "get": {
+        "description": "What a schedule's auto-confirm rule settled lately (decision 142),\nnewest first: each scheduled amount against what the bank posted, so a\ndifference nobody reviewed is still in view. POST\n/matching/{match_id}/review sends one back to review.",
+        "operationId": "list_auto_confirmed_matching_auto_confirmed_get",
+        "parameters": [
+          {
+            "description": "how far back, by when the rule confirmed",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 7,
+              "description": "how far back, by when the rule confirmed",
+              "maximum": 90,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "account id or path",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "account id or path",
+              "title": "Account"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RuleConfirmedOut"
+                  },
+                  "title": "Response List Auto Confirmed Matching Auto Confirmed Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Auto Confirmed",
+        "tags": [
+          "matching"
+        ]
+      }
+    },
     "/matching/confirm-transfer": {
       "post": {
         "description": "Merge a one-sided pair into ONE transfer (write scope). With\n`remainder_category` it is a split loan payment: exact cash and principal\nlegs plus one interest/fee posting; the response then also carries\n`remainder` and `remainder_category`. An ordinary confirm also proposes a\npayee-scoped transfer_link rule in the suggestions inbox (never active\nuntil accepted and its link count confirmed); the response then carries\nthat suggestion's `suggestion_id`. A pair with an open kind=transfer_pair\ncard accepts that card.",
@@ -22905,6 +26451,50 @@
           }
         },
         "summary": "Reject Match",
+        "tags": [
+          "matching"
+        ]
+      }
+    },
+    "/matching/{match_id}/review": {
+      "post": {
+        "description": "Send a confirmed match back to review (write scope, #705): the\nsettlement is released as by unmatch, and the same pair is proposed\nagain with its card open in the suggestions inbox. The matcher leaves a\nreturned pair to the person, and a schedule rule never confirms that\noccurrence again. 422 when the bank row has moved on (unmatch instead).",
+        "operationId": "return_to_review_matching__match_id__review_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "match_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Match Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnedToReviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Return To Review",
         "tags": [
           "matching"
         ]
@@ -25339,7 +28929,8 @@
                     "match",
                     "transfer_pair",
                     "split",
-                    "trade_rule"
+                    "trade_rule",
+                    "price_change"
                   ],
                   "type": "string"
                 },
@@ -25379,14 +28970,17 @@
             }
           },
           {
+            "description": "confidence (scored first), oldest, or difference: match cards with the largest difference from the scheduled amount first, other kinds by confidence",
             "in": "query",
             "name": "sort",
             "required": false,
             "schema": {
               "default": "confidence",
+              "description": "confidence (scored first), oldest, or difference: match cards with the largest difference from the scheduled amount first, other kinds by confidence",
               "enum": [
                 "confidence",
-                "oldest"
+                "oldest",
+                "difference"
               ],
               "title": "Sort",
               "type": "string"
@@ -25590,7 +29184,7 @@
     },
     "/suggestions/{suggestion_id}/decide": {
       "post": {
-        "description": "accept / edit_then_accept apply the draft: a schedule suggestion\ncreates the schedule (active, materialized); a transfer_link suggestion\ncreates the rule as a DRAFT and returns `projected_links` \u2014 activate it\nthrough POST /rules/{rule_id}/state with that count confirmed; a trade_rule\nsuggestion creates its categorize rule as a DRAFT and returns\n`projected_matches` (activate it, then apply-history to mark history,\ndry run first). reject is\ndurable and scoped; snooze hides it until a date. Nothing ever\nauto-accepts, and nothing here activates a rule. A match suggestion's\naccept confirms the proposal (marking its bank row reviewed) and reject\nrejects it for good; it has nothing to edit. If its proposal is already\ngone the suggestion is withdrawn and the call answers 422. A\ntransfer_pair suggestion's accept confirms the transfer (as POST\n/matching/confirm-transfer does: `transfer` names the merged row and the\ntransfer_link suggestion it proposed) and reject remembers that the pair\nis not a transfer \u2014 the automatic link paths leave it alone too; nothing\nto edit, and a pair whose rows moved on withdraws it with a 422. A split\nsuggestion's accept splits the row with the draft's lines (or the\nedited `lines`, edit_then_accept) through PUT /transactions/{id}/split;\na row that stopped being splittable answers 422.",
+        "description": "accept / edit_then_accept apply the draft: a schedule suggestion\ncreates the schedule (active, materialized); a transfer_link suggestion\ncreates the rule as a DRAFT and returns `projected_links` \u2014 activate it\nthrough POST /rules/{rule_id}/state with that count confirmed; a trade_rule\nsuggestion creates its categorize rule as a DRAFT and returns\n`projected_matches` (activate it, then apply-history to mark history,\ndry run first). reject is\ndurable and scoped; snooze hides it until a date. Nothing ever\nauto-accepts, and nothing here activates a rule. A match suggestion's\naccept confirms the proposal and reject\nrejects it for good; it has nothing to edit. If its proposal is already\ngone the suggestion is withdrawn and the call answers 422. A\ntransfer_pair suggestion's accept confirms the transfer (as POST\n/matching/confirm-transfer does: `transfer` names the merged row and the\ntransfer_link suggestion it proposed) and reject remembers that the pair\nis not a transfer \u2014 the automatic link paths leave it alone too; nothing\nto edit, and a pair whose rows moved on withdraws it with a 422. A split\nsuggestion's accept splits the row with the draft's lines (or the\nedited `lines`, edit_then_accept) through PUT /transactions/{id}/split;\na row that stopped being splittable answers 422.",
         "operationId": "decide_suggestions__suggestion_id__decide_post",
         "parameters": [
           {
@@ -25637,6 +29231,50 @@
           }
         },
         "summary": "Decide",
+        "tags": [
+          "suggestions"
+        ]
+      }
+    },
+    "/suggestions/{suggestion_id}/undo": {
+      "post": {
+        "description": "Take back a decision on a match card (write scope, #705): accepted \u2192\nthe match goes back to review; rejected \u2192 the pair is proposed again and\nthe rejection forgotten. Returns the open card \u2014 the same one for a\nschedule occurrence. 422 when the rows moved on since, or for any other\nkind or status.",
+        "operationId": "undo_suggestions__suggestion_id__undo_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "suggestion_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Suggestion Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuggestionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Undo",
         "tags": [
           "suggestions"
         ]

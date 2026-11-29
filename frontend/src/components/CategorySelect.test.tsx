@@ -141,3 +141,16 @@ describe("CategorySelect: Securities trade (#591)", () => {
     expect(within(select).queryByRole("option", { name: "Securities trade" })).not.toBeInTheDocument();
   });
 });
+
+describe("CategorySelect: categories only (#706)", () => {
+  it("leaves out transfers, and reads no accounts, when transfers is off", async () => {
+    // No GET /accounts route: a call to it would fail the test.
+    mockApi({ "GET /categories": ok(CATEGORIES) });
+    renderWithProviders(
+      <CategorySelect value="" currentAccountPath="" onChange={vi.fn()} transfers={false} />,
+    );
+    const select = screen.getByRole("combobox", { name: "Category" });
+    await within(select).findByRole("option", { name: "Groceries" });
+    expect(within(select).queryByRole("group", { name: "Transfers" })).not.toBeInTheDocument();
+  });
+});

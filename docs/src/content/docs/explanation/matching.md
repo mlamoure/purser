@@ -48,6 +48,13 @@ The score sorts each expectation into one of three outcomes:
   it. You can still mark the bill paid with it by hand.
 - **unmatched** — a low score leaves both rows standing.
 
+A schedule can settle its own estimated occurrences without review: its
+**auto-confirm rule** (`auto_confirm`) confirms a proposal-tier pair when the
+difference is within the rule (`within` an amount or a percent, or `any`
+amount) and the dates are within its days. It never confirms when another
+candidate is as likely or when the payee doesn't agree. See
+[When it posts](../../how-to/schedules-and-bills/#when-it-posts).
+
 ## Posted amount wins, and supersede
 
 When a match is made, the expectation is **voided with a `superseded_by` link**
@@ -106,7 +113,8 @@ accounting entry, not a bank payment, and cannot settle an expected bill.
 ## Occurrence certainty and review
 
 Amount and date estimates are tracked independently. An estimated dimension
-cannot make a plausible candidate certain: estimated occurrences require review.
+cannot make a plausible candidate certain: estimated occurrences require review,
+unless the schedule's auto-confirm rule covers the difference.
 Two candidates within 0.10 of the best score, or competing recurrence slots for
 the same movement, also require review. Account, direction, currency and
 counterparty compatibility are checked even for manual confirmation.

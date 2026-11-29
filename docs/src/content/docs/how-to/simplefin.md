@@ -376,8 +376,8 @@ you first map the account.
 ## Fix a sign-inverted feed with feed_invert
 
 Some institutions deliver an account's transaction stream with the signs
-flipped — deposits arriving as negative amounts (observed with Fidelity
-brokerage, HSA, and 401(k) accounts). The symptoms are an asset account
+flipped — deposits arriving as negative amounts (seen on some brokerage,
+HSA and retirement accounts). The symptoms are an asset account
 whose balance trends negative and transfers that never pair (both legs
 carry the same sign). Set `accounts.feed_invert` via `PATCH /accounts/{id}`
 (admin, like `feed_start`) and the importer negates every feed amount for
@@ -467,7 +467,7 @@ column always includes pendings.
 
 A brokerage account's feed balance is usually its total value, so brokerage
 accounts are left out of the check. The exception is a cash sweep whose
-positions you track by hand: an admin can say its feed balance is its cash
+positions are entered in Purser: an admin can say its feed balance is its cash
 (`PATCH /accounts/{id}` with `{"feed_balance_is_cash": true}`, or **Feed
 balance is cash** on the account page), and the account is then checked like a
 checking account. See

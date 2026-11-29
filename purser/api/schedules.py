@@ -65,6 +65,24 @@ _LATER_ESTIMATE_DESCRIPTION = (
     "statement a year earlier, else the average) or fixed (the schedule's amount)"
 )
 AutopostLiteral = Literal["auto_post", "wait_for_match", "reminder_only"]
+AutoConfirmLiteral = Literal["ask", "within", "any"]
+_AUTOPOST_DESCRIPTION = (
+    "stored, not enacted; the auto_confirm rule decides what happens when it posts"
+)
+PriceChangeLiteral = Literal["alert", "ask", "ignore"]
+_PRICE_CHANGE_DESCRIPTION = (
+    "a fixed amount that posts at a new price (decision 146): alert = match it, and once "
+    "the latest charges agree on the new price a price_change suggestion offers to update "
+    "the amount; ask = propose the match for review instead of confirming it; ignore = "
+    "match it silently. Thresholds: GET /config price_change_*"
+)
+_AUTO_CONFIRM_DESCRIPTION = (
+    "when a bank row arrives for an occurrence whose amount or date is an estimate "
+    "(decision 142): ask = propose it for review; within = confirm it when the difference "
+    "is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = "
+    "confirm it whatever the amount. Either way the payee must agree, no other bank row may "
+    "be as likely, and the dates must be within auto_confirm_days"
+)
 
 
 class ScheduleOut(BaseModel):
@@ -97,7 +115,20 @@ class ScheduleOut(BaseModel):
     )
     currency: str
     next_due: date_value_type | None
-    autopost_policy: str
+    autopost_policy: str = Field(description=_AUTOPOST_DESCRIPTION)
+    auto_confirm: AutoConfirmLiteral = Field(default="ask", description=_AUTO_CONFIRM_DESCRIPTION)
+    auto_confirm_amount: Decimal | None = Field(
+        default=None, description="within: the largest difference confirmed, in money"
+    )
+    auto_confirm_percent: Decimal | None = Field(
+        default=None, description="within: the largest difference confirmed, in percent"
+    )
+    auto_confirm_days: int = Field(
+        default=3, description="the largest date difference a rule confirms (0 to 5)"
+    )
+    on_price_change: PriceChangeLiteral = Field(
+        default="alert", description=_PRICE_CHANGE_DESCRIPTION
+    )
     source: str
     status: str
     ended_at: datetime | None
@@ -124,6 +155,11 @@ class ScheduleOut(BaseModel):
             currency=s.currency.strip(),
             next_due=s.next_due,
             autopost_policy=s.autopost_policy,
+            auto_confirm=s.auto_confirm,
+            auto_confirm_amount=s.auto_confirm_amount,
+            auto_confirm_percent=s.auto_confirm_percent,
+            auto_confirm_days=s.auto_confirm_days,
+            on_price_change=s.on_price_change,
             source=s.source,
             status=s.status,
             ended_at=s.ended_at,
@@ -221,7 +257,21 @@ class ScheduleCreate(BaseModel):
         default=None, description=_LATER_ESTIMATE_DESCRIPTION
     )
     later_window: int | None = Field(default=None, ge=1, le=24, description="default 6")
-    autopost_policy: AutopostLiteral = "wait_for_match"
+    autopost_policy: AutopostLiteral = Field(
+        default="wait_for_match", description=_AUTOPOST_DESCRIPTION
+    )
+    auto_confirm: AutoConfirmLiteral = Field(default="ask", description=_AUTO_CONFIRM_DESCRIPTION)
+    auto_confirm_amount: Decimal | None = Field(
+        default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
+    )
+    auto_confirm_percent: Decimal | None = Field(
+        default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
+    )
+    auto_confirm_days: int | None = Field(default=None, ge=0, le=5, description="default 3")
+    on_price_change: PriceChangeLiteral | None = Field(
+        default=None,
+        description=_PRICE_CHANGE_DESCRIPTION + ". Omitted: the price_change_default setting",
+    )
     note: str | None = Field(
         default=None,
         max_length=200,
@@ -262,7 +312,25 @@ class ScheduleUpdate(BaseModel):
         default=None, description=_LATER_ESTIMATE_DESCRIPTION
     )
     later_window: int | None = Field(default=None, ge=1, le=24, description="default 6")
-    autopost_policy: AutopostLiteral | None = None
+    autopost_policy: AutopostLiteral | None = Field(default=None, description=_AUTOPOST_DESCRIPTION)
+    auto_confirm: AutoConfirmLiteral | None = Field(
+        default=None,
+        description=_AUTO_CONFIRM_DESCRIPTION
+        + ". Sending it replaces the rule with the tolerance sent beside it; setting within "
+        "or any confirms the schedule's waiting proposals the rule covers at once",
+    )
+    auto_confirm_amount: Decimal | None = Field(
+        default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
+    )
+    auto_confirm_percent: Decimal | None = Field(
+        default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
+    )
+    auto_confirm_days: int | None = Field(
+        default=None, ge=0, le=5, description="default 3; sent alone it adjusts the current rule"
+    )
+    on_price_change: PriceChangeLiteral | None = Field(
+        default=None, description=_PRICE_CHANGE_DESCRIPTION
+    )
 
 
 class ForecastRangeOut(BaseModel):
@@ -388,6 +456,11 @@ def create_schedule(
             payment_amount=body.payment_amount,
             later_estimate=body.later_estimate,
             later_window=body.later_window,
+            auto_confirm=body.auto_confirm,
+            auto_confirm_amount=body.auto_confirm_amount,
+            auto_confirm_percent=body.auto_confirm_percent,
+            auto_confirm_days=body.auto_confirm_days,
+            on_price_change=body.on_price_change,
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
@@ -513,6 +586,11 @@ def update_schedule(
             cycle_set=bool(
                 {"payment_amount", "later_estimate", "later_window"} & body.model_fields_set
             ),
+            auto_confirm=body.auto_confirm,
+            auto_confirm_amount=body.auto_confirm_amount,
+            auto_confirm_percent=body.auto_confirm_percent,
+            auto_confirm_days=body.auto_confirm_days,
+            on_price_change=body.on_price_change,
         )
     except LedgerError as exc:
         raise _handle(exc) from exc

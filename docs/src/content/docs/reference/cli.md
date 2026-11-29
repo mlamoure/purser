@@ -16,7 +16,8 @@ the in-process job scheduler. The default single-process deployment.
 
 ### purser worker
 
-Run only the scheduled jobs (sync, matching, forecasting, retention). For
+Run only the scheduled jobs (sync, matching, forecasting, the budget check,
+webhook and event delivery, retention). For
 the optional role split: run `serve` with `PURSER_DISABLE_SCHEDULER=true`
 alongside one `worker` — same image, same configuration.
 
@@ -39,8 +40,8 @@ Print a fresh Fernet key for `PURSER_ENCRYPTION_KEY`.
 ### purser seed-demo
 
 Seed a small realistic demo dataset: a few accounts, two months of synthetic
-transactions, a transfer pair, one recurring bill and one card-payment
-transfer schedule — enough to exercise
+transactions, a transfer pair, one recurring bill, one card-payment
+transfer schedule and an active demo budget — enough to exercise
 matching, forecasting, and every read tool without a bank connection.
 
 Skips silently when the database already holds user data — any real account

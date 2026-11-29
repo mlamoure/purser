@@ -143,8 +143,8 @@ export const matchSuggestion = (
   source: "detected",
   confidence: "0.612",
   headline:
-    "Match City Utilities (-180.00 due 2026-07-15) to the -95.00 bank row of 2026-07-18 " +
-    "on Checking — variance 85.00",
+    "City Utilities: -95.00 on 2026-07-18 against \u2248 \u2212180.00 scheduled 2026-07-15 " +
+    "on Checking — 85.00 less than scheduled",
   draft: {
     version: 1,
     expected_id: "e-1",
@@ -156,6 +156,11 @@ export const matchSuggestion = (
     posted_date: "2026-07-18",
     posted_amount: "-95.00",
     variance: "85.00",
+    schedule_id: "sch-1",
+    posted_description: "CITY UTIL AUTOPAY",
+    note: null,
+    amount_estimated: true,
+    reason: "estimate",
   },
   evidence_summary: {
     count: 1,
@@ -266,6 +271,7 @@ export const configOut = (
     session_ttl_days: 7,
     session_idle_hours: 8,
     audit_retention_days: 90,
+    event_callback_origins: [],
     oidc_issuer: null,
     oidc_client_id: null,
     oidc_enabled: false,
@@ -274,7 +280,12 @@ export const configOut = (
     price_fallback_provider: "none",
     price_stale_days: 7,
     feed_stale_days: 4,
+    price_change_min_amount: "1.00",
+    price_change_min_percent: "2",
+    price_change_confirm_after: 2,
+    price_change_default: "alert",
     timezone: "UTC",
+    ask_before: "never",
     ...values,
   },
   overridden: [],
@@ -415,3 +426,121 @@ export const holdingLine = (
   value_out_of_range: false,
   ...over,
 });
+
+/* Budgets (#706). Money in decimal strings, as the API sends it. */
+
+export const budgetOut = (over: Partial<Schemas["BudgetOut"]> = {}): Schemas["BudgetOut"] => ({
+  id: "b-1",
+  name: "Household",
+  notes: null,
+  starts_on: "2026-01-01",
+  is_active: true,
+  archived_at: null,
+  copied_from_id: null,
+  line_count: 0,
+  monthly_equivalent: { income: "0.00", expense: "0.00", net: "0.00" },
+  created_at: "2026-01-02T12:00:00Z",
+  updated_at: "2026-01-02T12:00:00Z",
+  ...over,
+});
+
+export const budgetLineOut = (over: Partial<Schemas["BudgetLineOut"]> = {}): Schemas["BudgetLineOut"] => {
+  const base: Schemas["BudgetLineOut"] = {
+    category: "expenses.food.groceries",
+    category_id: "c-groceries",
+    kind: "expense",
+    effective_from: "2026-01-01",
+    period: "monthly",
+    amount: "600.0000",
+    month_amounts: null,
+    ended: false,
+    next_change: null,
+    versions: null,
+    ...over,
+  };
+  return {
+    ...base,
+    versions: over.versions ?? [
+      { effective_from: base.effective_from, period: base.period, amount: base.amount, month_amounts: base.month_amounts },
+    ],
+  };
+};
+
+export const budgetDetail = (
+  over: Partial<Schemas["BudgetDetailOut"]> = {},
+): Schemas["BudgetDetailOut"] => ({
+  ...budgetOut(),
+  lines: [],
+  upcoming_lines: [],
+  warnings: [],
+  ...over,
+});
+
+export const statusLine = (
+  over: Partial<Schemas["BudgetStatusLineOut"]> = {},
+): Schemas["BudgetStatusLineOut"] => ({
+  category: "expenses.food.groceries",
+  category_id: "c-groceries",
+  kind: "expense",
+  period: "monthly",
+  parent: null,
+  top_most: true,
+  budget: "600.00",
+  actual: "250.00",
+  variance: "350.00",
+  expected_to_date: "320.00",
+  vs_expected: "-70.00",
+  scheduled_remaining: "0.00",
+  left: "350.00",
+  days_remaining: 14,
+  per_day: "25.00",
+  state: "on_track",
+  ytd: { budget: "6600.00", actual: "6100.00", variance: "500.00" },
+  everything_else: null,
+  ...over,
+});
+
+const totalsSide = (over: Partial<Schemas["BudgetExpenseTotalsOut"]> = {}): Schemas["BudgetExpenseTotalsOut"] => ({
+  budget: "0.00",
+  actual: "0.00",
+  variance: "0.00",
+  scheduled_remaining: "0.00",
+  left: "0.00",
+  days_remaining: 14,
+  per_day: null,
+  actual_with_unbudgeted: null,
+  ...over,
+});
+
+export const budgetStatus = (
+  over: Partial<Schemas["BudgetStatusOut"]> & {
+    expense?: Partial<Schemas["BudgetExpenseTotalsOut"]>;
+    income?: Partial<Schemas["BudgetTotalsSideOut"]>;
+  } = {},
+): Schemas["BudgetStatusOut"] => {
+  const { expense, income, ...rest } = over;
+  return {
+    budget: { id: "b-1", name: "Household", is_active: true, starts_on: "2026-01-01" },
+    view: "month",
+    period: "2026-11",
+    start: "2026-11-01",
+    end: "2026-11-30",
+    ledger_day: "2026-11-17",
+    paced: true,
+    prorated: false,
+    category: null,
+    headline: "",
+    lines: [],
+    yearly_lines: [],
+    totals: {
+      income: totalsSide(income),
+      expense: totalsSide(expense),
+      net: { budget: "0.00", actual: "0.00" },
+    },
+    yearly_totals: null,
+    unbudgeted: { total: "0.00", categories: [], category_count: 0, truncated: false },
+    warnings: [],
+    counts: { lines: 0, over: 0, projected_over: 0, above_plan: 0 },
+    ...rest,
+  };
+};

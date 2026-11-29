@@ -13,7 +13,7 @@ no AI subscription. An optional integration can call a model you configure to
 categorize transactions; it is off by default.
 
 You choose what to share with your agent. Purser provides access scopes,
-disclosure settings and an audit log; it does not prescribe how much financial
+privacy on each call and an audit log; it does not prescribe how much financial
 information you should share.
 
 **Documentation:** https://mlamoure.github.io/purser/
@@ -93,8 +93,11 @@ How it works in detail, with examples:
 - *"What's our net worth, and how has it changed this year?"*
 - *"Will checking stay above $500 until the end of the month?"*
 - *"Which bills haven't come in yet?"*
+- *"Help me set up a monthly budget from last year's spending."*
+- *"Am I on budget this month, counting the bills still to come?"*
 - *"Here's my card statement email. Set the payment to the statement balance."*
 - *"Anything new or unusual since yesterday?"*
+- *"What in Purser needs a decision from me?"*
 
 ## Features
 
@@ -103,7 +106,7 @@ How it works in detail, with examples:
 - **Bank sync** through [SimpleFIN Bridge](https://bridge.simplefin.org/) for checking, savings, credit cards and brokerage accounts.
 - **QIF and CSV imports** with a preview and duplicate detection.
 - **Investments:** holdings from your brokerage feed or entered in Purser, priced daily (Tiingo or EODHD, with an optional fallback provider) and included in net worth. A Holdings page shows every brokerage account's holdings with gains, weights and stale-price flags.
-- **Tax lots and equity awards** for holdings you track by hand: load a broker's lot list and vest schedule in one previewed step. Sales name the lots they draw on. Home includes potential value inside the Net worth and Assets cards when unvested awards exist; users without them see only current owned totals. Unvested awards remain outside owned net worth until vesting.
+- **Tax lots and equity awards** for holdings entered in Purser: load a broker's lot list and vest schedule in one previewed step. Sales name the lots they draw on. Home includes potential value inside the Net worth and Assets cards when unvested awards exist; users without them see only current owned totals. Unvested awards remain outside owned net worth until vesting.
 
 ### Ledger and reconciliation
 
@@ -116,15 +119,30 @@ How it works in detail, with examples:
 
 - **Recurring bills and income** are detected or entered as schedules, then matched to incoming transactions.
 - **Occurrence estimates:** amount and date uncertainty are tracked separately, with evidence, original estimates and linked actuals. Fixed planning values can remain estimates, including projected slots without transaction IDs, without changing forecast amounts or dates. Confirm one payment without confirming later ones; ambiguous matches wait for review.
-- **Late bills and price changes** are flagged.
+- **Automatic confirmation:** each schedule can confirm its own payments within an amount or percent you set, inside a date window, or always ask. What was confirmed automatically is listed, with Undo.
+- **Late bills and price changes** are flagged. When a fixed bill posts at a new price, the schedule can alert you, ask before confirming, or ignore it.
 - **Card payments follow the statement:** give a credit card its closing day and each payment is sized from the statement balance, the minimum due or a fixed amount, with later months estimated from past statements.
 - **Cash-flow forecasts** use schedules to project account balances and flag balances below your chosen floor.
+
+### Budgets
+
+- **Budgets** set monthly or yearly targets on your existing categories, including seasonal amounts and income targets, so planned and actual savings come out of the same report. Budgets track spending; nothing is assigned or moved.
+- **Built with your agent** from your spending history, and reported for any month, year or date range with the scheduled bills still to come. Lines that go over, or are about to, are flagged each day.
+- **Scenarios:** keep several budgets and make one active. A Budgets page sets them up and charts budget against actual.
+
+### Working with your agent
+
+- **One answer for what needs attention:** your agent reads the Dashboard's Needs attention card in one call, with a link to each item and the available decisions ready to make. In an app that supports MCP Apps the card appears in the conversation and you decide there.
+- **Events:** an agent runtime can [watch for events](https://mlamoure.github.io/purser/how-to/watch-for-events/) such as a late bill, a projected shortfall, a budget line going over or a bank login that needs you, by polling or by signed webhook, filtered by account, category or amount. Event payloads never carry a payee or a description.
+- **Ask me before:** optionally have Purser [confirm a few consequential writes](https://mlamoure.github.io/purser/how-to/ask-before-writes/) with you in your agent's app before they happen. It is a courtesy confirmation, not a security boundary.
+- **Skills served by Purser:** how-tos for the weekly review, budgets, bills and card statements, brokerage holdings, hand-valued assets, and splits and paychecks come from the running server, so your agent's instructions match its version.
+- **Tool hints:** every MCP tool has a title and says whether it only reads, can destroy data or reaches your bank feed, so an agent app can ask you before the ones that matter.
 
 ### Categories, rules and notes
 
 - **Categories** come with a default hierarchy you can edit.
 - **Rules** categorize transactions and rename payees. Draft rules take effect when activated.
-- **Review only when there is a reason:** a bank-sync transaction with no category, or a reconciliation adjustment you have not accepted. The suggestions inbox collects proposed schedules, transfer links and matches.
+- **Review only when there is a reason:** a bank-sync transaction with no category, or a reconciliation adjustment you have not accepted. The suggestions inbox collects what Purser proposes: schedules, transfer links, splits, trade rules and price changes.
 - **Search** across every account: words and phrases, filters such as `payee:`, `amount:>100` and `date:2026-10`, and typo tolerance on request (`amazn~`).
 - **[Financial notes](https://mlamoure.github.io/purser/explanation/memories/)** keep context about your finances in one place, such as "the HOA bill is annual," for your agent to use.
 
@@ -158,6 +176,11 @@ holding's share of the account, and the cash.
 **Scheduled transactions:** the bills, paychecks and transfers behind the
 forecast, by payee and memo, with the projected balance for each account.
 
+![Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red, above the lines table with a sub-allocation, its everything-else row and the year to date](docs/public/screenshots/budgets.png)
+
+**Budgets:** targets on your categories against what you actually spent and
+received, month by month or for the year, with the lines that went over.
+
 The interface follows your system's light or dark appearance.
 
 ## Get started
@@ -177,7 +200,9 @@ Claude Desktop, Codex, Gemini, OpenClaw and others). On a Mac without Docker,
 the guide's script installs it first; on Linux, install Docker beforehand.
 
 For manual installation, follow the [Quickstart](https://mlamoure.github.io/purser/tutorials/quickstart/).
-Agents that load skills can also use [`skills/purser/SKILL.md`](skills/purser/SKILL.md).
+Agents that load skills can also use [`skills/purser/SKILL.md`](skills/purser/SKILL.md);
+a running Purser serves the same topic how-tos over MCP
+([Give your agent Purser's skills](https://mlamoure.github.io/purser/how-to/agent-skills/)).
 
 ## Reference
 

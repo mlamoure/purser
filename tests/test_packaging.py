@@ -33,6 +33,17 @@ def test_wheel_contains_migrations(wheel: Path) -> None:
     assert any("purser/_migrations/migrations/versions/0001_initial_schema" in n for n in names)
 
 
+def test_wheel_contains_the_served_skills(wheel: Path) -> None:
+    """The agent skills the MCP server serves (#723) ship as package data."""
+    import zipfile
+
+    names = set(zipfile.ZipFile(wheel).namelist())
+    served = sorted(p.name for p in (REPO / "purser" / "skills").iterdir() if p.is_dir())
+    assert served
+    for name in served:
+        assert f"purser/skills/{name}/SKILL.md" in names
+
+
 def test_installed_wheel_migrates_a_fresh_database(
     wheel: Path, database_url: str, tmp_path: Path
 ) -> None:

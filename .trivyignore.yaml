@@ -1,5 +1,6 @@
-# Reviewed 2026-11-16; re-reviewed 2026-11-27 for 2026.11.7 (same package versions, Debian has
-# no fixed version, and nothing new in Purser reaches them).
+# Reviewed 2026-11-16; re-reviewed 2026-11-27 for 2026.11.7 and 2026-11-28 for 2026.11.8 (same
+# package versions, Debian has no fixed version, no new dependency; the new outbound event
+# webhooks use TLS over TCP through httpx, and nothing new in Purser reaches the affected code).
 # Re-review reachability on code/image changes; never extend dates automatically.
 # Raw scan artifacts retain all findings. New versions and new IDs fail closed.
 vulnerabilities:

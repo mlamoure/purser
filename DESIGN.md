@@ -35,7 +35,9 @@ This document is ground truth for v1.0. Implementation tracking: issue #14.
    finances with scoped access, a full read and mutation audit, and immutable
    posted rows corrected by linked reversals. Proposing is a choice the agent
    makes per call when it acts on its own
-   initiative (#436, decision 90).
+   initiative (#436, decision 90). Being asked before a consequential write
+   is a choice the person makes in settings, off by default, never a
+   ceiling on a token (#722, decision 151).
 5. **Match expected and imported transactions.** Expected transactions (manual entries
    and schedule instances) reconcile against imported reality. The posted
    amount always wins; the variance is recorded and useful.
@@ -121,8 +123,9 @@ ledger (`accounts`, `payees`, `transactions`, `postings`, `schedules`,
 `matches`) · snapshots (`holdings_snapshots`, `valuations`; manually tracked
 holdings: `positions`, `position_events`, `security_prices`; their lots and
 awards: `lots`, `lot_dispositions`, `holdings_captures`, `awards`,
-`award_vests`) · platform
-(`events`, `webhook_subscriptions`, `audit_log`, `audit_receipts`).
+`award_vests`) · budgets (`budgets`, `budget_lines`, §3.8) · platform
+(`events`, `webhook_subscriptions`, `event_subscriptions`, `audit_log`,
+`audit_receipts`).
 
 ### 3.1 DDL sketch (authoritative shapes; Alembic owns the real thing)
 
@@ -667,7 +670,17 @@ CREATE TABLE schedules (
   next_due        DATE,                  -- cache: earliest live instance (overdue counts),
                                          --   else next rrule occurrence; NULL when paused/ended
   autopost_policy TEXT NOT NULL DEFAULT 'wait_for_match',
-    -- auto_post | wait_for_match | reminder_only
+    -- auto_post | wait_for_match | reminder_only — stored, not enacted (§11)
+  auto_confirm    TEXT NOT NULL DEFAULT 'ask', -- ask | within | any (#705, decision 142):
+                                         --   what the matcher does with a bank row for an
+                                         --   estimated occurrence (§5)
+  auto_confirm_amount  NUMERIC(20,4),    -- within: largest difference, in money (>= 0)
+  auto_confirm_percent NUMERIC(5,2),     -- within: largest difference, % of the scheduled
+                                         --   amount (0 < x <= 100)
+  auto_confirm_days    SMALLINT NOT NULL DEFAULT 3, -- 0..5 (the matcher's date window)
+                                         --   CHECK: within <=> a tolerance is set
+  on_price_change TEXT NOT NULL DEFAULT 'alert', -- alert | ask | ignore (#715, decision
+                                         --   146): a fixed amount posting at a new price (§5)
   source          TEXT NOT NULL,         -- manual | detected | agent — provenance only,
                                          --   never a status (#347): an accepted suggestion
                                          --   is stored 'detected' and is fully active
@@ -688,7 +701,8 @@ CREATE TABLE suggestions (            -- the inbox (#233, decision 57)
                                                --   decision 118: split like last time?)
                                                --   | trade_rule (0058, decision 119: a rule
                                                --   proposed by marking a row a securities
-                                               --   trade)
+                                               --   trade) | price_change (0069, decision
+                                               --   146: a fixed amount's new price)
   status                  TEXT NOT NULL DEFAULT 'open',  -- open | accepted | rejected
                                                --   | withdrawn (0034: closed by the system —
                                                --   its match proposal was rescinded, carried,
@@ -755,8 +769,16 @@ CREATE TABLE matches (
   variance    NUMERIC(20,4),   -- posted - expected
   state       TEXT NOT NULL,   -- proposed | confirmed | rejected
   decided_by  UUID REFERENCES api_tokens(id),
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decided_at  TIMESTAMPTZ,     -- confirmed or rejected at (#705); NULL while proposed
+  auto_rule   TEXT,            -- within | any: the schedule rule that confirmed it
+                               --   (decision 142); NULL otherwise
+  review_reason TEXT           -- why it was proposed, not confirmed: estimate | ambiguous
+                               --   | payee | difference | price_changed (decision 146), or
+                               --   returned (a person sent it back)
 );
+-- "Confirmed automatically" reads recent rule confirmations.
+CREATE INDEX matches_auto_rule_decided ON matches (decided_at) WHERE auto_rule IS NOT NULL;
 -- At most one live (proposed/confirmed) match per side; confirming a match
 -- rescinds (rejects) competing proposals on either side first.
 CREATE UNIQUE INDEX matches_posted_live_uniq
@@ -1099,9 +1121,44 @@ CREATE TABLE webhook_subscriptions (
   cursor_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE event_subscriptions (  -- MCP Events webhook subscriptions (#721, migration 0070, decision 150)
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  handle                TEXT NOT NULL UNIQUE,   -- the protocol's subscription id: "sub_" + 32 hex of
+                                                --   sha256(token, url, event name, canonical arguments)
+  token_id              UUID NOT NULL REFERENCES api_tokens(id),  -- the principal that owns it
+  event_name            TEXT NOT NULL,          -- a purser/event_catalog.py name
+  arguments_enc         BYTEA NOT NULL,         -- Fernet over the arguments (filters, withhold)
+  url_enc               BYTEA NOT NULL,         -- Fernet over the callback URL (its path may be a capability)
+  origin                TEXT NOT NULL,          -- scheme://host[:port] of the URL: the allowlist check, shown to admins
+  callback_key          TEXT NOT NULL,          -- sha256(token, url): the verification cache key
+  secret_enc            BYTEA NOT NULL,         -- the client's whsec_ secret
+  previous_secret_enc   BYTEA,                  -- the replaced secret, still signing until
+  previous_secret_until TIMESTAMPTZ,            --   this instant (15 minutes after a rotation)
+  cursor_at             TIMESTAMPTZ NOT NULL,   -- fan-out position on the events (at, id) keyset
+  cursor_id             UUID NOT NULL,
+  verified_at           TIMESTAMPTZ,            -- callback handshake passed
+  expires_at            TIMESTAMPTZ NOT NULL,   -- the lease (refreshBefore); never unlimited
+  status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'ended')),
+  ended_at              TIMESTAMPTZ,
+  end_reason            TEXT CHECK (end_reason IN ('unsubscribed', 'expired', 'revoked', 'removed',
+                                                   'destination_not_allowed', 'retired', 'faulted')),
+                                                -- retired: its event type left the catalog or its
+                                                --   arguments no longer fit; faulted: unreadable row
+  last_delivery_at      TIMESTAMPTZ,
+  last_error            TEXT,                   -- a category: timeout, http_4xx, ... (never a response body)
+  failed_since          TIMESTAMPTZ,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  refreshed_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK ((status = 'active') = (ended_at IS NULL AND end_reason IS NULL))
+);
+CREATE INDEX event_subscriptions_live ON event_subscriptions (status, expires_at);
+CREATE INDEX event_subscriptions_callback ON event_subscriptions (callback_key);
+
 CREATE TABLE webhook_deliveries (   -- per-subscription delivery log + retry state
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  subscription_id UUID NOT NULL REFERENCES webhook_subscriptions(id),
+  subscription_id UUID REFERENCES webhook_subscriptions(id),   -- an admin webhook's delivery, or
+  event_subscription_id UUID REFERENCES event_subscriptions(id),  -- an MCP subscription's (0070);
+                                    -- CHECK num_nonnulls(subscription_id, event_subscription_id) = 1
   event_id        UUID NOT NULL REFERENCES events(id),
   status          TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | failed
   attempts        INT NOT NULL DEFAULT 0,
@@ -1111,6 +1168,8 @@ CREATE TABLE webhook_deliveries (   -- per-subscription delivery log + retry sta
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (subscription_id, event_id)
 );
+CREATE UNIQUE INDEX webhook_deliveries_event_subscription_event
+  ON webhook_deliveries (event_subscription_id, event_id) WHERE event_subscription_id IS NOT NULL;
 
 CREATE TABLE net_worth_daily (      -- materialization of §8's formula (watermark-driven, §3.5)
   as_of       DATE NOT NULL,
@@ -1231,6 +1290,64 @@ CREATE TABLE account_reconciliations (  -- statement-balance claims (§3.7, deci
     CHECK ((adjustment = 0) = (adjustment_tx_id IS NULL))
 );
 
+CREATE TABLE budgets (            -- tracking budgets (§3.8, decision 143), 0067
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name           TEXT NOT NULL,                  -- plain text like accounts.name
+  notes          TEXT,
+  starts_on      DATE NOT NULL,                  -- monthly lines have no budget before it
+  is_active      BOOLEAN NOT NULL DEFAULT false, -- at most one (budgets_one_active)
+  archived_at    TIMESTAMPTZ,
+  copied_from_id UUID REFERENCES budgets(id) ON DELETE SET NULL,
+  created_by     UUID REFERENCES api_tokens(id),
+  updated_by     UUID REFERENCES api_tokens(id),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT budgets_name_not_blank CHECK (btrim(name) <> ''),
+  CONSTRAINT budgets_starts_on_month CHECK (EXTRACT(DAY FROM starts_on) = 1),
+  -- An archived budget is never active.
+  CONSTRAINT budgets_archived_inactive CHECK (archived_at IS NULL OR NOT is_active)
+);
+CREATE UNIQUE INDEX budgets_one_active ON budgets ((true)) WHERE is_active;
+-- Unique among unarchived budgets, regardless of case.
+CREATE UNIQUE INDEX budgets_name_lower_key ON budgets (lower(name)) WHERE archived_at IS NULL;
+-- No currency column: amounts are in the ledger's currency, as
+-- spending_summary's are (multi-currency FX stays a non-goal, §13).
+
+CREATE TABLE budget_lines (       -- effective-dated targets: an edit never rewrites a past period
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  budget_id      UUID NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+  account_id     UUID NOT NULL REFERENCES accounts(id),
+                 -- a category (service-checked: category types only, never a
+                 -- system account); referencing accounts.id lets real accounts
+                 -- be allowed later without a schema change
+  effective_from DATE NOT NULL,   -- first of a month; January 1 for a yearly version
+  period         TEXT NOT NULL,   -- monthly | yearly
+  amount         NUMERIC(20,4),   -- never negative; NULL = the line ends from effective_from
+  month_amounts  NUMERIC(20,4)[], -- monthly versions only: 12 per-calendar-month
+                                  -- amounts, January first; a NULL element falls
+                                  -- back to amount
+  created_by     UUID REFERENCES api_tokens(id),
+  updated_by     UUID REFERENCES api_tokens(id),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- A write with an existing effective_from updates that version; any other
+  -- date adds one.
+  CONSTRAINT budget_lines_version_uniq UNIQUE (budget_id, account_id, effective_from),
+  CONSTRAINT budget_lines_period_values CHECK (period IN ('monthly', 'yearly')),
+  CONSTRAINT budget_lines_effective_month CHECK (EXTRACT(DAY FROM effective_from) = 1),
+  CONSTRAINT budget_lines_yearly_january
+    CHECK (period = 'monthly' OR EXTRACT(MONTH FROM effective_from) = 1),
+  CONSTRAINT budget_lines_amount_nonnegative CHECK (amount IS NULL OR amount >= 0),
+  CONSTRAINT budget_lines_month_amounts_shape CHECK (
+    month_amounts IS NULL
+    OR (period = 'monthly' AND amount IS NOT NULL
+        AND array_ndims(month_amounts) = 1 AND array_lower(month_amounts, 1) = 1
+        AND cardinality(month_amounts) = 12)),
+  CONSTRAINT budget_lines_month_amounts_nonnegative
+    CHECK (month_amounts IS NULL OR 0 <= ALL (month_amounts))
+);
+CREATE INDEX budget_lines_account ON budget_lines (account_id);  -- the category "in use" check
+
 CREATE TABLE audit_log (
   id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   at               TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1290,6 +1407,25 @@ CREATE TABLE audit_receipts (
 --   readmodel.v1_net_worth_daily
 --   readmodel.v1_forecast_daily             (60-day deterministic projection)
 --   readmodel.v1_holdings_latest
+--   readmodel.v1_budget_month             (budget in effect per budget,
+--                                           category and month; 0068, §3.8)
+--
+-- Budgets (#706, migration 0068, decision 145): v1_budget_month has one row
+-- per budget, budgeted category and month (budget_id, budget_name,
+-- is_active, month 'YYYY-MM', category_path, kind expense|income, period
+-- monthly|yearly, amount NUMERIC(20,4)) with the amount core/budgets.py
+-- gives that month: a monthly version's amount (its month_amounts element
+-- when set; none before starts_on), a yearly version's amount times the
+-- month's days over the year's days, rounded half to even to 4 places (exact
+-- integer arithmetic; ties exist only in leap years). No row where no
+-- amount is in effect (no version yet, or an ended line). In the one month a
+-- line can have both (a yearly line ended mid-year, a monthly one begun later
+-- that year) the amount is their sum and period reads monthly. Months run
+-- from January of starts_on's year through December of the year after
+-- readmodel.ledger_today() (or of starts_on's year when later); archived
+-- budgets are listed too. Joins v1_spending_by_category_month on month and
+-- category_path::ltree <@ the budget's path. A parity test pins it to the
+-- Python maths.
 --
 -- Ledger day (#471, migration 0044): v1_forecast_daily starts its 60 days
 -- at readmodel.ledger_today() instead of CURRENT_DATE (the reading session's
@@ -1959,6 +2095,262 @@ that can go stale silently.
   decided, before the account row: their foreign keys carry no `ON DELETE`
   (#399).
 
+### 3.8 Budgets (issue #706, decision 143, amended in the fix and polish rounds)
+
+A budget is a set of **tracking** targets on existing categories, measured
+against the ledger. It never assigns money, holds a balance or writes to the
+ledger, and it creates no categories. Envelope budgeting stays out (§13).
+The maths is `purser/core/budgets.py` (mypy strict, no I/O); the service
+`purser/budgets.py` is shared by REST and, later, MCP.
+
+- **Budgets and scenarios.** At most one budget is active (partial unique
+  index); the others are scenarios that can be copied, compared and made
+  active. Activating one deactivates the previous in the same transaction
+  (serialized by an advisory lock, the index the backstop); archiving the
+  active budget leaves none active; an archived budget is never active and
+  is restored before it can be. Names are unique among unarchived budgets,
+  case-insensitive (409), so an archived budget's name may be reused;
+  restoring a budget whose name is taken is refused (409, naming the name)
+  unless the same call renames it. A name that matches no budget is refused
+  with up to five unarchived names (the MCP tools leave them out when the
+  call withholds `description`). Deleting is REST only and refused while
+  active. `starts_on` is the first of a month (default the current ledger
+  month; a copy's default is its source's `starts_on`, so the two compare
+  month for month); monthly lines have no budget before it, and it does not
+  change after creation. A copy keeps, per line, the version in effect at the copy's start
+  (re-dated to it, January 1 of its year for a yearly one) and every later
+  dated version; `copied_from_id` is set null when the source is deleted.
+- **Lines and versions.** A line targets one category at any level
+  (category types only; a system virtual account is refused with
+  `ledger.refuse_system_account`, a real account or a path that does not
+  exist as not a category, naming `list_categories`) with a
+  `monthly` or `yearly` target. Its versions are effective-dated: the version
+  in effect for a month is the latest dated on or before that month's first
+  day. **Yearly versions are dated January 1**, so the version for year Y is
+  the latest on or before Y-01-01; a yearly line added mid-year is dated that
+  year's January 1, and it is judged on the whole calendar year, including a
+  year the budget starts partway through (years before its start have none).
+  A change between monthly and yearly takes effect on a January 1 only
+  (422): between two consecutive versions of different periods the later is
+  dated January 1, unless the earlier one ends the line. The default
+  `effective_from` of a write is the current ledger month for a monthly line
+  (never before `starts_on`) and January 1 of the current ledger year for a
+  yearly one (never before the start's year); a caller may pass an earlier
+  date to restate history on purpose, never one before the budget starts.
+  Two exceptions to that default: a line given **when the budget is created**
+  (`POST /budgets` `lines`, `save_budget` without `budget`) takes effect from
+  the budget's start (January 1 of the start's year for a yearly line), so a
+  back-dated budget has its first months; and an undated edit to a line whose
+  versions all lie ahead (an **upcoming** line) changes it where it starts,
+  never pulling it into this month. A monthly version may carry twelve
+  `month_amounts` (seasonality), a NULL element falling back to `amount`.
+- **Current and upcoming lines.** A line's current version is the one in
+  effect on the later of the ledger day and the budget's start. A line whose
+  versions all lie ahead is not current (in a budget that itself starts in
+  the future, lines are read at their first version): it is not counted in
+  `line_count` or `monthly_equivalent`, and `GET /budgets/{id}` lists it in
+  `upcoming_lines` with its first version (dated when it starts).
+- **Line batches.** `PUT /budgets/{id}/lines` takes a batch of `{category,
+  period, amount, month_amounts, effective_from, remove}`; only listed lines
+  change, and the batch is atomic: one invalid line refuses the call (422)
+  naming it (`line 2 (expenses.dining): ...`). `amount` is required unless
+  `remove`. `month_amounts` left out keeps the seasonal amounts of the
+  version in effect on `effective_from` (an amount-only edit never clears
+  them); an explicit null clears them. `remove` ends the line from
+  `effective_from` (an ending version, amount NULL): versions dated after it
+  go, and a version already dated on it (an edit made earlier in the same
+  period) becomes the ending one in place; a line removed on or before its
+  first version is deleted outright. A yearly line ends on a January 1 only,
+  so an undated `remove` of a yearly line ends it from January 1 of the
+  current year (this year's target goes too); `effective_from` = next
+  January 1 keeps this year's and ends it after. The write answers (`POST
+  /budgets` with `lines`, `PUT /budgets/{id}/lines`, `save_budget`) echo
+  `changes`: per batch line its category, period, the amount now set (null
+  once it ends), `seasonal`, `effective_from` and `action` (`added`: no
+  target was in effect on that date; `changed`; `ended`: an ending version;
+  `removed`: deleted outright), so a dated edit is confirmed from the answer.
+- **Budget for a date range.** A monthly version contributes, for each month
+  the range touches, that month's amount times the share of the month's days
+  inside the range; a yearly version its amount times the share of the
+  year's days inside the range. Whole months and whole years are exact;
+  proration is additive over adjacent ranges to Decimal precision. Rounded to
+  cents only in the output.
+- **Actual.** The sum of category-leg postings in the line's subtree
+  (`path <@ line path`), category types only, `pending` and `posted`, dated
+  in the window: `ledger.reporting.category_legs`, the conditions
+  `spending_summary` and `category_rollup` read, so the reports cannot
+  disagree. Expense lines read spending positive, income lines money received
+  positive (the category-leg sign flipped). Refunds reduce their category;
+  transfers are not category postings and never count.
+- **Coverage rule.** A line's actual counts only on days it has a target in
+  effect: a monthly line from its first version's month (never before the
+  budget's start) until an ending version, a yearly line every day of each
+  calendar year it has a target for (`core.coverage`, by month). Budget and
+  actual are judged over the same coverage. Activity in the line's subtree
+  outside its coverage is **unbudgeted** for those days and reported there.
+  This holds in every view: the month view's year to date, the year view,
+  ranges, history and the daily check. A row judged on less than its window
+  names the span (`covered_from`, `covered_to`; the month view's `ytd`
+  carries its own), so a report can say "since November".
+- **Hierarchy and the carve-out rule.** A line on a parent covers its
+  subtree. A line's nearest budgeted ancestor among the view's lines is its
+  `parent` (a sub-allocation) when the two share a period and the ancestor
+  covers every month the line does. Otherwise the line is **carved out**
+  (`carved_from`; the ancestor lists it in `carved_out`): it is judged on its
+  own and counts as top-most in totals, and on the days it covers its subtree
+  leaves the ancestor's actual, `scheduled_remaining` and `everything_else`;
+  the ancestor's budget stays exactly what the user set. (A same-period line
+  older than an ancestor added later is carved out too: a sub-allocation's
+  months must lie inside its parent's for the totals to add up.) So among the
+  top-most lines exactly one counts each posting in a covered subtree, and
+  covered plus unbudgeted is all category activity in the window
+  (`core.Attribution`, property-tested). Totals count top-most lines only. A
+  parent with sub-allocations reports `everything_else`: its budget less
+  theirs against its actual less theirs. Sub-allocations of the same period
+  adding up to more than their ancestor are a warning (`over_allocated`),
+  never an error, and a carved-out line never counts toward it: on save (now:
+  monthly lines on this month's amounts, yearly lines on this year's) and in
+  status (in the view's window).
+- **Unbudgeted.** Expense activity in the window no covering line counts:
+  outside every line's subtree, or inside one on days it has no target. A
+  total, its five largest categories, a count and `truncated`; the expense
+  totals also carry `actual_with_unbudgeted`.
+- **Views.** `GET /budgets/{id}/status` (`{id}` or `active`): a month
+  (`YYYY-MM`, default the current ledger month) judges monthly lines on the
+  month, each with a year-to-date budget, actual and variance (January 1 to
+  the month's end, every amount prorated), and lists yearly lines separately
+  (`yearly_lines`, with their own totals), judged on the year to date: the
+  year's budget against the actual from January 1 to the month's end. A year
+  (`YYYY`) judges every line over the year. A range (`start`, `end`, at most
+  3660 days) prorates everything, is marked `prorated` and has no pacing.
+  In month view one hierarchy spans both groups (a yearly line under a
+  monthly one is carved out of it). `category` keeps the lines and the
+  unbudgeted spending inside a subtree; a line inside it whose parent lies
+  outside counts as top-most there. A line above the subtree that covers it
+  (the deepest) is `covering_line`: its activity inside the subtree
+  (`actual`) against its own `budget` (a target for the whole line, not the
+  subtree), with the whole line's `line_actual`, `left` and `state`; that
+  spending is covered, never unbudgeted, and totals leave it out. `variance`
+  is budget less actual throughout.
+- **Pacing**, only when the period holds the ledger day (`paced`):
+  `expected_to_date` is the budget for the elapsed part of the period, today
+  included (the budget times the elapsed share for a month or a yearly line;
+  the prorated months for a monthly line over a year); `vs_expected` is the
+  actual less it (positive means spent more than an even pace would have by
+  today), for the agent to interpret. `scheduled_remaining` is the
+  amount of this period's occurrences still to come of active schedules
+  whose `category_path` is in the line's subtree, taken from the forecast's
+  own enumeration (`schedules.forecast_items`, which `forecast_account`
+  folds into the balance line): live expected rows dated in the period
+  (overdue ones included, as the forecast lands them today) less those
+  settled pending confirmation, plus projected slots from today to the
+  period's end; skipped slots and transfer schedules never count. An
+  occurrence counts toward the lines that would count it as an actual (the
+  coverage and carve-out rules, by its month). `left` is budget less actual
+  less `scheduled_remaining`; `per_day` is `left` over the days remaining,
+  today included, for monthly lines with something left, in the month view
+  only. Outside a paced period `left` is budget less actual.
+- **State** is deterministic. An expense line is `over` (actual above
+  budget), `projected_over` (actual plus `scheduled_remaining` above budget)
+  or `on_track`; an income line is `above_plan` (more received than planned)
+  or `on_track`, never `over` or `projected_over`. `above_plan` is
+  informational: not counted in `counts.over` (it has its own
+  `counts.above_plan`), not ranked as an overage, never the danger colour,
+  and no event. The pace against `expected_to_date` never changes a state.
+- **Rounding and totals.** Each row's figures are rounded to cents first and
+  everything derived (variance, left, state, `per_day`) is computed from the
+  rounded figures; totals are the sums of the rounded top-most rows,
+  `everything_else` is the parent's rounded figure less its children's, and
+  the unbudgeted total the sum of its rounded categories, so what is shown
+  always adds up. Income and expenses separately, with net (income less
+  expenses) for budget and actual. `GET /budgets/{id}` returns amounts to
+  cents like the reports. The month headline reads the expense lines, e.g. `2026-11:
+  3210.00 of 5400.00 spent, 640.00 in scheduled bills to come, 1550.00 left
+  (86.11 a day for 18 days); 2 lines over.`
+- **History.** `GET /budgets/{id}/history?months=N` (1..60, default 12):
+  per month ending with the current one (`partial`), income, expense and net
+  budget against actual over the lines that count as top-most that month (a
+  yearly line prorated by days, a carved-out line beside its ancestor), and
+  each line's monthly series; the coverage and carve-out rules apply month by
+  month, and a point the line has no target in is not `covered` (actual
+  0.00).
+- **Suggestions from history.** `GET /budgets/suggest` (`lookback_months`
+  3..36, default 12; `category`): one row per category, at any level, with
+  activity in the lookback or an active schedule in its subtree; a row's
+  figures cover its subtree (`rollup` says child rows are listed too). Over
+  complete calendar months only: the current month is excluded, and history
+  starts with the first month that begins on or after the ledger's first
+  category activity (a partial first month is not complete; with none
+  complete, `note` says so plainly). Months without activity count as zero:
+  months with activity, total, mean, median, lowest and highest month over
+  the lookback; `trailing_12_total`, the last twelve complete months
+  whatever the lookback (`trailing_months` fewer when history is shorter);
+  and the monthly equivalent of active category schedules in the subtree
+  (`schedules.monthly_cost`, what `list_recurring` totals). `suggested`: a
+  category active in **more than half** of the lookback's complete months is
+  monthly at the median month; any other is yearly at the trailing twelve
+  months' total, annualized (times 12 over the months, `basis`
+  `annualized_from_N_months`) when fewer than twelve complete months exist.
+  The scheduled monthly equivalent is a floor for both: a category whose
+  yearly figure would fall below twelve scheduled months (a new subscription
+  with little history) is monthly at the scheduled figure, and a monthly
+  suggestion is never below it. A category with activity is never suggested
+  at 0: a figure that rounds to nothing falls back to the other one (activity
+  only older than the last twelve months is annualized over the lookback),
+  and with none positive (refunds netting it out) there is no suggestion.
+  `basis` names the figure used.
+- **Category deletion.** A category with a budget line (any version, any
+  budget) cannot be deleted; the refusal names the budget(s).
+- **REST and audit.** `GET /budgets` (`include_archived`), `POST /budgets`
+  (blank or `copy_from`, optional `lines`, `activate`), `GET /budgets/{id}`
+  (current lines; `history=true` adds every version and ended lines),
+  `PATCH /budgets/{id}` (`name`, `notes`, `active`, `archived`), `DELETE
+  /budgets/{id}`, `PUT /budgets/{id}/lines`, `GET /budgets/{id}/status`,
+  `GET /budgets/{id}/history`, `GET /budgets/suggest`. Reads are `read`
+  scope and accept `active` for `{id}`; writes are `write` scope and take an
+  id. Audit actions: `budget.create`, `budget.update`, `budget.lines` (one
+  row per batch), `budget.activate`, `budget.deactivate`, `budget.archive`,
+  `budget.delete`. The read routes declare what the MCP budget tools do
+  (`purser.budgets.STATUS_EMITS` and its siblings, shared by both surfaces):
+  a budget's name and notes are withheld with `description`; a line's own
+  figures (its target and what derives from it, what its schedules still
+  expect, a covering line's budget and left, a warning's amounts, a line
+  version's amounts) and a suggestion's scheduled and suggested amounts with
+  `amount`; actuals, history facts and totals are aggregates and stay. The
+  MCP `budget_status` and `save_budget` answers list at most three warnings
+  with `warning_count`; the complete list is behind `status_uri`.
+- **The daily check and `budget.threshold`** (decision 145). The job
+  `budgets.threshold_check` (07:25 UTC: after the sync, matching and
+  materialization it reads, after the 07:20 asset check, before net-worth
+  materialization) judges the **active budget only** through the month view
+  of `budget_status` (monthly lines on the month, yearly lines on the year,
+  both paced; the coverage and carve-out rules included, so a monthly line
+  is never pushed over by a yearly line carved out of it, nor by spending
+  before it began) and emits `budget.threshold` through `events.emit_once` for
+  each **expense** line whose state is `projected_over` or `over`: once per
+  line, period and level, keyed `{category account id}:{period}:{level}`
+  (`budgets.threshold_key`; the period is the line's own, `YYYY-MM` or
+  `YYYY`). A line projected over and later over fires once for each; a line
+  already reported `over` for a period is not reported `projected_over` for
+  it later. Income lines never fire (more received than planned is no
+  alert); sub-allocations fire in their own right. In the first seven days
+  of a month (`LATE_POSTING_DAYS`) the previous month's view is judged too,
+  so a month that went over by rows posting a few days late still alerts
+  (there `scheduled_remaining` is `0.00`: a closed period). No active budget:
+  nothing. A status read never emits. Entity `budget`; payload `budget_id`,
+  `category` (path), `period`, `level`, `budget`, `actual`,
+  `scheduled_remaining` (decimal strings); no budget name.
+- **`whats_new.budget`**: from the window's `budget.threshold` events, one
+  line per category and period (`over` wins over an earlier
+  `projected_over`), `count` of them, up to three `lines` largest
+  `overage` first (`actual` less `budget`, plus `scheduled_remaining` for a
+  projected one), `truncated` beyond; each line carries `category`,
+  `period`, `level`, `budget`, `actual`, `scheduled_remaining`, `overage`
+  and `budget_id`.
+- **Read view.** `readmodel.v1_budget_month` (migration 0068, §3.1): the
+  amount in effect per budget, category and month, for Grafana and direct
+  SQL beside `v1_spending_by_category_month`.
+
 ## 4. Transaction lifecycle & immutability
 
 `expected → pending → posted → void`
@@ -2148,6 +2540,45 @@ Expected transactions reconcile against imported posted/pending reality.
   the matcher proposed confirms that proposal — the unmatched report names
   the pair's bank row (`proposed_posted_id`) so an agent can — while a bank
   row proposed for a different expected is refused, naming it.
+- **A schedule's auto-confirm rule (decision 142, #705).** An occurrence whose
+  amount or date is an estimate never reaches the auto tier (decision 108), so
+  a variable bill, a paycheck or interest asked for review every time. A
+  schedule's `auto_confirm` settles such a pair without review: `within` when
+  the difference is at most `auto_confirm_amount` or `auto_confirm_percent` of
+  the scheduled amount, `any` whatever the amount — always with the dates
+  within `auto_confirm_days`, the payee term at least `RULE_PAYEE_MIN` (0.8;
+  1.0 for a shared counterparty), and no other candidate or slot within the
+  ambiguity margin. The match records `auto_rule` and `decided_at`, the audit
+  and the `match.confirmed` event `rule`; `variance.threshold` still fires.
+  Setting a rule settles the schedule's waiting proposals at once (the
+  matcher re-scores each proposal's own bank row). A rule confirmation is
+  listed for 7 days (`GET /matching/auto-confirmed`) and
+  `POST /matching/{id}/review` sends it back: the settlement is released as by
+  unmatch and the pair proposed again with `review_reason = returned`, which
+  neither tier nor a rule settles. A slot in which a person undid a rule
+  confirmation (`auto_rule` set, `rejected`, `decided_by` set) is never
+  rule-confirmed again. Every proposal records why it was not confirmed
+  (`review_reason`: `ambiguous`, `payee`, `estimate`, `difference`), which the
+  review card shows when it changes what to check.
+- **A fixed amount at a new price (decision 146, #715).** A fixed-amount
+  schedule (no statement-cycle sizing) settles in the certain tier whatever the
+  amount, and its estimate never moves, so `on_price_change` says what a
+  different amount does. `alert` (default): after every matching pass (and a
+  person's match) `price_changes.check` reads the schedule's charges — confirmed
+  matches at their posted chain heads, from the schedule's account, newest first
+  — and when the latest `price_change_confirm_after` (default 2) all differ from
+  the schedule's amount and agree with each other, and an older charge exists
+  (a first month is often prorated), and none was an occurrence a person already
+  knew (pinned, or a statement recorded), it raises a `kind='price_change'`
+  suggestion (fingerprint: schedule plus a blind index of the price) and emits
+  `recurring.price_changed` (`fixed: true`). Accept sets the schedule's amount;
+  reject dismisses that price; the card is withdrawn once it no longer applies.
+  A difference counts when it reaches the smaller of `price_change_min_amount`
+  (1.00) and `price_change_min_percent` (2) of the amount. `ask`: a certain-tier
+  pair whose amount differs that much is proposed instead (`review_reason =
+  price_changed`). `ignore`: nothing. A match accept on a fixed schedule whose
+  bank amount differs returns `price_change_offer` (unless `ignore`). New
+  schedules take `price_change_default`.
 - **On match:** expected is voided with `superseded_by` → posted; posted is
   truth (**posted amount wins**); `matches` row records score and variance.
   Variance feeds schedule estimates and threshold events.
@@ -2464,9 +2895,11 @@ Expected transactions reconcile against imported posted/pending reality.
   original. Encrypted history retains superseded confirmation evidence after edits
   and resets. Amount and date each expose `estimated` or `confirmed` independently.
 - A declared fixed rule supplies its known amount/date; `date_type=estimated`
-  marks approximate arrival dates. A detected pattern remains inferred in both
-  dimensions, even if its observed amounts were identical. Historical inference
-  is never confirmation evidence. A generic override estimates only the changed
+  marks approximate arrival dates. A detected pattern is inferred while it is a
+  suggestion; once a person accepts it, its schedule's rule is declared like any
+  other: `rule_states` reads `amount_type`, `date_type` and statement-cycle
+  sizing only, never `source` (decision 144). Historical inference alone is never
+  confirmation evidence. A generic override estimates only the changed
   dimensions; it does not invent confirmation. A statement confirms amount only.
 - `PATCH /schedules/instances/{transaction_id}/certainty` / MCP
   `update_occurrence_certainty` accepts independent amount/date objects (state,
@@ -4983,6 +5416,50 @@ operators must still complete setup before exposing a fresh instance (#429).
   does not register at all. Scope enforcement being structural rather than a
   convention repeated in each tool closure is guardrail 4 applied to the MCP
   surface.
+- **Ask me before** (#722, decision 151). One admin setting, `ask_before`
+  (`never` default · `when_supported` · `always`; an `app_settings` key with no
+  `PURSER_*` default, Settings -> Agents & API, `PUT /config`, audited as
+  `config.update`), decides whether Purser asks the person, through MCP form
+  elicitation, before a consequential write. The writes that ask are declared
+  on their registration, `audited_tool(ask=asking.Ask(...))` (the
+  `_registry.ASKS` table): `dispose_asset`; `reconcile_account` when it would
+  post an adjustment on a date not yet reconciled; `set_starting_balance`
+  when it would set or remove one; `save_budget` when `activate` replaces the
+  active budget. Purser builds the question from the call in the admin UI's
+  words, from a dry run in a session that is always rolled back; a dry-run
+  call never asks. `purser/mcp/asking.py` runs before the tool body: accept
+  proceeds; decline or cancel returns `{"declined": true, "answer", "message"}`
+  and the body never runs, so nothing is written. With the setting not
+  `never`, an `account` argument that is neither an id nor an existing path
+  but names 2 to 20 open real accounts (by name or last path label,
+  case-insensitive) is put to the person as a choice; otherwise
+  `resolve_account`'s "not found" error stands. The client can ask when it
+  declares form elicitation and the connection carries the question: always
+  on 2026-07-28 (an `input_required` result; the client retries the same
+  call, so the gate runs on every round), only with a back-channel on the
+  handshake era, which Purser's stateless endpoint lacks. A confirmation's
+  input-request key is a digest of the question text, so an answer counts
+  only for the question as the retry rebuilds it (a moved figure is asked
+  again); a choice of account made on an earlier round rides `requestState`
+  (sealed by FastMCP, AES-256-GCM, under keys derived with HKDF and the
+  label `purser/mcp-request-state/v1` from each `PURSER_ENCRYPTION_KEY` entry,
+  the first sealing and every one unsealing, so a retry survives a restart,
+  another serve process and a key rotation; bound to the tool and calling token, and
+  honoured only while it is one of the reference's matches). When the client
+  cannot ask, `when_supported` proceeds as before and `always` refuses with a
+  message naming where the person can do it. Each call row records
+  `detail.ask` = `{setting, questions: [{kind: confirm|account, outcome:
+  asked|accepted|declined|cancelled|unsupported, question, reported_by?}]}`,
+  where an answer (`accepted`, `declined`, `cancelled`) carries
+  `reported_by: "client"`; with `never` nothing is added. A server cannot know
+  whether anyone is present: an unattended runtime should not declare
+  elicitation. **Not a security boundary** (#740): the answer is whatever the
+  MCP client reports, and on 2026-07-28 a confirmation's key is computable
+  from the question, so a script holding the token or a compromised agent
+  runtime can answer yes itself; the same writes are open to a `write` token
+  over REST without asking. The setting's own text in the admin UI, the
+  how-to and the configuration reference say so; scope, attribution and
+  reversal remain what protects the ledger.
 - Structural guarantee: token minting is admin-only (`POST /tokens` requires
   the `admin` scope, decision 52) — an agent can never create tokens, so it
   can never grant itself more access or clone its own. Agents receive
@@ -5002,6 +5479,39 @@ operators must still complete setup before exposing a fresh instance (#429).
 - Every mutation is audit-logged with actor token, action, entity,
   before/after. Browser sessions resolve to token identities too — one audit
   mechanism.
+- **Where MCP event webhooks may go** (#721, decision 150). Purser makes
+  outbound requests to agent-supplied URLs only for MCP Events webhooks, and
+  only to `https` URLs whose origin (scheme, host, port; compared exactly) an
+  admin listed in `PURSER_EVENT_CALLBACK_ORIGINS` (env and runtime setting,
+  **Settings -> Agents & API**). Empty by default: webhook delivery is off
+  until an origin is named; poll needs nothing. The allowlist is the
+  destination check, instead of the specification's "globally routable
+  addresses only": the person's own agent gateway usually sits on a private
+  address on the home network, and an admin-named origin is what the
+  specification's allowlist path permits. The check runs at subscribe time
+  and again before every delivery (an origin taken off the list ends its
+  subscriptions); redirects are never followed; the verification handshake
+  still proves intent per (token, URL). The check covers the whole origin: a
+  `read` token can have the signed challenge POSTed to any path and query on
+  it, and the error category it gets back can tell paths apart, so the
+  configuration reference and the how-to tell admins to list only an origin
+  that does nothing but receive events (#740). Handshakes are limited per
+  token (5 a minute, one in flight, failed ones counted; over the limit
+  `ResourceExhausted` and no request) and run on a capacity limiter of their
+  own (4 threads), never on the worker threads REST routes and MCP tools
+  share (decision 150). Each subscription belongs to the
+  token that created it, needs `read`, is re-checked before each delivery
+  with the liveness rule `authenticate_token` applies (absolute expiry, and a
+  session's inactivity window: `admin.service.token_is_live`), and ends (with
+  a signed `terminated` notice) when that token is revoked, expires or idles
+  out. Callback URLs, arguments and secrets are encrypted at rest (and
+  re-encrypted by `purser admin rotate-key`); `last_error` holds a category,
+  never an endpoint's response. Each callback request has a 10-second overall
+  deadline and reads at most 64 KiB back, and agents' deliveries run in their
+  own bounded pass after the admin webhooks (§10, decision 150), taken in turn
+  per token and then per subscription, so a slow or hostile endpoint can
+  neither hold a worker, delay the admin webhooks, nor hold up another
+  agent's deliveries by more than a turn.
 - **Where Purser is reached from** (#581, decision 117). Supported: the
   machine it runs on (`http://localhost:8000`, the Compose default, published
   on `127.0.0.1` only) and other machines on the home network over plain HTTP
@@ -5318,7 +5828,9 @@ history, 0.2.0) · `net_worth` (point/series + attribution, 0.2.0) ·
 amount, decision 80; `range` on an estimated event and `low.range`,
 decision 85) · `read_series` (a
 `purser://` series URI's body byte for byte, for clients and gateways that
-forward tools but not resources; budget-exempt, decision 77) ·
+forward tools but not resources; budget-exempt, decision 77) · `read_skill` (one agent skill's `SKILL.md` byte
+for byte, for clients and gateways that forward tools but not the Skills
+extension, decision 152) ·
 `list_recurring` (subscription radar over ACTIVE
 schedules with monthly-normalized totals + price-change history, 0.2.0;
 `source` is provenance, never a status, and `suggestions_open` counts the
@@ -5352,7 +5864,30 @@ review with their reason and what it takes to fix them, decision 141) ·
 (recorded financial context, 0.14.x) · `list_suggestions` (the inbox: open
 suggestions with headline, draft, evidence summary, confidence; 0.16.0,
 decision 57; `kind` = schedule | transfer_link, decision 67 | match, decision
-86 | transfer_pair, decision 102)
+86 | transfer_pair, decision 102; `sort` = confidence | oldest |
+difference, as REST) · `needs_attention` (the Dashboard card's picture with
+a link and the allowed actions on every item; three tiers, decision 148) ·
+`list_budgets` (unarchived budgets,
+the active one first, with monthly-equivalent income, expense and net;
+§3.8, decision 143) · `budget_status` (budget against actual for a month, a
+year or a prorated range; `budget` an id or exact name, default the active
+one; compact rows (category, budget, actual, left, state, the markers that
+apply and `scheduled_remaining` when something is still expected) fitted to
+the response budget, over and projected-over lines first, then the largest;
+then, while the budget allows, over and projected-over rows gain their
+pace, year to date and everything else; totals the sums of the rounded
+rows, `truncated`; zero or redundant totals and empty warnings are left
+out, and a budget that starts inside the view says so once
+(`budget.starts_on`) instead of on every row that covers all of it since;
+three tiers, the `budget` widget. Its rows are fitted to 3400 characters
+(`STATUS_CHARS`, #738), not the shared 1900: a budget's table is already
+the summary, and a typical twenty-line budget (about 3200) is whole in one
+answer; the detail on over rows is still added within 1900, so a short
+budget's answer stays inside the target) ·
+`suggest_budget` (per-category history facts and `suggested`,
+`lookback_months` 3..36; compact rows, spending before income, each largest
+first, without a rollup whose figures equal one child's; `omitted` counts
+what did not fit; the full table behind `table_uri`)
 Write: `create_transaction` · `update_transaction` (atomic reversal pair when
 posted; `category='[account]'` is the transfer-conversion sugar, 0.5.0) ·
 `create_schedule` (active; `propose=true` lands a suggestion instead, #436; `dtstart`, `counterparty_account`, 0.16.0) · `update_schedule` /
@@ -5415,28 +5950,101 @@ an active one with `activate=true`, #436; 0.14.0; `window_days` on a
 `transfer_link`, decision 66) · `accept_reconciliation_adjustment`
 (idempotent, write scope, decision 141) · `propose_memory` (a draft, or
 active with `activate=true` when the user asked, #436) /
-`archive_memory` (0.14.x)
+`archive_memory` (0.14.x) · `save_budget` (creates when `budget` is
+omitted, blank or `copy_from`, otherwise edits: rename, notes, an atomic
+line batch that names a refused line, `activate` (default not active: a new
+budget is a scenario; activating replaces the previous active budget, which
+stays a scenario; `activate=false` never deactivates), `archive` true/false
+(a restore may carry a new `name`); the answer echoes `changes` fitted to the
+response budget with `changes_omitted`; no delete tool, deleting is REST
+only; write scope, decision 143)
 Disclosure (#437, #613, decisions 91, 125): every tool that emits a payee,
 narrative or single amount takes `withhold`, one that emits external
 identifiers takes `include`, and a response names what it withheld in
-`withheld`; `present`
+`withheld`. The budget tools withhold a budget's name and notes with
+`description`, and with `amount` a line's own figures (its target and what
+derives from it, and what its schedules still expect) and a suggestion's
+scheduled and suggested amounts; actuals, history facts and totals are
+aggregates and stay (the REST budget reads declare the same fields, §3.8); `present`
 (`transaction_ids`, `note`) returns a link that shows the user rows in full
 detail without the values passing through the model.
+Needs attention (decision 148): `needs_attention(account, kind, limit)`
+returns what the Dashboard's "Needs attention" card shows, assembled by
+`purser/attention.py` from the reads the card makes — late bills (expected
+rows past their date with no proposed match), the suggestions inbox by kind
+oldest first, what schedules' rules confirmed automatically this week, and
+the transactions that need review — in the card's order, with its titles,
+its exact counts and its item order; nothing new is detected. Each group
+names the existing call that pages the rest (`more`). Every item carries
+`url`, an absolute `PURSER_PUBLIC_URL` link carrying ids only
+(`/?attention=<group>&card=<id>` opens the Dashboard with the group
+expanded and the card in view; `/?attention=review&account=<id>&transaction=<id>`
+forwards to that register filtered to the rows that need review, because a
+browser loading `/accounts/<id>` directly reaches the REST route of that
+path), and `actions`: `{label, tool, arguments,
+needs?}`, each a complete call of an existing tool, decided by one function
+(`attention.actions_for`). Labels are a fixed set, the admin UI's button
+words, and the actions sit under an `Emits.skip` path, so `withhold`
+changes neither a label nor an argument. A decision no MCP tool can carry
+out (undo, activating a draft rule, sending an automatic confirm back to
+review, editing a draft first) is left to `url`; a suggestion kind with no
+entry lists its items with headline and `url` and no actions.
+`structuredContent` is fitted to 6,000 characters of compact JSON a round at
+a time (every group's first item before any group's second), `truncated`
+when an item `limit` would list was left out, counts always exact.
 Meta: `describe` — data model, conventions, category tree, account list in one
 compact call; a fresh agent session orients in one round-trip. From 0.14.x it
 also carries three small keys pointing at the surfaces above: `rules`
 (active/draft counts), `review` (how many transactions need review, by
 reason, decision 141), and `memories` (active
-count plus the pinned few, §3.6).
+count plus the pinned few, §3.6). From #723 it lists the served skills
+(`skills`: name and description) and states the sync limit.
+
+Skills (decision 152): step-by-step how-tos for whole jobs are agent
+skills in `purser/skills/<name>/SKILL.md` (Agent Skills format), served
+through the MCP Skills extension (`skills/list`, `skills/get`,
+`resources/read` of `skill://<name>/SKILL.md`), the `read_skill` tool and
+`describe`'s `skills` list (name and description only). The installable
+`skills/purser/` is generated from the same files by
+`scripts/export_skills.py`; what every session needs stays in the server
+`instructions` and `describe`.
 
 Every tool declares its required scope on the decorator that registers it
 (§9, issue #188), together with what it emits that a call can withhold
 (#437, #613).
 
+**Titles and behaviour hints** (issue #718, decision 147). Every tool
+publishes a `title` and all four MCP annotations, `readOnlyHint`,
+`destructiveHint`, `idempotentHint` and `openWorldHint` (the protocol's
+defaults for a missing hint are the worst case), from one table,
+`purser/mcp/toolmeta.py`, keyed by tool name. `audited_tool` looks the tool
+up when it registers it: a tool with no entry fails at import with a message
+naming the tool, its file and the entry to add, and an entry with no tool
+fails a test. `readOnlyHint` is never written: it is the tool's audit `kind`
+(`read` writes nothing but its audit call row, proven per tool against a
+seeded instance), and a read-only tool is published not destructive and
+idempotent. A write entry states the other three: destructive when a call can
+remove, void, reverse, replace or overwrite something already recorded (a
+purely additive write is not); idempotent only when a repeat with the same
+arguments changes nothing more beyond the audit log (a refused repeat counts;
+a repeat that appends an event, refreshes a suggestion or archives another
+fetch does not; proven per tool by calling it twice); open world only when
+the call itself reaches a system outside Purser (the SimpleFIN fetch of
+`trigger_sync` and `refetch_feed`; events reach webhooks later, through the
+worker). The title is also sent as `annotations.title` for handshake-era
+clients whose protocol predates the top-level field. `tools/list` is sorted
+by name, so its order does not depend on the import graph (the 2026-07-28
+specification asks for a deterministic order, for client and prompt caches).
+`serverInfo` carries the title `Purser`, Purser's version and the app's icon
+as small `data:` URIs (SVG and a 32-pixel PNG), never an external fetch.
+
 Doc strategy: the `llms.txt` / tool guide is generated from the same source as
 `describe`. OpenAPI descriptions are written for agents (when/why, not just
 what). Every tool response shape gets a token-budget review; target < 500
-tokens for typical answers. The docs *site* (`docs/`, issue #156) is the
+tokens for typical answers. That figure is a target, not a ceiling: a tool
+whose complete answer is a short table of computed rows may exceed it up to
+a bound this section names for that tool (`budget_status`, 3400 characters;
+`needs_attention`, 6,000), and still truncates honestly beyond it. The docs *site* (`docs/`, issue #156) is the
 user/agent-facing layer above this: Starlight, with its own llms.txt /
 llms-full.txt, per-page raw markdown (`.md.txt`), and the OpenAPI spec
 published at `/openapi.json`; the MCP catalog page is generated from the live
@@ -5444,6 +6052,38 @@ registry by `scripts/export_mcp_catalog.py` and drift-gated in CI. In-band
 doc search is `search_docs` over a checked-in build-time index
 (`purser/mcp/docs_index.json`, decision 41); `PURSER_DOCS_URL` decorates
 result links.
+
+**MCP Events** (issue #721, decision 150). Besides tools, the server offers
+the Events extension (`io.modelcontextprotocol/events`, SEP-3415) as a
+FastMCP `ServerExtension` (`purser/mcp/events.py`): `events/list`,
+`events/poll`, `events/subscribe`, `events/unsubscribe`; no push stream.
+These are protocol methods an agent runtime calls, not tools, so they are not
+in the toolset or the catalog. The catalog of event types
+(`purser/event_catalog.py`) is one declaration per type: description, payload
+JSON Schema, filters applied before delivery, the payload keys that are single
+amounts, and a projection from the stored event. Payloads are triage
+projections built when the event is served (ids, paths, dates, codes,
+amounts), never names, descriptions or bank messages; the stored payload and
+`GET /events` are unchanged. Every method needs the read scope. Poll is
+stateless over an opaque `(at, id)` cursor, bounded by `maxAgeMs` and a 30-day
+replay ceiling (`truncated`), and reads only behind a **barrier**: the start
+of the oldest transaction still open on the database, so an event whose
+transaction began earlier but commits later is never skipped. Webhook
+subscriptions (`event_subscriptions`) follow the Final specification's
+webhook mode: the client's `whsec_` secret, Standard Webhooks signatures,
+`X-MCP-Subscription-Id`, a verification handshake per (token, URL) (limited
+per token and run on a capacity limiter of its own, decision 150), a lease
+the client renews (5 minutes to 7 days, never unlimited), the derived
+idempotent `id`, a safe-watermark cursor, `terminated` envelopes on
+revocation and removal. Destinations: `https` only, and only origins listed
+in `PURSER_EVENT_CALLBACK_ORIGINS` (empty by default, so webhook delivery is
+off until an admin allows one; §9). The webhook profile some platforms ship
+(a top-level `capabilities.events`, `initialize`-era clients, the draft's
+`-32015` for a callback failure) is accepted alongside. Deliveries share
+`webhook_deliveries` and the `webhooks.delivery` job with admin webhooks, in
+a bounded pass of their own that runs after the admin work has committed and
+cannot fail it, taking deliveries in turn across tokens and their
+subscriptions (decision 150).
 
 **Every tool result carries at least one text block** (issue #391). A
 bare-list tool that finds nothing answers with the text `[]` beside
@@ -5458,7 +6098,7 @@ honest answer was "none".
 ### Presentation layer (0.2.0, issue #72)
 
 Viz-worthy tools (`forecast_balance`, `net_worth`, `spending_summary`,
-`list_recurring`, `whats_new`) answer in three tiers: a one-sentence text
+`list_recurring`, `whats_new`, `budget_status`, `needs_attention`) answer in three tiers: a one-sentence text
 headline, compact `structuredContent` (declared TypedDict contracts in
 `purser/mcp/toolschemas.py`, validated per call), and
 `_meta.ui.resourceUri` naming a self-contained HTML widget served as an MCP
@@ -5467,7 +6107,27 @@ MCP Apps extension (SEP-1865). Shipped widgets: `forecast`, `recurring`,
 `net-worth`, `spending`, `digest`, `balance-history` (0.15.0 — period pills,
 biggest-mover drill-through, a faint full-resolution underlay from the
 `purser://` resource under a `postings` line, decision 129, and an optional dashed forecast tail fetched CLIENT-side
-through `callServerTool` so the two payload shapes never merge). Their shared
+through `callServerTool` so the two payload shapes never merge), `budget`
+(#706 — one bar row per line: the budget as the track, the actual as the
+fill in the destructive token when over, scheduled-remaining as a lighter
+segment, a tick at the period's elapsed share while the period holds today,
+a yearly line paced on its year; drawn from the compact inline rows, and
+when they were truncated the complete table behind `status_uri` is read in
+the background and redrawn ("Show all lines" stays as the fallback); a month
+stepper re-calls `budget_status`; reads only), `attention` (#720, decision
+149 — the first widget that acts: the `needs_attention` groups and cards,
+one button per entry in an item's `actions`, a click calling exactly that
+tool with those arguments through `callServerTool`; a `category` in `needs`
+opens a picker fed by `list_categories`, any other need opens the item's
+`url` through `ui/open-link`; a decided card stays in place, marked, with
+Undo only where an existing tool undoes it (a category set in the widget,
+by `update_transaction` back to the row's category); after each decision
+`ui/update-model-context` tells the model the group, id and label of every
+decision so far, never a payee, description or amount; full screen through
+`ui/request-display-mode` when the host offers it; when the tool was
+called with `withhold`, the withheld fields are read for the person through
+`attention_details`, a read-scope tool declared `_meta.ui.visibility
+["app"]`). Their shared
 chart chrome — scales, gridlines, axis labels, per-segment below-zero shading,
 the dashed reference and the line, and the estimate range band (`band`:
 `[x, low, high]` drawn in the line's shape behind it, filled with the
@@ -5485,7 +6145,11 @@ tool's structuredContent and proxy their actions back through
 `callServerTool`, so widget interactions inherit the token scope model.
 Full-resolution series stay out of structuredContent behind `purser://`
 resources (`purser://forecast/{account}/{horizon}`,
-`purser://net-worth/daily`, `purser://balance-history/{account}/{period}`),
+`purser://net-worth/daily`, `purser://balance-history/{account}/{period}`,
+and for budgets `purser://budget-status/{budget}/{period}[/{category}]` (the
+complete status table; `period` is `YYYY-MM`, `YYYY` or `START_END`),
+`purser://budget-history/{budget}/{months}` (`12m`: monthly budget against
+actual) and `purser://budget-suggestions/{lookback}[/{category}]`),
 which share the /mcp Bearer auth and are exempt from the token budget. The
 read-scoped **`read_series(uri)`** tool serves the same bodies byte for byte
 (FastMCP's own `read_resource`, a single text content, no
@@ -5498,7 +6162,13 @@ are fitted to 1,900 characters of JSON rather than capped by count: the
 low's event first, then the largest by |amount| (ties by date), in date
 order, with `truncated` only when the budget dropped a qualifying event and
 `omitted {count, net}` whenever any event is unlisted, so `start_balance +
-Σ events + omitted.net = end_balance`. A `daily_uri` it hands out always
+Σ events + omitted.net = end_balance`. The budget tools fit their rows to the
+same 1,900 characters: `budget_status` ranks over lines (largest overage
+first), then projected-over ones, then the rest by size, across its monthly
+and yearly groups, and its totals and `counts` always cover every line;
+`suggest_budget` keeps the largest categories and `list_budgets` the active
+budget first; each sets `truncated` when a row was left out and hands out
+the URI of the complete table. A `daily_uri` it hands out always
 resolves: the tool and the resource share one horizon check. A
 `series_uri` a tool hands out always resolves: a balance history's `period`
 is a named window ending today (`30d`/`90d`/`1y`/`all`) or the explicit
@@ -5760,7 +6430,7 @@ with no connected agent, or for nuances that surface between sessions.
 | 105 | **One ledger day: the calendar date in the household time zone, default UTC; instants stay UTC** (issue #471, §2/§3.1/§7.1/§9; migration 0044): new setting `timezone` (IANA name; env `PURSER_TIMEZONE`, runtime override through `/config`, admin scope, audited `config.update`; an unknown zone is a 422, and an unknown env zone stops startup; `GET /clock`, read scope, returns `ledger_today` and `timezone` so a client that dates its own writes — the Positions forms — uses the server's day, #496 review). `purser.clock.ledger_today()` is the only source of "today" for calendar-day decisions across the package, `clock.ledger_date()` turns an instant into a day (an account's close date); the 63 former "today" call sites used `date.today()` (host-local: schedules, suggestions, matching, transfers, reporting, seed, lifecycle) or `datetime.now(UTC).date()` (UTC: digest, net worth, review, reconciliation, holdings, feed staleness, MCP/REST defaults), and 8 close-date and switch-date conversions took a UTC timestamp's UTC date. SQL: `readmodel.ledger_today()` reads the override, else `ledger_clock.env_timezone` (written by every startup), else UTC; `v1_forecast_daily` starts there. Unchanged on purpose: instants (`datetime.now(UTC)`), job times (UTC crons), the dates of imported rows (epoch → UTC date; a fetch's UTC day for its snapshots, decision 94), and the SimpleFIN window (bounds at UTC midnight, now explicit rather than host-local; the Bridge's 90-day reach counted from the UTC date). | Owner decision 2026-11-08. Two definitions of "today" agreed only on a UTC host: on any other host the evening hours put schedules a day behind the digest, and one surface could call a bill late that another still listed as coming. One setting the household chooses is the only definition that is right everywhere; UTC as the default keeps every existing install on the day it already had, since production containers run in UTC. Job times stay UTC because the train is ordered around the Bridge and the 06:45 matching job, not around the household's evening. Imported rows keep their UTC dating so a re-import stays idempotent and no stored row moves; the fetch window follows the rows' frame, so a window never misses a day of them and never asks the Bridge for more than it serves. |
 | 106 | **Every multi-day SimpleFIN request pages at the Bridge's recommended 45 days** (issue #490, §7.1; amends decisions 32 and 70; no schema change): `BRIDGE_PAGE_DAYS` = 45; first sync 88 days in two pages; gap windows, backfill windows, outage repair and `refetch` page at 45 days; the pending widening reaches at most 44 days; sync counts sum every page. | The Bridge answers longer requests with "Requested date range exceeds recommended range of 45 days. In the future, this may be capped." Following upstream guidance before the cap lands means a cap never silently truncates a first sync, a backfill or an outage repair. 88 days for the first sync keeps three monthly occurrences for recurrence detection in two requests (90 would need three because pages overlap by a day). The pending widening shrinks from 90 to 44 days: a pending open for over six weeks on a cash or card account is rare, and widening for it would cost a second page on every sync. Backfill keeps its 180-day empty-history rule and a similar per-call reach by doubling its page counts; each page still counts against the 24-a-day budget. Summing counts across pages is the only truthful report once a first sync is paged: counting the final page alone reported a first sync's history as nothing imported. |
 | 107 | **Hand-tracked positions may track tax lots, and accounts may hold equity awards, as a sub-ledger that never changes how shares, cash or net worth are counted; bulk captures are previewed, hash-bound, idempotent and never infer a sale** (issue #393, migration 0046, §3.1/§8/§10/§13; amends decision 8 and the §13 non-goal "lot-level investment accounting" for hand-tracked positions): new `lots` (opened by one event or adopted from one capture; encrypted reference and plan label with blind indexes; basis per share and total or unknown; identity immutable by trigger, never deleted), append-only `lot_dispositions` (tied to `sell`/`transfer_out` events, inert once reversed), append-only `holdings_captures` (as-of, captured-at, completeness, keyed request and content hashes, plan hash, raw payload in `raw_fetches` `source='capture'`), `awards` and `award_vests`; `position_events` gains `vest` (net shares, `gross_quantity`/`withheld_quantity`, fair market value as price) and `transfer_out` (no price, no cash). Invariants (`core.lots.check`, after every write through `_check_timeline`): no lot below zero, counted lots never above the position on any day (the rest is unallocated, derived), disposals only from live drawable lots, every disposal fully allocated once lots can be drawn on. Allocation: specific (lot id, broker reference or `unallocated`) or fifo/lifo/hifo (never reaching unallocated shares; hifo refused with an unknown basis). Exact basis conservation (the emptying disposal takes the remainder); proceeds are the sale's cash in cents, split by largest remainder (exact, never of the other sign); a given total basis is authoritative and derived figures must fit their columns; term long only after the anniversary; reversing a lot's opening event voids the lot, freeing its reference. A lot-tracked position's cost_basis is its lots' remaining basis (NULL with any unknown or unallocated share), in every reader and the projection. Captures: dry run returns the plan and a keyed `plan_hash` over request, plan and state digest; commit under the account lock recomputes and refuses a different hash (409 `preview_stale`) or conflicts (409 `capture_conflicts`, unless `skip_conflicts`, per symbol), archives raw first, records, applies; an exact retry is a no-op, a repeat observation records freshness only, captures are ordered by as_of then captured_at; decreases, increases, missing rows (complete), totals below the count, basis differences, ambiguous identities, partial captures beyond the unallocated shares and out-of-order captures are conflicts; a complete capture recounts only UP. Vests: event + lot, or a checked link to a held lot with no new shares, or (all withheld) neither; duplicate refused unless forced; identical retry no-op, different figures 409. One entitlement calculation (reported baseline kept when omitted and counting recorded vests up to its date, recorded vests after it, schedule, cancellations; unvested remaining, scheduled, unscheduled, or unknown) bounds every award path. Awards are never read by net worth. The migration's downgrade refuses while any lot, award, capture or new-kind event exists. References are external ids under decision 91. | Owner decision 2026-11-15 (Mike approved amending decision 8 / §13 and building the provider-neutral API; the broker side — logging in, reading pages, scheduling — stays with the agent). A broker's lot list is the only complete account of an equity-plan holding and its basis; average cost misstates both. A sub-ledger keeps every existing guarantee (the projection, cash, net worth, simple positions) unchanged and puts the new rules in one checked place every write path passes through. Captures come from an agent reading pages, so a missing or partial page must never become a sale or a deletion: anything the book cannot explain is a conflict a person or the agent resolves with an explicit, audited, reversible write. The hash binds a commit to the state its preview saw, so two writers or a change in between cannot apply a stale plan. Awards stay out of net worth because unvested units are not owned; linking a vest to an already captured lot is what keeps a vest from being counted twice. |
-| 108 | **Certainty belongs to each occurrence and each dimension** (#512, migration 0047; amends 55, 65, 80 and 85): immutable original snapshots, encrypted evidence/history, independent confirmation, matched-actual provenance and variance; uncertain or ambiguous matches require review, and unmatch preserves confirmation. | A recurring rule and an amount edit cannot establish this occurrence's amount and date independently. Keeping evidence separate from posting preserves the immutable ledger and prevents double counting without losing the estimate that led to the payment. |
+| 108 | *(amended by 142: a schedule's auto-confirm rule may settle an estimated occurrence; by 144: an accepted detected schedule is declared, not inferred)* **Certainty belongs to each occurrence and each dimension** (#512, migration 0047; amends 55, 65, 80 and 85): immutable original snapshots, encrypted evidence/history, independent confirmation, matched-actual provenance and variance; uncertain or ambiguous matches require review, and unmatch preserves confirmation. | A recurring rule and an amount edit cannot establish this occurrence's amount and date independently. Keeping evidence separate from posting preserves the immutable ledger and prevents double counting without losing the estimate that led to the payment. |
 
 | 109 | **Projected certainty uses schedule plus recurrence date, independently of value calculation** (#518, migration 0048, §3/§6). Slot evidence is metadata-only, retains a first observed projection, and transfers to the instance with history on materialization. New instance evidence distinguishes value overrides from certainty-only annotations; existing classifications remain compatible. | A fixed planning amount need not be known, and distant projections have no transaction UUID. Preserve forecast values while making uncertainty and its evidence visible through REST, MCP and the UI. |
 | 110 | **A scheduled transaction is entered as a payee and a memo; its name is derived** (issue #534, migration 0050, §3.2/§6; amends 79): `schedules.memo_enc` (encrypted narrative, nullable); `schedules.resolve_labels` derives the label `name` = memo, else payee, else (transfer) the counterparty account's name, and refuses a flat schedule with neither payee nor memo; create, update and suggestion drafts (`ScheduleDraft.memo`, optional, so stored drafts still parse) take `payee` and `memo`; `name` is still accepted and, sent without a memo, splits — a transfer's memo, a flat schedule's payee when none is sent, otherwise its memo unless it normalizes to the payee; on update `""` clears payee or memo and fields not sent keep their value; REST `ScheduleOut` and MCP `list_schedules` return `payee` and `memo` (memo is a description path and a privacy narrative); migration 0050 splits stored names by the same rule, finding or creating the payee by blind index, and leaves `name_enc` unchanged because the derived label equals the old name in every case. | Quicken-style scheduled transactions have a payee and a memo, and the admin form had a single "name" doing two jobs: the instance description and, for payee-less bills, the payee. The payee was accepted on write but never returned, so the form could not show or keep it. Deriving the label keeps every reader of `name` (instance descriptions, decision 79's relabel, the forecast, the digest, privacy scrubbing, suggestion fingerprints) working unchanged; keeping `name` as an accepted input keeps connected agents working without a breaking tool change. |
@@ -5793,13 +6463,29 @@ with no connected agent, or for nuances that surface between sessions.
 | 140 | **One user-facing vocabulary for holdings, and only a manual price is labelled** (issue #689; amends 138, 139 and #678's status counts; no schema change): an account's holdings come **from SimpleFIN** or are **entered in Purser** in every user-facing surface (admin UI, docs, MCP tool descriptions, REST descriptions, error messages); "hand-tracked" and "tracked by hand" are retired terms (`scripts/retired-terms.txt`). Internal names stay: `holdings_source` `feed` \| `manual`, the column `security_settings.price_by_hand`. `GET /holdings/portfolio` lines drop decision 138's `priced_by` for `manual_price` (true when the price in effect is a `manual` close, including one valuing a zero-valued feed row); the Holdings page shows no price origin, only a **manual price** tag. The symbol-settings API field is `skip_providers` (stored as `price_by_hand`; the audit row says `skip_providers`); the UI calls it "Don't fetch prices for this symbol". `GET /prices/status` drops `accounts`; Settings → Market data opens with one sentence: Market data prices the holdings of every account that isn't connected through SimpleFIN, and SimpleFIN accounts are valued by the bank. | The owner found "tracked by hand" (an account whose holdings are entered, then priced by Market data) and "priced by hand" (a symbol that really is priced manually) indistinguishable, and the first was the normal case. One plain word per concept fixes it. Where a price comes from follows from the account (SimpleFIN → the bank, otherwise Market data), so labelling every line repeated what the account already says; the one fact a user cannot infer is a price someone typed. `priced_by`, `skip_providers`'s old name and the status counts were unreleased, so the renames break no published client. |
 | 134 | **Write scope maps a bank account onto an account that takes no feed; replacing an account's feed is an admin's explicit act** (issue #648, §7.1/§9; amends 126; no schema change): a mapping line onto an existing account that already has a feed (`connection_id`/`external_id`) is refused, naming that feed (the login and the bank's name for it, never its id, and whether the latest sync still lists it), unless it says `replace_feed: true` and the caller holds `admin`; such a line answers `replaces` (the dry run too). Every `account.map` audit row records the mapping it overwrote as `before`, on the admin form's path as well. | Decision 126 moved mapping to write scope for the delivered accounts nothing takes: placing a new account in the user's own ledger, like a category. Its target side was not limited, so a confused or prompt-injected agent could map a waiting bank account onto an account another bank already feeds: that account then stops receiving its own bank's rows and takes the other bank's, posted and immutable, and the replaced bank account drops back to waiting, silently (`new_account: false` was the only sign, where the admin form says "replaces its current feed"). #436's safety net is attribution plus reversal, and here there is no reversal: the rows that land in between leave only through the host's purge command, and removing an account is not an API operation (decision 33). Decision 100 kept mapping changes with an admin; 126 relaxed that only for what nothing takes, so replacing stays with the person who administers the instance, through the form or an admin token, with the flag making it deliberate rather than a by-product of naming a target. The legitimate case (a reissued card arrives as a new bank account) is rare and has a person at hand, since a mapping already needs their yes. Naming the feed in the refusal lets the agent explain what it found instead of guessing. |
 | 141 | **A transaction needs review only for a reason, read from the row: a bank-sync row with no category, or an unaccepted reconciliation adjustment; review marks are removed, and the AI classifier gets a confidence floor** (issue #694, migration 0065, §3.1/§3.7/§4/§9/§10/§11.1/§11.2; supersedes 47 and 82; amends 49, 61, 78, 80, 86, 103, 118, 119, 130 and 135; owner decision 2026-11-25): (1) *reasons.* `uncategorized` — a live chain head (`pending`/`posted`, unsuperseded, unreversed) with a posting on `expenses.uncategorized` or `income.uncategorized` (any leg or split line) whose lineage holds a feed row (`origin='import' AND source_fetch_id IS NOT NULL`, decision 45), walked back as `lineage.ancestry` walks (a correction to the row it replaced, else a one-sided row to the void one-sided row it carries on — a pending's posted successor, an unlinked clone; never a merge, an absorb or a matched expected); behind `review_uncategorized` (env `PURSER_REVIEW_UNCATEGORIZED`, runtime override, default true). `reconciliation_adjustment` — a live chain head with a posting on `expenses.reconciliation_adjustments` whose lineage holds an `account_reconciliations.adjustment_tx_id` with `adjustment_accepted_at IS NULL`; always on; wins when both apply. Never flagged: manual and agent rows, QIF/CSV imports, starting balances, true-ups, trade cash, value changes (`equity.revaluation`), merged transfers, `expected` rows, non-heads. (2) *one predicate.* `review.flagged_rows()` — `(id, reason)`, one self-contained recursive CTE bounded by the candidate heads — is evaluated by `needs_review` + `review_reason` (`uncategorized` \| `reconciliation_adjustment` \| null) on every `/transactions` row, `GET /transactions?needs_review=true\|false` (replaces `?reviewed=`), the search term `is:needs-review` (replaces `is:unreviewed`/`is:reviewed`), `GET /transactions/review-summary` (`total`, `uncategorized`, `reconciliation_adjustments`, `pending`, `agent_pending`, `oldest_date`, per account the same), `review_batch` (REST and MCP: `total`, `remaining`, rows of `id, date, account, payee, description, amount, status, reason, category, memories`; no guidance, context, flags, `locked` or escalated list), `describe()`/`whats_new`/the digest (`review: {needs_review, uncategorized, reconciliation_adjustments}`, headline "N transactions need review (X with no category, Y reconciliation adjustments)"). (3) *acceptance.* `account_reconciliations.adjustment_accepted_at TIMESTAMPTZ` / `adjustment_accepted_by UUID REFERENCES api_tokens` (a token FK, so an attribution anchor for `cleanup_sessions`, #473, derived from the ORM); `reconciliation.accept_adjustment` resolves the reconciliation from any row of the adjustment's lineage, refuses a non-adjustment (422) and an asset's value change (422), is idempotent (`created: false`), and audits `reconciliation.adjustment_accepted` (entity the account; reconciliation, adjustment and asked-about ids, optional ≤200-character note); REST `POST /transactions/{id}/accept-adjustment` (write), MCP `accept_reconciliation_adjustment` (write); reconciliation reads carry the two columns. (4) *confidence floor.* `ai_min_confidence` (env `PURSER_AI_MIN_CONFIDENCE`, runtime override, 0..1, default 0.7): `categorize.run` applies no model answer below it (counted `unresolved`, logged `categorize.below_min_confidence`); a bracket answer needs `max(BRACKET_MIN_CONFIDENCE, ai_min_confidence)`. (5) *removed, no deprecation:* `transaction_reviews` (with 0032's `carried_from`) and the `transactions_review_scope` index (0065 adds `transactions_superseded_by` for the walk), every mark/carry/inherit/copy path, the aged sweep (job `review.aged_sweep`, `review_max_age_days`, `PURSER_REVIEW_MAX_AGE_DAYS`), the server-side review pass (`ai_review`, `PURSER_AI_REVIEW`, `ai_providers.review_row`, its disclosure), escalation, the reviewer checklist (`review_guidance`), `POST /transactions/mark-reviewed`, MCP `mark_reviewed`, `reviewed_at`/`escalated_at` on rows. 0065 first carries a mark on an adjustment's correction chain (the deepest marked row: the live head's, else the original's) into `adjustment_accepted_at/_by` (`reviewed_at`/`reviewed_by`), then drops the table and deletes the `ai_review`, `review_max_age_days` and `review_guidance` settings rows; its downgrade recreates the table started silent (`backfill`), an accepted adjustment as an `explicit` mark. The two removed variables are in `config.REMOVED_ENV_VARS`. | The old flag measured **attention, not correctness**: a bank-sync row a user's own rule or payee memory had filed was as "unreviewed" as one with no category, because decision 47 let automation never mark, so the count grew with every sync and said nothing about what was wrong, and a sweep, an AI pass, escalation, a checklist and four carry paths existed only to manage that count. Every other real problem already has a home — transfer suggestions, the drift check and reconcile, schedules, the category provenance badge — and the two that did not are exactly the two reasons: a bank row nobody (and nothing) categorized, and a plug the user has not explained. Deriving both from the row makes the flag self-clearing and makes "who reviewed it" moot, so the side table, its posted-guard workaround and every copier go; storing only the acceptance (on the reconciliation, the record the decision is about) is the one human judgement that changes nothing in the ledger. The bank-sync test walks the lineage rather than reading the head because a correction's origin is its actor, not evidence of the root (#419): a person who edits a posted bank row's description must not make an uncategorized bank line vanish, while a QIF row a person corrected must not become a bank row; the walk is the same one transfer pairing already trusts, bounded by the few uncategorized and adjustment heads. The confidence floor is the other half of making "no category" meaningful: a guess below it would otherwise silently remove the reason to look. |
+| 142 | **A schedule may confirm its estimated occurrences within a tolerance, and a review card asks one plain question with an undo** (issue #705, migration 0066, §3/§5/§6; amends 86 and 108): `schedules.auto_confirm` (`ask` default | `within` an amount and/or a percent | `any`) with `auto_confirm_days` (0–5, default 3); the matcher settles a viable, non-ambiguous pair whose payee term is at least 0.8 when the rule covers its difference and its dates, recording `matches.auto_rule` and `decided_at`; every proposal records `review_reason`. REST `GET /matching/auto-confirmed` (read) lists rule confirmations of the last 7 days (1–90), `POST /matching/{id}/review` (write) sends one back to review (unmatch, then the same pair proposed with `review_reason = returned`), `POST /suggestions/{id}/undo` (write) takes back a match card's accept (the same path) or reject (the pair proposed again, the rejection forgotten). A slot whose rule confirmation a person undid is not rule-confirmed again, and a returned pair is settled only by a person. Setting a rule settles waiting proposals at once (`update_schedule` returns `auto_confirmed`). A match accept returns `auto_confirm_offer` for an `ask` schedule with at least two confirmed matches: the smallest of 1/2/5/10/25 % its last six differences fit, else only "any amount". The match card draft adds `schedule_id`, `posted_description`, `note`, `amount_estimated`, `reason`; its label is the payee, else a transfer's other account; the headline words the difference ("85.00 less than scheduled"). `GET /suggestions?sort=difference` puts the largest relative difference first. MCP `create_schedule`/`update_schedule` take `auto_confirm*`; a proposal starts at `ask`. The UI group is "Confirm scheduled transactions"; the card drops the source and score badges and snooze; the schedule form's "When it posts" sets this rule (`autopost_policy`, never enacted, is no longer offered). | Decision 108 made every estimated occurrence a question, and a detected schedule is estimated in both dimensions for good, so the inbox asked about every paycheck, utility bill, interest credit and card payment every time, although for those the amount is only known when it posts. Only confirmed matches feed estimates, so unanswered cards also froze the estimates. The person, not a heuristic, says which schedules vary on purpose and by how much; the guards keep what 108 protected — a rule never settles an ambiguous pair or a payee that disagrees, and every rule confirmation stays visible for a week with one-step undo, the "never unlogged, always reversible" stance of the transfer auto-link. Remembering an undone slot keeps a person's "not this" from being overruled by the rule that caused it. Wording the difference by magnitude ("less", "more") fixes the sign confusion of a positive variance on a payment. Snooze on a match card hid nothing that mattered: the proposal already counts as settled in the forecast (decision 76). |
+| 143 | **Tracking budgets: effective-dated targets on existing categories, measured against the ledger, prorated by days, with at most one active budget** (issue #706, migration 0067, §3.1/§3.8/§13; amends §13's "Budgeting/envelopes" non-goal; owner-approved 2026-11-28): `budgets` (one active by a partial unique index, never active when archived, names unique among unarchived regardless of case, `starts_on` a month's first day) and `budget_lines` (versions unique per budget, category and `effective_from`; monthly on a month's first day, yearly on January 1; `amount` NULL ends a line; optional twelve `month_amounts`). The version for a month is the latest on or before it; the version for year Y is the latest on or before Y-01-01, and a yearly line added mid-year is dated that January 1 and judged on the whole year. A period change takes effect on a January 1 only. A range's budget prorates each month or year by days (whole periods exact). Actuals read `reporting.category_legs`, shared with `spending_summary`; income reads money received positive. Totals count top-most lines; a parent reports "everything else"; over-allocation warns. Pacing (only when the period holds the ledger day) takes `scheduled_remaining` from the forecast's own enumeration (`schedules.forecast_items`, extracted from `forecast_account` unchanged; `ExpectedItem.schedule_id` names an occurrence's schedule). The suggestion rule: active in a third of the months or fewer ⇒ yearly at the trailing-twelve-month total, else monthly at the median month, the scheduled monthly equivalent (`schedules.monthly_cost`, shared with `list_recurring`) a floor for both. REST under `/budgets`; audit `budget.create\|update\|lines\|activate\|deactivate\|archive\|delete`; a category with a budget line cannot be deleted. *Amended in the #706 fix round (2026-11-28):* the **coverage rule** (a line's actual counts only on days it has a target in effect; its subtree's activity outside that is unbudgeted; rows name a shorter span with `covered_from`/`covered_to`); the **carve-out rule** (a line whose period differs from its nearest budgeted ancestor's, or that the ancestor does not cover throughout, is judged on its own, counts as top-most beside it, and leaves the ancestor's actual, scheduled bills and "everything else" on the days it covers; `over_allocated` only between lines of the same period); a line whose versions all lie ahead is upcoming, not current; the **suggestion rule** becomes monthly at the median when active in more than half of the complete months, else yearly at the last twelve complete months' total (annualized from fewer), never 0 for a category with activity, complete months starting with the first that begins on or after the first activity; **income** lines are `on_track` or `above_plan`, never `over`; totals are the sums of the rounded rows; lines given at creation default to the budget's start; an amount-only edit keeps seasonal amounts; a remove after an edit in the same period ends the line in place; the REST reads declare the MCP tools' disclosure (§3.8). *Amended in the #706 polish round (2026-11-28), after an agent walkthrough:* a copy defaults to its source's `starts_on`; restoring into a name another budget took is a 409 unless the same call renames; write answers echo per-line `changes`; `budget_status` and `suggest_budget` answer in compact rows (§10), with `budget_status` rows fitted to 3400 characters so a twenty-line budget (about 3200) is whole in one answer (#738; `suggest_budget` keeps the shared 1900). | The first build judged a line's budget over the months it had one but its actual over the whole window (a line added in November counted January's spending against two months of budget), let a yearly line inside a monthly one push the monthly line over and count twice, and suggested "monthly at 0.00" for a category active in five months of twelve. One rule each, in `core/budgets.py`, applied by every surface (month, year, range, history, the daily check, the MCP ranking), makes the numbers add up: every posting counts in at most one top-most line and none in a budgeted subtree is lost, and what is shown sums to what is totalled. Tracking (not envelopes) answers "how are we doing against plan" from the ledger Purser already keeps, with nothing to reconcile and nothing that can drift from it; cumulative views and yearly lines cover what rollover would. Effective-dated versions make an edit apply forward, so a month already judged keeps its number and the year to date stays honest. Dating yearly versions on January 1 gives a year exactly one version and makes "change between periods on January 1" a rule the data can state. Proration by days is the one definition that is exact for whole periods and additive for any split, so a range report and its pieces agree. Sharing the actual's query with `spending_summary` and the remaining-bills figure with the forecast's enumeration means three surfaces cannot tell a user three different numbers; a second projection would have drifted at the first edge case (overdue, skipped, settled pending confirmation). The median resists one large purchase; the scheduled floor keeps a new subscription from being suggested at zero or as a yearly line. |
+| 144 | **An accepted detected schedule is declared, not inferred** (issue #709, §6; amends 108): `occurrences.rule_states` gives an occurrence its amount and date states from the schedule's `amount_type`, `date_type` and statement-cycle sizing only; `source = detected` no longer makes both dimensions estimated, and a fixed schedule's amount basis is `fixed`, not `history`. Explicit evidence, overrides and statements keep precedence as before; existing occurrences follow on their next read. | Decision 108 kept a detected pattern inferred in both dimensions for good, so the certain tier could never settle a schedule a person had accepted: a subscription at exactly its amount on exactly its day asked for review every month, unlike the same schedule typed in. `source` is provenance only (#347); accepting the draft — its fixed or estimated amount and date — is the person's decision, which is the evidence 108 asked for. Historical inference still decides nothing while the pattern is a suggestion. A fixed schedule now behaves as a typed-in one does, including that the posted amount wins when payee and date agree. |
+| 145 | **The active budget's over-budget lines are an event once per category, period and level, a `whats_new` section, and a read view** (issue #706, migration 0068, §3.1/§3.8; amends 143): the daily job `budgets.threshold_check` (07:25 UTC) emits `budget.threshold` for the active budget's expense lines that are `projected_over` or `over` in their own period (`YYYY-MM` monthly, `YYYY` yearly), through `events.emit_once` keyed `{category account id}:{period}:{level}` — no budget id — and, for seven days into a new month, judges the previous month too; `over` suppresses a later `projected_over` for the same period. `whats_new.budget` collapses the window's events to one line per category and period, largest overage first, capped at three. `readmodel.v1_budget_month` gives the amount in effect per budget, category and month (yearly lines prorated by days, rounded half to even to 4 places) from January of the start's year through December of the year after the ledger day, pinned to `core/budgets.py` by a parity test. | The key names what the alert is about — the household's spending in a category and period — the way `asset.stale` and `forecast.shortfall` key on their account, so making a scenario active does not repeat what was already said; keying on the category's account id, not its path, survives a rename or a move. The cost is that a scenario switch or an edit that lifts a budget and is overrun again stays silent for that period; status and `whats_new`'s next period show it, and an alert that repeats on every edit is the noise this event exists to avoid. Income lines are excluded because more money than planned is not something to act on. Rows dated the last days of a month routinely post days later, so judging only the current month would never report the month they pushed over; the seven days match the pending re-match window. A projected warning after the line was already reported over says nothing new. The view stops at the end of next year because an open-ended line has no natural end, and a view must be finite; next year covers planning, and a later start widens it. Four places at half to even keep the stored scale and the house rounding (decision 92's holdings view), and twelve rounded months still total a whole-cent yearly amount. |
+| 146 | **A fixed amount that posts at a new price is told, asked or ignored, per schedule** (issue #715, migration 0069, §3/§5/§6): `schedules.on_price_change` (`alert` default | `ask` | `ignore`); runtime settings `price_change_min_amount` (1.00), `price_change_min_percent` (2), `price_change_confirm_after` (1–6, default 2) and `price_change_default`; suggestion kind `price_change` (accept sets the amount through `update_schedule`, reject dismisses that price); `recurring.price_changed` for fixed schedules (`fixed: true`); `matches.review_reason = price_changed` for `ask`; `price_change_offer` on a match accept; REST/MCP `on_price_change` on create/update and in `list_schedules`. | A fixed schedule settles in the certain tier whatever the amount (amount weighs softly, §5), and `recurring.price_changed` came only from estimated schedules, so a subscription's price rise was booked silently while the forecast and the radar kept the old price; `variance.threshold` needs 25%. An alert with a one-step update fixes what goes stale without a review card for every bill; the ledger is right either way. The threshold (the smaller of an amount and a percent) ignores currency and rounding cents; requiring agreeing repeats keeps a prorated month, a netted refund or a one-off fee from alerting, at the cost of one cycle's delay — settable to 1. The first charge a schedule ever had and amounts a person already knew never count. `ask` exists for bills a person wants to see before they settle. |
+| 147 | **Every MCP tool publishes a title and all four behaviour hints from one table; `readOnlyHint` is derived from the audit kind; `tools/list` is sorted by name; the server has a title and an icon** (issue #718, §10; no schema change): `purser/mcp/toolmeta.py` keys each tool's title and its destructive, idempotent and open-world hints by name, read by `audited_tool` at registration; a tool without an entry fails at import naming the entry to add, an entry without a tool fails a test; a `kind="read"` tool is published read-only, not destructive and idempotent, and a test calls every read tool against a seeded instance and finds no table changed but the audit log's call rows; destructive = a call can remove, void, reverse, replace or overwrite something recorded; idempotent = a repeat with the same arguments changes nothing more beyond the audit log, proven by calling each such tool twice; open world = the call itself reaches an outside system (only the SimpleFIN fetches). The title also goes in `annotations.title` for 2025-03-26 clients. `serverInfo`: title `Purser`, Purser's version (FastMCP's own version was sent before), the favicon as SVG and 32-pixel PNG `data:` URIs. | MCP defaults an unannotated tool to destructive and open-world, so hosts asked before every read. One table keeps the 76 decorator calls untouched (no merge conflicts across concurrent branches) while keeping the no-default structure of `scope` and `emits`; deriving read-only from the audit kind means it cannot drift from what the audit log calls a read. Strict hint definitions (a refreshed suggestion or another archived fetch is an effect) keep a host's automatic retry safe. Sorting replaces registration order, which an import change could move. Small data URIs because every 2026-era result repeats `serverInfo` in `_meta`. |
+| 148 | **One needs-attention read returns the Dashboard card's picture, with a link and the allowed actions on every item** (issue #719, §10; no schema change): `needs_attention` (read scope, three tiers) assembles the card's groups, titles, exact counts and item order from the same services the card reads (`purser/attention.py`; nothing new is detected), so an agent in a messaging app shows one message per item with buttons instead of rebuilding the picture from four reads and inventing labels. Every item has `url` (an absolute link from `PURSER_PUBLIC_URL` with ids only; the Dashboard gains the addressable locations `/?attention=<group>&card=<id>` and `/?attention=review&account=<id>&transaction=<id>`, which it forwards to the register filtered to the rows that need review: every link lands on `/`, since a browser loading `/accounts/<id>` directly reaches the REST route of that path) and `actions`, ready-made calls of existing tools only (`decide_suggestion`, `match` with `needs: [posted_id]`, `skip_instance`, `update_transaction` with `needs: [category]`, `accept_reconciliation_adjustment`), from one function, `attention.actions_for`. Labels are fixed phrases, the admin UI's button words ("Set category" is the one the register lacks: it edits a category inline), never a payee, description or amount; `Emits.skip` takes nested paths so withhold rewrites neither a label nor an argument. A kind with no entry degrades to headline and url with no actions; a new kind gets actions by one `SUGGESTION_ACTIONS` entry. Decisions no MCP tool carries out are left to `url`. The budget is 6,000 characters of compact JSON, above the summary tools' 1,900, because each item carries its link and calls and one read replaces several; a typical answer stays well under it, and when every group is busy each group gets its first item before any gets a second. `list_suggestions` gains `sort` so a group's `more` call pages in the card's order. | The card is the specification of what needs a decision; reading it once, with the decisions spelled out as calls an agent makes unchanged, keeps scope, audit and disclosure on the existing tools (no new write path) and gives every surface (a chat, the #720 widget) the same picture and the same words. |
+| 149 | **The Needs attention widget acts through the tools the answer names, and reads withheld details through an app-only tool** (issue #720, §10 presentation; no schema change): `needs_attention` carries `ui://purser/attention`; a click calls the action's tool with its arguments unchanged through the host's `callServerTool` (guardrail 11), so scope, audit and disclosure stay the tools' own and the widget decides nothing the agent could not. `needs` is met in the widget only for `category` (a picker fed by `list_categories`); anything else (`posted_id`) opens the item in the admin UI. Undo appears only where an existing tool undoes the decision (a category set in the widget); no undo tool was added. The model is told what was decided by group, id and label, the whole list each time because `ui/update-model-context` replaces the previous context. `attention_details(ids, account)` returns the withholdable fields of current items, at most 50 ids, from the same picture; it is declared `_meta.ui.visibility ["app"]`, kept out of the agents' tool guide, and is otherwise an ordinary read-scope tool with its own `emits`, audited like any read. | Visibility is the host's to enforce, not the server's: the MCP Apps specification makes a host hide an app-only tool from the model and refuse a widget's call to a model-only one, but the server cannot tell the two callers apart, and a host without MCP Apps (or without visibility) lists the tool to the model like any other. So it carries nothing a read token cannot already read with `needs_attention` itself; it only lets a person see what the agent chose not to, on hosts that keep it from the model. Undo through tools that exist keeps the widget from becoming a second write surface. |
+| 150 | **Agents subscribe to Purser's events through the MCP Events extension: poll over the `(at, id)` cursor behind a commit barrier, and Standard Webhooks delivery only to admin-allowed https origins** (issue #721, migration 0070, §3.1/§9/§10; extends 12 and 54): a FastMCP `ServerExtension` serves `events/list`, `events/poll`, `events/subscribe` and `events/unsubscribe` (no `events/stream`), advertised in `server/discover`'s `capabilities.extensions` and, through an outermost low-level middleware, as `capabilities.events` and `experimental["io.modelcontextprotocol/events"]` in `initialize` and `server/discover` for handshake-era clients and the webhook profile. The catalog (`purser/event_catalog.py`) declares per type its payload schema, filters (`account`/`category` path-or-beneath, `min_amount` as a decimal string on the amount's size, `kind`/`level` enums), amount keys and a projection; payloads are triage projections built at serve time (no names, descriptions or bank messages), scrubbed by the tools' privacy engine for `withhold`. Positions are `(at, id)` keyset cursors; every read stops before the start of the oldest transaction still open (`pg_stat_activity.xact_start`), because `events.at` is transaction start time and a late committer would otherwise land behind a cursor. Replay floor: the later of `maxAgeMs` and 30 days (`truncated` when it skipped events). Webhooks: `event_subscriptions` keyed by the derived `sub_` handle over (token, URL, name, canonical arguments); client `whsec_` secret (24-64 bytes); handshake per (token, URL), cached seven days, **admitted per token** (#740: at most 5 started per sliding minute and one in flight, failed ones counted, so varying the URL cannot buy unlimited signed POSTs; over the limit `ResourceExhausted` with `data.limit` `handshakes` or `handshake_in_flight` (another URL in flight for the token), each with `retryAfterMs`, and no outbound request; the slot is held until the subscription row is written, a parallel subscribe by the same token to the same URL waits for it (up to 15 s) and then finds the URL verified, and the holder re-checks verification before posting, so a client subscribing to several types at once sends one challenge) and **run on a capacity limiter of its own** (4 at once across tokens; the MCP layer runs subscribe's read and write steps on the shared worker threads and the POST between them on that limiter, so slow receivers can never exhaust the pool REST routes and tools share). The admission state is in memory per process like the sign-in throttle (decision 59): handshakes happen only in the process serving MCP, a restart clears it, and each API replica (the Helm chart with a separate worker) keeps its own count; lease 5 minutes to 7 days (24 hours default; `ttlMs: null` gets 7 days, never unlimited); 15-minute dual signing on rotation; deliveries in `webhook_deliveries` (one-of CHECK) with `webhook-id` `msg_<delivery id>` (not the event id), 5 attempts over about 15 minutes, 410/413 final, no redirects; the payload and refresh cursor never pass a pending event; the delivery job sweeps lapsed leases, revoked or expired tokens and sessions past their inactivity window (the same `token_is_live` rule `authenticate_token` applies; signed `terminated`), origins off the allowlist, subscriptions the catalog no longer serves (`retired`: the type is gone or the stored arguments no longer fit, `terminated` with NotFound/Unsupported) and unreadable rows (`faulted`). **Isolation from the admin webhooks** (review of #730): each cycle (`webhooks.run_cycle`) does the admin work first and commits it (late bills, fan-out, delivery of admin rows only), then `event_subscriptions.run_pass`, which has its own batch (50 attempts) and wall-clock budget (30 s; terminated notices too), commits each delivery on its own, runs each subscription in its own savepoint, and catches every failure: a payload that cannot be built fails its own delivery row, an event the filter cannot read is recorded as a failed delivery and passed, a subscription that cannot be loaded is ended `faulted` by a Core update. **Fair share** (#740): the pass takes due deliveries in turn, every token's next before any token's second and, within a token, every subscription's next before any subscription's second (window functions over the due rows; ties within a subscription, as from one fan-out, break on the event's `(at, id)`), so one token's backlog delays another's by at most one turn; after an attempt nothing answered (refused, timeout, TLS), the same token's other deliveries to that origin wait for the next pass untouched. Fan-out gives each token at most 200 new deliveries per pass and none while 1,000 of its deliveries wait, shared equally across its subscriptions (ceiling of what is left over those not yet served, most caught-up first so unused share passes to those behind; at most 100 each, none while 500 of its own wait). Caps only delay: a subscription's position stops before the first event it did not queue and the persisted cursor never passes a pending event, so nothing is skipped and no `truncated` is needed; a replay or a large import drains over several cycles. The admin webhooks' own fan-out and delivery are unchanged. A resubscribe after a lapsed lease replays from the client's cursor even over events an earlier lease had rows for (the upsert resets a non-pending row to pending), never silently. Each callback request has a 10-second overall deadline (asyncio over httpx, 5-second connect/read/write/pool timeouts) and reads at most 64 KiB of the answer; a terminated notice is sent only to an origin still allowed. Errors per the Final specification (-32023..-32027); a handshake-era request gets the draft's -32015 for `CallbackEndpointError`. Admin REST `GET`/`DELETE /events/subscriptions` and a Settings -> Agents & API card. | Purser never notifies a person; the person's agent does, and the Events extension is the standard way for an agent runtime to subscribe with filters and a resumable cursor. A home-network product cannot use "public addresses only" (the gateway is on a private address), so an admin-named origin list is the destination check, empty until someone opts in; poll needs no outbound traffic and works out of the box. Serve-time projections keep the stored event payloads and the existing webhooks unchanged while keeping MCP payloads minimal. The barrier closes the keyset's known gap without a schema change to `events`. Short, renewable leases bound abandoned subscriptions while rows persist across restarts, and the token as principal makes revocation end delivery. The handshake limit and limiter, and the fair share, answer the security review of #740: without them a `read` token could stall the API with slow handshakes or queue tens of thousands of deliveries ahead of every other agent; in-memory admission is enough because only the serving process handshakes, and a per-replica limit still bounds each replica's threads. |
+| 151 | **The person may choose to be asked before consequential writes: one setting, never by default, through MCP elicitation** (issue #722, §9; no schema change; new `app_settings` key `ask_before`): `never` · `when_supported` · `always`; the writes that ask are declared on their `audited_tool` registration (`dispose_asset`; `reconcile_account` when it would post; `set_starting_balance` set or remove; `save_budget` when activating replaces the active budget); an ambiguous account reference becomes a choice when the setting is not `never`; decline or cancel writes nothing and returns a plain result; the call row records `detail.ask`. Both protocol eras; the handshake era needs a back-channel, which the stateless endpoint does not have, so such a client counts as one that cannot ask. **How it sits with decision 90:** decision 90 says no token sets a ceiling on what the agent may do, and that stays true: `ask_before` is not on a token and limits no scope; every token keeps the same authority, and with `never` nothing observable changes. It is the person's own standing instruction about their own approvals, which they set and can change, the way they would tell an assistant "check with me before you close an account". The server asks; it never decides in the person's place, and the safety net is still attribution plus reversal. `always` refusing a client that cannot ask is the person declining to approve in advance, not a limit the server imposes. **A courtesy, not a security boundary** (#740): the answer is what the MCP client reports (on 2026-07-28 a client can compute a confirmation's key from the question), so it does not hold against a compromised agent runtime or a script holding the token, and the same writes are open to a `write` token over REST without asking; the call row records an answer with `reported_by: "client"`, and the admin UI's setting text, the how-to and the configuration reference say this plainly. | MCP elicitation reaches the person, not the model, so it adds a yes from the person without making the agent a proposer. Off by default because decision 90 rejected pre-approval as a default; a setting, not a per-call flag, because the agent must not be the one to decide whether its own writes are checked. No environment variable: it is a person's choice, not deployment configuration. Asking on the handshake era would need stateful HTTP sessions; the 2026-07-28 multi-round-trip result needs none. |
+| 152 | **Topic how-tos are agent skills the MCP server serves from one source; the installable skill is generated from the same files** (issue #723, §10; no schema change; extends 77's tools-only fallback to skills): six skills in the Agent Skills format live in `purser/skills/<name>/SKILL.md` (`weekly-review`, `budgets`, `bills-and-card-statements`, `brokerage-holdings`, `hand-valued-assets`, `splits-and-paychecks`), ship inside the image, and are served by FastMCP's `SkillCatalogProvider`: the `io.modelcontextprotocol/skills` extension (SEP-2640: `skills/list`, `skills/get` on 2026-07-28 connections, files through `resources/read` at `skill://<name>/SKILL.md`, manifests with digest and size), the read-scope tool `read_skill(name)` (the file byte for byte through FastMCP's own read path, like `read_series`), and `describe`'s `skills` (name and description). Static text: no per-instance templating or gating, no prompts, no AI. What every session needs stays always loaded in the server `instructions` and `describe` (write or propose, privacy per call, decimal strings, never sum rows, the sync limit). `skills/purser/` is generated by `scripts/export_skills.py` from `scripts/purser-skill.template.md` (install, human-only steps, connect, the always-loaded conventions) plus the served sources (`SKILL.md` lists them; each is written beside it as `<name>.md`), drift-gated in the CI docs job; `tests/test_skills.py` (smoke set) fails when a skill writes a call to a tool that is not registered or an argument that tool does not take. The installable skill's version moves into `metadata.version`, since the specification allows no top-level `version`. The holdings skill is named `brokerage-holdings`, not "hand-tracked", per decision 140's vocabulary, and also carries reading holdings and the feed-holdings trade marks that had no other home. | The single skill file loaded about 250 lines of topic how-tos for every question, was versioned apart from the server and installed by hand, so an agent could follow instructions for a tool its Purser did not have yet, or miss one it had. Served skills load only when a task needs them and always match the server; the generated folder keeps today's install path working and cannot drift from what the server serves, because both come from the same bytes. The always-loaded rules are the ones a wrong guess costs data or privacy, so they stay where every client sees them. `read_skill` exists because gateways forward tools but not new protocol methods (77); a tool-reference test turns a renamed tool into a red build instead of an instruction an agent cannot follow. |
 
 ## 13. Non-goals (v1)
 
-Budgeting/envelopes · performance math (TWR/IRR) and tax computation · lot
+Envelope budgeting (assigning money, category balances, covering
+overspending) · performance math (TWR/IRR) and tax computation · lot
 accounting for feed-sourced holdings · multi-currency FX · server-side
 email/bill parsing · bank aggregation beyond the SimpleFIN protocol ·
 statistical (non-deterministic) forecasting.
+
+*(History: "budgeting" was a non-goal until issue #706 — the owner approved
+tracking budgets on 2026-11-28, decision 143 and §3.8; envelope budgeting
+remains out.)*
 
 *(History: "lot-level investment accounting" was a non-goal until issue
 #393 — decision 107 added tax lots and equity awards for hand-tracked

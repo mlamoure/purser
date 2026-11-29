@@ -59,7 +59,8 @@ written to logs.
   recorded authorization details of tokens, and the payloads of the event
   stream.
 - **Secrets:** webhook signing secrets, and the secret settings (the AI
-  provider API key, the OIDC client secret and the price provider API key),
+  provider API key, the OIDC client secret and the API keys of the price provider and
+  the fallback provider),
   which are also write-only through the API.
 
 ## What stays readable, and why

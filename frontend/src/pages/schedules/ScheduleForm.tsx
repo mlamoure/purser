@@ -19,8 +19,8 @@ import {
   WEEKDAY_LABELS,
   WEEKDAYS,
 } from "./cadence";
-import { AUTOPOST_LABELS } from "../../lib/labels";
-import { moneySign } from "../../lib/money";
+import { AUTO_CONFIRM_LABELS, PRICE_CHANGE_LABELS } from "../../lib/labels";
+import { moneyEditText, moneySign } from "../../lib/money";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 type ScheduleCreate = components["schemas"]["ScheduleCreate"];
@@ -42,7 +42,15 @@ type FormState = {
   amount_type: "fixed" | "estimated";
   estimate_basis: "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance";
   amount: string;
-  autopost_policy: "auto_post" | "wait_for_match" | "reminder_only";
+  // What happens when it posts (#705): ask, or confirm within a tolerance or at
+  // any amount, the dates within auto_confirm_days.
+  auto_confirm: "ask" | "within" | "any";
+  auto_confirm_amount: string;
+  auto_confirm_percent: string;
+  auto_confirm_days: number;
+  // A fixed amount posting at a new price (#715): alert, ask or ignore; "" on a
+  // new schedule = the household default (Settings, Price changes).
+  on_price_change: "" | "alert" | "ask" | "ignore";
   // A payment to a credit card sized from its statement cycle (#674); "" = by the
   // estimate basis, as before.
   payment_amount: "" | "statement_balance" | "minimum_due" | "fixed" | "current_balance";
@@ -81,7 +89,11 @@ function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath
     amount_type: (existing?.amount_type as "fixed" | "estimated") ?? "fixed",
     estimate_basis: (existing?.estimate_basis as FormState["estimate_basis"]) ?? "rolling_avg_3",
     amount: existing?.amount ?? "",
-    autopost_policy: (existing?.autopost_policy as FormState["autopost_policy"]) ?? "wait_for_match",
+    auto_confirm: existing?.auto_confirm ?? "ask",
+    auto_confirm_amount: existing?.auto_confirm_amount ? moneyEditText(existing.auto_confirm_amount) : "",
+    auto_confirm_percent: existing?.auto_confirm_percent ?? "",
+    auto_confirm_days: existing?.auto_confirm_days ?? 3,
+    on_price_change: existing?.on_price_change ?? "",
     payment_amount: existing?.payment_amount ?? "",
     later_estimate: existing?.later_estimate ?? "statement_average",
     later_window: existing?.later_window ?? 6,
@@ -118,6 +130,10 @@ export default function ScheduleForm({
     ? accounts.find((a) => a.path === form.target.slice(1, -1) && a.type === "credit_card")
     : undefined;
   const needsPayee = !isTransfer && form.payee.trim() === "" && form.memo.trim() === "";
+  const needsTolerance =
+    form.auto_confirm === "within" &&
+    form.auto_confirm_amount.trim() === "" &&
+    form.auto_confirm_percent.trim() === "";
 
   const save = useMutation({
     mutationFn: async () => {
@@ -132,7 +148,17 @@ export default function ScheduleForm({
         category: isTransfer || form.target === "" ? null : form.target,
         counterparty_account: isTransfer ? form.target.slice(1, -1) : null,
         estimate_basis: form.amount_type === "estimated" ? form.estimate_basis : null,
-        autopost_policy: form.autopost_policy,
+        auto_confirm: form.auto_confirm,
+        auto_confirm_amount:
+          form.auto_confirm === "within" && form.auto_confirm_amount.trim() !== ""
+            ? form.auto_confirm_amount.trim()
+            : null,
+        auto_confirm_percent:
+          form.auto_confirm === "within" && form.auto_confirm_percent.trim() !== ""
+            ? form.auto_confirm_percent.trim()
+            : null,
+        auto_confirm_days: form.auto_confirm_days,
+        on_price_change: form.on_price_change || null,
         // Statement-cycle sizing (#674) only on a payment to a card; all three null
         // turns it off on an edit.
         ...(card
@@ -160,6 +186,8 @@ export default function ScheduleForm({
           account: form.account,
           payee: payee || null,
           memo: memo || null,
+          // Stored, never enacted (the auto-confirm rule decides): the default.
+          autopost_policy: "wait_for_match",
           propose: false,
         };
         const { error: err } = await api.POST("/schedules", { body });
@@ -433,30 +461,103 @@ export default function ScheduleForm({
             placeholder="-1500.00"
           />
         </div>
-        <div>
-          <Label htmlFor={field("autopost")}>When it posts</Label>
-          <select
-            id={field("autopost")}
-            className={`${selectClass} w-full`}
-            value={form.autopost_policy}
-            onChange={(e) => set("autopost_policy", e.target.value as FormState["autopost_policy"])}
-          >
-            {Object.entries(AUTOPOST_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
+        <div className="md:col-span-3">
+          <Label htmlFor={field("auto_confirm")}>When it posts</Label>
+          <div className="flex flex-wrap items-end gap-3">
+            <select
+              id={field("auto_confirm")}
+              className={selectClass}
+              value={form.auto_confirm}
+              onChange={(e) => set("auto_confirm", e.target.value as FormState["auto_confirm"])}
+            >
+              {Object.entries(AUTO_CONFIRM_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            {form.auto_confirm === "within" && (
+              <>
+                <div>
+                  <Label htmlFor={field("auto_confirm_amount")}>Within amount</Label>
+                  <Input
+                    id={field("auto_confirm_amount")}
+                    className="w-28"
+                    inputMode="decimal"
+                    value={form.auto_confirm_amount}
+                    onChange={(e) => set("auto_confirm_amount", e.target.value)}
+                    placeholder="5.00"
+                  />
+                </div>
+                <div>
+                  <Label htmlFor={field("auto_confirm_percent")}>or percent</Label>
+                  <Input
+                    id={field("auto_confirm_percent")}
+                    className="w-20"
+                    inputMode="decimal"
+                    value={form.auto_confirm_percent}
+                    onChange={(e) => set("auto_confirm_percent", e.target.value)}
+                    placeholder="2"
+                  />
+                </div>
+              </>
+            )}
+            {form.auto_confirm !== "ask" && (
+              <div>
+                <Label htmlFor={field("auto_confirm_days")}>Dates within (days)</Label>
+                <Input
+                  id={field("auto_confirm_days")}
+                  className="w-20"
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={form.auto_confirm_days}
+                  onChange={(e) => set("auto_confirm_days", Number(e.target.value))}
+                />
+              </div>
+            )}
+          </div>
+          {form.auto_confirm !== "ask" && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Only when the payee matches and no other transaction is as likely.
+            </p>
+          )}
         </div>
+        {form.amount_type === "fixed" && !(card && form.payment_amount) && (
+          <div>
+            <Label htmlFor={field("on_price_change")}>If the amount changes</Label>
+            <select
+              id={field("on_price_change")}
+              className={`${selectClass} w-full`}
+              value={form.on_price_change}
+              onChange={(e) =>
+                set("on_price_change", e.target.value as FormState["on_price_change"])
+              }
+            >
+              {!existing && <option value="">Household default</option>}
+              {Object.entries(PRICE_CHANGE_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
       <p className="mt-3 text-xs text-muted-foreground">
         {/* Words only (#541): the raw rule is in the custom-rule input above. */}
         Repeats {rrule ? cadenceLabel(rrule) : "—"}
       </p>
       {needsPayee && <p className="mt-1 text-xs text-muted-foreground">Enter a payee (or a memo) to save.</p>}
+      {needsTolerance && (
+        <p className="mt-1 text-xs text-muted-foreground">Enter an amount or a percent to save.</p>
+      )}
       {error && <ErrorText>{error}</ErrorText>}
       <div className="mt-3 flex gap-2">
-        <Button disabled={save.isPending || needsPayee || !rrule} onClick={() => save.mutate()}>
+        <Button
+          disabled={save.isPending || needsPayee || needsTolerance || !rrule}
+          onClick={() => save.mutate()}
+        >
           {existing ? "Save" : "Create"}
         </Button>
         <Button variant="ghost" onClick={onCancel}>

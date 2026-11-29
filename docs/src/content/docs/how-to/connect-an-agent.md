@@ -61,6 +61,24 @@ returns the data model, amount conventions, your token's scopes, the category
 tree, and the account list. The same guide is served unauthenticated at
 `GET /llms.txt` on the instance.
 
+## Skills: how-tos your agent loads when it needs them
+
+Purser also serves step-by-step how-tos for whole jobs (a weekly review,
+budgets, bills and card statements, brokerage holdings, hand-valued assets,
+splits and paychecks), so your agent does not carry them in every
+conversation. There are two ways to get them:
+
+- **From your Purser, over MCP.** A client that supports the MCP Skills
+  extension discovers them when it connects and loads one when a task needs
+  it. Any other client reads one with the `read_skill(name)` tool; `describe`
+  lists them with a description of when each applies.
+- **As an installed skill folder.** Copy `skills/purser/` from the release you
+  run into your agent's skills directory. It also covers installing and
+  connecting, which the server cannot teach before it exists.
+
+[Give your agent Purser's skills](../agent-skills/) lists them and explains
+when to use which.
+
 ## Operating conventions
 
 - Aggregate questions (spending, net worth, forecasts, unmatched) each have a
@@ -78,6 +96,32 @@ tree, and the account list. The same guide is served unauthenticated at
   `net_worth`'s `series_uri`) are `purser://` resources. A gateway or client
   that forwards tools but not resources reads them with the `read_series(uri)`
   tool instead — same body, same auth, `read` scope.
+- If the person turned on **Ask me before**, a few writes pause for their
+  answer through MCP elicitation, and a declined one returns
+  `{"declined": true, ...}` with nothing written. An agent that runs with
+  nobody at the keyboard should not declare elicitation. See
+  [Ask before an agent writes](../ask-before-writes/).
+
+## Tool titles and approval prompts
+
+Every tool publishes a display title and the four MCP behaviour hints, which
+clients use to decide which calls to run without asking and which to confirm
+with you:
+
+- **Read-only**: the tool changes nothing (Purser records the call in its
+  audit log, nothing else). Every read tool is read-only.
+- **Destructive**: a call can remove, void, reverse or replace something
+  already recorded, such as `update_transaction` or `skip_instance`. A write
+  that only adds, such as `create_transaction` or `propose_rule`, is not.
+- **Idempotent**: repeating the call with the same arguments changes nothing
+  more, so a client may retry it safely (`reconcile_account`, `void_lot`).
+- **Open world**: the call reaches a system outside Purser. Only
+  `trigger_sync` and `refetch_feed` do: they fetch from SimpleFIN.
+
+Many clients let you allow read-only tools once and keep asking before the
+rest. The [MCP tools reference](../../reference/mcp-tools/) lists each tool's
+title and hints. Hints describe behaviour; they grant nothing. The token's
+scopes decide what a call may do.
 
 ## Connect from your client
 

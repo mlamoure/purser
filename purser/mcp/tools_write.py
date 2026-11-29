@@ -13,6 +13,7 @@ from typing import Any, Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from purser.mcp import asking
 from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
 from purser.models import Schedule, Suggestion
 from purser.privacy import NOTHING, Emits
@@ -119,6 +120,19 @@ _SPLIT_EMITS = Emits(
     description=("lines[].memo",),
     amount=("amount", "lines[].amount", "lines[].candidates[].amount"),
 )
+
+
+def _decimal_arg(value: str | None, name: str) -> Decimal | None:
+    """A decimal-string argument, None when omitted; a value that is not a
+    number is refused by name."""
+    from purser.ledger import LedgerError
+
+    if value is None:
+        return None
+    try:
+        return Decimal(value)
+    except InvalidOperation as exc:
+        raise LedgerError(f"{name} must be a decimal string, e.g. 25.00") from exc
 
 
 def _split_lines_arg(lines: list[dict[str, Any]]) -> list[Any]:
@@ -300,6 +314,11 @@ async def create_schedule(
     payment_amount: str | None = None,
     later_estimate: str | None = None,
     later_window: int | None = None,
+    auto_confirm: str = "ask",
+    auto_confirm_amount: str | None = None,
+    auto_confirm_percent: str | None = None,
+    auto_confirm_days: int | None = None,
+    on_price_change: str | None = None,
 ) -> dict[str, Any]:
     """Create a bill/income schedule (e.g. from a parsed statement email).
     It is created active. When you are acting on your own initiative rather
@@ -342,7 +361,22 @@ async def create_schedule(
     statement_average (the average of the last later_window statements,
     default 6), same_cycle_last_year or fixed (amount). An estimated payment
     to a card with a closing day defaults to statement_balance and
-    statement_average."""
+    statement_average.
+
+    auto_confirm says what happens when a bank row arrives for an occurrence
+    whose amount or date is an estimate: ask (default) = it waits for review
+    as a kind='match' suggestion; within = confirmed when the difference is at
+    most auto_confirm_amount (money) or auto_confirm_percent of the scheduled
+    amount; any = confirmed whatever the amount (utilities, interest, card
+    payments). The payee must agree, no other bank row may be as likely, and
+    the dates must be within auto_confirm_days (0-5, default 3). Set it only
+    when the user asks; a proposal always starts at ask.
+
+    on_price_change (alert | ask | ignore; default the household setting,
+    usually alert) says what happens when a FIXED amount posts at a new
+    price: alert = matched, and once the new price repeats a
+    kind='price_change' suggestion offers to update the amount; ask = the
+    match waits for review; ignore = matched silently."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import schedules as service
@@ -370,6 +404,11 @@ async def create_schedule(
             payment_amount=payment_amount,
             later_estimate=later_estimate,
             later_window=later_window,
+            auto_confirm=auto_confirm,
+            auto_confirm_amount=_decimal_arg(auto_confirm_amount, "auto_confirm_amount"),
+            auto_confirm_percent=_decimal_arg(auto_confirm_percent, "auto_confirm_percent"),
+            auto_confirm_days=auto_confirm_days,
+            on_price_change=on_price_change,
         )
         if isinstance(schedule, Suggestion):
             # propose=true: the draft landed in the inbox (#233).
@@ -406,6 +445,11 @@ async def update_schedule(
     payment_amount: str | None = None,
     later_estimate: str | None = None,
     later_window: int | None = None,
+    auto_confirm: str | None = None,
+    auto_confirm_amount: str | None = None,
+    auto_confirm_percent: str | None = None,
+    auto_confirm_days: int | None = None,
+    on_price_change: str | None = None,
 ) -> dict[str, Any]:
     """Edit a schedule's rule (write scope); only the fields sent change
     ("" clears payee or memo; a flat schedule keeps at least one).
@@ -418,7 +462,12 @@ async def update_schedule(
     exclusive: sending one switches the schedule's shape between flat and
     transfer. payment_amount, later_estimate and later_window size a card
     payment from the statement cycle (see create_schedule);
-    payment_amount=off turns that off."""
+    payment_amount=off turns that off. auto_confirm (ask | within | any, see
+    create_schedule) replaces the confirm rule with the tolerance sent beside
+    it; setting within or any confirms the schedule's waiting match proposals
+    it covers at once (`auto_confirmed` counts them). on_price_change
+    (alert | ask | ignore, see create_schedule) sets what a new price on a
+    fixed amount does."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import schedules as service
@@ -448,6 +497,11 @@ async def update_schedule(
             later_estimate=None if cycle_off else later_estimate,
             later_window=None if cycle_off else later_window,
             cycle_set=cycle_sent,
+            auto_confirm=auto_confirm,
+            auto_confirm_amount=_decimal_arg(auto_confirm_amount, "auto_confirm_amount"),
+            auto_confirm_percent=_decimal_arg(auto_confirm_percent, "auto_confirm_percent"),
+            auto_confirm_days=auto_confirm_days,
+            on_price_change=on_price_change,
         )
         schedule = updated.schedule
         return {
@@ -455,6 +509,9 @@ async def update_schedule(
             "status": schedule.status,
             "payment_amount": schedule.payment_amount,
             "later_estimate": schedule.later_estimate,
+            "auto_confirm": schedule.auto_confirm,
+            "auto_confirmed": updated.auto_confirmed,
+            "on_price_change": schedule.on_price_change,
             "rrule": schedule.rrule,
             "dtstart": schedule.dtstart.isoformat(),
             "next_due": schedule.next_due.isoformat() if schedule.next_due else None,
@@ -909,7 +966,54 @@ async def update_account(
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="account", scope="write", emits=NOTHING)
+def _reconcile_question(session: Session, kwargs: dict[str, Any]) -> str | None:
+    """The question before a reconcile that would post (#722): asked only
+    when the dry run finds a difference to post on a date not yet reconciled."""
+    from purser import ledger as ledger_service
+    from purser import reconciliation as service
+
+    account = ledger_service.resolve_account(session, kwargs["account"])
+    outcome = service.reconcile(
+        session,
+        account_id=account.id,
+        as_of=date_type.fromisoformat(kwargs["as_of"]),
+        statement_balance=Decimal(kwargs["statement_balance"]),
+        component=kwargs.get("component", "balance"),
+        basis=kwargs.get("basis", "posted"),
+        dry_run=True,
+        token=_token_row(session, _principal()),
+    )
+    if outcome.reconciliation_id is not None or outcome.adjustment == 0:
+        return None  # a repeat, or already in balance: nothing is posted
+    name = asking.label(account.name, account.path)
+    on = outcome.as_of.isoformat()
+    change = asking.money(outcome.adjustment, account.currency, signed=True)
+    if account.type == "property":
+        value = asking.money(outcome.statement_balance, account.currency)
+        return (
+            f"Set the value of {name} to {value} on {on}? Purser posts a change in value of "
+            f"{change} against equity.revaluation."
+        )
+    figure = asking.money(outcome.statement_balance, account.currency)
+    return (
+        f"Reconcile {name} to the statement balance of {figure} on {on}? Purser posts a "
+        f"reconciliation adjustment of {change}, which needs review until it is explained "
+        "or accepted."
+    )
+
+
+@audited_tool(
+    kind="write",
+    entity="account",
+    scope="write",
+    emits=NOTHING,
+    ask=asking.Ask(
+        what="post a reconciliation adjustment",
+        question=_reconcile_question,
+        where="through Purser's REST API (POST /accounts/{id}/reconcile), or for a hand-valued "
+        "asset on its page in Purser (Set value)",
+    ),
+)
 async def reconcile_account(
     account: str,
     as_of: str,
@@ -993,7 +1097,50 @@ async def reconcile_account(
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="account", scope="write", emits=NOTHING)
+def _starting_balance_question(session: Session, kwargs: dict[str, Any]) -> str | None:
+    """The question before setting or removing a starting balance (#722),
+    from a dry run; nothing to ask when it would leave the account as it is."""
+    from purser import ledger as ledger_service
+    from purser import starting_balance as service
+
+    account = ledger_service.resolve_account(session, kwargs["account"])
+    name = asking.label(account.name, account.path)
+    if kwargs.get("remove", False):
+        row = service.get(session, account.id)
+        outcome = service.remove(
+            session, account_id=account.id, actor_token_id=_principal().token_id, dry_run=True
+        )
+        if outcome.status != "removed" or row is None:
+            return None
+        amount = asking.money(Decimal(row.amount), account.currency)
+        return (
+            f"Remove the starting balance of {name}? Purser reverses its entry of {amount} "
+            "and stops keeping it in step with the bank."
+        )
+    outcome = service.set_from_bank(
+        session, account_id=account.id, actor_token_id=_principal().token_id, dry_run=True
+    )
+    if outcome.status != "set":
+        return None  # it already has one
+    amount = asking.money(outcome.amount, account.currency)
+    dated = f", dated {outcome.entry_date.isoformat()}" if outcome.entry_date else ""
+    return (
+        f"Set the starting balance of {name} from the bank? Purser posts {amount} against "
+        f"Starting balances (equity.opening_balances){dated}."
+    )
+
+
+@audited_tool(
+    kind="write",
+    entity="account",
+    scope="write",
+    emits=NOTHING,
+    ask=asking.Ask(
+        what="set or remove a starting balance",
+        question=_starting_balance_question,
+        where="through the REST API (POST or DELETE /accounts/{id}/starting-balance)",
+    ),
+)
 async def set_starting_balance(
     account: str,
     remove: bool = False,

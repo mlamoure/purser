@@ -856,7 +856,8 @@ def test_attention_exposes_schedule_certainty_and_account(
     sid = _detect(client)["suggestions"][0]["suggestion_id"]
     accepted = client.post(f"/suggestions/{sid}/decide", json={"decision": "accept"})
     assert accepted.status_code == 200, accepted.text
-    schedule_id = accepted.json()["schedule"]["id"]
+    schedule = accepted.json()["schedule"]
+    schedule_id = schedule["id"]
     rows = client.get("/matching/unmatched", params={"direction": "expected"}).json()
     instances = [r for r in rows if r["schedule_id"] == schedule_id]
     assert instances
@@ -864,4 +865,7 @@ def test_attention_exposes_schedule_certainty_and_account(
         assert row["account_path"] == "assets.checking"
         assert row["account_name"] == "Checking"
         assert row["schedule_status"] == "active"
-        assert row["amount_estimated"] is True and row["date_estimated"] is True
+        # Accepted, the detected rule is declared (decision 144): its amount
+        # is an estimate only when the accepted draft estimates it.
+        assert row["amount_estimated"] is (schedule["amount_type"] == "estimated")
+        assert row["date_estimated"] is (schedule["date_type"] == "estimated")

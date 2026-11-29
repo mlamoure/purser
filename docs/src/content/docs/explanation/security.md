@@ -50,6 +50,38 @@ as a [suggestion](../../how-to/suggestions/) for you to decide. A note stays a
 draft unless you asked the agent to remember something, because an active
 note can be served as context in future sessions.
 
+## Asking you before a write
+
+You can also have Purser ask you before a few writes that are worth a second
+look: closing a hand-valued asset (`dispose_asset`), a reconcile that posts an
+adjustment (`reconcile_account`), setting or removing a starting balance
+(`set_starting_balance`), and making another budget the active one
+(`save_budget`). The setting is **Ask me before** in **Settings -> Agents &
+API**; see [Ask before an agent writes](../../how-to/ask-before-writes/).
+
+This is not a limit on the agent's token. The agent still acts with your
+authority, and the setting is yours, not a ceiling the server puts on every
+agent: it is off (**Never**) until you turn it on, and it changes nothing about
+what a token may do. What it adds is a moment where you, not the model, say
+yes. The question uses MCP elicitation: the agent's app shows it in its own
+dialog, with the figure Purser computed (the adjustment, the change in value),
+and your answer goes back to Purser. If you say no, or close the dialog,
+nothing is written, and the audit log records that you were asked and what you
+answered.
+
+It is a courtesy, not a security boundary. Purser cannot see who answered: the
+answer is whatever the agent's app reports, so the audit log records it as
+reported by the client. A compromised agent runtime, or a script holding the
+agent's token, can answer yes itself, and the same writes are open to a
+`write` token over the REST API without any question. What protects your
+ledger is still the token's scope, the audit trail and reversal; revoke a
+token you no longer trust.
+
+Purser cannot know whether anyone is at the keyboard. An agent runtime that
+runs with nobody present should not offer elicitation; with **When the app can
+ask** such an agent then goes ahead as before, and with **Always** it is
+refused and told where you can do the change yourself.
+
 Every endpoint and tool declares the scope it requires; no route is open by
 default. The few that answer without a token are deliberate: sign-in
 (`POST /auth/login`, `GET /auth/methods`, and the single sign-on login and

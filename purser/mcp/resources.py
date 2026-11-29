@@ -24,7 +24,7 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 from sqlalchemy.orm import Session
 
-from purser import clock
+from purser import budgets, clock
 from purser.admin import security
 from purser.config import get_settings
 from purser.mcp._registry import (
@@ -416,11 +416,208 @@ async def balance_history_series(account: str, period: str) -> str:
     return await _run(op)
 
 
+# --------------------------------------------------------------------------
+# Budgets (#706, decision 143): the complete tables behind budget_status and
+# suggest_budget, and the monthly budget-against-actual history.
+# --------------------------------------------------------------------------
+
+_RANGE_SEPARATOR = "_"
+
+# What the tables emit that a call can withhold: declared once beside the
+# service (``purser.budgets``) and shared with the REST reads (#706).
+BUDGET_STATUS_SERIES_EMITS = budgets.STATUS_EMITS
+BUDGET_HISTORY_SERIES_EMITS = budgets.HISTORY_EMITS
+BUDGET_SUGGESTIONS_SERIES_EMITS = budgets.SUGGESTIONS_EMITS
+
+
+def jsonable(value: Any) -> Any:
+    """A service payload as JSON values: Decimal money as decimal strings
+    (guardrail 1), dates ISO, ids as strings."""
+    import uuid
+    from datetime import datetime
+    from decimal import Decimal
+
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v) for v in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return value
+
+
+def budget_view_segment(period: str | None, start: date, end: date) -> str:
+    """A status view as the resource's period segment: the month (YYYY-MM)
+    or year (YYYY) label, or START_END for a range."""
+    return (
+        period if period is not None else f"{start.isoformat()}{_RANGE_SEPARATOR}{end.isoformat()}"
+    )
+
+
+def _parse_budget_view(raw: str) -> tuple[str | None, date | None, date | None]:
+    first, separator, last = raw.partition(_RANGE_SEPARATOR)
+    if not separator:
+        return raw, None, None
+    try:
+        return None, date.fromisoformat(first), date.fromisoformat(last)
+    except ValueError as exc:
+        raise ValueError(
+            f"period {raw!r} is not YYYY-MM, YYYY or START_END ISO dates: {exc}"
+        ) from exc
+
+
+def _months_segment(raw: str, what: str) -> int:
+    try:
+        return int(raw.removesuffix("m"))
+    except ValueError as exc:
+        raise ValueError(f"{what} must look like '12m', got {raw!r}") from exc
+
+
+def budget_status_uri(budget_id: Any, segment: str, category: str | None = None) -> str:
+    base = f"{SERIES_SCHEME}budget-status/{budget_id}/{segment}"
+    return f"{base}/{category}" if category else base
+
+
+def budget_history_uri(budget_id: Any, months: int = 12) -> str:
+    return f"{SERIES_SCHEME}budget-history/{budget_id}/{months}m"
+
+
+def budget_suggestions_uri(lookback_months: int, category: str | None = None) -> str:
+    base = f"{SERIES_SCHEME}budget-suggestions/{lookback_months}m"
+    return f"{base}/{category}" if category else base
+
+
+async def _budget_status_body(budget: str, period: str, category: str | None) -> str:
+    label, start, end = _parse_budget_view(period)
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import budgets
+
+        _require(security.can_read, "read")
+        found = budgets.resolve_budget(session, budget)
+        out = budgets.budget_status(
+            session, found, period=label, start=start, end=end, category=category
+        )
+        return jsonable(out)  # type: ignore[no-any-return]
+
+    return json.dumps(await disclose(await _run(op), BUDGET_STATUS_SERIES_EMITS))
+
+
+_BUDGET_STATUS_DOC = (
+    "The complete budget_status table for one budget (JSON): every line row "
+    "(budget, actual, variance, expected_to_date, vs_expected, "
+    "scheduled_remaining, left, per_day, state, ytd and everything_else), "
+    "the yearly lines, exact totals, unbudgeted spending and warnings, as "
+    "GET /budgets/{id}/status returns them. budget_status hands this out as "
+    "status_uri; period is YYYY-MM, YYYY or START_END ISO dates (a prorated "
+    "range)."
+)
+
+
+@mcp.resource(
+    "purser://budget-status/{budget}/{period}",
+    name="budget-status",
+    description=_BUDGET_STATUS_DOC,
+    mime_type="application/json",
+)
+@audited_resource
+async def budget_status_series(budget: str, period: str) -> str:
+    return await _budget_status_body(budget, period, None)
+
+
+@mcp.resource(
+    "purser://budget-status/{budget}/{period}/{category}",
+    name="budget-status-category",
+    description=_BUDGET_STATUS_DOC + " The last segment keeps one category subtree.",
+    mime_type="application/json",
+)
+@audited_resource
+async def budget_status_category_series(budget: str, period: str, category: str) -> str:
+    return await _budget_status_body(budget, period, category)
+
+
+@mcp.resource(
+    "purser://budget-history/{budget}/{months}",
+    name="budget-history",
+    description=(
+        "Monthly budget against actual for one budget (JSON): for each of the "
+        "months ending with the current one (partial), income, expense and "
+        "net budget and actual over the top-most lines in effect that month "
+        "(a yearly line prorated by days), and each line's monthly series. "
+        "months is like '12m' (1 to 60); budget_status hands out the "
+        "12-month history as history_uri."
+    ),
+    mime_type="application/json",
+)
+@audited_resource
+async def budget_history_series(budget: str, months: str) -> str:
+    count = _months_segment(months, "months")
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import budgets
+
+        _require(security.can_read, "read")
+        found = budgets.resolve_budget(session, budget)
+        return jsonable(budgets.budget_history(session, found, months=count))  # type: ignore[no-any-return]
+
+    return json.dumps(await disclose(await _run(op), BUDGET_HISTORY_SERIES_EMITS))
+
+
+async def _budget_suggestions_body(lookback: str, category: str | None) -> str:
+    months = _months_segment(lookback, "lookback")
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import budgets
+
+        _require(security.can_read, "read")
+        out = budgets.suggest_budget(session, lookback_months=months, category=category)
+        return jsonable(out)  # type: ignore[no-any-return]
+
+    return json.dumps(await disclose(await _run(op), BUDGET_SUGGESTIONS_SERIES_EMITS))
+
+
+_BUDGET_SUGGESTIONS_DOC = (
+    "The complete suggest_budget table (JSON): one row per category with "
+    "activity in the lookback or an active schedule, at any level (rollup "
+    "rows cover their children), with months_active, total, mean, median, "
+    "low, high, trailing_12_total, scheduled_monthly and suggested {period, "
+    "amount, basis}, largest first. lookback is like '12m' (3 to 36); "
+    "suggest_budget hands this out as table_uri."
+)
+
+
+@mcp.resource(
+    "purser://budget-suggestions/{lookback}",
+    name="budget-suggestions",
+    description=_BUDGET_SUGGESTIONS_DOC,
+    mime_type="application/json",
+)
+@audited_resource
+async def budget_suggestions_series(lookback: str) -> str:
+    return await _budget_suggestions_body(lookback, None)
+
+
+@mcp.resource(
+    "purser://budget-suggestions/{lookback}/{category}",
+    name="budget-suggestions-category",
+    description=_BUDGET_SUGGESTIONS_DOC + " The last segment keeps one category subtree.",
+    mime_type="application/json",
+)
+@audited_resource
+async def budget_suggestions_category_series(lookback: str, category: str) -> str:
+    return await _budget_suggestions_body(lookback, category)
+
+
 @audited_tool(kind="read", entity="series", scope="read", emits=Emits(passthrough=True))
 async def read_series(uri: str) -> CallToolResult:
     """Read a purser:// series URI another tool handed out —
     forecast_balance's daily_uri, balance_history's and net_worth's
-    series_uri — for clients and gateways that forward tools but not
+    series_uri, budget_status's status_uri and history_uri, suggest_budget's
+    table_uri — for clients and gateways that forward tools but not
     resources. Returns the resource body byte for byte (JSON text, no
     structuredContent): exactly what resources/read serves. Exempt from the
     response budget like the resources themselves, so call it only when

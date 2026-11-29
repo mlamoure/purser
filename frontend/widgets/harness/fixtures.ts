@@ -1,6 +1,7 @@
 /* Synthetic fixtures the harness serves to widgets — the same numbers as the
  * design mockups. Decimal strings only; nothing real (guardrail 1/7). */
 
+import { DEMO as ATTENTION } from "../attention/demo";
 import { negateMoney, sumMoney } from "../lib/kit";
 
 export interface WidgetFixture {
@@ -217,7 +218,79 @@ function readSeries(series: Record<string, unknown>): (args: Record<string, unkn
   return (args) => series[String(args.uri)];
 }
 
+/* Budgets (#706): budget_status for a month, the stepper's other months and
+ * the complete table behind status_uri. A carved-out yearly line, an income
+ * line above plan, an over line and a projected-over one. */
+const BUDGET_ID = "00000000-0000-4000-8000-000000000001";
+
+function budgetResult(period: string): Record<string, unknown> {
+  const [y, m] = period.split("-").map((v) => parseInt(v, 10));
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const current = period === "2026-11";
+  return {
+    budget: { id: BUDGET_ID, name: "Household", is_active: true },
+    view: "month",
+    period,
+    start: `${period}-01`,
+    end: `${period}-${String(last).padStart(2, "0")}`,
+    ledger_day: "2026-11-13",
+    paced: current,
+    totals: {
+      income: { budget: "6200.00", actual: "6350.00" },
+      expense: current
+        ? { budget: "5400.00", actual: "3210.00", scheduled_remaining: "640.00", left: "1550.00", days_remaining: 18, per_day: "86.11", actual_with_unbudgeted: "3296.40" }
+        : { budget: "5400.00", actual: "5120.00", left: "280.00", actual_with_unbudgeted: "5190.00" },
+      net: { budget: "800.00", actual: current ? "3140.00" : "1230.00" },
+    },
+    yearly_totals: {
+      expense: { budget: "1200.00", actual: "1200.00", left: "0.00" },
+    },
+    lines: [
+      { category: "expenses.dining", budget: "450.00", actual: "512.30", left: "-62.30", state: "over" },
+      { category: "expenses.utilities", budget: "320.00", actual: "110.00", ...(current ? { scheduled_remaining: "240.00" } : {}), left: current ? "-30.00" : "210.00", state: current ? "projected_over" : "on_track" },
+      { category: "expenses.home", budget: "2400.00", actual: "2000.00", left: "400.00", state: "on_track" },
+      { category: "income.salary", kind: "income", budget: "6200.00", actual: "6350.00", left: "-150.00", state: "above_plan" },
+    ],
+    yearly_lines: [
+      { category: "expenses.home.insurance", carved_from: "expenses.home", budget: "1200.00", actual: "1200.00", left: "0.00", state: "on_track" },
+    ],
+    unbudgeted: { total: "86.40", categories: [{ category: "expenses.gifts", actual: "86.40" }], category_count: 1 },
+    counts: { lines: 5, over: 1, projected_over: current ? 1 : 0, above_plan: 1 },
+    truncated: false,
+    status_uri: `purser://budget-status/${BUDGET_ID}/${period}`,
+    history_uri: `purser://budget-history/${BUDGET_ID}/12m`,
+  };
+}
+
+const budgetSeries: Record<string, unknown> = {
+  [`purser://budget-status/${BUDGET_ID}/2026-11`]: budgetResult("2026-11"),
+};
+
 export const FIXTURES: Record<string, WidgetFixture> = {
+  attention: {
+    toolInput: {},
+    result: ATTENTION,
+    tools: {
+      decide_suggestion: (args) => ({ id: args.suggestion_id, status: "accepted", decision: args.decision }),
+      skip_instance: (args) => ({ transaction_id: args.transaction_id, status: "void" }),
+      accept_reconciliation_adjustment: (args) => ({ adjustment_tx_id: args.transaction_id, created: true }),
+      update_transaction: (args) => ({ id: `${String(args.transaction_id).slice(0, 34)}99`, status: "posted" }),
+      list_categories: () => ({
+        result: ["expenses.dining", "expenses.groceries", "expenses.utilities", "income.salary"],
+      }),
+      attention_details: () => ({ items: [] }),
+    },
+    resources: {},
+  },
+  budget: {
+    toolInput: {},
+    result: budgetResult("2026-11"),
+    tools: {
+      budget_status: (args) => budgetResult(String(args.period ?? "2026-11")),
+      read_series: readSeries(budgetSeries),
+    },
+    resources: budgetSeries,
+  },
   recurring: {
     toolInput: {},
     result: recurringResult,

@@ -9,9 +9,12 @@
 type UrlParts = { pathname: string; search: string; hash: string };
 
 /** The hash-route URL for a path-style URL, or null when there is nothing to
- * move: the root, or a URL that already carries a hash route. */
+ * move: the bare root, or a URL that already carries a hash route. The root
+ * with a query moves too: MCP `needs_attention` links to the Dashboard as
+ * {public URL}/?attention=<group>&card=<id> (#719). */
 export function hashRouteFor({ pathname, search, hash }: UrlParts): string | null {
   if (hash && hash !== "#") return null;
-  if (pathname === "/" || pathname === "" || pathname === "/index.html") return null;
+  const root = pathname === "/" || pathname === "" || pathname === "/index.html";
+  if (root) return search && search !== "?" ? `/#/${search}` : null;
   return `/#${pathname}${search}`;
 }

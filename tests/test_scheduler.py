@@ -17,6 +17,7 @@ EXPECTED_JOB_IDS = {
     "schedules.detect_daily",
     "forecast.shortfall_scan",
     "assets.stale_check",
+    "budgets.threshold_check",
     "networth.materialize_daily",
     "webhooks.delivery",
     "sessions.cleanup",
@@ -108,6 +109,28 @@ def test_price_fetch_runs_after_the_sync_and_before_materialization(
     assert times["prices.fetch_daily"] == (6, 40)
     assert times["feed.sync_daily"] < times["prices.fetch_daily"]
     assert times["prices.fetch_daily"] < times["networth.materialize_daily"]
+
+
+def test_budget_check_runs_after_the_asset_check_in_a_free_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """budgets.threshold_check (#706, decision 145) lands at 07:25: after the
+    sync, matching and materialization it reads (actuals and scheduled bills)
+    and the 07:20 asset check, before net-worth materialization, on a minute
+    no other daily job uses."""
+    monkeypatch.setattr(scheduler_module, "_JOBS", [])
+    scheduler_module._register_builtin_jobs()
+
+    times = {
+        job_id: (int(cron["hour"]), int(cron["minute"]))
+        for job_id, cron, _fn in scheduler_module._JOBS
+        if "hour" in cron
+    }
+    assert times["budgets.threshold_check"] == (7, 25)
+    assert times["schedules.materialize_daily"] < times["budgets.threshold_check"]
+    assert times["assets.stale_check"] < times["budgets.threshold_check"]
+    assert times["budgets.threshold_check"] < times["networth.materialize_daily"]
+    assert list(times.values()).count((7, 25)) == 1
 
 
 def _trigger_fields(scheduler: object, job_id: str) -> dict[str, str]:

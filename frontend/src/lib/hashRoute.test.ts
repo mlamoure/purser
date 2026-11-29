@@ -11,6 +11,13 @@ describe("hashRouteFor (#542)", () => {
     );
   });
 
+  it("moves the root's query, the Dashboard's attention links (#719)", () => {
+    expect(hashRouteFor({ pathname: "/", search: "?attention=match&card=s-1", hash: "" })).toBe(
+      "/#/?attention=match&card=s-1",
+    );
+    expect(hashRouteFor({ pathname: "/", search: "?", hash: "" })).toBeNull();
+  });
+
   it("leaves the root and existing hash routes alone", () => {
     expect(hashRouteFor({ pathname: "/", search: "", hash: "" })).toBeNull();
     expect(hashRouteFor({ pathname: "/", search: "", hash: "#/settings" })).toBeNull();

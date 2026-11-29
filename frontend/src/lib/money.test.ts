@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  absMoney,
   compareMoney,
   formatEstimate,
   formatMoney,
@@ -10,6 +11,7 @@ import {
   moneyEditText,
   moneySign,
   negateMoney,
+  percentOf,
   sumMoney,
   typographicMinus,
 } from "./money";
@@ -187,3 +189,21 @@ describe("formatEstimate (#556)", () => {
   });
 });
 
+
+describe("absMoney and percentOf (#705)", () => {
+  it("takes the magnitude without touching the digits", () => {
+    expect(absMoney("-380.00")).toBe("380.00");
+    expect(absMoney("12.5000")).toBe("12.5000");
+    expect(absMoney("0")).toBe("0");
+  });
+
+  it("gives whole percent of a magnitude, rounded half-up, exactly", () => {
+    expect(percentOf("587.13", "-1077.13")).toBe(55);
+    expect(percentOf("7.20", "4628.59")).toBe(0);
+    expect(percentOf("0.27", "0.12")).toBe(225);
+    expect(percentOf("1", "8")).toBe(13); // 12.5 rounds up
+    expect(percentOf("-3.00", "180.0000")).toBe(2);
+    expect(percentOf("5", "0")).toBeNull();
+    expect(percentOf("x", "10")).toBeNull();
+  });
+});

@@ -23,6 +23,8 @@ from purser.mcp import (
     resources,
     tools_analytics,
     tools_assets,
+    tools_attention,
+    tools_budgets,
     tools_holdings,
     tools_lots,
     tools_memories,
@@ -30,6 +32,7 @@ from purser.mcp import (
     tools_read,
     tools_review,
     tools_rules,
+    tools_skills,
     tools_suggestions,
     tools_write,
 )
@@ -45,6 +48,10 @@ from purser.mcp._registry import (
     current_principal,
     mcp,
 )
+from purser.mcp.events import install as _install_events
+
+# The MCP Events extension (#721): protocol methods, not tools.
+_install_events(mcp)
 
 # Re-exported so existing importers keep working unchanged.
 __all__ = [
@@ -61,6 +68,8 @@ __all__ = [
     "resources",
     "tools_analytics",
     "tools_assets",
+    "tools_attention",
+    "tools_budgets",
     "tools_holdings",
     "tools_lots",
     "tools_memories",
@@ -68,6 +77,7 @@ __all__ = [
     "tools_read",
     "tools_review",
     "tools_rules",
+    "tools_skills",
     "tools_suggestions",
     "tools_write",
 ]

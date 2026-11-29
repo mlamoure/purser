@@ -1360,6 +1360,40 @@ class TestWhatsNewDigest:
             "(pending-inclusive basis, pinned)" in got["text"]
         )
 
+    def test_budget_section_and_headline(
+        self,
+        seeded_tokens: dict[str, str],  # noqa: F811
+        live_server: LiveServer,
+    ) -> None:
+        """Issue #706: a budget.threshold event becomes a budget line, the
+        declared outputSchema accepts it, and the headline names the largest
+        overage."""
+        from purser import db, events
+
+        with db.get_sessionmaker()() as session:
+            events.emit(
+                session,
+                type_="budget.threshold",
+                entity_type="budget",
+                entity_id=uuid.uuid4(),
+                payload={
+                    "budget_id": "3f2a9c1e-7b4d-4e8a-9c0f-1d2e3f4a5b6c",
+                    "category": "expenses.mcp_dining",
+                    "period": "2026-11",
+                    "level": "over",
+                    "budget": "300.00",
+                    "actual": "342.18",
+                    "scheduled_remaining": "0.00",
+                },
+                dedup_key="mcp-dining:2026-11:over",
+            )
+            session.commit()
+        got = _mcp_call_raw(live_server.url, seeded_tokens["reader"], "whats_new", {})
+        lines = {line["category"]: line for line in got["structured"]["budget"]["lines"]}
+        assert lines["expenses.mcp_dining"]["overage"] == "42.18"
+        assert "expenses.mcp_dining over by 42.18 for 2026-11" in got["text"]
+        assert len(json.dumps(got["structured"])) / 4 < 500
+
     def test_quiet_day_compresses_to_a_sentence(
         self,
         seeded_tokens: dict[str, str],  # noqa: F811

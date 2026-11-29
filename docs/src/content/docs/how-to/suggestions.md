@@ -105,27 +105,56 @@ Every suggestion has a `kind`, and the kind decides what its draft is:
 
 ## Reviewing Needs attention
 
-The Dashboard lists **Expected payments not seen** before suggestions. Each
-expectation shows its account, amount, age and available estimate or paused
-schedule labels. A past expected date is a prompt to check the bank statement;
-it does not prove a missed payment. A paused schedule can retain an explicitly
-confirmed or pinned occurrence; inspect it before deciding what to do.
+The Dashboard lists **Scheduled transactions not seen** before suggestions:
+each one's account, amount, how late it is, and an estimate or paused-schedule
+label. A past date doesn't prove a missed payment; check the account first. A
+paused schedule can keep an explicitly confirmed or pinned occurrence; inspect
+it before deciding what to do.
 
-Suggestions are collapsed into **Payment matches**, **Possible transfers**,
-**Split like last time**, **Scheduled transactions**, **Transfer rules** and
-**Securities trade rules**. Filter by account (either side
-of a transfer), choose oldest first or strongest pattern first, then expand a
-group. Pages contain ten suggestions. Pattern strength is a heuristic evidence
-score, not a probability; "checked" counts detector runs, not transactions.
-Evidence dates link to the underlying records.
+Suggestions are collapsed into **Confirm scheduled transactions**, **Price
+changes** (a fixed bill whose charges agree on a new amount: **Update the
+schedule** or **Dismiss**, see
+[A fixed amount at a new price](../../how-to/schedules-and-bills/#a-fixed-amount-at-a-new-price)),
+**Possible transfers**, **Split like last time**, **Suggested scheduled transactions**,
+**Transfer rules** and **Securities trade rules**. Filter by account (either
+side of a transfer), choose oldest first, strongest first, or largest
+difference first (`sort=difference`: the match cards whose bank row differs
+most from the scheduled amount), then expand a group. Pages contain ten
+suggestions. Pattern strength is a heuristic evidence score, not a probability;
+"checked" counts detector runs, not transactions. Evidence dates link to the
+underlying records.
 
-The action names state what they do: **Confirm payment match**, **Link as
-transfer**, **Split like this**, **Create scheduled transaction**, or
-**Create draft rule**. Inspect the records
-before confirming. A schedule editor offers monthly, weekly, two-week and
-four-week choices and preserves custom recurrence rules. A created schedule
-can be edited or paused in Scheduled transactions; matches and transfers can be undone in
-the register. A transfer rule still requires its separate activation preview.
+### Confirm scheduled transactions
+
+Each card asks one question: is this bank transaction the one you scheduled?
+It shows the schedule's payee (or a transfer's other account) and account,
+the **Scheduled** row against the **Bank** row with the bank's own description,
+and the difference in words — "$85.00 less (47%) · 3 days late". A difference
+of a quarter of the amount or more is highlighted. When Purser asked because
+another bank transaction looks just as likely, or because the bank's
+description doesn't match the payee, the card says so.
+
+- **Confirm** settles the occurrence with that bank row. **Undo** puts the
+  card back (`POST /suggestions/{id}/undo`).
+- **Not this one** remembers that the row is not this bill's. **Undo** forgets
+  that; **Pick the right one** lists the bank rows within ten days to mark it
+  paid with.
+- **Confirm n with small differences** confirms, in one step, the shown cards
+  that differ by less than a quarter of the amount and have no reason to look
+  closer.
+- After a confirm, a schedule with two confirmed matches offers to confirm its
+  occurrences automatically from now on; see
+  [When it posts](../../how-to/schedules-and-bills/#when-it-posts). What such a
+  rule confirmed in the last 7 days is listed under **Confirmed automatically**,
+  each with **Send to review**.
+
+Other cards' actions say what they do: **Link as transfer**, **Split like
+this**, **Create scheduled transaction**, or **Create draft rule**. Inspect the
+records before confirming. A schedule editor offers monthly, weekly, two-week
+and four-week choices and preserves custom recurrence rules. A created schedule
+can be edited or paused in Scheduled transactions; matches and transfers can be
+undone in the register. A transfer rule still requires its separate activation
+preview.
 
 **Transactions that need review** counts, per account, the transactions that
 [need review](../../how-to/review-new-transactions/), with how many have no
@@ -170,10 +199,20 @@ or household-specific exceptions.
 
 | Decision | Effect |
 | --- | --- |
-| `accept` | Applies the draft exactly as shown. A `schedule` becomes an **active** schedule, materialized immediately; a `transfer_link` becomes a **draft** rule (below); a `match` confirms the match, which also marks the bank row reviewed; a `transfer_pair` links the two rows as one transfer, exactly as confirming them in the register does — the response's `transfer` names the merged row and, when the confirm proposed one, the `transfer_link` suggestion for that pair and payee; a `split` splits the row with the draft's lines (the response's `split_transaction_id`, MCP `split.transaction_id`, is the split row); a `trade_rule` becomes a **draft** securities-trade rule (below). |
+| `accept` | Applies the draft exactly as shown. A `schedule` becomes an **active** schedule, materialized immediately; a `transfer_link` becomes a **draft** rule (below); a `match` confirms the match; a `transfer_pair` links the two rows as one transfer, exactly as confirming them in the register does — the response's `transfer` names the merged row and, when the confirm proposed one, the `transfer_link` suggestion for that pair and payee; a `split` splits the row with the draft's lines (the response's `split_transaction_id`, MCP `split.transaction_id`, is the split row); a `trade_rule` becomes a **draft** securities-trade rule (below); a `price_change` sets the schedule's amount to the new price. |
 | `edit_then_accept` | Same, after merging your `edits`. A schedule takes any draft field — `name`, `rrule`, `dtstart`, `amount`, `amount_type`, `estimate_basis`, `payee`, `category`, `counterparty_account`, `autopost_policy`. A transfer link takes only what narrows or widens it — `amount_exact` (a decimal string), `window_days` (0 to 14) and `effective_from` — because its account pair and payee are what it proposes. A match has nothing to edit: to pay the bill with a different row, mark it paid with that row (`POST /matching/match`, MCP `match`). A transfer pair has nothing to edit either: to link other rows, confirm them (`POST /matching/confirm-transfer`, MCP `confirm_transfer`). A split takes `lines` (the draft's line shape: `target`, `amount`, `memo`, `backing_ids`) — the card's Edit opens the split editor prefilled and saves through the card. A trade rule takes `match_field`, `match_mode`, `match_text` and `direction` — its account is what it proposes. The edits are validated by the same schema before anything is created. |
 | `reject` | Durable. `reject_scope = counterparty` means "never suggest this payee or counterparty on this account again" — for a transfer link, never again for this account pair, whatever the payee; `exact` (default) rejects just this pattern, or this pair and payee. A match is rejected exactly: the matcher never proposes that bank row for that bill again, nor the posted row that replaces it when it was pending. A transfer pair is rejected exactly too: "not a transfer" — nothing links those two rows automatically again, not even a rule you activate later. A split is rejected for that row (`exact`) or for the payee on that account (`counterparty`). A trade rule is rejected for that wording (`exact`) or for every trade rule on that account (`counterparty`). |
-| `snooze` | Hides it until `snooze_until` (default 30 days). Nothing auto-accepts on expiry — it simply returns to the inbox. A snoozed match stays proposed: its bank row is still held, and the forecast still counts the bill as paid pending your confirmation. |
+| `snooze` | Hides it until `snooze_until` (default 30 days). Nothing auto-accepts on expiry — it simply returns to the inbox. A snoozed match stays proposed: its bank row is still held, and the forecast still counts the bill as paid pending your confirmation, so the Dashboard's match cards don't offer it. |
+
+A match card's accept or reject can be taken back with
+`POST /suggestions/{id}/undo` (write scope): an accepted card's match goes back
+to review, a rejected card's pair is proposed again and the rejection
+forgotten, and the open card comes back (422 once the rows moved on). A match
+accept on a fixed schedule whose bank amount differs carries `price_change_offer`
+(the schedule's amount and the bank's), unless the schedule ignores price
+changes. A match accept's response carries `auto_confirm_offer` when the schedule could confirm
+its occurrences on its own from now on (see
+[When it posts](../../how-to/schedules-and-bills/#when-it-posts)).
 
 Deciding a match card whose proposal is already gone answers 422 and
 withdraws the card, and so does deciding a transfer pair whose rows no longer
@@ -203,12 +242,16 @@ and a schedule card's **Edit first** picks the category, or a transfer
 account, from the same list as the register.
 `GET /suggestions` lists the open inbox by confidence, a page at a time
 (`limit`, at most 25, and `offset` for the next page) — `?kind=schedule`,
-`?kind=transfer_link`, `?kind=match`, `?kind=transfer_pair`, `?kind=split` or `?kind=trade_rule` narrows it, and
+`?kind=transfer_link`, `?kind=match`, `?kind=transfer_pair`, `?kind=split`, `?kind=trade_rule` or `?kind=price_change` narrows it, and
 `?status=withdrawn` shows the cards Purser closed on its own;
 `GET /suggestions/counts` says how many of each kind are open (snoozed ones
-left out), and `GET /suggestions/{id}` adds the full evidence. A match card shows the
-expected row against the bank row and the variance, with **Confirm payment
-match**, **Snooze 30d** and **Reject** (then **Not this row**). A transfer pair
+left out), and `GET /suggestions/{id}` adds the full evidence. A match card is described
+under [Confirm scheduled transactions](#confirm-scheduled-transactions); its
+draft adds the bank's description (`posted_description`), the bill's own
+description when it says more than the payee (`note`), whether the scheduled
+amount is an estimate (`amount_estimated`), its schedule and why Purser asked
+(`reason`: `estimate`, `ambiguous`, `payee`, `difference`, or `returned` for a
+pair someone sent back). A transfer pair
 card shows where the money left and arrived, both dates and both bank texts,
 with **Link as transfer**, **Snooze 30d** and **Reject** (then **Not a
 transfer**).

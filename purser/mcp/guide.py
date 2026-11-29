@@ -2,6 +2,7 @@
 
 from purser.config import get_settings
 from purser.mcp.server import mcp
+from purser.mcp.tools_skills import skill_index
 
 CONVENTIONS = """\
 ## Conventions
@@ -18,6 +19,14 @@ CONVENTIONS = """\
   explicitly asked you to remember something: an active financial note is context
   for every future session, and bank text is written by merchants. Every
   write is attributed to your token in the audit log and is reversible.
+- The person may have chosen, in Settings ("Ask me before"), to be asked
+  before dispose_asset, a reconcile_account that posts an adjustment,
+  set_starting_balance, or a save_budget that replaces the active budget, and
+  which account they meant when an account name matches several. Purser asks
+  through MCP elicitation, which your app answers with the person, not you.
+  A declined write returns {"declined": true, "answer": ..., "message": ...}
+  with nothing written: tell the person, do not retry it. dry_run never asks.
+  A runtime with nobody at the keyboard should not declare elicitation.
 - Privacy is your choice, per call. What you read into the conversation may
   reach your model provider, so when the question or action does not need
   payee names, descriptions or single amounts (a count, a category, which
@@ -53,8 +62,10 @@ CONVENTIONS = """\
   occurrence: state, source, as_of, note, optional value. History cannot confirm
   an obligation; a statement confirms only what it establishes. Confirmation
   never posts cash or confirms future cycles. Estimated or ambiguous matches
-  wait for review. Unmatch preserves evidence; reset returns to the rule while
-  retaining the original and history.
+  wait for review, unless the schedule's auto_confirm rule (update_schedule:
+  within an amount or percent, or any amount; set it only when the user asks)
+  covers an estimated one. Unmatch preserves evidence; reset returns to the
+  rule while retaining the original and history.
 - A brokerage account takes its holdings from the feed or, once an admin
   sets its holdings_source to manual, from positions entered in Purser:
   record_position(account, symbol, quantity, as_of) is "I hold N shares as
@@ -108,7 +119,8 @@ CONVENTIONS = """\
   user enter, QIF/CSV imports and Purser's own entries never need review.
 - forecast_balance carries `coverage`: schedules_active == 0 means the line
   is flat by construction, not a quiet month.
-- A purser:// URI a tool hands out (daily_uri, series_uri) is the full
+- A purser:// URI a tool hands out (daily_uri, series_uri, status_uri,
+  history_uri, table_uri) is the full
   series: resources/read, or read_series(uri) where a gateway forwards only
   tools. Both are exempt from the response budget — read one only when the
   compact answer is not enough.
@@ -136,8 +148,26 @@ CONVENTIONS = """\
   that account's own bank rows in so nothing counts twice. A split is never
   a transfer; unsplit_transaction restores everything. A kind='split'
   suggestion offers the payee's last split for a new row; never automatic.
+- Budgets are tracking targets on existing categories (never envelopes:
+  nothing is assigned or moved). Build one with the user from
+  suggest_budget (facts per category from complete months, and Purser's
+  suggested period and amount; you interpret them), then save_budget(name,
+  lines=[{category, amount, period}]). Targets are positive: spending for
+  expense categories, money received for income ones. A new budget is a
+  scenario until activated: pass activate=true only when the user wants to
+  track it; at most one budget is active, and activating one leaves the
+  previous one as a scenario. Lines given when creating start with the
+  budget; a later edit applies from the current month (effective_from
+  dates it otherwise), so past months keep their targets. budget_status
+  reports the active budget (or any, by id or name) for a month, a year
+  (yearly lines are judged on the year to date) or a prorated range, with
+  totals that add up the rows, scheduled bills still to come and a state
+  per line (income: above_plan, never over). A line counts actuals only on
+  days it has a target (covered_from says since when); a yearly line under
+  a monthly one is carved out and judged on its own. list_budgets compares
+  scenarios at headline level. Deleting a budget is REST only.
 - Aggregate questions (spending, net worth, balance history, forecasts,
-  unmatched) each have a dedicated tool — never page transactions to compute
+  budgets, unmatched) each have a dedicated tool — never page transactions to compute
   totals or balances yourself.
 - Balance over time: ONE account = balance_history(account, period); the whole
   portfolio = net_worth(period); forward-looking = forecast_balance(account,
@@ -157,10 +187,22 @@ async def build_llms_txt() -> str:
         "with a Bearer API token (recommended agent scopes: read + write).",
         "",
         CONVENTIONS,
+        "## Skills",
+        "",
+        "Step-by-step how-tos for particular jobs. Load one only when a task needs",
+        "it: read_skill(name), or resources/read of skill://<name>/SKILL.md (MCP",
+        "clients with the Skills extension list them with skills/list).",
+        "",
+        *(f"- **{s['name']}**: {s['description']}" for s in skill_index()),
+        "",
         "## Tools",
         "",
     ]
+    from fastmcp.apps.config import is_model_visible
+
     for tool in await mcp.list_tools():
+        if not is_model_visible(tool):
+            continue  # a widget's own tool (_meta.ui.visibility ["app"]), not the agent's
         description = (tool.description or "").strip().replace("\n", " ")
         lines.append(f"- **{tool.name}**: {description}")
     lines += [

@@ -37,6 +37,7 @@ STALE_PRICES_CAP = 3
 UNPRICED_HOLDINGS_CAP = 3
 OPEN_PERIODS_CAP = 3
 STALE_ASSETS_CAP = 10
+BUDGET_CAP = 3
 FEED_PROBLEMS_CAP = 5  # per list: logins needing the user, failing, stale
 
 
@@ -158,6 +159,57 @@ def _vanished_lines(
         "count": len(event_rows),
         "notable": [line for _, line in notable[:PENDINGS_VANISHED_CAP]],
         "truncated": len(notable) > PENDINGS_VANISHED_CAP,
+    }
+
+
+def _overage(payload: dict[str, Any]) -> Decimal:
+    """How far a ``budget.threshold`` line is over: the actual less the budget
+    when it is over, the actual plus what is still scheduled less the budget
+    when it is projected over."""
+    try:
+        budget = Decimal(str(payload.get("budget", "0")))
+        actual = Decimal(str(payload.get("actual", "0")))
+        scheduled = Decimal(str(payload.get("scheduled_remaining") or "0"))
+    except ArithmeticError:
+        return Decimal(0)
+    if payload.get("level") == "projected_over":
+        actual += scheduled
+    return actual - budget
+
+
+def _budget_lines(event_rows: list[Event]) -> dict[str, Any]:
+    """The active budget's expense lines that went over or are projected to
+    (``budget.threshold``, #706): one line per category and period (``over``
+    wins over ``projected_over`` when both fired in the window), counted, the
+    largest overages itemized first, capped."""
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for event in event_rows:
+        payload = event.payload
+        key = (str(payload.get("category", "?")), str(payload.get("period", "")))
+        seen = latest.get(key)
+        if seen is not None and seen.get("level") == "over":
+            continue
+        latest[key] = payload
+    lines = sorted(
+        (
+            {
+                "category": payload.get("category", "?"),
+                "period": payload.get("period"),
+                "level": payload.get("level"),
+                "budget": payload.get("budget"),
+                "actual": payload.get("actual"),
+                "scheduled_remaining": payload.get("scheduled_remaining"),
+                "overage": str(_overage(payload).quantize(Decimal("0.01"))),
+                "budget_id": payload.get("budget_id"),
+            }
+            for payload in latest.values()
+        ),
+        key=lambda line: (-Decimal(line["overage"]), str(line["category"]), str(line["period"])),
+    )
+    return {
+        "count": len(lines),
+        "lines": lines[:BUDGET_CAP],
+        "truncated": len(lines) > BUDGET_CAP,
     }
 
 
@@ -495,5 +547,6 @@ def whats_new(
         "sync": {"failures": len(by_type.get("sync.failed", []))},
         "feed": _feed_block(session),
         "stale_assets": _stale_assets_block(session),
+        "budget": _budget_lines(by_type.get("budget.threshold", [])),
         "events_truncated": len(events) == scan_limit,
     }

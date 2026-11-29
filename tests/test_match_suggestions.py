@@ -136,7 +136,8 @@ class TestTheCard:
         assert Decimal(draft["posted_amount"]) == Decimal("-95.00")
         assert Decimal(draft["variance"]) == Decimal("85.00")
         assert draft["expected_date"] == TODAY.isoformat()
-        assert "City Utilities" in card["headline"] and "variance 85.00" in card["headline"]
+        assert card["headline"].startswith("City Utilities: ")
+        assert card["headline"].endswith("85.00 less than scheduled")
         assert card["evidence_summary"]["count"] == 1
         with migrated_engine.connect() as conn:
             score = conn.execute(

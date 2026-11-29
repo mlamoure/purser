@@ -920,6 +920,156 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Budgets
+         * @description Every unarchived budget (archived ones with include_archived), the
+         *     active one first, with monthly-equivalent totals for comparing scenarios.
+         */
+        get: operations["list_budgets_budgets_get"];
+        put?: never;
+        /**
+         * Create Budget
+         * @description Create a budget: blank or a copy (copy_from, starting when its source
+         *     does unless starts_on is given), with optional lines. Not active unless
+         *     activate.
+         */
+        post: operations["create_budget_budgets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budgets/suggest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Suggest Budget
+         * @description Per-category facts from complete months of history and a suggested
+         *     period and amount for each: monthly at the median month for a category
+         *     active in more than half of the complete months, otherwise yearly at the
+         *     last twelve months' total (annualized from fewer); never below the
+         *     scheduled monthly equivalent.
+         */
+        get: operations["suggest_budget_budgets_suggest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budgets/{budget_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Budget
+         * @description A budget with its current lines and the lines that have not started
+         *     yet (upcoming_lines); history=true adds every version and the lines
+         *     that have ended.
+         */
+        get: operations["get_budget_budgets__budget_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Budget
+         * @description Delete a budget and its lines; refused while it is active.
+         */
+        delete: operations["delete_budget_budgets__budget_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update Budget
+         * @description Rename, change notes, make active or not, archive or restore.
+         */
+        patch: operations["update_budget_budgets__budget_id__patch"];
+        trace?: never;
+    };
+    "/budgets/{budget_id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Budget History
+         * @description Monthly budget against actual for the months ending with the current
+         *     one: totals over the top-most lines and each line's series.
+         */
+        get: operations["budget_history_budgets__budget_id__history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budgets/{budget_id}/lines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save Lines
+         * @description Add, change or end lines in one atomic batch: one invalid line refuses
+         *     the call and names it. Returns the budget with any over-allocation
+         *     warnings and `changes`: per line, the amount now set, from when, and
+         *     whether it was added, changed, ended or removed.
+         */
+        put: operations["save_lines_budgets__budget_id__lines_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budgets/{budget_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Budget Status
+         * @description Budget against actual for a month, a year or a prorated range, with
+         *     pacing when the period holds the ledger day, totals that add up the
+         *     rows shown, unbudgeted spending and warnings. A line's actual counts on
+         *     the days it has a target (covered_from/covered_to when that is less than
+         *     the window); a line whose period differs from its ancestor's is carved
+         *     out of it (carved_from, carved_out).
+         */
+        get: operations["budget_status_budgets__budget_id__status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/categories": {
         parameters: {
             query?: never;
@@ -950,8 +1100,8 @@ export interface paths {
         post?: never;
         /**
          * Delete Category
-         * @description Delete an UNUSED category (no children, postings, or schedule
-         *     templates). Used categories are ledger history — rename instead.
+         * @description Delete an UNUSED category (no children, postings, schedule templates
+         *     or budget lines). Used categories are ledger history — rename instead.
          */
         delete: operations["delete_category_categories__category_id__delete"];
         options?: never;
@@ -1382,6 +1532,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/events/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Event Subscriptions
+         * @description Agents' MCP event subscriptions (webhook delivery), newest first:
+         *     which token subscribed to which event, where it delivers and how it is
+         *     doing. Live ones only unless include_ended.
+         */
+        get: operations["list_event_subscriptions_events_subscriptions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/events/subscriptions/{subscription_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove Event Subscription
+         * @description End an agent's subscription now: no more deliveries, and the receiver
+         *     gets a signed terminated notice. The agent subscribing again starts a new
+         *     one (it needs an allowed origin and a token that can read).
+         */
+        delete: operations["remove_event_subscription_events_subscriptions__subscription_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/forecast": {
         parameters: {
             query?: never;
@@ -1632,6 +1826,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/matching/auto-confirmed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Auto Confirmed
+         * @description What a schedule's auto-confirm rule settled lately (decision 142),
+         *     newest first: each scheduled amount against what the bank posted, so a
+         *     difference nobody reviewed is still in view. POST
+         *     /matching/{match_id}/review sends one back to review.
+         */
+        get: operations["list_auto_confirmed_matching_auto_confirmed_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/matching/confirm-transfer": {
         parameters: {
             query?: never;
@@ -1821,6 +2038,30 @@ export interface paths {
         put?: never;
         /** Reject Match */
         post: operations["reject_match_matching__match_id__reject_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/matching/{match_id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return To Review
+         * @description Send a confirmed match back to review (write scope, #705): the
+         *     settlement is released as by unmatch, and the same pair is proposed
+         *     again with its card open in the suggestions inbox. The matcher leaves a
+         *     returned pair to the person, and a schedule rule never confirms that
+         *     occurrence again. 422 when the bank row has moved on (unmatch instead).
+         */
+        post: operations["return_to_review_matching__match_id__review_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2739,7 +2980,7 @@ export interface paths {
          *     dry run first). reject is
          *     durable and scoped; snooze hides it until a date. Nothing ever
          *     auto-accepts, and nothing here activates a rule. A match suggestion's
-         *     accept confirms the proposal (marking its bank row reviewed) and reject
+         *     accept confirms the proposal and reject
          *     rejects it for good; it has nothing to edit. If its proposal is already
          *     gone the suggestion is withdrawn and the call answers 422. A
          *     transfer_pair suggestion's accept confirms the transfer (as POST
@@ -2752,6 +2993,30 @@ export interface paths {
          *     a row that stopped being splittable answers 422.
          */
         post: operations["decide_suggestions__suggestion_id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/suggestions/{suggestion_id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Undo
+         * @description Take back a decision on a match card (write scope, #705): accepted →
+         *     the match goes back to review; rejected → the pair is proposed again and
+         *     the rejection forgotten. Returns the open card — the same one for a
+         *     schedule occurrence. 422 when the rows moved on since, or for any other
+         *     kind or status.
+         */
+        post: operations["undo_suggestions__suggestion_id__undo_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4053,6 +4318,29 @@ export interface components {
             /** Next Cursor */
             next_cursor: string | null;
         };
+        /**
+         * AutoConfirmOfferOut
+         * @description After a person confirms a match of a schedule that still asks (#705):
+         *     offer to confirm its occurrences automatically from now on (PATCH
+         *     /schedules/{schedule_id} with auto_confirm).
+         */
+        AutoConfirmOfferOut: {
+            /**
+             * Confirmed
+             * @description the schedule's confirmed matches, this one included
+             */
+            confirmed: number;
+            /**
+             * Schedule Id
+             * Format: uuid
+             */
+            schedule_id: string;
+            /**
+             * Suggested Percent
+             * @description the smallest of 1, 2, 5, 10 and 25 percent its last six differences all fit inside; null when one was larger (offer any amount)
+             */
+            suggested_percent: string | null;
+        };
         /** AwardCaptureBody */
         AwardCaptureBody: {
             /**
@@ -4533,6 +4821,852 @@ export interface components {
             /** Value */
             value: string;
         };
+        /** BudgetAmountsOut */
+        BudgetAmountsOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /**
+             * Variance
+             * @description budget less actual.
+             */
+            variance: string;
+        };
+        /** BudgetCountsOut */
+        BudgetCountsOut: {
+            /**
+             * Above Plan
+             * @description Income lines above plan (not an overage).
+             * @default 0
+             */
+            above_plan: number;
+            /** Lines */
+            lines: number;
+            /**
+             * Over
+             * @description Expense lines over budget.
+             */
+            over: number;
+            /** Projected Over */
+            projected_over: number;
+        };
+        /**
+         * BudgetCoveringLineOut
+         * @description With ``category``: the budgeted line above the subtree that covers it.
+         */
+        BudgetCoveringLineOut: {
+            /**
+             * Actual
+             * @description Its activity inside the filtered subtree.
+             */
+            actual: string;
+            /**
+             * Budget
+             * @description The covering line's own budget: a target for the whole line, not for the filtered subtree.
+             */
+            budget: string;
+            /** Category */
+            category: string;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /**
+             * Left
+             * @description The whole line's left.
+             */
+            left: string;
+            /**
+             * Line Actual
+             * @description Its actual over the whole line.
+             */
+            line_actual: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /**
+             * State
+             * @description The whole line's state.
+             * @enum {string}
+             */
+            state: "on_track" | "over" | "projected_over" | "above_plan";
+        };
+        /** BudgetCreate */
+        BudgetCreate: {
+            /**
+             * Activate
+             * @description Make it the active budget (the previous active one stays as a scenario).
+             * @default false
+             */
+            activate: boolean;
+            /**
+             * Copy From
+             * @description Start as a copy of this budget (id, exact name or `active`): each line's version in effect at starts_on, re-dated to it, and every later dated change.
+             */
+            copy_from?: string | null;
+            /**
+             * Lines
+             * @description Lines to start with. An undated line takes effect from starts_on (January 1 of its year for a yearly line).
+             */
+            lines?: components["schemas"]["BudgetLineIn"][] | null;
+            /** Name */
+            name: string;
+            /** Notes */
+            notes?: string | null;
+            /**
+             * Starts On
+             * @description The first of a month; default the current ledger month (a copy: its source's start). Monthly lines have no budget before it. It never changes later.
+             */
+            starts_on?: string | null;
+        };
+        /** BudgetDetailOut */
+        BudgetDetailOut: {
+            /** Archived At */
+            archived_at: string | null;
+            /** Copied From Id */
+            copied_from_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Line Count
+             * @description Lines with an amount in effect now (a line that has not started yet is not counted).
+             */
+            line_count: number;
+            /**
+             * Lines
+             * @description Current lines; amounts to cents.
+             */
+            lines: components["schemas"]["BudgetLineOut"][];
+            /** @description The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net. */
+            monthly_equivalent: components["schemas"]["BudgetMonthlyEquivalentOut"];
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string | null;
+            /**
+             * Starts On
+             * Format: date
+             */
+            starts_on: string;
+            /**
+             * Upcoming Lines
+             * @description Lines whose versions all lie ahead: the first version (effective_from is when the line starts) and the change after it.
+             */
+            upcoming_lines?: components["schemas"]["BudgetLineOut"][];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /**
+             * Warnings
+             * @description Sub-allocations of the same period adding up to more than their ancestor, now. A warning, never an error.
+             */
+            warnings: components["schemas"]["BudgetWarningOut"][];
+        };
+        /** BudgetExpenseTotalsOut */
+        BudgetExpenseTotalsOut: {
+            /** Actual */
+            actual: string;
+            /** Actual With Unbudgeted */
+            actual_with_unbudgeted?: string | null;
+            /** Budget */
+            budget: string;
+            /** Days Remaining */
+            days_remaining: number | null;
+            /** Left */
+            left: string;
+            /** Per Day */
+            per_day: string | null;
+            /** Scheduled Remaining */
+            scheduled_remaining: string | null;
+            /** Variance */
+            variance: string;
+        };
+        /** BudgetHeaderOut */
+        BudgetHeaderOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /** Name */
+            name: string;
+            /**
+             * Starts On
+             * Format: date
+             */
+            starts_on: string;
+        };
+        /** BudgetHistoryAmountsOut */
+        BudgetHistoryAmountsOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+        };
+        /** BudgetHistoryLineOut */
+        BudgetHistoryLineOut: {
+            /** Category */
+            category: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /** Parent */
+            parent: string | null;
+            /** Series */
+            series: components["schemas"]["BudgetHistoryPointOut"][];
+        };
+        /** BudgetHistoryMonthOut */
+        BudgetHistoryMonthOut: {
+            expense: components["schemas"]["BudgetHistoryAmountsOut"];
+            income: components["schemas"]["BudgetHistoryAmountsOut"];
+            /** Month */
+            month: string;
+            net: components["schemas"]["BudgetHistoryAmountsOut"];
+            /** Partial */
+            partial: boolean;
+        };
+        /** BudgetHistoryOut */
+        BudgetHistoryOut: {
+            budget: components["schemas"]["BudgetHeaderOut"];
+            /** Lines */
+            lines: components["schemas"]["BudgetHistoryLineOut"][];
+            /** Months */
+            months: components["schemas"]["BudgetHistoryMonthOut"][];
+        };
+        /** BudgetHistoryPointOut */
+        BudgetHistoryPointOut: {
+            /**
+             * Actual
+             * @description 0.00 in a month the line has no target (not covered).
+             */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /**
+             * Covered
+             * @description The line has a target that month.
+             * @default true
+             */
+            covered: boolean;
+            /** Month */
+            month: string;
+        };
+        /**
+         * BudgetLineChangeOut
+         * @description What one line of the batch did: confirm it to the user from this.
+         */
+        BudgetLineChangeOut: {
+            /**
+             * Action
+             * @description added (no target was in effect on that date), changed, ended (no target from effective_from; earlier months keep theirs) or removed (deleted outright: it was removed on or before its first month).
+             * @enum {string}
+             */
+            action: "added" | "changed" | "ended" | "removed";
+            /**
+             * Amount
+             * @description The target now set from effective_from; null when the line ended or was removed.
+             */
+            amount: string | null;
+            /** Category */
+            category: string;
+            /**
+             * Effective From
+             * Format: date
+             */
+            effective_from: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /**
+             * Seasonal
+             * @description The version carries month_amounts.
+             */
+            seasonal: boolean;
+        };
+        /**
+         * BudgetLineIn
+         * @description One line of a batch: only the listed lines change.
+         */
+        BudgetLineIn: {
+            /**
+             * Amount
+             * @description The target per period, never negative (an income line is money received). Required unless remove.
+             */
+            amount?: number | string | null;
+            /**
+             * Category
+             * @description A category path (expenses.dining) or id, at any level.
+             */
+            category: string;
+            /**
+             * Effective From
+             * @description The first of a month (monthly, never before the budget's start) or January 1 (yearly, never before the start's year). Default: for a line given when the budget is created, the budget's start (January 1 of its year for a yearly line); for a later edit, the current ledger month (January 1 of the current year for a yearly line); for a line that has not started yet, its start. An existing date updates that version; an earlier date restates history on purpose.
+             */
+            effective_from?: string | null;
+            /**
+             * Month Amounts
+             * @description Monthly lines only: twelve per-calendar-month amounts, January first; null falls back to amount. Left out, an edit keeps the seasonal amounts the line already has; an explicit null clears them.
+             */
+            month_amounts?: (number | string | null)[] | null;
+            /**
+             * Period
+             * @description Default: the line's current period, monthly for a new line. A change between monthly and yearly takes effect on a January 1 only.
+             */
+            period?: ("monthly" | "yearly") | null;
+            /**
+             * Remove
+             * @description End the line from effective_from (later versions go; a line removed on or before its first version is deleted). Undated, a yearly line ends from January 1 of the current year, so this year's target goes too; to keep this year's and end it after, pass effective_from as next January 1.
+             * @default false
+             */
+            remove: boolean;
+        };
+        /** BudgetLineOut */
+        BudgetLineOut: {
+            /**
+             * Amount
+             * @description null: the line ends from effective_from.
+             */
+            amount: string | null;
+            /** Category */
+            category: string;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /**
+             * Effective From
+             * Format: date
+             */
+            effective_from: string;
+            /** Ended */
+            ended: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /** Month Amounts */
+            month_amounts: (string | null)[] | null;
+            next_change: components["schemas"]["BudgetLineVersionOut"] | null;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /**
+             * Versions
+             * @description Every version, with history=true.
+             */
+            versions: components["schemas"]["BudgetLineVersionOut"][] | null;
+        };
+        /** BudgetLineVersionOut */
+        BudgetLineVersionOut: {
+            /**
+             * Amount
+             * @description null: the line ends from effective_from.
+             */
+            amount: string | null;
+            /**
+             * Effective From
+             * Format: date
+             */
+            effective_from: string;
+            /** Month Amounts */
+            month_amounts: (string | null)[] | null;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+        };
+        /** BudgetLinesIn */
+        BudgetLinesIn: {
+            /** Lines */
+            lines: components["schemas"]["BudgetLineIn"][];
+        };
+        /** BudgetMonthlyEquivalentOut */
+        BudgetMonthlyEquivalentOut: {
+            /** Expense */
+            expense: string;
+            /** Income */
+            income: string;
+            /** Net */
+            net: string;
+        };
+        /** BudgetNetOut */
+        BudgetNetOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+        };
+        /** BudgetOut */
+        BudgetOut: {
+            /** Archived At */
+            archived_at: string | null;
+            /** Copied From Id */
+            copied_from_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Line Count
+             * @description Lines with an amount in effect now (a line that has not started yet is not counted).
+             */
+            line_count: number;
+            /** @description The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net. */
+            monthly_equivalent: components["schemas"]["BudgetMonthlyEquivalentOut"];
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string | null;
+            /**
+             * Starts On
+             * Format: date
+             */
+            starts_on: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** BudgetSavedOut */
+        BudgetSavedOut: {
+            /** Archived At */
+            archived_at: string | null;
+            /**
+             * Changes
+             * @description Per line of the batch, what now applies from when.
+             */
+            changes?: components["schemas"]["BudgetLineChangeOut"][];
+            /** Copied From Id */
+            copied_from_id: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Active */
+            is_active: boolean;
+            /**
+             * Line Count
+             * @description Lines with an amount in effect now (a line that has not started yet is not counted).
+             */
+            line_count: number;
+            /**
+             * Lines
+             * @description Current lines; amounts to cents.
+             */
+            lines: components["schemas"]["BudgetLineOut"][];
+            /** @description The current lines that count as top-most (a line carved out of its ancestor, because its period differs, counts beside it) as monthly figures (a yearly line over twelve, seasonal amounts averaged): income, expense and net. */
+            monthly_equivalent: components["schemas"]["BudgetMonthlyEquivalentOut"];
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string | null;
+            /**
+             * Starts On
+             * Format: date
+             */
+            starts_on: string;
+            /**
+             * Upcoming Lines
+             * @description Lines whose versions all lie ahead: the first version (effective_from is when the line starts) and the change after it.
+             */
+            upcoming_lines?: components["schemas"]["BudgetLineOut"][];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /**
+             * Warnings
+             * @description Sub-allocations of the same period adding up to more than their ancestor, now. A warning, never an error.
+             */
+            warnings: components["schemas"]["BudgetWarningOut"][];
+        };
+        /** BudgetStatusLineOut */
+        BudgetStatusLineOut: {
+            /**
+             * Actual
+             * @description Category-leg postings in the subtree, pending and posted, dated in the window on days the line covers, less carved-out subtrees: spending positive for an expense line, money received for an income line.
+             */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /**
+             * Carved From
+             * @description The nearest budgeted ancestor this line is carved out of (its period differs): judged on its own, counted beside the ancestor in totals.
+             */
+            carved_from?: string | null;
+            /**
+             * Carved Out
+             * @description Lines carved out of this one: their subtrees leave this line's actual, scheduled_remaining and everything_else; its budget stays as set.
+             */
+            carved_out?: string[];
+            /** Category */
+            category: string;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /**
+             * Covered From
+             * @description When the line has a target on only part of the window (it started or ended inside it): the first day it covers. Its actual counts only on covered days; the subtree's activity outside them is unbudgeted. null when it covers the window.
+             */
+            covered_from?: string | null;
+            /**
+             * Covered To
+             * @description The last day it covers.
+             */
+            covered_to?: string | null;
+            /** Days Remaining */
+            days_remaining: number | null;
+            /** @description A line with sub-allocations: its budget and actual less theirs. */
+            everything_else: components["schemas"]["BudgetAmountsOut"] | null;
+            /**
+             * Expected To Date
+             * @description Paced periods: the budget for the elapsed part of the period (today included).
+             */
+            expected_to_date: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /**
+             * Left
+             * @description budget less actual less scheduled_remaining.
+             */
+            left: string;
+            /**
+             * Parent
+             * @description The nearest budgeted ancestor when this line is a sub-allocation of it (same period).
+             */
+            parent: string | null;
+            /**
+             * Per Day
+             * @description Month view only: left over days_remaining (monthly lines).
+             */
+            per_day: string | null;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /**
+             * Scheduled Remaining
+             * @description Paced periods: this period's occurrences still to come of active schedules in the subtree, as the forecast counts them.
+             */
+            scheduled_remaining: string | null;
+            /**
+             * State
+             * @description Expense: over (actual above budget), projected_over (actual plus scheduled_remaining above it) or on_track. Income: above_plan (more received than planned; good news, never an overage) or on_track.
+             * @enum {string}
+             */
+            state: "on_track" | "over" | "projected_over" | "above_plan";
+            /**
+             * Top Most
+             * @description Counted in totals: no parent, or carved out.
+             */
+            top_most: boolean;
+            /** Variance */
+            variance: string;
+            /**
+             * Vs Expected
+             * @description actual less expected_to_date: positive means spent (or received) more than an even pace would have by today.
+             */
+            vs_expected: string | null;
+            /** @description Month view: January 1 to the month's end (a yearly line's budget prorated). */
+            ytd: components["schemas"]["BudgetYtdOut"] | null;
+        };
+        /** BudgetStatusOut */
+        BudgetStatusOut: {
+            budget: components["schemas"]["BudgetHeaderOut"];
+            /** Category */
+            category: string | null;
+            counts: components["schemas"]["BudgetCountsOut"];
+            /** @description With category: the line above the subtree that covers it, limited to the subtree. Its spending there is covered, never unbudgeted; totals leave it out. */
+            covering_line?: components["schemas"]["BudgetCoveringLineOut"] | null;
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /** Headline */
+            headline: string;
+            /**
+             * Ledger Day
+             * Format: date
+             */
+            ledger_day: string;
+            /**
+             * Lines
+             * @description Month view: monthly lines on the month. Year and range: every line.
+             */
+            lines: components["schemas"]["BudgetStatusLineOut"][];
+            /** Paced */
+            paced: boolean;
+            /** Period */
+            period: string | null;
+            /** Prorated */
+            prorated: boolean;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+            /** @description Over the top-most `lines`: the sum of the rounded rows shown. */
+            totals: components["schemas"]["BudgetTotalsOut"];
+            unbudgeted: components["schemas"]["BudgetUnbudgetedOut"];
+            /**
+             * View
+             * @enum {string}
+             */
+            view: "month" | "year" | "range";
+            /** Warnings */
+            warnings: components["schemas"]["BudgetWarningOut"][];
+            /**
+             * Yearly Lines
+             * @description Month view: yearly lines judged on the year to date.
+             */
+            yearly_lines: components["schemas"]["BudgetStatusLineOut"][];
+            yearly_totals: components["schemas"]["BudgetTotalsOut"] | null;
+        };
+        /** BudgetSuggestOut */
+        BudgetSuggestOut: {
+            /** Category */
+            category: string | null;
+            /** End */
+            end: string | null;
+            /** Lookback Months */
+            lookback_months: number;
+            /**
+             * Months
+             * @description Complete months read (bounded by the history available).
+             */
+            months: number;
+            /**
+             * Note
+             * @description Set when no month is complete yet.
+             */
+            note?: string | null;
+            /** Rows */
+            rows: components["schemas"]["BudgetSuggestionRowOut"][];
+            /** Start */
+            start: string | null;
+        };
+        /** BudgetSuggestedOut */
+        BudgetSuggestedOut: {
+            /** Amount */
+            amount: string;
+            /**
+             * Basis
+             * @description median_month, scheduled_monthly_equivalent, trailing_12_months, or annualized_from_N_months (a yearly figure from fewer than twelve complete months).
+             */
+            basis: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+        };
+        /** BudgetSuggestionRowOut */
+        BudgetSuggestionRowOut: {
+            /** Category */
+            category: string;
+            /**
+             * Category Id
+             * Format: uuid
+             */
+            category_id: string;
+            /** Depth */
+            depth: number;
+            /** High */
+            high: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /** Low */
+            low: string;
+            /** Mean */
+            mean: string;
+            /** Median */
+            median: string;
+            /** Months Active */
+            months_active: number;
+            /** Parent */
+            parent: string | null;
+            /**
+             * Rollup
+             * @description Its figures include child categories listed too.
+             */
+            rollup: boolean;
+            /**
+             * Scheduled Monthly
+             * @description Active schedules in the subtree as a monthly figure (as list_recurring).
+             */
+            scheduled_monthly: string;
+            suggested: components["schemas"]["BudgetSuggestedOut"] | null;
+            /** Total */
+            total: string;
+            /**
+             * Trailing 12 Total
+             * @description The last twelve complete months, whatever the lookback (fewer when history is shorter: trailing_months).
+             */
+            trailing_12_total: string;
+            /**
+             * Trailing Months
+             * @description Months trailing_12_total covers.
+             * @default 12
+             */
+            trailing_months: number;
+        };
+        /** BudgetTotalsOut */
+        BudgetTotalsOut: {
+            expense: components["schemas"]["BudgetExpenseTotalsOut"];
+            income: components["schemas"]["BudgetTotalsSideOut"];
+            /** @description income less expenses. */
+            net: components["schemas"]["BudgetNetOut"];
+        };
+        /** BudgetTotalsSideOut */
+        BudgetTotalsSideOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /** Left */
+            left: string;
+            /** Scheduled Remaining */
+            scheduled_remaining: string | null;
+            /** Variance */
+            variance: string;
+        };
+        /** BudgetUnbudgetedCategoryOut */
+        BudgetUnbudgetedCategoryOut: {
+            /** Actual */
+            actual: string;
+            /** Category */
+            category: string;
+        };
+        /** BudgetUnbudgetedOut */
+        BudgetUnbudgetedOut: {
+            /** Categories */
+            categories: components["schemas"]["BudgetUnbudgetedCategoryOut"][];
+            /** Category Count */
+            category_count: number;
+            /**
+             * Total
+             * @description Expense activity outside every line's subtree.
+             */
+            total: string;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** BudgetUpdate */
+        BudgetUpdate: {
+            /**
+             * Active
+             * @description true makes it the active budget (deactivating the previous one); false leaves no budget active.
+             */
+            active?: boolean | null;
+            /**
+             * Archived
+             * @description true archives it (an archived budget is never active); false restores it, refused (409) while another budget has its name: rename it first, or send name with the restore.
+             */
+            archived?: boolean | null;
+            /** Name */
+            name?: string | null;
+            /**
+             * Notes
+             * @description null clears the notes.
+             */
+            notes?: string | null;
+        };
+        /** BudgetWarningOut */
+        BudgetWarningOut: {
+            /** Allocated */
+            allocated: string;
+            /** Budget */
+            budget: string;
+            /** Category */
+            category: string;
+            /**
+             * Code
+             * @constant
+             */
+            code: "over_allocated";
+            /** Message */
+            message: string;
+        };
+        /** BudgetYtdOut */
+        BudgetYtdOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /**
+             * Covered From
+             * @description When the line covers only part of January 1 to the month's end: the first day it has a target (the coverage rule); null when it covers it all.
+             */
+            covered_from?: string | null;
+            /**
+             * Covered To
+             * @description The last such day.
+             */
+            covered_to?: string | null;
+            /**
+             * Variance
+             * @description budget less actual.
+             */
+            variance: string;
+        };
         /** CaptureAwardIn */
         CaptureAwardIn: {
             /** Cancelled Quantity */
@@ -4818,8 +5952,18 @@ export interface components {
              * @description Seconds to wait for one provider answer.
              */
             ai_timeout_seconds?: number | null;
+            /**
+             * Ask Before
+             * @description Ask the person, through the agent's app, before a consequential write (closing an asset, a reconciliation adjustment, a starting balance, replacing the active budget). never: never ask. when_supported: ask when the agent's app can show a question, otherwise go ahead. always: ask, and refuse when the app cannot. DELETE /config/ask_before returns to never.
+             */
+            ask_before?: ("never" | "when_supported" | "always") | null;
             /** Audit Retention Days */
             audit_retention_days?: number | null;
+            /**
+             * Event Callback Origins
+             * @description Exact https origins (scheme, host and port) MCP event webhooks may be delivered to, e.g. https://agent-gateway.example.com; an empty list turns webhook delivery off
+             */
+            event_callback_origins?: string[] | null;
             /** Feed Stale Days */
             feed_stale_days?: number | null;
             /** Grafana Url */
@@ -4834,6 +5978,26 @@ export interface components {
             oidc_issuer?: string | null;
             /** Price Api Key */
             price_api_key?: string | null;
+            /**
+             * Price Change Confirm After
+             * @description How many latest charges must agree on a new price before it alerts
+             */
+            price_change_confirm_after?: number | null;
+            /**
+             * Price Change Default
+             * @description on_price_change for schedules created without one
+             */
+            price_change_default?: ("alert" | "ask" | "ignore") | null;
+            /**
+             * Price Change Min Amount
+             * @description A fixed schedule's charge differs when the difference reaches this amount or price_change_min_percent of the scheduled amount, whichever is smaller
+             */
+            price_change_min_amount?: number | string | null;
+            /**
+             * Price Change Min Percent
+             * @description See min_amount
+             */
+            price_change_min_percent?: number | string | null;
             /** Price Fallback Api Key */
             price_fallback_api_key?: string | null;
             /** Price Fallback Provider */
@@ -4872,8 +6036,18 @@ export interface components {
             ai_provider: string;
             /** Ai Timeout Seconds */
             ai_timeout_seconds: number;
+            /**
+             * Ask Before
+             * @enum {string}
+             */
+            ask_before: "never" | "when_supported" | "always";
             /** Audit Retention Days */
             audit_retention_days: number;
+            /**
+             * Event Callback Origins
+             * @default []
+             */
+            event_callback_origins: string[];
             /** Feed Stale Days */
             feed_stale_days: number;
             /** Grafana Url */
@@ -4886,6 +6060,17 @@ export interface components {
             oidc_enabled: boolean;
             /** Oidc Issuer */
             oidc_issuer: string | null;
+            /** Price Change Confirm After */
+            price_change_confirm_after: number;
+            /**
+             * Price Change Default
+             * @enum {string}
+             */
+            price_change_default: "alert" | "ask" | "ignore";
+            /** Price Change Min Amount */
+            price_change_min_amount: string;
+            /** Price Change Min Percent */
+            price_change_min_percent: string;
             /**
              * Price Fallback Provider
              * @default none
@@ -5030,8 +6215,12 @@ export interface components {
         };
         /** DecisionOut */
         DecisionOut: {
+            /** @description match accepts: the schedule may now confirm its occurrences on its own (decision 142); null when it already does, or has fewer than two confirmed matches */
+            auto_confirm_offer?: components["schemas"]["AutoConfirmOfferOut"] | null;
             /** @description match decisions: the match the decision produced (confirmed or rejected) */
             match?: components["schemas"]["MatchOut"] | null;
+            /** @description match accepts on a fixed schedule whose bank row differs by enough to count (decision 146), unless it ignores price changes */
+            price_change_offer?: components["schemas"]["PriceChangeOfferOut"] | null;
             /**
              * Projected Links
              * @description transfer_link accepts: how many historical pairs activating that rule would link now — the count its activation asks you to confirm.
@@ -5322,6 +6511,71 @@ export interface components {
             };
             /** Type */
             type: string;
+        };
+        /** EventSubscriptionOut */
+        EventSubscriptionOut: {
+            /**
+             * Arguments
+             * @description The subscription's filters and withhold.
+             */
+            arguments: {
+                [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * End Reason
+             * @description unsubscribed, expired, revoked, removed, destination_not_allowed, retired (the event type or its arguments are no longer served) or faulted (the stored subscription could not be read)
+             */
+            end_reason: string | null;
+            /** Event */
+            event: string;
+            /**
+             * Expires At
+             * Format: date-time
+             * @description When the lease ends unless the agent renews it.
+             */
+            expires_at: string;
+            /**
+             * Handle
+             * @description The subscription id the agent was given (sub_...).
+             */
+            handle: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Delivery At */
+            last_delivery_at: string | null;
+            /**
+             * Last Error
+             * @description A category, e.g. timeout or http_4xx.
+             */
+            last_error: string | null;
+            /**
+             * Origin
+             * @description Where it delivers: the callback URL's origin.
+             */
+            origin: string;
+            /**
+             * Status
+             * @description active or ended
+             */
+            status: string;
+            /**
+             * Token Id
+             * Format: uuid
+             */
+            token_id: string;
+            /**
+             * Token Name
+             * @description The API token that subscribed (its owner).
+             */
+            token_name: string;
         };
         /** FetchFailedOut */
         FetchFailedOut: {
@@ -7099,6 +8353,29 @@ export interface components {
             /** Url */
             url: string;
         };
+        /**
+         * PriceChangeOfferOut
+         * @description After a person confirms a match whose bank row differs from a fixed
+         *     schedule's amount (#715): offer to make it the schedule's amount (PATCH
+         *     /schedules/{schedule_id} with amount).
+         */
+        PriceChangeOfferOut: {
+            /**
+             * From Amount
+             * @description the schedule's amount now
+             */
+            from_amount: string;
+            /**
+             * Schedule Id
+             * Format: uuid
+             */
+            schedule_id: string;
+            /**
+             * To Amount
+             * @description what the bank posted, from the schedule's account
+             */
+            to_amount: string;
+        };
         /** PriceCreate */
         PriceCreate: {
             /** Close */
@@ -7557,6 +8834,20 @@ export interface components {
              */
             outgoing_id: string;
         };
+        /** ReturnedToReviewOut */
+        ReturnedToReviewOut: {
+            /**
+             * Match Id
+             * Format: uuid
+             * @description the new proposal, review_reason=returned
+             */
+            match_id: string;
+            /**
+             * Suggestion Id
+             * @description its open kind=match card in the suggestions inbox
+             */
+            suggestion_id?: string | null;
+        };
         /** ReviewAccountSummary */
         ReviewAccountSummary: {
             /**
@@ -7699,6 +8990,69 @@ export interface components {
             total: string;
             /** Transaction Count */
             transaction_count: number;
+        };
+        /**
+         * RuleConfirmedOut
+         * @description A match a schedule's auto-confirm rule settled (#705, decision 142),
+         *     from the schedule account's side.
+         */
+        RuleConfirmedOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /**
+             * Decided At
+             * Format: date-time
+             */
+            decided_at: string;
+            /** Expected Amount */
+            expected_amount: string;
+            /**
+             * Expected Date
+             * Format: date
+             */
+            expected_date: string;
+            /**
+             * Label
+             * @description the payee, else a transfer's other account
+             */
+            label: string;
+            /**
+             * Match Id
+             * Format: uuid
+             */
+            match_id: string;
+            /** Posted Amount */
+            posted_amount: string;
+            /**
+             * Posted Date
+             * Format: date
+             */
+            posted_date: string;
+            /**
+             * Posted Description
+             * @description the bank's text for its row
+             */
+            posted_description: string | null;
+            /**
+             * Rule
+             * @enum {string}
+             */
+            rule: "within" | "any";
+            /**
+             * Schedule Id
+             * Format: uuid
+             */
+            schedule_id: string;
+            /**
+             * Variance
+             * @description posted - expected
+             */
+            variance: string;
         };
         /** RuleCreate */
         RuleCreate: {
@@ -7884,7 +9238,30 @@ export interface components {
              */
             amount_type: "fixed" | "estimated";
             /**
+             * Auto Confirm
+             * @description when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days
+             * @default ask
+             * @enum {string}
+             */
+            auto_confirm: "ask" | "within" | "any";
+            /**
+             * Auto Confirm Amount
+             * @description within only
+             */
+            auto_confirm_amount?: number | string | null;
+            /**
+             * Auto Confirm Days
+             * @description default 3
+             */
+            auto_confirm_days?: number | null;
+            /**
+             * Auto Confirm Percent
+             * @description within only
+             */
+            auto_confirm_percent?: number | string | null;
+            /**
              * Autopost Policy
+             * @description stored, not enacted; the auto_confirm rule decides what happens when it posts
              * @default wait_for_match
              * @enum {string}
              */
@@ -7938,6 +9315,11 @@ export interface components {
              */
             note?: string | null;
             /**
+             * On Price Change
+             * @description a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*. Omitted: the price_change_default setting
+             */
+            on_price_change?: ("alert" | "ask" | "ignore") | null;
+            /**
              * Payee
              * @description who is paid or pays; required for a flat schedule without a memo
              */
@@ -7970,7 +9352,33 @@ export interface components {
             amount: string | null;
             /** Amount Type */
             amount_type: string;
-            /** Autopost Policy */
+            /**
+             * Auto Confirm
+             * @description when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days
+             * @default ask
+             * @enum {string}
+             */
+            auto_confirm: "ask" | "within" | "any";
+            /**
+             * Auto Confirm Amount
+             * @description within: the largest difference confirmed, in money
+             */
+            auto_confirm_amount?: string | null;
+            /**
+             * Auto Confirm Days
+             * @description the largest date difference a rule confirms (0 to 5)
+             * @default 3
+             */
+            auto_confirm_days: number;
+            /**
+             * Auto Confirm Percent
+             * @description within: the largest difference confirmed, in percent
+             */
+            auto_confirm_percent?: string | null;
+            /**
+             * Autopost Policy
+             * @description stored, not enacted; the auto_confirm rule decides what happens when it posts
+             */
             autopost_policy: string;
             /**
              * Category Path
@@ -8034,6 +9442,13 @@ export interface components {
             /** Next Due */
             next_due: string | null;
             /**
+             * On Price Change
+             * @description a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*
+             * @default alert
+             * @enum {string}
+             */
+            on_price_change: "alert" | "ask" | "ignore";
+            /**
              * Payee
              * @description who is paid or pays (#534)
              */
@@ -8061,7 +9476,33 @@ export interface components {
             amount: string | null;
             /** Amount Type */
             amount_type: string;
-            /** Autopost Policy */
+            /**
+             * Auto Confirm
+             * @description when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days
+             * @default ask
+             * @enum {string}
+             */
+            auto_confirm: "ask" | "within" | "any";
+            /**
+             * Auto Confirm Amount
+             * @description within: the largest difference confirmed, in money
+             */
+            auto_confirm_amount?: string | null;
+            /**
+             * Auto Confirm Days
+             * @description the largest date difference a rule confirms (0 to 5)
+             * @default 3
+             */
+            auto_confirm_days: number;
+            /**
+             * Auto Confirm Percent
+             * @description within: the largest difference confirmed, in percent
+             */
+            auto_confirm_percent?: string | null;
+            /**
+             * Autopost Policy
+             * @description stored, not enacted; the auto_confirm rule decides what happens when it posts
+             */
             autopost_policy: string;
             /**
              * Category Path
@@ -8118,6 +9559,13 @@ export interface components {
             /** Next Due */
             next_due: string | null;
             /**
+             * On Price Change
+             * @description a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*
+             * @default alert
+             * @enum {string}
+             */
+            on_price_change: "alert" | "ask" | "ignore";
+            /**
              * Payee
              * @description who is paid or pays (#534)
              */
@@ -8145,7 +9593,30 @@ export interface components {
             amount?: number | string | null;
             /** Amount Type */
             amount_type?: ("fixed" | "estimated") | null;
-            /** Autopost Policy */
+            /**
+             * Auto Confirm
+             * @description when a bank row arrives for an occurrence whose amount or date is an estimate (decision 142): ask = propose it for review; within = confirm it when the difference is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = confirm it whatever the amount. Either way the payee must agree, no other bank row may be as likely, and the dates must be within auto_confirm_days. Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once
+             */
+            auto_confirm?: ("ask" | "within" | "any") | null;
+            /**
+             * Auto Confirm Amount
+             * @description within only
+             */
+            auto_confirm_amount?: number | string | null;
+            /**
+             * Auto Confirm Days
+             * @description default 3; sent alone it adjusts the current rule
+             */
+            auto_confirm_days?: number | null;
+            /**
+             * Auto Confirm Percent
+             * @description within only
+             */
+            auto_confirm_percent?: number | string | null;
+            /**
+             * Autopost Policy
+             * @description stored, not enacted; the auto_confirm rule decides what happens when it posts
+             */
             autopost_policy?: ("auto_post" | "wait_for_match" | "reminder_only") | null;
             /** Category */
             category?: string | null;
@@ -8177,6 +9648,11 @@ export interface components {
              * @description deprecated (#534): send payee and memo
              */
             name?: string | null;
+            /**
+             * On Price Change
+             * @description a fixed amount that posts at a new price (decision 146): alert = match it, and once the latest charges agree on the new price a price_change suggestion offers to update the amount; ask = propose the match for review instead of confirming it; ignore = match it silently. Thresholds: GET /config price_change_*
+             */
+            on_price_change?: ("alert" | "ask" | "ignore") | null;
             /**
              * Payee
              * @description "" clears it (a memo must remain)
@@ -8664,6 +10140,11 @@ export interface components {
         SuggestionCountsOut: {
             /** Match */
             match: number;
+            /**
+             * Price Change
+             * @default 0
+             */
+            price_change: number;
             /** Schedule */
             schedule: number;
             /** Split */
@@ -8715,10 +10196,10 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: proposed by a manual transfer confirm (draft = a transfer_link rule for that account pair, scoped to the payee and its aliases). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee whose last split a person or an agent made (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade).
+             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: proposed by a manual transfer confirm (draft = a transfer_link rule for that account pair, scoped to the payee and its aliases). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee whose last split a person or an agent made (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). price_change: a fixed-amount schedule's latest charges posted at a new price (draft = schedule_id, from_amount, to_amount; accept sets the schedule's amount, reject dismisses that price).
              * @enum {string}
              */
-            kind: "schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule";
+            kind: "schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule" | "price_change";
             /** Reject Scope */
             reject_scope: string | null;
             /** Result Entity Id */
@@ -11361,6 +12842,320 @@ export interface operations {
             };
         };
     };
+    list_budgets_budgets_get: {
+        parameters: {
+            query?: {
+                include_archived?: boolean;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_budget_budgets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetSavedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    suggest_budget_budgets_suggest_get: {
+        parameters: {
+            query?: {
+                lookback_months?: number;
+                category?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetSuggestOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_budget_budgets__budget_id__get: {
+        parameters: {
+            query?: {
+                history?: boolean;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                /** @description A budget id, or `active` for the active budget. */
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_budget_budgets__budget_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_budget_budgets__budget_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetDetailOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    budget_history_budgets__budget_id__history_get: {
+        parameters: {
+            query?: {
+                months?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                /** @description A budget id, or `active` for the active budget. */
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetHistoryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_lines_budgets__budget_id__lines_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetLinesIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetSavedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    budget_status_budgets__budget_id__status_get: {
+        parameters: {
+            query?: {
+                /** @description YYYY-MM (default the current ledger month) or YYYY. */
+                period?: string | null;
+                /** @description A range's first day, with end. */
+                start?: string | null;
+                /** @description A range's last day, with start. */
+                end?: string | null;
+                /** @description Keep the lines inside this category subtree. */
+                category?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                /** @description A budget id, or `active` for the active budget. */
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetStatusOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_categories_categories_get: {
         parameters: {
             query?: never;
@@ -12092,6 +13887,70 @@ export interface operations {
             };
         };
     };
+    list_event_subscriptions_events_subscriptions_get: {
+        parameters: {
+            query?: {
+                include_ended?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventSubscriptionOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_event_subscription_events_subscriptions__subscription_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     forecast_forecast_get: {
         parameters: {
             query: {
@@ -12456,6 +14315,42 @@ export interface operations {
             };
         };
     };
+    list_auto_confirmed_matching_auto_confirmed_get: {
+        parameters: {
+            query?: {
+                /** @description how far back, by when the rule confirmed */
+                days?: number;
+                /** @description account id or path */
+                account?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleConfirmedOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     confirm_transfer_matching_confirm_transfer_post: {
         parameters: {
             query?: never;
@@ -12727,6 +14622,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MatchOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    return_to_review_matching__match_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                match_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnedToReviewOut"];
                 };
             };
             /** @description Validation Error */
@@ -14239,11 +16165,12 @@ export interface operations {
         parameters: {
             query?: {
                 status?: "open" | "accepted" | "rejected" | "withdrawn" | "all";
-                kind?: ("schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule") | null;
+                kind?: ("schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule" | "price_change") | null;
                 /** @description account id or path (either side) */
                 account?: string | null;
                 include_snoozed?: boolean;
-                sort?: "confidence" | "oldest";
+                /** @description confidence (scored first), oldest, or difference: match cards with the largest difference from the scheduled amount first, other kinds by confidence */
+                sort?: "confidence" | "oldest" | "difference";
                 limit?: number;
                 /** @description rows of earlier pages to skip, for the next page */
                 offset?: number;
@@ -14363,6 +16290,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DecisionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    undo_suggestions__suggestion_id__undo_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuggestionOut"];
                 };
             };
             /** @description Validation Error */

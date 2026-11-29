@@ -162,7 +162,7 @@ Each payment then shows where its amount comes from:
   the card owes now plus its usual daily spending;
 - `statement_average` or `same_cycle_last_year`: a later month.
 
-A recorded statement (next section) still wins over all of these, and a
+A [recorded statement](#card-statement-balances) still wins over all of these, and a
 payment you override keeps your amount. The nightly refresh moves a payment
 exactly once its statement has closed. Before that it moves only when the
 projection changes by more than 5%, so a few new charges do not rewrite the
@@ -262,6 +262,39 @@ whether the bank posts it, you post the pending yourself
 (`POST /transactions/{id}/post`), or the bank's posted row for the other side
 of a pending transfer arrives and posts the whole transfer.
 
+## When it posts
+
+Some bills vary on purpose: a utility, a paycheck, interest, a card payment.
+Their amount is only known once it posts, so by default each one waits for you
+to confirm it in **Needs attention**. A schedule's **When it posts** setting
+(`auto_confirm`) can confirm them for you:
+
+| `auto_confirm` | When a bank row arrives for an occurrence |
+| --- | --- |
+| `ask` (default) | It waits as a match card for you to confirm. |
+| `within` | It is confirmed when the difference is at most `auto_confirm_amount` (money) or `auto_confirm_percent` of the scheduled amount; either one passing is enough. Otherwise it waits. |
+| `any` | It is confirmed whatever the amount. |
+
+The dates must be within `auto_confirm_days` (0 to 5, default 3). A rule never
+confirms a bank row whose payee doesn't match, or one when another bank row is
+as likely: those always wait for you. Setting a rule confirms the schedule's
+waiting cards it covers at once.
+
+Set it on the schedule form, or after you confirm a card: once a schedule has
+two confirmed matches, the card offers to confirm it automatically from then on,
+within the smallest of 1, 2, 5, 10 or 25 % its last differences fit, or at any
+amount. Over REST it is `auto_confirm`, `auto_confirm_amount`,
+`auto_confirm_percent` and `auto_confirm_days` on `POST /schedules` and
+`PATCH /schedules/{id}`; agents pass the same arguments to `create_schedule`
+and `update_schedule` (whose answer counts the cards it settled,
+`auto_confirmed`). A schedule an agent proposes always starts at `ask`.
+
+Everything a rule confirmed in the last 7 days is listed under **Confirmed
+automatically** in Needs attention (`GET /matching/auto-confirmed`), with the
+difference. **Send to review** (`POST /matching/{match_id}/review`) undoes one:
+the bill is open again with the same bank row proposed, and neither the matcher
+nor the rule confirms that occurrence again; it is yours to decide.
+
 ## Late bills
 
 When an expected instance passes its window unmatched, Purser emits a
@@ -321,6 +354,34 @@ widget shows that count as a footer. When a recurring charge posts at a new amou
 `recurring.price_changed` event and the change lands in that price history, so
 "what am I paying, and what changed?" is one tool call.
 
+### A fixed amount at a new price
+
+A schedule with a **fixed** amount is matched whatever its bank row's amount (the
+bank's amount is what the ledger keeps). Its **If the amount changes** setting
+(`on_price_change`) says what else happens:
+
+| `on_price_change` | When a charge posts at a different amount |
+| --- | --- |
+| `alert` (default) | Once the latest charges agree on the new price, a **Price changes** card in Needs attention offers **Update the schedule** (its amount becomes the new price) or **Dismiss** (that price is not raised again), and `recurring.price_changed` is emitted. |
+| `ask` | The match waits as a card to confirm instead of settling on its own; confirming it offers to update the amount. |
+| `ignore` | Nothing: the charge is matched and recorded. |
+
+What counts, set in **Settings → General → Price changes** (or `PUT /config`):
+
+- A difference counts when it reaches **$1.00 or 2 % of the amount, whichever is
+  smaller** (`price_change_min_amount`, `price_change_min_percent`): 9.99 →
+  10.49 counts, 20.00 → 20.15 does not.
+- It is a price change once the latest **2** charges agree on it
+  (`price_change_confirm_after`, 1 to 6), so a prorated month, a refund netted in
+  or a one-time fee stays a single difference.
+- A schedule's first charge never counts, and neither does an occurrence whose
+  amount you set yourself or recorded a statement for.
+- New schedules take the **New schedules** choice (`price_change_default`).
+
+Agents set it with `on_price_change` on `create_schedule` and `update_schedule`;
+the card is a `kind='price_change'` suggestion. A schedule whose amount really
+varies should be `estimated` instead; see [When it posts](#when-it-posts).
+
 The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
 sections 6 (schedules and forecasting) and 5 (matching). See the
@@ -343,8 +404,10 @@ a linked posted transaction. A link to a pending bank entry is labelled separate
 
 A schedule's `date_type` is `fixed` or `estimated` (MCP `date_mode`). Use an
 estimated date for an approved reimbursement with an uncertain deposit date, or
-a seasonal service whose arrival varies. Historical detection remains an
-inference even when the previous amounts were identical.
+a seasonal service whose arrival varies. A pattern Purser detected is only a
+guess while it waits as a suggestion; once you accept it, its schedule's fixed
+amount and date are known, exactly like a schedule you created, and an exact
+match settles on its own.
 
 Use **Update evidence** on an occurrence to change one dimension. The REST
 operation is `PATCH /schedules/instances/{transaction_id}/certainty`; the MCP

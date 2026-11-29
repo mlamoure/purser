@@ -472,17 +472,20 @@ class TestMcp:
         assert {line["ref"] for line in plan} == refs
 
         lines = [{"ref": line["ref"]} for line in plan]
-        dry, done, after = test_mcp._mcp_call(
+        dry, done, after, again = test_mcp._mcp_call(
             live_server.url,
             raw,
             [
                 ("map_feed_accounts", {"accounts": lines, "dry_run": True}),
                 ("map_feed_accounts", {"accounts": lines}),
                 ("map_feed_accounts", {}),
+                # The tool is published idempotent (#718): a repeat is refused.
+                ("map_feed_accounts", {"accounts": lines}),
             ],
         )
         assert dry["dry_run"] is True and done["dry_run"] is False
         assert len(done["results"]) == 6 and after == {"plan": []}
+        assert "not a bank account waiting to be mapped" in again["error"]
         assert _counts()[0] == 5
 
     def test_a_reader_is_refused(

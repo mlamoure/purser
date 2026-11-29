@@ -264,7 +264,11 @@ def _candidates_for(
 
 
 def _best_for_expected(
-    session: Session, expected: Transaction, claimed: set[uuid.UUID]
+    session: Session,
+    expected: Transaction,
+    claimed: set[uuid.UUID],
+    *,
+    proposed_row: Transaction | None = None,
 ) -> core_matching.Scored | None:
     """Score the expected against candidates on each of its real accounts —
     a two-leg expected transfer can be settled by a merged transfer or by the
@@ -274,7 +278,11 @@ def _best_for_expected(
     candidate again, nor the row that superseded it (its posted successor,
     or the transfer it merged into): that is the rejection memory both the
     auto and the proposed tiers honour (decision 86). An explicit ``match``
-    can still pair them."""
+    can still pair them.
+
+    ``proposed_row`` is the bank row the expected's open proposal holds: the
+    pool leaves out rows a live match holds, so a schedule rule set after the
+    proposal (decision 142) scores it here beside the rest."""
     rejected = suggestions_service.rejected_bank_rows(session, expected)
     if rejected:
         rejected |= {
@@ -296,7 +304,10 @@ def _best_for_expected(
                 amount_estimated=detail["amount_estimated"],
                 date_estimated=detail["date_estimated"],
             )
-        for candidate in _candidates_for(session, leg.account_id, expected.date, claimed):
+        pool = _candidates_for(session, leg.account_id, expected.date, claimed)
+        if proposed_row is not None:
+            pool.append(proposed_row)
+        for candidate in pool:
             ci = _match_input(candidate, leg.account_id)
             if candidate.id in rejected or ci is None:
                 continue
@@ -329,7 +340,72 @@ def _best_for_expected(
                     and score.score >= best.score - core_matching.AMBIGUITY_MARGIN
                 ):
                     ambiguous = True
-    return replace(best, tier=core_matching.Tier.PROPOSED) if ambiguous else best
+    return replace(best, tier=core_matching.Tier.PROPOSED, ambiguous=True) if ambiguous else best
+
+
+def auto_confirm_rule(schedule: Schedule | None) -> core_matching.AutoConfirm | None:
+    """A schedule's auto-confirm rule (decision 142), None for ``ask`` and
+    for a row no schedule made."""
+    if schedule is None or schedule.auto_confirm not in ("within", "any"):
+        return None
+    return core_matching.AutoConfirm(
+        mode=schedule.auto_confirm,
+        amount=(
+            Decimal(schedule.auto_confirm_amount)
+            if schedule.auto_confirm_amount is not None
+            else None
+        ),
+        percent=(
+            Decimal(schedule.auto_confirm_percent)
+            if schedule.auto_confirm_percent is not None
+            else None
+        ),
+        days=schedule.auto_confirm_days,
+    )
+
+
+def _slot_rule(session: Session, expected: Transaction) -> core_matching.AutoConfirm | None:
+    """The rule that may confirm this occurrence: its schedule's, unless a
+    person (or an agent) already undid a rule confirmation in this slot —
+    that slot is theirs to decide from then on (#705)."""
+    if expected.schedule_id is None:
+        return None
+    rule = auto_confirm_rule(session.get(Schedule, expected.schedule_id))
+    if rule is None or expected.occurrence_date is None:
+        return rule
+    slot_expected = aliased(Transaction)
+    undone = session.scalar(
+        select(Match.id)
+        .join(slot_expected, slot_expected.id == Match.expected_id)
+        .where(
+            slot_expected.schedule_id == expected.schedule_id,
+            slot_expected.occurrence_date == expected.occurrence_date,
+            Match.auto_rule.is_not(None),
+            Match.state == "rejected",
+            Match.decided_by.is_not(None),
+        )
+        .limit(1)
+    )
+    return None if undone is not None else rule
+
+
+def _asks_about_price(session: Session, expected: Transaction, best: core_matching.Scored) -> bool:
+    """Whether this occurrence's schedule asks before settling a new price
+    (``on_price_change = ask``, decision 146) and the bank row's amount
+    differs from the occurrence's by enough to count."""
+    if expected.schedule_id is None:
+        return False
+    schedule = session.get(Schedule, expected.schedule_id)
+    if schedule is None or schedule.on_price_change != "ask":
+        return False
+    from purser import price_changes
+    from purser.core import price_changes as core_price
+
+    if price_changes.fixed_amount(schedule) is None:
+        return False
+    return core_price.counts(
+        best.expected_amount, best.expected_amount + best.variance, price_changes.threshold()
+    )
 
 
 def _match_expected(
@@ -344,9 +420,6 @@ def _match_expected(
         return None
     if claimed is None:
         claimed = ledger_service.trade_cash_lineage_set(session)
-    best = _best_for_expected(session, expected, claimed)
-    if best is None:
-        return "unmatched"
     live = list(
         session.execute(
             select(Match).where(
@@ -355,9 +428,49 @@ def _match_expected(
             )
         ).scalars()
     )
-    if any(m.posted_id == best.candidate_id for m in live):
-        return None
-    if best.tier is core_matching.Tier.AUTO:
+    slot_rule = _slot_rule(session, expected)
+    proposal = next((m for m in live if m.state == "proposed"), None)
+    proposed_row = (
+        _load_tx(session, proposal.posted_id)
+        if slot_rule is not None and proposal is not None and proposal.review_reason != "returned"
+        else None
+    )
+    best = _best_for_expected(session, expected, claimed, proposed_row=proposed_row)
+    if best is None:
+        return "unmatched"
+    rule = None if best.tier is core_matching.Tier.AUTO else slot_rule
+    same = next((m for m in live if m.posted_id == best.candidate_id), None)
+    if same is not None:
+        # The pair is already live. A schedule rule set since the proposal may
+        # settle it (decision 142); a pair a person sent back to review, or one
+        # already confirmed, stays as it is.
+        if (
+            same.state != "proposed"
+            or same.review_reason == "returned"
+            or not core_matching.rule_confirms(rule, best)
+        ):
+            return None
+        assert rule is not None
+        try:
+            _execute_match(
+                session,
+                expected=expected,
+                posted_id=best.candidate_id,
+                score=best.score,
+                variance=best.variance,
+                token=None,
+                auto=True,
+                match=same,
+                claimed=claimed,
+                auto_rule=rule.mode,
+            )
+        except ledger_service.RowBusy:
+            return None
+        return "rule_confirmed"
+    # A fixed schedule set to ask about a new price (decision 146) has a
+    # differing bank row proposed, however sure the match is.
+    price_ask = best.tier is core_matching.Tier.AUTO and _asks_about_price(session, expected, best)
+    if best.tier is core_matching.Tier.AUTO and not price_ask:
         try:
             _execute_match(
                 session,
@@ -378,18 +491,37 @@ def _match_expected(
         # An open proposal already exists for this expected; never stack a
         # competing one (matches_expected_live_uniq). Review resolves it.
         return None
+    if core_matching.rule_confirms(rule, best):
+        assert rule is not None
+        try:
+            _execute_match(
+                session,
+                expected=expected,
+                posted_id=best.candidate_id,
+                score=best.score,
+                variance=best.variance,
+                token=None,
+                auto=True,
+                claimed=claimed,
+                auto_rule=rule.mode,
+            )
+        except ledger_service.RowBusy:
+            return None
+        return "rule_confirmed"
     try:
         # A proposal holds the bank row too: same lock and re-check as an
         # auto-match, so it never lands on a row a sale is linking.
         ledger_service.lock_transaction(session, best.candidate_id, skip_locked=True)
     except ledger_service.RowBusy:
         return None
+    reason = "price_changed" if price_ask else core_matching.review_reason(best)
     match = Match(
         expected_id=expected.id,
         posted_id=best.candidate_id,
         score=best.score,
         variance=best.variance,
         state="proposed",
+        review_reason=reason,
     )
     session.add(match)
     session.flush()
@@ -404,6 +536,7 @@ def _match_expected(
             "posted_id": str(best.candidate_id),
             "score": best.score,
             "variance": str(best.variance),
+            "review_reason": reason,
         },
     )
     events.emit(
@@ -468,7 +601,7 @@ def proposed_settlements(
 def run_matching(session: Session, *, actor_token_id: uuid.UUID | None = None) -> dict[str, int]:
     """Score every open expected against import reality; auto-execute the
     confident tier, queue the middle tier for review."""
-    stats = {"auto_matched": 0, "proposed": 0, "unmatched": 0}
+    stats = {"auto_matched": 0, "rule_confirmed": 0, "proposed": 0, "unmatched": 0}
     # Read once for the pass: an auto-match settles a bill and changes no
     # trade's cash, so the set stays true while the pass runs (a concurrent
     # link is caught by the row lock in _execute_match).
@@ -480,6 +613,11 @@ def run_matching(session: Session, *, actor_token_id: uuid.UUID | None = None) -
     # Cards for every open proposal (the backfill, and held legs whose window
     # passed) and none for a proposal that is gone (decision 86).
     suggestions_service.sync_match_suggestions(session, actor_token_id=actor_token_id)
+    # A fixed schedule's charges at a new price (decision 146): its card, or
+    # none once the condition no longer holds.
+    from purser import price_changes
+
+    price_changes.sync(session, actor_token_id=actor_token_id)
     audit.record(
         session,
         actor_token_id=actor_token_id,
@@ -502,11 +640,14 @@ def _execute_match(
     match: Match | None = None,
     via_suggestion: uuid.UUID | None = None,
     claimed: set[uuid.UUID] | None = None,
+    auto_rule: str | None = None,
 ) -> Match:
     """Expected superseded (void + link), posted is truth, variance recorded.
 
     ``token`` is whoever decided the match — a confirmed proposal or a manual
-    match — and ``None`` the matcher's own auto-confirm."""
+    match — and ``None`` the matcher's own auto-confirm. ``auto_rule`` names
+    the schedule rule that confirmed it (decision 142), recorded on the match
+    so "Confirmed automatically" can list it."""
     decided_by = token.id if token is not None else None
     expected = ledger_service.lock_transaction(session, expected.id, skip_locked=auto)
     # Validate LIVE state — a match decided against rows that have since
@@ -562,10 +703,12 @@ def _execute_match(
     if match is not None:
         sibling_conditions.append(Match.id != match.id)
     siblings = list(session.execute(select(Match).where(*sibling_conditions)).scalars())
+    now = clock.ledger_now()
     if siblings:
         for sibling in siblings:
             sibling.state = "rejected"
             sibling.decided_by = decided_by
+            sibling.decided_at = now
         session.flush()
         audit.record(
             session,
@@ -595,11 +738,18 @@ def _execute_match(
             variance=variance,
             state="confirmed",
             decided_by=decided_by,
+            decided_at=now,
+            auto_rule=auto_rule,
         )
         session.add(match)
     else:
         match.state = "confirmed"
         match.decided_by = decided_by
+        match.decided_at = now
+        match.auto_rule = auto_rule
+        # A rule confirming an older proposal records what it confirmed.
+        match.score = score
+        match.variance = variance
         # A proposal confirmed: its card is accepted by whoever confirmed it,
         # unless that card is the very one being decided (decision 86).
         suggestions_service.on_proposal_closed(
@@ -635,6 +785,7 @@ def _execute_match(
             "score": score,
             "variance": str(variance),
             "auto": auto,
+            **({"rule": auto_rule} if auto_rule is not None else {}),
         },
     )
     events.emit(
@@ -642,7 +793,12 @@ def _execute_match(
         type_="match.confirmed",
         entity_type="match",
         entity_id=match.id,
-        payload={"auto": auto, "variance": str(variance), "score": score},
+        payload={
+            "auto": auto,
+            "variance": str(variance),
+            "score": score,
+            **({"rule": auto_rule} if auto_rule is not None else {}),
+        },
     )
     expected_input = _match_input(expected)  # payer's view for a two-leg expected
     if expected_input is not None and core_matching.exceeds_variance_threshold(
@@ -661,6 +817,14 @@ def _execute_match(
             },
         )
     _emit_price_change(session, estimate_probe, match=match)
+    if token is not None and expected.schedule_id is not None:
+        # A person's (or an agent's) match: the schedule's price-change card
+        # follows now; the matcher's own pass syncs every card at its end.
+        from purser import price_changes
+
+        schedule = session.get(Schedule, expected.schedule_id)
+        if schedule is not None:
+            price_changes.check(session, schedule, actor_token_id=decided_by)
     return match
 
 
@@ -720,6 +884,7 @@ def reject_match(
         raise LedgerError(f"match is {match.state}, not proposed")
     match.state = "rejected"
     match.decided_by = token.id if token else None
+    match.decided_at = clock.ledger_now()
     session.flush()
     audit.record(
         session,
@@ -846,6 +1011,7 @@ def release_settlement(
 
     match.state = "rejected"
     match.decided_by = actor_token_id
+    match.decided_at = clock.ledger_now()
 
     clone = Transaction(
         date=old_expected.date,
@@ -905,6 +1071,241 @@ def release_settlement(
     )
     _emit_price_change(session, estimate_probe, match=match)
     return clone
+
+
+# ---------------------------------------------------------------------------
+# Auto-confirm rules and sending a decision back to review (#705, decision 142)
+# ---------------------------------------------------------------------------
+
+# "Confirmed automatically" looks back this far by default.
+RULE_CONFIRMED_DAYS = 7
+
+
+def apply_auto_confirm(session: Session, schedule: Schedule) -> int:
+    """Settle the schedule's waiting proposals its auto-confirm rule now
+    covers — the matcher's own decision, run at once when a person sets the
+    rule rather than at the next pass. Returns how many it confirmed."""
+    if auto_confirm_rule(schedule) is None:
+        return 0
+    proposed = select(Match.expected_id).where(Match.state == "proposed")
+    expecteds = list(
+        session.execute(
+            select(Transaction)
+            .options(
+                selectinload(Transaction.postings).selectinload(Posting.account),
+                selectinload(Transaction.payee),
+            )
+            .where(
+                Transaction.schedule_id == schedule.id,
+                Transaction.status == "expected",
+                Transaction.superseded_by.is_(None),
+                Transaction.id.in_(proposed),
+            )
+            .order_by(Transaction.date, Transaction.id)
+        ).scalars()
+    )
+    if not expecteds:
+        return 0
+    claimed = ledger_service.trade_cash_lineage_set(session)
+    return sum(
+        1
+        for expected in expecteds
+        if _match_expected(session, expected, claimed=claimed) == "rule_confirmed"
+    )
+
+
+def match_label(expected: Transaction, other_account: Account | None = None) -> str:
+    """Who an expected row is for, as the review card and "Confirmed
+    automatically" name it (#705): its payee, else a transfer's other
+    account, else its description."""
+    if expected.payee is not None and expected.payee.name:
+        return expected.payee.name
+    if other_account is not None:
+        return other_account.name
+    return expected.description or ""
+
+
+def _shared_perspective(
+    expected: Transaction, posted: Transaction
+) -> tuple[core_matching.MatchInput, core_matching.MatchInput]:
+    """Both rows seen through an account they share (#232), as ``match``
+    views them: the expected's payer leg first."""
+    shared = {p.account_id for p in _real_legs(expected)} & {
+        p.account_id for p in _real_legs(posted)
+    }
+    if not shared:
+        raise LedgerError("the two transactions share no real account")
+    leg = min(
+        (p for p in _real_legs(expected) if p.account_id in shared),
+        key=lambda p: (Decimal(p.amount), str(p.account_id)),
+    )
+    e_input, p_input = _match_input(expected, leg.account_id), _match_input(posted, leg.account_id)
+    if e_input is None or p_input is None:
+        raise LedgerError("both transactions need a real-account leg")
+    return e_input, p_input
+
+
+def propose_pair(
+    session: Session,
+    *,
+    expected: Transaction,
+    posted: Transaction,
+    reason: str,
+    actor_token_id: uuid.UUID | None,
+    via: str,
+) -> Match:
+    """Put a pair (back) in front of a person: a proposal that holds the bank
+    row like any other, mirrored by its card (decision 86). ``reason`` is the
+    proposal's ``review_reason``; ``via`` is what asked for it, audited."""
+    if reason not in core_matching.REVIEW_REASONS:
+        raise ValueError(f"unknown review reason {reason}")
+    if expected.status != "expected" or expected.superseded_by is not None:
+        raise LedgerError("the scheduled transaction is no longer open")
+    if posted.status not in MATCHABLE_STATUSES or posted.superseded_by is not None:
+        raise LedgerError("the bank transaction has moved on")
+    live = session.scalar(
+        select(Match.id)
+        .where(
+            Match.state.in_(LIVE_MATCH_STATES),
+            or_(Match.expected_id == expected.id, Match.posted_id == posted.id),
+        )
+        .limit(1)
+    )
+    if live is not None:
+        raise LedgerError(
+            "the scheduled or the bank transaction has another match since; decide that one first"
+        )
+    e_input, p_input = _shared_perspective(expected, posted)
+    ledger_service.lock_transaction(session, posted.id)
+    scored = core_matching.score(e_input, p_input)
+    match = Match(
+        expected_id=expected.id,
+        posted_id=posted.id,
+        score=scored.score,
+        variance=p_input.amount - e_input.amount,
+        state="proposed",
+        review_reason=reason,
+    )
+    session.add(match)
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="match.propose",
+        entity_type="match",
+        entity_id=match.id,
+        after={
+            "expected_id": str(expected.id),
+            "posted_id": str(posted.id),
+            "score": match.score,
+            "variance": str(match.variance),
+            "review_reason": reason,
+            "via": via,
+        },
+    )
+    events.emit(
+        session,
+        type_="match.proposed",
+        entity_type="match",
+        entity_id=match.id,
+        payload={
+            "expected_id": str(expected.id),
+            "posted_id": str(posted.id),
+            "score": match.score,
+            "variance": str(match.variance),
+        },
+    )
+    suggestions_service.upsert_match_suggestion(session, match, actor_token_id=actor_token_id)
+    return match
+
+
+def return_to_review(session: Session, *, match_id: uuid.UUID, token: ApiToken) -> Match:
+    """Undo a confirmed match into a question (#705): the settlement is
+    released (a fresh expected in the same slot, as ``unmatch``) and the same
+    pair is proposed on it with ``review_reason = returned``, so its card is
+    open again. The matcher never settles a returned pair on its own, and a
+    slot whose rule confirmation a person undid is never rule-confirmed
+    again (decision 142). Write scope."""
+    if not security.can_write(token.scopes):
+        raise LedgerError("sending a match back to review requires write scope")
+    match = get_match(session, match_id)
+    if match.state != "confirmed":
+        raise LedgerError(f"match is {match.state}, not confirmed")
+    posted = _load_tx(session, match.posted_id)
+    if posted.status not in MATCHABLE_STATUSES or posted.superseded_by is not None:
+        raise LedgerError(
+            "the bank transaction has moved on since; unmatch it in the register instead"
+        )
+    clone = release_settlement(
+        session, match=match, actor_token_id=token.id, reason="returned_to_review"
+    )
+    session.flush()
+    return propose_pair(
+        session,
+        expected=_load_tx(session, clone.id),
+        posted=posted,
+        reason="returned",
+        actor_token_id=token.id,
+        via="returned_to_review",
+    )
+
+
+def list_rule_confirmed(
+    session: Session, *, days: int = RULE_CONFIRMED_DAYS, account_id: uuid.UUID | None = None
+) -> list[dict[str, Any]]:
+    """The matches a schedule's auto-confirm rule settled in the last
+    ``days`` days, newest first (#705): what was scheduled against what the
+    bank posted, from the schedule account's side, so a person can see each
+    difference and send one back to review. Only matches still confirmed."""
+    since = clock.ledger_now() - timedelta(days=days)
+    matches = list(
+        session.execute(
+            select(Match)
+            .where(
+                Match.state == "confirmed",
+                Match.auto_rule.is_not(None),
+                Match.decided_at >= since,
+            )
+            .order_by(Match.decided_at.desc(), Match.id)
+        ).scalars()
+    )
+    items: list[dict[str, Any]] = []
+    for match in matches:
+        expected = _load_tx(session, match.expected_id)
+        posted = _load_tx(session, match.posted_id)
+        schedule = session.get(Schedule, expected.schedule_id) if expected.schedule_id else None
+        if schedule is None:
+            continue
+        e_leg = next((p for p in expected.postings if p.account_id == schedule.account_id), None)
+        p_leg = next((p for p in posted.postings if p.account_id == schedule.account_id), None)
+        if e_leg is None or p_leg is None:
+            continue
+        if account_id is not None and account_id not in {
+            p.account_id for p in _real_legs(expected)
+        }:
+            continue
+        other = next(
+            (p.account for p in _real_legs(expected) if p.account_id != schedule.account_id),
+            None,
+        )
+        items.append(
+            {
+                "match_id": match.id,
+                "schedule_id": schedule.id,
+                "label": match_label(expected, other),
+                "account_id": schedule.account_id,
+                "account_name": e_leg.account.name,
+                "expected_date": expected.date,
+                "expected_amount": Decimal(e_leg.amount),
+                "posted_date": posted.date,
+                "posted_amount": Decimal(p_leg.amount),
+                "posted_description": posted.description,
+                "variance": Decimal(p_leg.amount) - Decimal(e_leg.amount),
+                "rule": match.auto_rule,
+                "decided_at": match.decided_at,
+            }
+        )
+    return items
 
 
 # ---------------------------------------------------------------------------

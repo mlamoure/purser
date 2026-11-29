@@ -3,7 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, mockApi, ok, fail } from "../test/api";
-import { accountOut, transferLinkSuggestion, transferPairSuggestion } from "../test/fixtures";
+import {
+  accountOut,
+  matchSuggestion,
+  transferLinkSuggestion,
+  transferPairSuggestion,
+} from "../test/fixtures";
 import { shownText, spokenText } from "../test/a11y";
 import { renderWithProviders } from "../test/render";
 import { meQuery } from "../lib/me";
@@ -43,6 +48,7 @@ function quietDashboard(open: SuggestionOut[] = []) {
       return ok(open.filter((s) => s.kind === query.kind).slice(offset, offset + limit));
     },
     "GET /matching/unmatched": ok([]),
+    "GET /matching/auto-confirmed": ok([]),
     "GET /transactions/review-summary": ok({ total: 0, uncategorized: 0, reconciliation_adjustments: 0, pending: 0, agent_pending: 0, oldest_date: null, accounts: [] }),
   });
 }
@@ -87,7 +93,7 @@ describe("Dashboard — Needs attention", () => {
   it("pages each group and preserves server ordering", async () => {
     quietDashboard([...Array.from({ length: 30 }, (_, n) => schedule(n)), transferPairSuggestion()]);
     renderWithProviders(<Dashboard />);
-    await userEvent.click(await screen.findByRole("button", { name: /Scheduled transactions/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Suggested scheduled transactions/ }));
     expect(await screen.findByText(/Bill 9: monthly/)).toBeInTheDocument();
     expect(screen.queryByText(/Bill 10: monthly/)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Show 10 more of 20" }));
@@ -139,6 +145,50 @@ describe("Dashboard — Needs attention", () => {
     await userEvent.click(review);
     expect(screen.getByRole("link", { name: "5 to review" })).toHaveAttribute("href", "/accounts/a1?needs_review=true");
     expect(within(screen.getByRole("link", { name: "5 to review" }).closest("li")!).getByText("4 with no category · 1 reconciliation adjustment")).toBeInTheDocument();
+  });
+
+  it("confirms the scheduled transactions with small differences in one go (#705)", async () => {
+    const small = (id: string, posted: string) =>
+      matchSuggestion({ id, draft: { ...matchSuggestion().draft, posted_amount: posted } });
+    quietDashboard([small("m-1", "-183.00"), small("m-2", "-178.00"), matchSuggestion({ id: "m-3" })]);
+    mockApi({
+      "POST /suggestions/{suggestion_id}/decide": ok({ suggestion: matchSuggestion({ status: "accepted" }) }),
+    });
+    renderWithProviders(<Dashboard />);
+    const group = await screen.findByRole("button", { name: /Confirm scheduled transactions/ });
+    expect(group).toHaveTextContent("These posted at your bank. Confirm each is the one you scheduled.");
+    await userEvent.click(group);
+    // m-3 differs by 47%: it stays for the person.
+    await userEvent.click(await screen.findByRole("button", { name: "Confirm 2 with small differences" }));
+    const decided = apiMock.POST.mock.calls
+      .filter(([path]) => path === "/suggestions/{suggestion_id}/decide")
+      .map(([, init]) => (init as { params: { path: { suggestion_id: string } } }).params.path.suggestion_id);
+    expect(decided).toEqual(["m-1", "m-2"]);
+    expect(await screen.findAllByText("Confirmed.")).toHaveLength(2);
+  });
+
+  it("lists what schedules' rules confirmed, and sends one back to review (#705)", async () => {
+    quietDashboard();
+    mockApi({
+      "GET /matching/auto-confirmed": ok([
+        {
+          match_id: "mt-1", schedule_id: "sch-1", label: "Example Power", account_id: "a1",
+          account_name: "Checking", expected_date: "2026-11-10", expected_amount: "-120.00",
+          posted_date: "2026-11-11", posted_amount: "-131.40", posted_description: "EXAMPLE POWER",
+          variance: "-11.40", rule: "any", decided_at: "2026-11-11T08:00:00Z",
+        },
+      ]),
+      "POST /matching/{match_id}/review": ok({ match_id: "mt-2", suggestion_id: "s-9" }),
+    });
+    renderWithProviders(<Dashboard />);
+    const summary = await screen.findByText(/^Confirmed automatically/);
+    await userEvent.click(summary);
+    expect(screen.getByText("Example Power")).toBeInTheDocument();
+    expect(screen.getByText(/Checking · -\$131\.40 on Nov 11, 2026 · \$11\.40 more \(10%\) · 1 day late/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Send to review" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/review", {
+      params: { path: { match_id: "mt-1" } },
+    });
   });
 
   it("leaves a reason with no rows out of the breakdown", async () => {

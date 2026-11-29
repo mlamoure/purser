@@ -1,7 +1,8 @@
 """Application settings, sourced from PURSER_* environment variables."""
 
+from decimal import Decimal
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -116,6 +117,23 @@ class Settings(BaseSettings):
     # Feed freshness (#480): a mapped account whose bank balance date is more
     # than this many days old is stale (feed.stale fires once per frozen date).
     feed_stale_days: int = 4
+    # A fixed-amount schedule posting at a new price (#715, decision 146): a
+    # difference counts when it reaches the smaller of the amount and the
+    # percent of the scheduled amount; it is a price change once the latest
+    # `price_change_confirm_after` charges are all at the new amount; and new
+    # schedules start with `price_change_default` (alert | ask | ignore).
+    price_change_min_amount: Decimal = Decimal("1.00")
+    price_change_min_percent: Decimal = Decimal("2")
+    price_change_confirm_after: int = Field(default=2, ge=1, le=6)
+    price_change_default: Literal["alert", "ask", "ignore"] = "alert"
+    # Where MCP event webhooks may be delivered (#721, decision 150): exact
+    # https origins (scheme, host, port), comma-separated in the
+    # environment. Empty by default, so webhook delivery is off until an
+    # admin names an origin; events/poll works without it. The allowlist is
+    # the destination check: a home network's own agent gateway is on a
+    # private address, so "public addresses only" cannot be the rule.
+    # Runtime-editable (Config, Settings -> Agents & API).
+    event_callback_origins: Annotated[tuple[str, ...], NoDecode] = ()
     # The household time zone (#471, decision 105): an IANA name whose
     # calendar date is the ledger day — "today" for schedules, matching,
     # suggestions, the digest, net worth, reconciliation, holdings and
@@ -147,6 +165,15 @@ class Settings(BaseSettings):
         if isinstance(v, (list, tuple)):
             return parse_allowed_hosts(",".join(str(item) for item in v))
         raise ValueError("PURSER_ALLOWED_HOSTS must be a comma-separated list of host names")
+
+    @field_validator("event_callback_origins", mode="before")
+    @classmethod
+    def _callback_origins(cls, v: object) -> tuple[str, ...]:
+        from purser.network import parse_callback_origins
+
+        if isinstance(v, (str, list, tuple)):
+            return parse_callback_origins(v)
+        raise ValueError("PURSER_EVENT_CALLBACK_ORIGINS must be a comma-separated list of origins")
 
     @field_validator("timezone")
     @classmethod

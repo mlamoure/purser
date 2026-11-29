@@ -169,7 +169,13 @@ MATCH_PAIRS = (
 MATCH_PAYEES = tuple(name for pair in MATCH_PAIRS for name in pair[:2])
 MATCH_AMOUNTS = tuple(amount for pair in MATCH_PAIRS for amount in pair[2:])
 MATCH_BANK_TEXT = "CANARY-EVID-BANKTEXT"
-EVIDENCE_TEXTS = (EVIDENCE_PAYEE, *MATCH_PAYEES, MATCH_BANK_TEXT)
+# A schedule whose auto-confirm rule settles its bank row (#705): what
+# "Confirmed automatically" lists — the scheduled and posted amounts, the
+# difference, the payee and the bank's text.
+RULE_PAYEE = "Quillmoor Electric"
+RULE_AMOUNTS = ("-152.38", "-163.91", "-11.53")
+RULE_BANK_TEXT = "CANARY-RULE-BANKTEXT"
+EVIDENCE_TEXTS = (EVIDENCE_PAYEE, *MATCH_PAYEES, MATCH_BANK_TEXT, RULE_PAYEE, RULE_BANK_TEXT)
 
 
 def _bank_row(engine: Engine, *, payee: str, amount: str, on: Any, description: str) -> None:
@@ -250,8 +256,31 @@ def evidence_cards(
             on=today() - timedelta(days=i) + timedelta(days=3),
             description=f"{MATCH_BANK_TEXT}-{i}",
         )
+    r = admin_client.post(
+        "/schedules",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.groceries",
+            "rrule": "FREQ=MONTHLY",
+            "dtstart": today().isoformat(),
+            "amount_type": "estimated",
+            "estimate_basis": "last",
+            "amount": RULE_AMOUNTS[0],
+            "payee": RULE_PAYEE,
+            "auto_confirm": "any",
+        },
+    )
+    assert r.status_code == 201, r.text
+    _bank_row(
+        migrated_engine,
+        payee=RULE_PAYEE,
+        amount=RULE_AMOUNTS[1],
+        on=today() + timedelta(days=1),
+        description=RULE_BANK_TEXT,
+    )
     r = admin_client.post("/matching/run")
     assert r.status_code == 200, r.text
+    assert r.json()["rule_confirmed"] == 1, r.json()
     cards: dict[str, str] = {}
     for card in admin_client.get("/suggestions", params={"status": "all"}).json():
         detail = admin_client.get(f"/suggestions/{card['id']}").json()
@@ -462,6 +491,7 @@ def _urls(
         "/matching/proposed": "/matching/proposed",
         "/matching/unmatched": "/matching/unmatched",
         "/matching/transfer-candidates": "/matching/transfer-candidates",
+        "/matching/auto-confirmed": "/matching/auto-confirmed",
         "/schedules": "/schedules",
         "/schedules/{schedule_id}": f"/schedules/{schedule}",
         "/schedules/instances/{transaction_id}/certainty": (
@@ -485,7 +515,36 @@ def _urls(
         "/positions/{position_id}/events": f"/positions/{position}/events",
         "/lots/{lot_id}": f"/lots/{holdings['lot']}",
         "/awards/{award_id}": f"/awards/{holdings['award']}",
+        # The seeded active budget (#706): its name and notes, and its lines'
+        # own targets, as the MCP budget tools withhold them.
+        "/budgets": "/budgets",
+        "/budgets/{budget_id}": "/budgets/active?history=true",
+        "/budgets/{budget_id}/status": "/budgets/active/status",
+        "/budgets/{budget_id}/history": "/budgets/active/history",
+        "/budgets/suggest": "/budgets/suggest",
     }
+
+
+# Aggregates a route keeps under withhold=amount by decision (DESIGN §3.8,
+# decision 143: history facts are aggregates, on MCP as on REST). The
+# evidence seed lands one bank row a month in one category on purpose (a
+# detected schedule), so a month's total there is that row's amount; these
+# keys are left out of the leak scan, and everything else in the route is
+# scanned (its suggested and scheduled amounts must be withheld).
+AGGREGATE_KEYS = {
+    "/budgets/suggest": ("total", "mean", "median", "low", "high", "trailing_12_total"),
+}
+
+
+def _without_aggregates(path: str, body: str) -> str:
+    keys = AGGREGATE_KEYS.get(path)
+    if not keys:
+        return body
+    data = json.loads(body)
+    for row in data.get("rows", []):
+        for key in keys:
+            row.pop(key, None)
+    return json.dumps(data)
 
 
 # Withholdable routes the seed leaves empty, so the canary proves nothing for
@@ -509,7 +568,11 @@ class TestCanary:
         extra = {
             "extra_texts": EVIDENCE_TEXTS + HOLDING_TEXTS,
             "extra_amounts": (
-                EVIDENCE_AMOUNTS + MATCH_AMOUNTS + HOLDING_AMOUNTS + (holdings["in_lieu_price"],)
+                EVIDENCE_AMOUNTS
+                + MATCH_AMOUNTS
+                + RULE_AMOUNTS
+                + HOLDING_AMOUNTS
+                + (holdings["in_lieu_price"],)
             ),
         }
         leaks = []
@@ -521,7 +584,7 @@ class TestCanary:
             assert r.status_code == 200, (path, r.text)
             if r.json() in ([], {}):
                 empty.append(path)
-            leaks += _leaks(path, r.text, **extra)
+            leaks += _leaks(path, _without_aggregates(path, r.text), **extra)
         # Each evidence-bearing card through the detail route, too.
         for kind, card in sorted(evidence_cards.items()):
             r = admin_client.get(f"/suggestions/{card}?withhold={ALL}", headers=_bearer(seeded))

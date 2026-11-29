@@ -1363,8 +1363,8 @@ def update_category(
 
 @categories_router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_category(category_id: uuid.UUID, token: WriteToken, session: DbSession) -> None:
-    """Delete an UNUSED category (no children, postings, or schedule
-    templates). Used categories are ledger history — rename instead."""
+    """Delete an UNUSED category (no children, postings, schedule templates
+    or budget lines). Used categories are ledger history — rename instead."""
     try:
         ledger.delete_category(session, category_id=category_id, actor_token_id=token.id)
     except ledger.LedgerError as exc:

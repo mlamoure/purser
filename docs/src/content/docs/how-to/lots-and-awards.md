@@ -3,7 +3,7 @@ title: Track tax lots and equity awards
 description: Load a broker's lot list and award schedule into a position entered in Purser, record lot-aware sales and vests, and correct mistakes, through the REST API or MCP.
 ---
 
-A position you [track by hand](../../how-to/manual-holdings/) can also track
+A position [entered in Purser](../../how-to/manual-holdings/) can also track
 its **tax lots**: when each block of shares was acquired, how many remain, and
 what they cost. An account can also hold **equity awards** (grants with a vest
 schedule). Purser stores and checks this data and serves it back. Reading it

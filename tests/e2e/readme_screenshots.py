@@ -19,7 +19,8 @@ agent token so the audit log shows one identifiable answer and one that
 withheld payees, descriptions and amounts on request (#613), and (#596) a hand-tracked
 brokerage account with a year of weekly closes, a house and the mortgage it
 secures, so the Dashboard shows its account groups and the account page its
-balance chart and holdings table. The PNGs are written to
+balance chart and holdings table, and the Budgets page shows seed-demo's
+budget on its last seeded month. The PNGs are written to
 docs/public/screenshots/ in the light scheme, palette-quantized to keep the
 repository small; `--dark DIR` also writes dark-scheme copies to DIR for
 review (they are not committed).
@@ -381,6 +382,21 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     expect(page.get_by_role("img", name="Forecast", exact=False)).to_be_visible()
     # The forecast and the first account's table, not the whole page.
     save("schedules.png", full_page=True, clip={"x": 0, "y": 0, "width": 1280, "height": 1150})
+
+    # Budgets (#706): seed-demo's active budget on the last seeded month,
+    # which shows over and on-track lines (the current month has no
+    # seeded transactions yet).
+    settle(page, "/budgets")
+    page.get_by_role("button", name="Previous month").click()
+    expect(page.get_by_role("region", name="Budget against actual")).to_be_visible()
+    page.wait_for_timeout(600)
+    lines = page.get_by_role("region", name="Budget lines").bounding_box()
+    assert lines is not None
+    save(
+        "budgets.png",
+        full_page=True,
+        clip={"x": 0, "y": 0, "width": 1280, "height": lines["y"] + lines["height"] + 24},
+    )
 
     settle(page, "/settings/agents")
     expect(page.get_by_text("Budget Assistant", exact=True)).to_be_visible()

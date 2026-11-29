@@ -1,19 +1,48 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
 import { formatMoney } from "../lib/money";
 import { EstimatedAmount } from "./EstimatedAmount";
 import { formatDate } from "../lib/dates";
-import { SuggestionCard } from "./SuggestionCard";
+import {
+  confirmableInBulk,
+  matchDifference,
+  type MatchOutcome,
+  SuggestionCard,
+  type SuggestionOut,
+} from "./SuggestionCard";
 import { Badge, Button, Card, CardTitle, ErrorText } from "./ui";
+import {
+  attentionCardId,
+  linkedCardClass,
+  useAttentionTarget,
+  reviewRedirect,
+  useScrollToCard,
+} from "./attentionLink";
+import type { components } from "../api/schema";
 
-type Kind = "match" | "schedule" | "transfer_link" | "transfer_pair" | "split" | "trade_rule";
+type RuleConfirmed = components["schemas"]["RuleConfirmedOut"];
+type Sort = "oldest" | "confidence" | "difference";
+
+type Kind =
+  | "match"
+  | "price_change"
+  | "schedule"
+  | "transfer_link"
+  | "transfer_pair"
+  | "split"
+  | "trade_rule";
 const groups: { kind: Kind; title: string; help: string }[] = [
   {
     kind: "match",
-    title: "Payment matches",
-    help: "Compare an expected payment with a bank transaction.",
+    title: "Confirm scheduled transactions",
+    help: "These posted at your bank. Confirm each is the one you scheduled.",
+  },
+  {
+    kind: "price_change",
+    title: "Price changes",
+    help: "A fixed bill now posts at a new amount.",
   },
   {
     kind: "transfer_pair",
@@ -27,8 +56,8 @@ const groups: { kind: Kind; title: string; help: string }[] = [
   },
   {
     kind: "schedule",
-    title: "Scheduled transactions",
-    help: "Review a pattern before adding it to your forecast.",
+    title: "Suggested scheduled transactions",
+    help: "Add a pattern Purser found to your forecast.",
   },
   {
     kind: "transfer_link",
@@ -63,12 +92,16 @@ function Cards({
   total,
   account,
   sort,
+  focus,
 }: {
   kind: Kind;
   total: number;
   account: string;
-  sort: "oldest" | "confidence";
+  sort: Sort;
+  /** A linked card (#719): pages load until it is shown, then it scrolls into view. */
+  focus: string | null;
 }) {
+  const qc = useQueryClient();
   const pages = useInfiniteQuery({
     queryKey: ["suggestions", kind, account, sort],
     initialPageParam: 0,
@@ -92,7 +125,43 @@ function Cards({
       return last.length === 10 && loaded < total ? loaded : undefined;
     },
   });
-  const cards = pages.data?.pages.flat() ?? [];
+  // A match card someone just decided leaves the server's list at once; it
+  // stays here, decided, so its Undo is still in reach (#705).
+  const [kept, setKept] = useState<Map<string, { card: SuggestionOut; outcome?: MatchOutcome }>>(
+    () => new Map(),
+  );
+  const keep = (card: SuggestionOut, outcome?: MatchOutcome) =>
+    setKept((m) => new Map(m).set(card.id, { card, outcome }));
+  const fetched = pages.data?.pages.flat() ?? [];
+  const fetchedIds = new Set(fetched.map((c) => c.id));
+  const cards = [...[...kept.values()].filter((k) => !fetchedIds.has(k.card.id)).map((k) => k.card), ...fetched];
+  const bulk = fetched.filter((c) => !kept.has(c.id) && confirmableInBulk(c));
+  const focusShown = !!focus && fetchedIds.has(focus);
+  useEffect(() => {
+    if (focus && !focusShown && pages.hasNextPage && !pages.isFetchingNextPage)
+      void pages.fetchNextPage();
+  }, [focus, focusShown, pages]);
+  useScrollToCard(focus, focusShown);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const confirmAll = useMutation({
+    mutationFn: async (batch: SuggestionOut[]) => {
+      const failed: string[] = [];
+      for (const card of batch) {
+        const { error } = await api.POST("/suggestions/{suggestion_id}/decide", {
+          params: { path: { suggestion_id: card.id } },
+          body: { decision: "accept", reject_scope: "exact" },
+        });
+        if (error) failed.push(errorDetail(error));
+        else keep(card, "accepted");
+      }
+      return failed;
+    },
+    onSuccess: (failed) => {
+      setBulkError(failed.length ? `${failed.length} could not be confirmed: ${failed[0]}` : null);
+      for (const key of ["suggestions", "late-bills", "schedules", "needs-review", "register"])
+        qc.invalidateQueries({ queryKey: [key] });
+    },
+  });
   return (
     <div className="mt-3 space-y-3">
       {pages.isPending && <p role="status">Loading suggestions…</p>}
@@ -109,8 +178,27 @@ function Cards({
           </Button>
         </>
       )}
+      {kind === "match" && bulk.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={confirmAll.isPending}
+            onClick={() => confirmAll.mutate(bulk)}
+          >
+            Confirm {bulk.length} with small differences
+          </Button>
+          {bulkError && <ErrorText>{bulkError}</ErrorText>}
+        </div>
+      )}
       {cards.map((s) => (
-        <SuggestionCard key={s.id} suggestion={s} />
+        <div key={s.id} id={attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
+          <SuggestionCard
+            suggestion={s}
+            outcome={kept.get(s.id)?.outcome}
+            onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
+          />
+        </div>
       ))}
       {pages.hasNextPage && (
         <Button
@@ -118,17 +206,99 @@ function Cards({
           disabled={pages.isFetchingNextPage}
           onClick={() => pages.fetchNextPage()}
         >
-          Show {Math.min(10, total - cards.length)} more of {total - cards.length}
+          Show {Math.min(10, total - fetched.length)} more of {total - fetched.length}
         </Button>
       )}
     </div>
   );
 }
 
+/** What schedules' auto-confirm rules settled this week (#705, decision 142):
+ * each difference nobody reviewed, with Send to review. */
+function AutoConfirmed({ rows, focus }: { rows: RuleConfirmed[]; focus: string | null }) {
+  useScrollToCard(focus || null, rows.some((r) => r.match_id === focus));
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const review = useMutation({
+    mutationFn: async (matchId: string) => {
+      const { error: err } = await api.POST("/matching/{match_id}/review", {
+        params: { path: { match_id: matchId } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      for (const key of ["auto-confirmed", "suggestions", "late-bills", "schedules", "register"])
+        qc.invalidateQueries({ queryKey: [key] });
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+  return (
+    <details className="mt-3 border-t border-border pt-3" open={focus !== null || undefined}>
+      <summary className="cursor-pointer font-medium">
+        Confirmed automatically <Badge>{rows.length}</Badge>
+      </summary>
+      <p className="my-2 text-xs text-muted-foreground">
+        The last 7 days, by each schedule's rule.
+      </p>
+      <ul className="divide-y divide-border">
+        {rows.map((r) => (
+          <li
+            key={r.match_id}
+            id={attentionCardId(r.match_id)}
+            className={`flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${r.match_id === focus ? linkedCardClass : ""}`}
+          >
+            <div className="min-w-0 break-words">
+              <p className="font-medium">{r.label}</p>
+              <p className="text-xs text-muted-foreground">
+                {r.account_name} · {formatMoney(r.posted_amount)} on {formatDate(r.posted_date)} ·{" "}
+                {
+                  matchDifference({
+                    expected_id: "",
+                    posted_id: r.match_id,
+                    account: "",
+                    label: r.label,
+                    expected_date: r.expected_date,
+                    expected_amount: r.expected_amount,
+                    posted_date: r.posted_date,
+                    posted_amount: r.posted_amount,
+                    variance: r.variance,
+                  }).text
+                }
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={review.isPending}
+              onClick={() => review.mutate(r.match_id)}
+            >
+              Send to review
+            </Button>
+          </li>
+        ))}
+      </ul>
+      {error && <ErrorText>{error}</ErrorText>}
+    </details>
+  );
+}
+
+/** A review link (#719) forwards to the account's register before the card
+ * reads anything; every other visit renders the card. */
 export default function NeedsAttention() {
+  const [params] = useSearchParams();
+  const forward = reviewRedirect(params);
+  return forward ? <Navigate replace to={forward} /> : <AttentionCard />;
+}
+
+function AttentionCard() {
   const [account, setAccount] = useState("");
-  const [sort, setSort] = useState<"oldest" | "confidence">("oldest");
-  const [expanded, setExpanded] = useState<Kind | null>(null);
+  const [sort, setSort] = useState<Sort>("oldest");
+  // A link from the needs_attention tool opens its group and card (#719).
+  const target = useAttentionTarget();
+  const [expanded, setExpanded] = useState<Kind | null>(
+    () => groups.find((g) => g.kind === target.group)?.kind ?? null,
+  );
   const counts = useQuery({
     queryKey: ["suggestions", "counts", account],
     queryFn: async () => {
@@ -167,6 +337,16 @@ export default function NeedsAttention() {
       return data ?? [];
     },
   });
+  const autoConfirmed = useQuery({
+    queryKey: ["auto-confirmed", account],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/matching/auto-confirmed", {
+        params: { query: { ...(account ? { account } : {}) } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data ?? [];
+    },
+  });
   const queries = [counts, late, review, accounts];
   const loading = queries.some((q) => q.isPending);
   const failed = queries.some((q) => q.isError);
@@ -180,6 +360,8 @@ export default function NeedsAttention() {
   const proposals = account
     ? (reviewAccounts[0]?.agent_pending ?? 0)
     : (review.data?.agent_pending ?? 0);
+  const linkedBill = target.group === "late_bills" ? target.card : null;
+  useScrollToCard(linkedBill, bills.some((b) => b.transaction_id === linkedBill));
   const allClear =
     !loading && !failed && counts.data?.total === 0 && !bills.length && !reviewTotal && !proposals;
 
@@ -188,9 +370,7 @@ export default function NeedsAttention() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <CardTitle className="mb-1">Needs attention</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            Resolve exceptions, then review suggestions and the transactions that need review.
-          </p>
+          <p className="text-sm text-muted-foreground">What Purser needs you to decide.</p>
         </div>
         <Link to="/schedules" className="text-sm text-primary underline">
           Manage scheduled transactions
@@ -217,10 +397,11 @@ export default function NeedsAttention() {
           <select
             className={selectClass}
             value={sort}
-            onChange={(e) => setSort(e.target.value as typeof sort)}
+            onChange={(e) => setSort(e.target.value as Sort)}
           >
             <option value="oldest">Oldest first</option>
-            <option value="confidence">Strongest pattern first</option>
+            <option value="confidence">Strongest first</option>
+            <option value="difference">Largest difference first</option>
           </select>
         </label>
       </div>
@@ -254,17 +435,17 @@ export default function NeedsAttention() {
       {bills.length > 0 && (
         <section className="mb-4 rounded-lg border border-warning/40 p-3">
           <h3 className="font-medium">
-            Expected payments not seen <Badge variant="amber">{bills.length}</Badge>
+            Scheduled transactions not seen <Badge variant="amber">{bills.length}</Badge>
           </h3>
           <p className="mt-1 text-xs text-muted-foreground">
-            Past the expected date does not prove a missed payment. Check the statement, estimate
-            and bank posting before acting.
+            Past their date with no bank transaction yet. Check the account before acting.
           </p>
           <ul className="mt-3 divide-y divide-border">
             {bills.map((b) => (
               <li
                 key={b.transaction_id}
-                className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                id={attentionCardId(b.transaction_id)}
+                className={`flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${b.transaction_id === linkedBill ? linkedCardClass : ""}`}
               >
                 <div className="min-w-0 break-words">
                   <p className="font-medium">{b.description || b.payee || "Expected payment"}</p>
@@ -316,14 +497,26 @@ export default function NeedsAttention() {
               </button>
               {expanded === g.kind && (
                 <div id={`attention-${g.kind}`}>
-                  <Cards kind={g.kind} total={counts.data![g.kind]} account={account} sort={sort} />
+                  <Cards
+                    kind={g.kind}
+                    total={counts.data![g.kind]}
+                    account={account}
+                    sort={sort}
+                    focus={target.group === g.kind ? target.card : null}
+                  />
                 </div>
               )}
             </section>
           ))}
       </div>
+      {(autoConfirmed.data?.length ?? 0) > 0 && (
+        <AutoConfirmed
+          rows={autoConfirmed.data!}
+          focus={target.group === "auto_confirmed" ? (target.card ?? "") : null}
+        />
+      )}
       {(reviewTotal > 0 || proposals > 0) && (
-        <details className="mt-3 border-t border-border pt-3">
+        <details className="mt-3 border-t border-border pt-3" open={target.group === "review" || undefined}>
           <summary className="cursor-pointer font-medium">
             Transactions that need review <Badge variant="amber">{reviewTotal}</Badge>
             {reviewCounts && reviewTotal > 0 && ` · ${reasonBreakdown(reviewCounts)}`}

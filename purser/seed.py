@@ -1,17 +1,18 @@
 """`purser seed-demo` — a small realistic dataset (a few accounts,
-two months of transactions, one transfer pair, one recurring bill) so
-matching, forecasting, and the Grafana views have something to show."""
+two months of transactions, one transfer pair, one recurring bill and an
+active budget) so matching, forecasting, budgets and the Grafana views have
+something to show."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from purser import audit, clock, matching, schedules
+from purser import audit, budgets, clock, matching, schedules
 from purser import ledger as ledger_service
 from purser.core import ledger as core
-from purser.models import Account, Transaction
+from purser.models import Account, Budget, Transaction
 
 DEMO_SPEND = [
     # (day offset, account, category, amount, payee)
@@ -24,6 +25,59 @@ DEMO_SPEND = [
     (19, "assets.checking", "expenses.housing", "-1850.00", "Landlord LLC"),
     (24, "liabilities.citicard", "expenses.groceries", "-64.90", "Trader Joes"),
 ]
+
+
+DEMO_BUDGET = "Demo budget"
+# (category, period, amount) against DEMO_SPEND's months, each of which
+# spends 251.35 on groceries, 86.45 on dining (6.25 of it coffee), 118.55 on
+# utilities and 1850.00 on housing, and earns 4800.00. In a seeded month
+# housing (1850.00 of 1800.00) and dining (86.45 of 75.00) are over while
+# groceries, coffee and salary are on track; in the current month, before
+# the rent schedule's 19th, housing is projected over (its 1850.00 still to
+# come). Utilities is the yearly line, coffee a sub-allocation of dining.
+DEMO_BUDGET_LINES = [
+    ("income.salary", "monthly", "4800.00"),
+    ("expenses.housing", "monthly", "1800.00"),
+    ("expenses.groceries", "monthly", "300.00"),
+    ("expenses.dining", "monthly", "75.00"),
+    ("expenses.dining.coffee", "monthly", "10.00"),
+    ("expenses.utilities", "yearly", "1200.00"),
+]
+
+
+def _seed_budget(session: Session, starts_on: date) -> int:
+    """The demo budget, through the budget service like any other caller.
+    Idempotent: an unarchived budget of that name is left alone. It is made
+    active only when no budget is, so a forced seed never takes over a
+    budget someone already tracks. Every line names its effective_from (the
+    budget's start; January 1 for the yearly line), so the seed does not
+    depend on the service's defaults for lines given at creation."""
+    taken = session.execute(
+        select(Budget.id).where(
+            func.lower(Budget.name) == DEMO_BUDGET.lower(), Budget.archived_at.is_(None)
+        )
+    ).first()
+    if taken is not None:
+        return 0
+    active = session.execute(select(Budget.id).where(Budget.is_active)).first()
+    budgets.create_budget(
+        session,
+        name=DEMO_BUDGET,
+        notes="Synthetic demo budget sized against the seeded transactions.",
+        starts_on=starts_on,
+        lines=[
+            budgets.LineChange(
+                category=category,
+                period=period,
+                amount=Decimal(amount),
+                effective_from=starts_on if period == "monthly" else starts_on.replace(month=1),
+            )
+            for category, period, amount in DEMO_BUDGET_LINES
+        ],
+        activate=active is None,
+        token=None,
+    )
+    return 1
 
 
 def _has_user_data(session: Session) -> bool:
@@ -153,7 +207,16 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
         token=None,
     )
     matching.run_matching(session)
-    return {"accounts": 12, "transactions": created, "schedules": 2}
+    # The budget starts with the seeded history (the first of two months
+    # ago), so both seeded months are judged against it.
+    last_month = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
+    seeded_budgets = _seed_budget(session, (last_month - timedelta(days=1)).replace(day=1))
+    return {
+        "accounts": 12,
+        "transactions": created,
+        "schedules": 2,
+        "budgets": seeded_budgets,
+    }
 
 
 def seed_demo_command(*, force: bool = False) -> None:

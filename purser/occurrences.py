@@ -71,20 +71,24 @@ def amount_of(tx: Transaction, schedule: Schedule) -> Decimal:
 
 
 def rule_states(schedule: Schedule) -> tuple[str, str]:
-    # Accepting a detected pattern is not evidence of a particular obligation.
-    inferred = schedule.source == "detected"
+    """The amount and date states a schedule's rule gives its occurrences:
+    what the person declared — a fixed or estimated amount, a fixed or
+    estimated date — never where the schedule came from (#709, decision 144).
+    A detected pattern is inferred while it is only a suggestion; accepting
+    it is the person's decision, and from then on its rule is as declared as
+    one they typed in (``source`` is provenance only, #347)."""
     # A card payment sized from its statement cycle is an estimate (#674).
     cycle = schedule.payment_amount is not None
     return (
-        "estimated" if inferred or cycle or schedule.amount_type == "estimated" else "confirmed",
-        "estimated" if inferred or schedule.date_type == "estimated" else "confirmed",
+        "estimated" if cycle or schedule.amount_type == "estimated" else "confirmed",
+        "estimated" if schedule.date_type == "estimated" else "confirmed",
     )
 
 
 def _basis(schedule: Schedule) -> str:
     if schedule.payment_amount is not None:
         return "statement_cycle"  # a card payment sized from its statement cycle (#674)
-    return schedule.estimate_basis or ("history" if schedule.source == "detected" else "fixed")
+    return schedule.estimate_basis or "fixed"
 
 
 def ensure(

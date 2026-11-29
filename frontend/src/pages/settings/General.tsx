@@ -4,6 +4,7 @@ import { configQuery } from "../../lib/config";
 import { QueryState } from "../../components/QueryState";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { Saved, selectClass, useSaveConfig, type ConfigOut } from "./saveConfig";
+import { PRICE_CHANGE_LABELS } from "../../lib/labels";
 
 /** IANA zones the browser knows, for the time zone suggestions. UTC first:
  * some engines leave it out of supportedValuesOf. */
@@ -157,6 +158,97 @@ function LinksCard({ initial }: { initial: ConfigOut }) {
 
 /** Settings -> General (#542): how the household's ledger behaves and how
  * it is shown. Admin-only, like every GET/PUT /config section. */
+/** Price changes on fixed-amount bills (#715, decision 146): what counts as a
+ * new price, how many charges must agree, and what new schedules do. */
+function PriceChangesCard({ initial }: { initial: ConfigOut }) {
+  const v = initial.values;
+  const [minAmount, setMinAmount] = useState(v.price_change_min_amount);
+  const [minPercent, setMinPercent] = useState(v.price_change_min_percent);
+  const [confirmAfter, setConfirmAfter] = useState(v.price_change_confirm_after);
+  const [mode, setMode] = useState(v.price_change_default);
+  const [error, setError] = useState<string | null>(null);
+  const save = useSaveConfig(setError);
+  const id = useId();
+
+  return (
+    <Card>
+      <CardTitle>Price changes</CardTitle>
+      <p className="mb-4 text-sm text-muted-foreground">
+        When a fixed bill posts at a new amount. A change counts when it reaches either the
+        amount or the percent of the bill.
+      </p>
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-amount`}>Smallest change</Label>
+          <Input
+            id={`${id}-amount`}
+            className="w-24"
+            inputMode="decimal"
+            value={minAmount}
+            onChange={(e) => setMinAmount(e.target.value)}
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-percent`}>or percent</Label>
+          <Input
+            id={`${id}-percent`}
+            className="w-20"
+            inputMode="decimal"
+            value={minPercent}
+            onChange={(e) => setMinPercent(e.target.value)}
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-repeat`}>Charges at the new price before alerting</Label>
+          <select
+            id={`${id}-repeat`}
+            className={selectClass}
+            value={confirmAfter}
+            onChange={(e) => setConfirmAfter(Number(e.target.value))}
+          >
+            {[1, 2, 3, 4, 5, 6].map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-mode`}>New schedules</Label>
+          <select
+            id={`${id}-mode`}
+            className={selectClass}
+            value={mode}
+            onChange={(e) => setMode(e.target.value as typeof mode)}
+          >
+            {Object.entries(PRICE_CHANGE_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <Button
+          disabled={save.isPending || !minAmount.trim() || !minPercent.trim()}
+          onClick={() => {
+            setError(null);
+            save.mutate({
+              price_change_min_amount: minAmount.trim(),
+              price_change_min_percent: minPercent.trim(),
+              price_change_confirm_after: confirmAfter,
+              price_change_default: mode,
+            });
+          }}
+        >
+          Save
+        </Button>
+      </div>
+      <Saved visible={save.isSuccess} />
+      <ErrorText>{error}</ErrorText>
+    </Card>
+  );
+}
+
 export default function General() {
   const config = useQuery(configQuery);
   if (!config.data) return <QueryState query={config} what="settings" />;
@@ -165,6 +257,7 @@ export default function General() {
     <div className="space-y-6">
       <TimeZoneCard initial={config.data} />
       <TransfersCard initial={config.data} />
+      <PriceChangesCard initial={config.data} />
       <LinksCard initial={config.data} />
     </div>
   );

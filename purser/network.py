@@ -222,3 +222,67 @@ GUIDE_SECTION = "/tutorials/ai-setup/#use-purser-from-another-machine-on-the-hom
 def guide_url(docs_url: str | None) -> str:
     """The setup guide's home-network section, on the configured docs site."""
     return f"{(docs_url or DOCS_SITE).rstrip('/')}{GUIDE_SECTION}"
+
+
+# -- Where MCP event webhooks may go (#721, decision 150) --------------------
+
+CALLBACK_SETTING = "PURSER_EVENT_CALLBACK_ORIGINS"
+CALLBACK_EXAMPLE = "https://agent-gateway.example.com,https://192.168.1.30:8443"
+
+
+def parse_callback_origin(raw: str) -> str:
+    """One allowed callback origin, normalized to ``https://host[:port]``
+    (the default port left out, so two spellings compare equal). Refuses
+    anything that is not exactly an https origin: no path, query, fragment,
+    credentials or wildcard. ``ValueError`` names the entry."""
+    entry = raw.strip()
+    try:
+        parts = urlsplit(entry)
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"{CALLBACK_SETTING}: {entry!r} has an invalid port") from None
+    why = None
+    if parts.scheme.lower() != "https":
+        why = "is not an https origin (MCP event webhooks are delivered over https only)"
+    elif not parts.hostname:
+        why = "names no host"
+    elif any(c in entry for c in "*?"):
+        why = "is a wildcard; list exact origins"
+    elif parts.username is not None or parts.password is not None:
+        why = "carries credentials"
+    elif parts.path not in ("", "/") or parts.query or parts.fragment:
+        why = "has a path, query or fragment; list the origin only (scheme, host and port)"
+    if why is not None:
+        raise ValueError(
+            f"{CALLBACK_SETTING}: {entry!r} {why}. List https origins separated by commas, "
+            f"for example {CALLBACK_EXAMPLE}."
+        )
+    del port  # validated above; normalize_origin re-reads it
+    return normalize_origin(entry.rstrip("/"))
+
+
+def parse_callback_origins(raw: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """The setting's origins, normalized and without repeats. Accepts the
+    environment's comma-separated string or a list (the runtime setting)."""
+    items = raw.split(",") if isinstance(raw, str) else [str(item) for item in raw]
+    out: dict[str, None] = {}
+    for item in items:
+        if item.strip():
+            out[parse_callback_origin(item)] = None
+    return tuple(out)
+
+
+def callback_origin(url: str) -> str | None:
+    """The origin a callback URL delivers to, or None when the URL is not an
+    absolute https URL without credentials or a fragment (spec: a callback
+    must be https)."""
+    try:
+        parts = urlsplit(url.strip())
+        parts.port  # noqa: B018 - raises on a malformed port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None or parts.fragment:
+        return None
+    return normalize_origin(url)

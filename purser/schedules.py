@@ -65,6 +65,15 @@ NEXT_DUE_LOOKAHEAD_DAYS = 366
 AMOUNT_TYPES = ("fixed", "estimated")
 ESTIMATE_BASES = tuple(b.value for b in core_forecasting.EstimateBasis)
 AUTOPOST_POLICIES = ("auto_post", "wait_for_match", "reminder_only")
+# The auto-confirm rule's date window can be no wider than the matcher's own
+# candidate window (decision 142).
+AUTO_CONFIRM_MAX_DAYS = core_matching.DATE_WINDOW_DAYS
+AUTO_CONFIRM_DEFAULT_DAYS = 3
+# The percentages the review card offers after a confirm, smallest first: the
+# smallest one the schedule's recent differences all fit inside.
+AUTO_CONFIRM_OFFER_STEPS = (Decimal(1), Decimal(2), Decimal(5), Decimal(10), Decimal(25))
+AUTO_CONFIRM_OFFER_HISTORY = 6
+AUTO_CONFIRM_OFFER_MIN_CONFIRMED = 2
 # How far a card statement's due date may sit from the payment instance it
 # addresses by card (#351): a statement names the cycle's due date, and the
 # instance's date is the rule's slot or the user's override.
@@ -244,6 +253,56 @@ def resolve_labels(
     return label, payee_name, memo
 
 
+@dataclass(frozen=True)
+class AutoConfirmFields:
+    mode: str = "ask"
+    amount: Decimal | None = None
+    percent: Decimal | None = None
+    days: int = AUTO_CONFIRM_DEFAULT_DAYS
+
+
+def _decimal_places(value: Decimal) -> int:
+    exponent = value.normalize().as_tuple().exponent
+    return -exponent if isinstance(exponent, int) and exponent < 0 else 0
+
+
+def _validate_auto_confirm(
+    mode: str, amount: Decimal | None, percent: Decimal | None, days: int | None
+) -> AutoConfirmFields:
+    """The auto-confirm rule (decision 142): ``ask``, ``within`` with an
+    amount and/or a percent of the scheduled amount, or ``any``; dates within
+    0 to 5 days. A tolerance sent with ``ask`` or ``any`` is refused rather
+    than dropped, so a caller never believes it set one."""
+    if mode not in core_matching.AUTO_CONFIRM_MODES:
+        raise LedgerError("auto_confirm must be ask | within | any")
+    if days is None:
+        days = AUTO_CONFIRM_DEFAULT_DAYS
+    if not 0 <= days <= AUTO_CONFIRM_MAX_DAYS:
+        raise LedgerError(f"auto_confirm_days must be 0 to {AUTO_CONFIRM_MAX_DAYS}")
+    if amount is not None and (not amount.is_finite() or amount < 0 or _decimal_places(amount) > 4):
+        raise LedgerError("auto_confirm_amount must be 0 or more, with at most 4 decimal places")
+    if percent is not None and not (
+        percent.is_finite() and 0 < percent <= 100 and _decimal_places(percent) <= 2
+    ):
+        raise LedgerError("auto_confirm_percent must be more than 0 and at most 100 (2 decimals)")
+    if mode == "within" and amount is None and percent is None:
+        raise LedgerError(
+            "auto_confirm=within needs auto_confirm_amount or auto_confirm_percent (or both)"
+        )
+    if mode != "within" and (amount is not None or percent is not None):
+        raise LedgerError(
+            "auto_confirm_amount and auto_confirm_percent apply only to auto_confirm=within"
+        )
+    # Stored as NUMERIC(20,4) / NUMERIC(5,2): quantized here, so what the
+    # caller reads back now is what the database will hold.
+    return AutoConfirmFields(
+        mode=mode,
+        amount=amount.quantize(Decimal("0.0001")) if amount is not None else None,
+        percent=percent.quantize(Decimal("0.01")) if percent is not None else None,
+        days=days,
+    )
+
+
 def create_schedule(
     session: Session,
     *,
@@ -267,6 +326,11 @@ def create_schedule(
     payment_amount: str | None = None,
     later_estimate: str | None = None,
     later_window: int | None = None,
+    auto_confirm: str = "ask",
+    auto_confirm_amount: Decimal | None = None,
+    auto_confirm_percent: Decimal | None = None,
+    auto_confirm_days: int | None = None,
+    on_price_change: str | None = None,
 ) -> Schedule | Suggestion:
     """Create an ACTIVE schedule and materialize it. With ``propose`` the
     caller asks instead (#436): a **suggestion** carrying the validated draft
@@ -291,6 +355,19 @@ def create_schedule(
         raise LedgerError(f"{account.path} is closed; reopen it before scheduling against it")
     if autopost_policy not in AUTOPOST_POLICIES:
         raise LedgerError("autopost_policy must be auto_post | wait_for_match | reminder_only")
+    rule = _validate_auto_confirm(
+        auto_confirm, auto_confirm_amount, auto_confirm_percent, auto_confirm_days
+    )
+    if propose and rule.mode != "ask":
+        raise LedgerError(
+            "a proposed schedule starts at auto_confirm=ask; the person who accepts it sets a rule"
+        )
+    from purser import price_changes
+
+    if on_price_change is None:
+        on_price_change = price_changes.default_mode()
+    elif on_price_change not in price_changes.MODES:
+        raise LedgerError("on_price_change must be alert | ask | ignore")
     if counterparty_account_ref is not None and category_path is not None:
         raise LedgerError("a schedule is either a transfer (counterparty) or flat (category)")
     counterparty = _resolve_counterparty(session, account, counterparty_account_ref)
@@ -400,6 +477,11 @@ def create_schedule(
         currency=account.currency.strip(),
         next_due=upcoming[0] if upcoming else None,
         autopost_policy=autopost_policy,
+        auto_confirm=rule.mode,
+        auto_confirm_amount=rule.amount,
+        auto_confirm_percent=rule.percent,
+        auto_confirm_days=rule.days,
+        on_price_change=on_price_change,
         source=source,
         status=status,
     )
@@ -421,6 +503,7 @@ def create_schedule(
             "payment_amount": cycle.payment_amount,
             "later_estimate": cycle.later_estimate,
             "later_window": cycle.later_window,
+            **_auto_confirm_audit(schedule),
             "source": source,
             "status": status,
         },
@@ -435,8 +518,25 @@ def _require_write(token: ApiToken, what: str) -> None:
         raise LedgerError(f"{what} requires write scope")
 
 
+def _auto_confirm_audit(schedule: Schedule) -> dict[str, Any]:
+    return {
+        "on_price_change": schedule.on_price_change,
+        "auto_confirm": schedule.auto_confirm,
+        "auto_confirm_amount": (
+            str(schedule.auto_confirm_amount) if schedule.auto_confirm_amount is not None else None
+        ),
+        "auto_confirm_percent": (
+            str(schedule.auto_confirm_percent)
+            if schedule.auto_confirm_percent is not None
+            else None
+        ),
+        "auto_confirm_days": schedule.auto_confirm_days,
+    }
+
+
 def _schedule_audit_shape(schedule: Schedule) -> dict[str, Any]:
     return {
+        **_auto_confirm_audit(schedule),
         "name": schedule.name,
         "memo": schedule.memo,
         "rrule": schedule.rrule,
@@ -465,6 +565,8 @@ class UpdatedSchedule:
 
     schedule: Schedule
     relabeled: int
+    # Waiting proposals a newly set auto-confirm rule settled at once (#705).
+    auto_confirmed: int = 0
 
 
 def _rule_payee_name(session: Session, schedule: Schedule) -> str | None:
@@ -554,6 +656,11 @@ def update_schedule(
     later_estimate: str | None = None,
     later_window: int | None = None,
     cycle_set: bool = False,
+    auto_confirm: str | None = None,
+    auto_confirm_amount: Decimal | None = None,
+    auto_confirm_percent: Decimal | None = None,
+    auto_confirm_days: int | None = None,
+    on_price_change: str | None = None,
 ) -> UpdatedSchedule:
     """Edit the rule (write scope). Live, un-pinned instances are resynced:
     slots the new rule no longer produces are voided-and-released, amounts
@@ -567,7 +674,13 @@ def update_schedule(
     sent ``payment_amount`` / ``later_estimate`` / ``later_window`` replace
     the current ones (an unsent mode keeps its value), and all three None
     turns statement-cycle sizing off. A schedule that stops being a transfer
-    to a card loses them."""
+    to a card loses them.
+
+    The auto-confirm rule (decision 142) changes when ``auto_confirm`` is
+    sent: the sent mode with the sent tolerance (``within`` needs one; the
+    others carry none) and days (default 3). Days alone adjust the current
+    rule. Setting ``within`` or ``any`` settles the schedule's waiting
+    proposals the rule covers at once (``auto_confirmed``)."""
     _require_write(token, "editing a schedule")
     schedule = get_schedule(session, schedule_id)
     if schedule.status == "ended":
@@ -654,6 +767,42 @@ def update_schedule(
         if autopost_policy not in AUTOPOST_POLICIES:
             raise LedgerError("autopost_policy must be auto_post | wait_for_match | reminder_only")
         schedule.autopost_policy = autopost_policy
+    if on_price_change is not None:
+        from purser import price_changes
+
+        if on_price_change not in price_changes.MODES:
+            raise LedgerError("on_price_change must be alert | ask | ignore")
+        schedule.on_price_change = on_price_change
+    rule_changed = False
+    if any(
+        v is not None
+        for v in (auto_confirm, auto_confirm_amount, auto_confirm_percent, auto_confirm_days)
+    ):
+        if auto_confirm is None and (
+            auto_confirm_amount is not None or auto_confirm_percent is not None
+        ):
+            raise LedgerError("send auto_confirm=within with its tolerance")
+        rule = _validate_auto_confirm(
+            auto_confirm or schedule.auto_confirm,
+            auto_confirm_amount if auto_confirm is not None else schedule.auto_confirm_amount,
+            auto_confirm_percent if auto_confirm is not None else schedule.auto_confirm_percent,
+            auto_confirm_days if auto_confirm_days is not None else schedule.auto_confirm_days,
+        )
+        rule_changed = (
+            rule.mode,
+            rule.amount,
+            rule.percent,
+            rule.days,
+        ) != (
+            schedule.auto_confirm,
+            schedule.auto_confirm_amount,
+            schedule.auto_confirm_percent,
+            schedule.auto_confirm_days,
+        )
+        schedule.auto_confirm = rule.mode
+        schedule.auto_confirm_amount = rule.amount
+        schedule.auto_confirm_percent = rule.percent
+        schedule.auto_confirm_days = rule.days
     name = _clean(name)
     if name is not None or payee_name is not None or memo is not None or shape_changed:
         # Fields not sent keep their value; "" clears the payee or the memo.
@@ -712,7 +861,46 @@ def update_schedule(
         old_payee_name=old_payee_name,
         actor_token_id=token.id,
     )
-    return UpdatedSchedule(schedule=schedule, relabeled=relabeled)
+    auto_confirmed = 0
+    if rule_changed and schedule.status == "active":
+        from purser import matching  # function-local: matching imports this module
+
+        auto_confirmed = matching.apply_auto_confirm(session, schedule)
+    # A new amount or setting decides whether a price-change card still
+    # applies (decision 146).
+    from purser import price_changes
+
+    price_changes.check(session, schedule, actor_token_id=token.id)
+    return UpdatedSchedule(schedule=schedule, relabeled=relabeled, auto_confirmed=auto_confirmed)
+
+
+def auto_confirm_offer(session: Session, schedule: Schedule) -> dict[str, Any] | None:
+    """What the review card offers after a person confirms one of this
+    schedule's occurrences (#705): None unless the schedule still asks and
+    has at least two confirmed matches; else how many, and the smallest
+    offered percentage its last six differences all fit inside (None when one
+    was over 25%: then only "any amount" is offered)."""
+    if schedule.auto_confirm != "ask" or schedule.status != "active":
+        return None
+    rows = session.execute(
+        select(Match, Transaction)
+        .join(Transaction, Transaction.id == Match.expected_id)
+        .options(selectinload(Transaction.postings))
+        .where(Transaction.schedule_id == schedule.id, Match.state == "confirmed")
+        .order_by(Transaction.date.desc(), Match.id)
+    ).all()
+    if len(rows) < AUTO_CONFIRM_OFFER_MIN_CONFIRMED:
+        return None
+    ratios: list[Decimal] = []
+    for match, expected in rows[:AUTO_CONFIRM_OFFER_HISTORY]:
+        leg = next((p for p in expected.postings if p.account_id == schedule.account_id), None)
+        if leg is None or Decimal(leg.amount) == 0:
+            continue
+        variance = abs(Decimal(match.variance)) if match.variance is not None else Decimal(0)
+        ratios.append(variance * 100 / abs(Decimal(leg.amount)))
+    worst = max(ratios, default=Decimal(0))
+    percent = next((step for step in AUTO_CONFIRM_OFFER_STEPS if worst <= step), None)
+    return {"schedule_id": schedule.id, "confirmed": len(rows), "suggested_percent": percent}
 
 
 def _set_status(
@@ -779,6 +967,16 @@ def end_schedule(session: Session, *, schedule_id: uuid.UUID, token: ApiToken) -
 RECURRING_ITEM_CAP = 8  # keeps the structuredContent inside guardrail 6's budget
 
 
+def monthly_cost(rrule: str, amount: Decimal) -> Decimal:
+    """A per-occurrence amount as a monthly figure, rounded to cents: what
+    ``list_recurring`` totals, and what budget suggestions take as the
+    scheduled floor (#706). An unknown cadence is assumed monthly."""
+    try:
+        return core_forecasting.monthly_equivalent(rrule, amount)
+    except ValueError:
+        return amount.quantize(Decimal("0.01"))
+
+
 def list_recurring(session: Session) -> dict[str, Any]:
     """The subscription radar (issue #74): every outflow schedule with its
     monthly-normalized cost, plus price-change history derived from
@@ -815,10 +1013,7 @@ def list_recurring(session: Session) -> dict[str, Any]:
         if amount >= 0:
             continue  # income schedules stay in list_schedules; this is "what am I paying"
         cost = -amount
-        try:
-            monthly_equiv = core_forecasting.monthly_equivalent(schedule.rrule, cost)
-        except ValueError:
-            monthly_equiv = cost.quantize(Decimal("0.01"))  # unknown cadence: assume monthly
+        monthly_equiv = monthly_cost(schedule.rrule, cost)
 
         actuals = matched_actuals(session, schedule)
         last_change: dict[str, str] | None = None
@@ -1657,9 +1852,9 @@ def record_statement_balance(
 
     The amount moves through the ordinary transfer edit
     (``ledger.update_transaction`` with the card's leg = the balance, decision
-    78), which pins the instance, marks it reviewed and audits
-    ``transaction.update``; the statement row is upserted with its
-    provenance and audited ``schedule.statement_balance``.
+    78), which pins the instance and audits ``transaction.update``; the
+    statement row is upserted with its provenance and audited
+    ``schedule.statement_balance``.
 
     ``minimum_due`` (#674) is the statement's minimum payment: a schedule
     that pays the minimum takes it, one that pays a fixed sum takes at most
@@ -2373,6 +2568,7 @@ def _projected_items(
                     },
                     basis=basis,
                     range=band,
+                    schedule_id=schedule.id,
                 )
             )
     return items, len(schedules)
@@ -2393,20 +2589,28 @@ def validate_horizon(days: int) -> int:
     return days
 
 
-def forecast_account(
-    session: Session, *, account_ref: str, horizon_days: int = 30
-) -> dict[str, Any]:
-    validate_horizon(horizon_days)
-    account = ledger_service.resolve_account(session, account_ref)
-    today = clock.ledger_today()
-    # Start where the register headline says the account is (decision 50):
-    # the LIVE postings basis plus the valuation/holdings overlay. The basis
-    # stays live rather than balance_asof(today) on purpose — a future-dated
-    # pending row is not an `expected` row, so it never appears in the event
-    # loop below; dropping it from the opening balance too would erase it
-    # from the projection entirely.
-    balance = networth_service.reported_balances(session, [account.id])[account.id].balance
-    end = today + timedelta(days=horizon_days)
+@dataclass
+class ForecastItems:
+    """What a forecast counts for one account from ``today`` through ``end``
+    (#706: budgets read the same enumeration, so budget and forecast agree)."""
+
+    items: list[core_forecasting.ExpectedItem]
+    instances: int
+    projected: int
+    schedules_active: int
+    matches_pending: int
+    matches_pending_net: Decimal
+
+
+def forecast_items(
+    session: Session, account: Account, *, today: date_type, end: date_type
+) -> ForecastItems:
+    """The forecast's occurrence enumeration for ``account``: its live
+    expected rows dated on or before ``end`` (an overdue one included, landing
+    today), less those settled pending confirmation, plus the rules' projected
+    slots in [today, end] that hold no instance of any status (a matched or
+    skipped slot stays silent). ``forecast_account`` folds these into the
+    balance line; budgets sum them per category (#706)."""
     rows = list(
         session.execute(
             select(Transaction)
@@ -2499,6 +2703,7 @@ def forecast_account(
                 ),
                 basis=basis,
                 range=band,
+                schedule_id=tx.schedule_id,
             )
         )
     instances = len(items)
@@ -2508,28 +2713,53 @@ def forecast_account(
         session, account, start=today, end=end, estimates=estimates
     )
     items.extend(projected)
+    return ForecastItems(
+        items=items,
+        instances=instances,
+        projected=len(projected),
+        schedules_active=schedules_active,
+        matches_pending=matches_pending,
+        matches_pending_net=matches_pending_net,
+    )
+
+
+def forecast_account(
+    session: Session, *, account_ref: str, horizon_days: int = 30
+) -> dict[str, Any]:
+    validate_horizon(horizon_days)
+    account = ledger_service.resolve_account(session, account_ref)
+    today = clock.ledger_today()
+    # Start where the register headline says the account is (decision 50):
+    # the LIVE postings basis plus the valuation/holdings overlay. The basis
+    # stays live rather than balance_asof(today) on purpose — a future-dated
+    # pending row is not an `expected` row, so it never appears in the event
+    # loop below; dropping it from the opening balance too would erase it
+    # from the projection entirely.
+    balance = networth_service.reported_balances(session, [account.id])[account.id].balance
+    end = today + timedelta(days=horizon_days)
+    counted = forecast_items(session, account, today=today, end=end)
     result = core_forecasting.forecast_balance(
         start_balance=balance,
         start=today,
         horizon_days=horizon_days,
-        items=items,
+        items=counted.items,
         min_balance=Decimal(account.min_balance) if account.min_balance is not None else None,
     )
     from purser import suggestions as suggestions_service
 
     coverage: dict[str, Any] = {
-        "schedules_active": schedules_active,
-        "instances": instances,
-        "projected": len(projected),
+        "schedules_active": counted.schedules_active,
+        "instances": counted.instances,
+        "projected": counted.projected,
         "suggestions_open": suggestions_service.open_count(
             session, account_id=account.id, kind=suggestions_service.KIND_SCHEDULE
         ),
-        "matches_pending": matches_pending,
+        "matches_pending": counted.matches_pending,
     }
     # A Decimal, present only when nonzero: each surface serializes it the
     # way it serializes money (guardrail 1) and omits it otherwise.
-    if matches_pending_net != 0:
-        coverage["matches_pending_net"] = matches_pending_net
+    if counted.matches_pending_net != 0:
+        coverage["matches_pending_net"] = counted.matches_pending_net
     return {
         "account_path": account.path,
         "account_id": account.id,

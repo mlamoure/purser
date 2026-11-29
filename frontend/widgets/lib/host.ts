@@ -20,12 +20,34 @@ export interface WidgetHost {
   /** Push a short note about UI state into the conversation context. */
   tellModel(text: string): void;
   readonly demo: boolean;
+  /** Call a tool for a decision the person made (#720): ok is false when the
+   * host or the server refused it, with the error text when there is one. */
+  act?(name: string, args: Record<string, unknown>): Promise<ToolOutcome>;
+  /** Ask the host to open a link in the person's browser (ui/open-link). */
+  openLink?(url: string): Promise<boolean>;
+  /** The display modes both the host and this widget offer. */
+  displayModes?(): DisplayMode[];
+  /** The arguments the tool was called with (ui/notifications/tool-input). */
+  toolInput?(): Record<string, unknown> | null;
+  /** Ask the host for another display mode; resolves to the mode it set. */
+  requestDisplayMode?(mode: DisplayMode): Promise<DisplayMode | null>;
+}
+
+export type DisplayMode = "inline" | "fullscreen" | "pip";
+
+export interface ToolOutcome {
+  ok: boolean;
+  data: unknown;
+  error?: string;
 }
 
 export interface WidgetSpec<T> {
   name: string;
   /** Synthetic fixture rendered in ?demo mode. Never real data. */
   demo: T;
+  /** Display modes the widget supports, declared at ui/initialize; inline
+   * only when omitted. */
+  displayModes?: DisplayMode[];
   render(data: T, host: WidgetHost): void;
 }
 
@@ -50,7 +72,51 @@ class DemoHost implements WidgetHost {
 class AppHost implements WidgetHost {
   readonly demo = false;
 
-  constructor(private app: App) {}
+  input: Record<string, unknown> | null = null;
+
+  constructor(
+    private app: App,
+    private declared: DisplayMode[] = ["inline"],
+  ) {}
+
+  toolInput(): Record<string, unknown> | null {
+    return this.input;
+  }
+
+  async act(name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+    try {
+      const result = await this.app.callServerTool({ name, arguments: args });
+      const first = result.content?.[0];
+      const text = first && first.type === "text" && typeof first.text === "string" ? first.text : undefined;
+      if (result.isError) return { ok: false, data: null, error: text };
+      return { ok: true, data: result.structuredContent ?? null };
+    } catch (e) {
+      return { ok: false, data: null, error: e instanceof Error ? e.message : undefined };
+    }
+  }
+
+  async openLink(url: string): Promise<boolean> {
+    try {
+      const result = await this.app.openLink({ url });
+      return !result.isError;
+    } catch {
+      return false;
+    }
+  }
+
+  displayModes(): DisplayMode[] {
+    const offered = this.app.getHostContext()?.availableDisplayModes ?? [];
+    return this.declared.filter((m) => offered.includes(m));
+  }
+
+  async requestDisplayMode(mode: DisplayMode): Promise<DisplayMode | null> {
+    try {
+      const result = await this.app.requestDisplayMode({ mode });
+      return result.mode as DisplayMode;
+    } catch {
+      return null;
+    }
+  }
 
   async callTool<T>(name: string, args: Record<string, unknown>): Promise<T | null> {
     try {
@@ -108,10 +174,17 @@ export function initWidget<T>(spec: WidgetSpec<T>): void {
     return;
   }
 
-  const app = new App({ name: `purser-${spec.name}`, version: WIDGET_VERSION }, {});
-  const host = new AppHost(app);
+  const modes = spec.displayModes ?? ["inline"];
+  const app = new App(
+    { name: `purser-${spec.name}`, version: WIDGET_VERSION },
+    spec.displayModes ? { availableDisplayModes: modes } : {},
+  );
+  const host = new AppHost(app, modes);
   let rendered = false;
 
+  app.ontoolinput = (params) => {
+    host.input = (params.arguments as Record<string, unknown> | undefined) ?? null;
+  };
   app.ontoolresult = (result) => {
     const data = result.structuredContent as T | undefined;
     if (data) {

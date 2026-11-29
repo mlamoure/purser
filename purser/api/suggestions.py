@@ -11,6 +11,7 @@ never by hand.
 
 import uuid
 from datetime import date as date_type
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -26,14 +27,14 @@ from purser.api.rules import RuleOut, _Accounts
 from purser.api.schedules import ScheduleOut
 from purser.db import get_session
 from purser.ledger import LedgerError, NotFoundError
-from purser.models import Match, Rule, Schedule
+from purser.models import Match, Rule, Schedule, Transaction
 
 DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/suggestions", tags=["suggestions"])
 
 SuggestionKind = Literal[
-    "schedule", "transfer_link", "match", "transfer_pair", "split", "trade_rule"
+    "schedule", "transfer_link", "match", "transfer_pair", "split", "trade_rule", "price_change"
 ]
 SuggestionStatus = Literal["open", "accepted", "rejected", "withdrawn"]
 
@@ -53,7 +54,10 @@ class SuggestionOut(BaseModel):
             "split: split like last time? A new bank row from a payee whose last split a person "
             "or an agent made (draft = the row and the lines to apply; accept splits it). "
             "trade_rule: proposed by marking a row a securities trade (draft = a categorize "
-            "rule that marks rows like it on that brokerage account as a securities trade)."
+            "rule that marks rows like it on that brokerage account as a securities trade). "
+            "price_change: a fixed-amount schedule's latest charges posted at a new price "
+            "(draft = schedule_id, from_amount, to_amount; accept sets the schedule's amount, "
+            "reject dismisses that price)."
         )
     )
     status: str = Field(
@@ -138,6 +142,29 @@ class TransferPairDecisionOut(BaseModel):
     )
 
 
+class AutoConfirmOfferOut(BaseModel):
+    """After a person confirms a match of a schedule that still asks (#705):
+    offer to confirm its occurrences automatically from now on (PATCH
+    /schedules/{schedule_id} with auto_confirm)."""
+
+    schedule_id: uuid.UUID
+    confirmed: int = Field(description="the schedule's confirmed matches, this one included")
+    suggested_percent: Decimal | None = Field(
+        description="the smallest of 1, 2, 5, 10 and 25 percent its last six differences all "
+        "fit inside; null when one was larger (offer any amount)"
+    )
+
+
+class PriceChangeOfferOut(BaseModel):
+    """After a person confirms a match whose bank row differs from a fixed
+    schedule's amount (#715): offer to make it the schedule's amount (PATCH
+    /schedules/{schedule_id} with amount)."""
+
+    schedule_id: uuid.UUID
+    from_amount: Decimal = Field(description="the schedule's amount now")
+    to_amount: Decimal = Field(description="what the bank posted, from the schedule's account")
+
+
 class DecisionOut(BaseModel):
     suggestion: SuggestionOut
     schedule: ScheduleOut | None = Field(
@@ -181,6 +208,16 @@ class DecisionOut(BaseModel):
     split_transaction_id: uuid.UUID | None = Field(
         default=None, description="split accepts: the split row (a posted row's replacement)"
     )
+    price_change_offer: PriceChangeOfferOut | None = Field(
+        default=None,
+        description="match accepts on a fixed schedule whose bank row differs by enough to "
+        "count (decision 146), unless it ignores price changes",
+    )
+    auto_confirm_offer: AutoConfirmOfferOut | None = Field(
+        default=None,
+        description="match accepts: the schedule may now confirm its occurrences on its own "
+        "(decision 142); null when it already does, or has fewer than two confirmed matches",
+    )
 
 
 def _handle(exc: LedgerError) -> HTTPException:
@@ -214,6 +251,8 @@ def suggestion_out(
                 description=(
                     "[].draft.name",
                     "[].draft.label",
+                    "[].draft.note",
+                    "[].draft.posted_description",
                     "[].draft.memo",
                     "[].draft.description",
                     "[].draft.outgoing_description",
@@ -227,6 +266,8 @@ def suggestion_out(
                     "[].draft.expected_amount",
                     "[].draft.posted_amount",
                     "[].draft.variance",
+                    "[].draft.from_amount",
+                    "[].draft.to_amount",
                     "[].draft.template_amount",
                     "[].draft.lines[].amount",
                     "[].evidence_summary.amount_range",
@@ -245,7 +286,13 @@ def list_suggestions(
     kind: SuggestionKind | None = None,
     account: Annotated[str | None, Query(description="account id or path (either side)")] = None,
     include_snoozed: bool = False,
-    sort: Literal["confidence", "oldest"] = "confidence",
+    sort: Annotated[
+        Literal["confidence", "oldest", "difference"],
+        Query(
+            description="confidence (scored first), oldest, or difference: match cards with "
+            "the largest difference from the scheduled amount first, other kinds by confidence"
+        ),
+    ] = "confidence",
     limit: Annotated[int, Query(ge=1, le=service.LIST_MAX_ROWS)] = service.LIST_MAX_ROWS,
     offset: Annotated[
         int, Query(ge=0, description="rows of earlier pages to skip, for the next page")
@@ -285,6 +332,7 @@ class SuggestionCountsOut(BaseModel):
     transfer_pair: int
     split: int
     trade_rule: int = 0
+    price_change: int = 0
 
 
 @router.get("/counts", dependencies=[disclose(NOTHING)])
@@ -312,6 +360,8 @@ def suggestion_counts(
                 description=(
                     "draft.name",
                     "draft.label",
+                    "draft.note",
+                    "draft.posted_description",
                     "draft.memo",
                     "draft.description",
                     "draft.outgoing_description",
@@ -329,6 +379,8 @@ def suggestion_counts(
                     "draft.expected_amount",
                     "draft.posted_amount",
                     "draft.variance",
+                    "draft.from_amount",
+                    "draft.to_amount",
                     "draft.template_amount",
                     "draft.lines[].amount",
                     "evidence_summary.amount_range",
@@ -356,6 +408,50 @@ def get_suggestion(suggestion_id: uuid.UUID, token: ReadToken, session: DbSessio
     return suggestion_out(session, row, with_evidence=True)
 
 
+def _auto_confirm_offer(session: Session, match: Match) -> dict[str, Any] | None:
+    from purser import schedules as schedules_service
+    from purser.models import Transaction
+
+    expected = session.get(Transaction, match.expected_id)
+    if expected is None or expected.schedule_id is None:
+        return None
+    schedule = session.get(Schedule, expected.schedule_id)
+    return schedules_service.auto_confirm_offer(session, schedule) if schedule else None
+
+
+def _price_change_offer(session: Session, match: Match) -> dict[str, Any] | None:
+    from purser import price_changes
+    from purser.core import price_changes as core_price
+    from purser.matching import _load_tx
+
+    expected = session.get(Transaction, match.expected_id)
+    if expected is None or expected.schedule_id is None:
+        return None
+    schedule = session.get(Schedule, expected.schedule_id)
+    scheduled = price_changes.fixed_amount(schedule) if schedule is not None else None
+    if schedule is None or scheduled is None or schedule.on_price_change == "ignore":
+        return None
+    posted = price_changes.posted_amount(schedule, _load_tx(session, match.posted_id))
+    if posted is None or not core_price.counts(scheduled, posted, price_changes.threshold()):
+        return None
+    return {"schedule_id": schedule.id, "from_amount": scheduled, "to_amount": posted}
+
+
+@router.post("/{suggestion_id}/undo")
+def undo(suggestion_id: uuid.UUID, token: WriteToken, session: DbSession) -> SuggestionOut:
+    """Take back a decision on a match card (write scope, #705): accepted →
+    the match goes back to review; rejected → the pair is proposed again and
+    the rejection forgotten. Returns the open card — the same one for a
+    schedule occurrence. 422 when the rows moved on since, or for any other
+    kind or status."""
+    try:
+        row = service.undo_match_decision(session, suggestion_id=suggestion_id, token=token)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    return suggestion_out(session, row)
+
+
 @router.post("/{suggestion_id}/decide")
 def decide(
     suggestion_id: uuid.UUID, body: DecisionRequest, token: WriteToken, session: DbSession
@@ -369,7 +465,7 @@ def decide(
     dry run first). reject is
     durable and scoped; snooze hides it until a date. Nothing ever
     auto-accepts, and nothing here activates a rule. A match suggestion's
-    accept confirms the proposal (marking its bank row reviewed) and reject
+    accept confirms the proposal and reject
     rejects it for good; it has nothing to edit. If its proposal is already
     gone the suggestion is withdrawn and the call answers 422. A
     transfer_pair suggestion's accept confirms the transfer (as POST
@@ -410,6 +506,17 @@ def decide(
         out.match = MatchOut.from_model(created)
     if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
         out.split_transaction_id = row.result_entity_id
+    if (
+        row.kind == service.KIND_MATCH
+        and isinstance(created, Match)
+        and created.state == "confirmed"
+    ):
+        offer = _auto_confirm_offer(session, created)
+        if offer is not None:
+            out.auto_confirm_offer = AutoConfirmOfferOut(**offer)
+        price_offer = _price_change_offer(session, created)
+        if price_offer is not None:
+            out.price_change_offer = PriceChangeOfferOut(**price_offer)
     if isinstance(created, service.TransferPairConfirmed):
         out.transfer = TransferPairDecisionOut(
             merged_transaction_id=created.merged.id,

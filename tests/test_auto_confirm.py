@@ -1,0 +1,550 @@
+"""Confirm a scheduled transaction automatically within a tolerance (issue
+#705, DESIGN decision 142), and the review card's undo paths.
+
+A schedule's ``auto_confirm`` rule settles a bank row the matcher would
+otherwise only propose because the occurrence is an estimate: ``within`` an
+amount or a percent, or ``any`` amount, and the dates within
+``auto_confirm_days``. It never settles an ambiguous pair or one whose payee
+disagrees. A rule confirmation is listed under "Confirmed automatically" and
+can be sent back to review; a slot a person sent back is never
+rule-confirmed again. A decided match card can be undone.
+
+Synthetic data only. Schedule instances materialize from the test clock's
+today (``tests.conftest.today``).
+"""
+
+from collections.abc import Iterator
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from hypothesis import given
+from hypothesis import strategies as st
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
+
+from purser.core import matching as core
+from tests.conftest import today
+from tests.test_matching import _imported
+from tests.test_mcp import LiveServer, _mcp_call
+
+PAYEE = "City Utilities"
+
+
+@pytest.fixture(scope="module")
+def live_server(migrated_engine: Engine) -> Iterator[LiveServer]:
+    server = LiveServer()
+    server.start()
+    yield server
+    server.stop()
+
+
+@pytest.fixture
+def seeded(admin_client: TestClient) -> None:
+    resp = admin_client.post(
+        "/accounts", json={"name": "Checking", "type": "checking", "path": "assets.checking"}
+    )
+    assert resp.status_code == 201, resp.text
+    resp = admin_client.post(
+        "/categories",
+        json={"name": "Utilities", "type": "category_expense", "path": "expenses.utilities"},
+    )
+    assert resp.status_code == 201, resp.text
+
+
+def _schedule(client: TestClient, rrule: str = "FREQ=MONTHLY", **fields: Any) -> dict[str, Any]:
+    """An estimated monthly bill of about 180.00 from today (the matcher
+    can only propose its bank rows: the amount is an estimate)."""
+    body: dict[str, Any] = {
+        "account": "assets.checking",
+        "category": "expenses.utilities",
+        "rrule": rrule,
+        "dtstart": today().isoformat(),
+        "amount_type": "estimated",
+        "estimate_basis": "last",
+        "amount": "-180.00",
+        "payee": PAYEE,
+        **fields,
+    }
+    resp = client.post("/schedules", json=body)
+    assert resp.status_code == 201, resp.text
+    return dict(resp.json())
+
+
+def _instances(client: TestClient, schedule_id: str) -> list[dict[str, Any]]:
+    return list(client.get(f"/schedules/{schedule_id}").json()["instances"])
+
+
+def _due(client: TestClient, schedule_id: str) -> date:
+    return date.fromisoformat(_instances(client, schedule_id)[0]["date"])
+
+
+def _bank(client: TestClient, engine: Engine, amount: str, on: date, payee: str = PAYEE) -> str:
+    return _imported(client, engine, "assets.checking", amount, on, payee=payee)
+
+
+def _run(client: TestClient) -> dict[str, int]:
+    resp = client.post("/matching/run")
+    assert resp.status_code == 200, resp.text
+    return dict(resp.json())
+
+
+def _match_row(engine: Engine, posted_id: str) -> Any:
+    with engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT id::text AS id, expected_id::text AS expected_id, state, auto_rule,"
+                " decided_at, review_reason FROM matches WHERE posted_id = :p"
+                " ORDER BY created_at DESC, decided_at DESC NULLS FIRST LIMIT 1"
+            ),
+            {"p": posted_id},
+        ).one()
+
+
+def _open_cards(client: TestClient) -> list[dict[str, Any]]:
+    resp = client.get("/suggestions", params={"kind": "match"})
+    assert resp.status_code == 200, resp.text
+    return list(resp.json())
+
+
+def _decide(client: TestClient, card_id: str, decision: str) -> Any:
+    return client.post(f"/suggestions/{card_id}/decide", json={"decision": decision})
+
+
+# --------------------------------------------------------------------------
+# The rule itself (pure)
+# --------------------------------------------------------------------------
+
+
+def _scored(**overrides: Any) -> core.Scored:
+    fields: dict[str, Any] = {
+        "expected_id": uuid4(),
+        "candidate_id": uuid4(),
+        "score": 0.8,
+        "variance": Decimal("-6.00"),
+        "tier": core.Tier.PROPOSED,
+        "payee": 1.0,
+        "date_gap": 1,
+        "expected_amount": Decimal("-180.00"),
+        "estimated": True,
+    }
+    fields.update(overrides)
+    return core.Scored(**fields)
+
+
+class TestTheRule:
+    def test_within_takes_the_amount_or_the_percent(self) -> None:
+        within = core.AutoConfirm(mode="within", amount=Decimal("5"), percent=Decimal("2"))
+        assert core.within_tolerance(within, Decimal("-180.00"), Decimal("-5.00"))  # amount
+        assert core.within_tolerance(within, Decimal("-180.00"), Decimal("3.60"))  # 2%
+        assert not core.within_tolerance(within, Decimal("-180.00"), Decimal("-5.01"))
+        percent_only = core.AutoConfirm(mode="within", percent=Decimal("10"))
+        assert core.within_tolerance(percent_only, Decimal("4628.59"), Decimal("7.20"))
+        assert not core.within_tolerance(percent_only, Decimal("0"), Decimal("0.01"))
+        assert core.within_tolerance(core.AutoConfirm(mode="any"), Decimal("0.12"), Decimal("9"))
+        assert not core.within_tolerance(core.AutoConfirm(mode="ask"), Decimal("1"), Decimal("0"))
+
+    @given(
+        expected=st.decimals(min_value=-10000, max_value=10000, places=2),
+        variance=st.decimals(min_value=-10000, max_value=10000, places=2),
+    )
+    def test_an_amount_at_least_the_difference_always_confirms(
+        self, expected: Decimal, variance: Decimal
+    ) -> None:
+        rule = core.AutoConfirm(mode="within", amount=abs(variance))
+        assert core.within_tolerance(rule, expected, variance)
+
+    def test_only_a_sure_pair_inside_the_rule_confirms(self) -> None:
+        rule = core.AutoConfirm(mode="any", days=3)
+        assert core.rule_confirms(rule, _scored())
+        assert not core.rule_confirms(None, _scored())
+        assert not core.rule_confirms(rule, _scored(ambiguous=True))
+        assert not core.rule_confirms(rule, _scored(payee=0.79))
+        assert not core.rule_confirms(rule, _scored(date_gap=4))
+        assert not core.rule_confirms(rule, _scored(tier=core.Tier.NONE))
+
+    def test_the_review_reason_names_the_first_cause(self) -> None:
+        assert core.review_reason(_scored(ambiguous=True, payee=0.2)) == "ambiguous"
+        assert core.review_reason(_scored(payee=0.6)) == "payee"
+        assert core.review_reason(_scored()) == "estimate"
+        assert core.review_reason(_scored(estimated=False)) == "difference"
+
+
+# --------------------------------------------------------------------------
+# The matcher
+# --------------------------------------------------------------------------
+
+
+class TestTheMatcher:
+    def test_ask_proposes_and_the_card_says_why(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, memo="Electric bill")
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+
+        assert _run(client)["proposed"] == 1
+        assert _match_row(migrated_engine, posted).review_reason == "estimate"
+        (card,) = _open_cards(client)
+        draft = card["draft"]
+        assert draft["label"] == PAYEE
+        assert draft["note"] == "Electric bill"
+        assert draft["posted_description"] == PAYEE
+        assert draft["schedule_id"] == schedule["id"]
+        assert draft["amount_estimated"] is True
+        assert draft["reason"] == "estimate"
+        assert card["headline"].endswith("15.00 more than scheduled")
+
+    def test_within_a_percent_confirms_and_is_listed(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="within", auto_confirm_percent="5")
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-186.00", due + timedelta(days=1))
+
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["proposed"]) == (1, 0), stats
+        match = _match_row(migrated_engine, posted)
+        assert (match.state, match.auto_rule) == ("confirmed", "within")
+        assert match.decided_at is not None
+        assert _open_cards(client) == []
+        (item,) = client.get("/matching/auto-confirmed").json()
+        assert (item["match_id"], item["rule"], item["label"]) == (match.id, "within", PAYEE)
+        assert Decimal(item["variance"]) == Decimal("-6.00")
+        assert Decimal(item["expected_amount"]) == Decimal("-180.00")
+        assert item["posted_description"] == PAYEE
+        assert client.get("/matching/auto-confirmed", params={"days": 1}).json()
+
+    def test_outside_the_tolerance_it_asks(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="within", auto_confirm_percent="5")
+        due = _due(client, schedule["id"])
+        _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["proposed"]) == (0, 1), stats
+
+    def test_an_amount_floor_covers_small_differences(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="within", auto_confirm_amount="10.00")
+        due = _due(client, schedule["id"])
+        _bank(client, migrated_engine, "-189.50", due)
+        assert _run(client)["rule_confirmed"] == 1
+
+    def test_any_amount_confirms_inside_the_days(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="any", auto_confirm_days=1)
+        due = _due(client, schedule["id"])
+        _bank(client, migrated_engine, "-95.00", due + timedelta(days=1))
+        assert _run(client)["rule_confirmed"] == 1
+
+    def test_any_amount_still_asks_outside_the_days(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="any", auto_confirm_days=1)
+        due = _due(client, schedule["id"])
+        _bank(client, migrated_engine, "-95.00", due + timedelta(days=3))
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["proposed"]) == (0, 1), stats
+
+    def test_a_payee_that_disagrees_is_never_rule_confirmed(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="any")
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-180.00", due, payee="City Util Payment")
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["proposed"]) == (0, 1), stats
+        assert _match_row(migrated_engine, posted).review_reason == "payee"
+
+    def test_two_likely_rows_are_never_rule_confirmed(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="any")
+        due = _due(client, schedule["id"])
+        first = _bank(client, migrated_engine, "-95.00", due + timedelta(days=1))
+        second = _bank(client, migrated_engine, "-96.00", due + timedelta(days=1))
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["proposed"]) == (0, 1), stats
+        with migrated_engine.connect() as conn:
+            reason = conn.execute(
+                text(
+                    "SELECT review_reason FROM matches WHERE state = 'proposed'"
+                    " AND posted_id IN (:a, :b)"
+                ),
+                {"a": first, "b": second},
+            ).scalar_one()
+        assert reason == "ambiguous"
+
+    def test_setting_a_rule_settles_the_waiting_proposals(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-186.00", due + timedelta(days=1))
+        assert _run(client)["proposed"] == 1
+
+        resp = client.patch(
+            f"/schedules/{schedule['id']}",
+            json={"auto_confirm": "within", "auto_confirm_percent": "5"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["auto_confirm"], resp.json()["auto_confirm_percent"]) == (
+            "within",
+            "5.00",
+        )
+        match = _match_row(migrated_engine, posted)
+        assert (match.state, match.auto_rule) == ("confirmed", "within")
+        assert _open_cards(client) == []
+
+
+# --------------------------------------------------------------------------
+# Back to review, and undo
+# --------------------------------------------------------------------------
+
+
+class TestBackToReview:
+    def test_a_rule_confirmation_sent_back_stays_with_the_person(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, auto_confirm="any")
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-95.00", due + timedelta(days=1))
+        assert _run(client)["rule_confirmed"] == 1
+        confirmed = _match_row(migrated_engine, posted)
+
+        resp = client.post(f"/matching/{confirmed.id}/review")
+        assert resp.status_code == 200, resp.text
+        returned = _match_row(migrated_engine, posted)
+        assert (returned.state, returned.review_reason) == ("proposed", "returned")
+        assert returned.expected_id != confirmed.expected_id  # the unmatch clone
+        (card,) = _open_cards(client)
+        assert card["id"] == resp.json()["suggestion_id"]
+        assert client.get("/matching/auto-confirmed").json() == []
+
+        # Neither the next pass nor the rule settles it again …
+        stats = _run(client)
+        assert (stats["rule_confirmed"], stats["auto_matched"]) == (0, 0), stats
+        assert _match_row(migrated_engine, posted).state == "proposed"
+        # … and once rejected, the slot is not rule-confirmed with this row either.
+        assert _decide(client, card["id"], "reject").status_code == 200
+        assert _run(client)["rule_confirmed"] == 0
+
+    def test_undo_a_confirm_reopens_the_same_card(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+        _run(client)
+        (card,) = _open_cards(client)
+        assert _decide(client, card["id"], "accept").status_code == 200
+        assert _match_row(migrated_engine, posted).state == "confirmed"
+
+        resp = client.post(f"/suggestions/{card['id']}/undo")
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["id"], resp.json()["status"]) == (card["id"], "open")
+        match = _match_row(migrated_engine, posted)
+        assert (match.state, match.review_reason) == ("proposed", "returned")
+        _run(client)
+        assert _match_row(migrated_engine, posted).state == "proposed"
+        assert _decide(client, card["id"], "accept").status_code == 200
+
+    def test_undo_a_rejection_forgets_it(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+        _run(client)
+        (card,) = _open_cards(client)
+        assert _decide(client, card["id"], "reject").status_code == 200
+
+        resp = client.post(f"/suggestions/{card['id']}/undo")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "open"
+        assert _match_row(migrated_engine, posted).state == "proposed"
+        _run(client)
+        assert [c["id"] for c in _open_cards(client)] == [card["id"]]
+
+    def test_undo_is_refused_once_the_rows_moved_on(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        instance = _instances(client, schedule["id"])[0]
+        due = date.fromisoformat(instance["date"])
+        _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+        _run(client)
+        (card,) = _open_cards(client)
+        assert _decide(client, card["id"], "reject").status_code == 200
+        other = _bank(client, migrated_engine, "-180.00", due + timedelta(days=20))
+        paid = client.post(
+            "/matching/match",
+            json={"expected_id": instance["transaction_id"], "posted_id": other},
+        )
+        assert paid.status_code == 200, paid.text
+
+        resp = client.post(f"/suggestions/{card['id']}/undo")
+        assert resp.status_code == 422, resp.text
+        assert (
+            client.get(f"/suggestions/{card['id']}").json()["status"] == "rejected"
+        )  # nothing changed
+
+    def test_an_open_card_has_nothing_to_undo(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        _bank(client, migrated_engine, "-195.00", _due(client, schedule["id"]))
+        _run(client)
+        (card,) = _open_cards(client)
+        assert client.post(f"/suggestions/{card['id']}/undo").status_code == 422
+
+
+# --------------------------------------------------------------------------
+# The offer, the order, validation, MCP
+# --------------------------------------------------------------------------
+
+
+class TestTheOffer:
+    def test_the_second_confirm_offers_a_rule(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client, rrule="FREQ=WEEKLY")
+        first, second = _instances(client, schedule["id"])[:2]
+        _bank(client, migrated_engine, "-183.00", date.fromisoformat(first["date"]))
+        _bank(client, migrated_engine, "-181.00", date.fromisoformat(second["date"]))
+        _run(client)
+        cards = sorted(_open_cards(client), key=lambda c: c["draft"]["expected_date"])
+        assert len(cards) == 2
+
+        one = _decide(client, cards[0]["id"], "accept")
+        assert one.status_code == 200, one.text
+        assert one.json()["auto_confirm_offer"] is None  # one confirmed match so far
+        two = _decide(client, cards[1]["id"], "accept").json()
+        offer = two["auto_confirm_offer"]
+        assert (offer["schedule_id"], offer["confirmed"]) == (schedule["id"], 2)
+        # 3.00 of 180.00 is 1.7%: the smallest offered step that fits is 2%.
+        assert Decimal(offer["suggested_percent"]) == Decimal(2)
+
+        resp = client.patch(f"/schedules/{schedule['id']}", json={"auto_confirm": "any"})
+        assert resp.status_code == 200, resp.text
+
+
+class TestOrder:
+    def test_largest_difference_first(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        small = _schedule(client)
+        large = _schedule(client, payee="Harbor Gas", memo=None)
+        _bank(client, migrated_engine, "-190.00", _due(client, small["id"]))
+        _bank(client, migrated_engine, "-90.00", _due(client, large["id"]), payee="Harbor Gas")
+        _run(client)
+        resp = client.get("/suggestions", params={"kind": "match", "sort": "difference"})
+        assert resp.status_code == 200, resp.text
+        assert [c["draft"]["label"] for c in resp.json()] == ["Harbor Gas", PAYEE]
+        page = client.get(
+            "/suggestions", params={"kind": "match", "sort": "difference", "offset": 1}
+        ).json()
+        assert [c["draft"]["label"] for c in page] == [PAYEE]
+
+
+class TestValidation:
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"auto_confirm": "within"},
+            {"auto_confirm": "any", "auto_confirm_amount": "5"},
+            {"auto_confirm": "ask", "auto_confirm_percent": "5"},
+            {"auto_confirm": "within", "auto_confirm_percent": "0"},
+            {"auto_confirm": "within", "auto_confirm_percent": "150"},
+            {"auto_confirm": "within", "auto_confirm_amount": "-1"},
+            {"auto_confirm": "any", "auto_confirm_days": 6},
+            {"auto_confirm": "sometimes"},
+        ],
+    )
+    def test_a_rule_that_does_not_add_up_is_refused(
+        self, seeded: None, client: TestClient, fields: dict[str, Any]
+    ) -> None:
+        body = {
+            "account": "assets.checking",
+            "category": "expenses.utilities",
+            "rrule": "FREQ=MONTHLY",
+            "amount": "-180.00",
+            "payee": PAYEE,
+            **fields,
+        }
+        resp = client.post("/schedules", json=body)
+        assert resp.status_code == 422, resp.text
+
+    def test_a_proposal_starts_at_ask(self, seeded: None, client: TestClient) -> None:
+        resp = client.post(
+            "/schedules",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.utilities",
+                "rrule": "FREQ=MONTHLY",
+                "amount": "-180.00",
+                "payee": PAYEE,
+                "propose": True,
+                "auto_confirm": "any",
+            },
+        )
+        assert resp.status_code == 422, resp.text
+
+    def test_days_alone_adjust_the_rule(self, seeded: None, client: TestClient) -> None:
+        schedule = _schedule(client, auto_confirm="within", auto_confirm_amount="2")
+        resp = client.patch(f"/schedules/{schedule['id']}", json={"auto_confirm_days": 5})
+        assert resp.status_code == 200, resp.text
+        out = resp.json()
+        assert (out["auto_confirm"], out["auto_confirm_amount"], out["auto_confirm_days"]) == (
+            "within",
+            "2.0000",
+            5,
+        )
+        refused = client.patch(f"/schedules/{schedule['id']}", json={"auto_confirm_percent": "5"})
+        assert refused.status_code == 422, refused.text
+
+    def test_the_database_refuses_within_without_a_tolerance(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        schedule = _schedule(client)
+        with pytest.raises(IntegrityError), migrated_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE schedules SET auto_confirm = 'within' WHERE id = :id"),
+                {"id": schedule["id"]},
+            )
+
+
+class TestOverMcp:
+    def test_an_agent_sets_a_rule_and_it_settles_the_waiting_proposal(
+        self,
+        seeded: None,
+        client: TestClient,
+        migrated_engine: Engine,
+        live_server: LiveServer,
+    ) -> None:
+        schedule = _schedule(client)
+        posted = _bank(client, migrated_engine, "-95.00", _due(client, schedule["id"]))
+        assert _run(client)["proposed"] == 1
+        operator = client.post("/tokens", json={"name": "operator", "scopes": ["read", "write"]})
+        assert operator.status_code == 201, operator.text
+
+        (updated, listed) = _mcp_call(
+            live_server.url,
+            operator.json()["token"],
+            [
+                ("update_schedule", {"schedule_id": schedule["id"], "auto_confirm": "any"}),
+                ("list_schedules", {}),
+            ],
+        )
+
+        assert (updated["auto_confirm"], updated["auto_confirmed"]) == ("any", 1), updated
+        assert _match_row(migrated_engine, posted).auto_rule == "any"
+        # A list result arrives as structured content: {"result": [...]}.
+        items = listed["result"] if isinstance(listed, dict) else listed
+        assert [s["auto_confirm"] for s in items] == ["any"]

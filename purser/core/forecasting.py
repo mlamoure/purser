@@ -202,6 +202,9 @@ class ExpectedItem:
     # (low, high) in this account's sign (#247): an estimate's band, None for
     # a fixed, overridden or stated amount.
     range: tuple[Decimal, Decimal] | None = None
+    # The schedule the occurrence belongs to (an instance's or a projected
+    # slot's), None for a one-off expected row; budgets read it (#706).
+    schedule_id: UUID | None = None
 
 
 @dataclass(frozen=True)

@@ -40,6 +40,9 @@ _RAW_CIPHERTEXT: tuple[tuple[str, str], ...] = (
     ("raw_fetches", "payload_enc"),
     ("connections", "access_url_enc"),
     ("webhook_subscriptions", "secret_enc"),
+    # MCP Events subscriptions' signing secrets (#721).
+    ("event_subscriptions", "secret_enc"),
+    ("event_subscriptions", "previous_secret_enc"),
     ("app_settings", "value_enc"),
     ("encryption_keys", "key_enc"),
 )

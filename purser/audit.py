@@ -80,6 +80,7 @@ _ENTITY_SEGMENTS = {
     "accounts": "account",
     "audit": "audit",
     "auth": "auth",
+    "budgets": "budget",
     "categories": "category",
     "categorize": "categorize",
     "config": "config",

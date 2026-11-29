@@ -643,7 +643,9 @@ async def whats_new(
     value it), brokerage accounts switched back to the feed whose
     holdings entered in Purser still count because no fetch has arrived since
     (open_manual_periods: check the connection or the account mapping),
-    the week's expected bills, sync failures, and bank feed problems open
+    the active budget's spending lines that went over or are projected to
+    (budget: a count and the largest overages, each with its period), the
+    week's expected bills, sync failures, and bank feed problems open
     now (feed: logins that need the user to log in again at the bank,
     accounts the bank fails to deliver, accounts whose bank balance has
     stopped updating; repeated on every call until fixed).
@@ -700,6 +702,14 @@ async def whats_new(
             parts.append(
                 f"{period['account']} still shows the holdings entered in Purser: no feed fetch "
                 f"since the switch back on {period['since']}"
+            )
+        budget = payload["budget"]
+        if budget["count"]:
+            top = budget["lines"][0]
+            word = "over" if top["level"] == "over" else "projected over"
+            parts.append(
+                f"{budget['count']} budget line(s) over or projected to go over "
+                f"(largest: {top['category']} {word} by {top['overage']} for {top['period']})"
             )
         upcoming = payload["upcoming"]
         if upcoming["count"]:

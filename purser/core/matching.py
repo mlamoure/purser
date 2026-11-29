@@ -32,6 +32,15 @@ VARIANCE_EVENT_THRESHOLD = Decimal("0.25")
 # proposed for review, never auto-matched.
 AMBIGUITY_MARGIN = 0.10
 
+# A schedule's auto-confirm rule (#705, decision 142) confirms a bank row only
+# when "who" agrees at least this well: the payee term of the score, 1.0 for a
+# shared counterparty account. The amount and the date are the rule's to judge.
+RULE_PAYEE_MIN = 0.8
+
+AUTO_CONFIRM_MODES = ("ask", "within", "any")
+# Why a pair was proposed rather than confirmed (matches.review_reason).
+REVIEW_REASONS = ("estimate", "ambiguous", "payee", "difference", "returned")
+
 
 class Tier(StrEnum):
     AUTO = "auto"
@@ -78,6 +87,16 @@ class Scored:
     score: float
     variance: Decimal  # posted - expected: the posted amount wins
     tier: Tier
+    # The parts a schedule's auto-confirm rule and the review card read
+    # (#705): the payee term (1.0 for a shared counterparty), the days between
+    # the two dates, the expected amount the variance is measured against,
+    # whether the estimate made the amount or the date uncertain, and whether
+    # another candidate scored within AMBIGUITY_MARGIN.
+    payee: float = 0.0
+    date_gap: int = 0
+    expected_amount: Decimal = Decimal(0)
+    estimated: bool = False
+    ambiguous: bool = False
 
 
 def payee_similarity(a: str, b: str) -> float:
@@ -126,6 +145,7 @@ def score(expected: MatchInput, candidate: MatchInput) -> Scored:
             and expected.counterparty_account_id != candidate.counterparty_account_id
         )
     )
+    p = 0.0
     if d == 0.0 or incompatible:
         tier_score = certain_score = 0.0
     else:
@@ -162,6 +182,10 @@ def score(expected: MatchInput, candidate: MatchInput) -> Scored:
         score=round(tier_score, 4),
         variance=candidate.amount - expected.amount,
         tier=tier,
+        payee=p,
+        date_gap=abs((candidate.date - expected.date).days),
+        expected_amount=expected.amount,
+        estimated=expected.amount_estimated or expected.date_estimated,
     )
 
 
@@ -175,12 +199,73 @@ def best_match(expected: MatchInput, candidates: list[MatchInput]) -> Scored | N
     if not viable:
         return None
     best = max(viable, key=lambda s: s.score)
-    if best.tier is Tier.AUTO and any(
+    if any(
         s.candidate_id != best.candidate_id and s.score >= best.score - AMBIGUITY_MARGIN
         for s in viable
     ):
-        return replace(best, tier=Tier.PROPOSED)
+        return replace(best, tier=Tier.PROPOSED, ambiguous=True)
     return best
+
+
+def review_reason(scored: Scored) -> str:
+    """Why a viable pair is proposed rather than confirmed (#705), the first
+    that applies: another candidate is as likely (``ambiguous``), the payee
+    does not agree (``payee``), the occurrence is an estimate (``estimate``),
+    else the amount or the date is too far off (``difference``)."""
+    if scored.ambiguous:
+        return "ambiguous"
+    if scored.payee < RULE_PAYEE_MIN:
+        return "payee"
+    if scored.estimated:
+        return "estimate"
+    return "difference"
+
+
+@dataclass(frozen=True)
+class AutoConfirm:
+    """A schedule's auto-confirm rule (decision 142). ``within`` needs
+    ``amount`` or ``percent`` (either one passing is enough); ``days`` bounds
+    the date difference for both modes."""
+
+    mode: str
+    amount: Decimal | None = None
+    percent: Decimal | None = None
+    days: int = 3
+
+
+def within_tolerance(rule: AutoConfirm, expected_amount: Decimal, variance: Decimal) -> bool:
+    """Whether a difference of ``variance`` against ``expected_amount`` is
+    inside the rule's tolerance: ``any`` takes every amount, ``within`` an
+    absolute difference up to ``amount`` or up to ``percent`` of the scheduled
+    amount."""
+    if rule.mode == "any":
+        return True
+    if rule.mode != "within":
+        return False
+    difference = abs(variance)
+    if rule.amount is not None and difference <= rule.amount:
+        return True
+    return (
+        rule.percent is not None
+        and expected_amount != 0
+        and difference * 100 <= abs(expected_amount) * rule.percent
+    )
+
+
+def rule_confirms(rule: AutoConfirm | None, scored: Scored) -> bool:
+    """Whether a schedule's rule settles this viable pair without review: a
+    rule other than ``ask``, one candidate only, the payee agreeing, the date
+    inside the rule's days and the amount inside its tolerance. Account,
+    direction and currency already agree, or the pair would not be viable."""
+    return (
+        rule is not None
+        and rule.mode in ("within", "any")
+        and scored.tier is not Tier.NONE
+        and not scored.ambiguous
+        and scored.payee >= RULE_PAYEE_MIN
+        and scored.date_gap <= rule.days
+        and within_tolerance(rule, scored.expected_amount, scored.variance)
+    )
 
 
 def variance_ratio(expected_amount: Decimal, variance: Decimal) -> Decimal | None:

@@ -24,9 +24,48 @@ build your own panels against:
 | `readmodel.v1_forecast_daily` | Projected balances. |
 | `readmodel.v1_holdings_latest` | Latest brokerage holdings. |
 | `readmodel.v2_transactions_flat` | The flat transaction view. |
+| `readmodel.v1_budget_month` | Budget against actual: the amount each budget sets per category and month. |
 
 `net_worth_daily` is materialized and watermark-driven, so these read fast and
 stay current as new data lands.
+
+### Budget against actual
+
+`readmodel.v1_budget_month` has one row per budget, budgeted category and
+month: `budget_id`, `budget_name`, `is_active`, `month` (`YYYY-MM`),
+`category_path`, `kind` (`expense` or `income`), `period` (`monthly` or
+`yearly`) and `amount`, the budget in effect that month. A monthly line shows
+its amount for the month, a seasonal amount included; a yearly line shows its
+amount spread over the year by days (31/365 of it in January). Months run
+from January of the budget's start year through December of next year, and
+archived budgets are listed too, so filter on `is_active` for the budget in
+use. A budget line covers its category and everything below it, so join the
+spending view on the month and the category subtree:
+
+```sql
+SELECT b.month,
+       b.category_path,
+       b.amount AS budget,
+       COALESCE(SUM(s.total), 0) AS actual
+FROM readmodel.v1_budget_month b
+LEFT JOIN readmodel.v1_spending_by_category_month s
+  ON s.month = b.month
+ AND s.category_path::ltree <@ b.category_path::ltree
+WHERE b.is_active AND b.kind = 'expense'
+GROUP BY b.month, b.category_path, b.amount
+ORDER BY b.month, b.category_path;
+```
+
+A month with a 300.00 dining line and 75.00 spent on dining and coffee
+returns `expenses.dining`, `300.0000`, `75.0000`. When a budget also has lines
+on a category's children, the parent's row already includes their spending:
+sum only the top-most lines for a household total.
+
+This join compares each target with all the spending in its category, so it
+ignores the [budget report's](../../how-to/budgets/) coverage rule (a line's
+spending counts only while it has a target) and its carve-outs (a yearly line
+under a monthly one is judged apart from it). Its figures can therefore differ
+from `budget_status` and the Budgets page; the report is the authority.
 
 ## Add a datasource and import
 

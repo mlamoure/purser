@@ -27,6 +27,14 @@ WIDGETS: dict[str, str] = {
         "Per-account balance step-line with period pills, biggest-mover dots "
         "and an optional dashed forecast tail"
     ),
+    "budget": (
+        "Budget against actual bar rows with a tick at the period's elapsed share "
+        "and a lighter segment for scheduled bills still to come"
+    ),
+    "attention": (
+        "Needs attention cards with each item's decisions as buttons, a category "
+        "picker where one is needed, and Open in Purser"
+    ),
 }
 
 # Grafana dashboards shipped in grafana/dashboards/ (readmodel contract,

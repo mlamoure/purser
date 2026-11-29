@@ -2325,6 +2325,7 @@ class TestInboxTotals:
             "transfer_pair": 4,  # the snoozed card waits for its date
             "split": 0,
             "trade_rule": 0,
+            "price_change": 0,
         }
         assert [page.status_code for page in pages] == [200, 200, 200]
         listed = [row["id"] for page in pages for row in page.json()]

@@ -11,7 +11,7 @@ import {
 } from "../test/fixtures";
 import { shownText, spokenText } from "../test/a11y";
 import { renderWithProviders } from "../test/render";
-import { SuggestionCard, type SuggestionOut } from "./SuggestionCard";
+import { confirmableInBulk, matchDifference, SuggestionCard, type SuggestionOut } from "./SuggestionCard";
 
 const DECIDE = "POST /suggestions/{suggestion_id}/decide";
 const SET_STATE = "POST /rules/{rule_id}/state";
@@ -334,50 +334,119 @@ describe("SuggestionCard — schedule", () => {
   });
 });
 
-describe("SuggestionCard — match (#246)", () => {
-  const decided = (status: string) =>
+describe("SuggestionCard — match (#246, #705)", () => {
+  const UNDO = "POST /suggestions/{suggestion_id}/undo";
+  const decided = (status: string, offer: unknown = null) =>
     ok({
       suggestion: matchSuggestion({ status }),
       schedule: null,
       rule: null,
       projected_links: null,
       match: null,
+      auto_confirm_offer: offer,
     });
 
-  it("shows the expected row against the bank row and the variance, with no edit", async () => {
+  it("shows the scheduled row against the bank row, the difference in words, and no badges", async () => {
     renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    expect(screen.getByText("Expected · City Utilities")).toBeInTheDocument();
-    expect(screen.getByText("Bank row")).toBeInTheDocument();
-    expect(screen.getByText("Jul 18, 2026")).toBeInTheDocument();
-    expect(
-      await screen.findByText(
-        (_, el) => el?.tagName === "P" && /^on Checking · variance/.test(el.textContent ?? ""),
-      ),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Pattern strength 61/100")).toBeInTheDocument();
+    expect(screen.getByText("City Utilities")).toBeInTheDocument();
+    expect(await screen.findByText("Checking")).toBeInTheDocument();
+    expect(screen.getByText("Scheduled")).toBeInTheDocument();
+    expect(screen.getByText("Bank")).toBeInTheDocument();
+    expect(screen.getByText("CITY UTIL AUTOPAY")).toBeInTheDocument();
+    // An estimate reads "≈ −$180.00", heard as "estimated".
+    expect(screen.getByText((_, el) => el?.tagName === "SPAN" && shownText(el) === "\u2248 \u2212$180.00")).toBeInTheDocument();
+    // −95.00 against −180.00 is $85.00 less, 47% of the scheduled amount: a large one.
+    const difference = screen.getByText("$85.00 less (47%) · 3 days late");
+    expect(difference).toHaveClass("text-warning");
+    expect(screen.queryByText(/Pattern strength/)).not.toBeInTheDocument();
+    expect(screen.queryByText("detected")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Snooze/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Edit/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Details" })).toHaveAttribute(
+      "href",
+      "/selection?id=e-1&id=t-1",
+    );
   });
 
-  it("accepts by confirming the proposal", async () => {
-    mockApi({ [DECIDE]: decided("accepted") });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Confirm payment match" }));
+  it("says why Purser asked only when it changes what to check", () => {
+    const { unmount } = renderWithProviders(
+      <SuggestionCard
+        suggestion={matchSuggestion({ draft: { ...matchSuggestion().draft, reason: "ambiguous" } })}
+      />,
+    );
+    expect(screen.getByText("Another bank transaction looks just as likely.")).toBeInTheDocument();
+    unmount();
+    renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    expect(screen.queryByText(/looks just as likely|doesn't match the payee/)).not.toBeInTheDocument();
+  });
+
+  it("confirms, offers the schedule's rule, and sets it", async () => {
+    mockApi({
+      [DECIDE]: decided("accepted", { schedule_id: "sch-1", confirmed: 3, suggested_percent: "2" }),
+      "PATCH /schedules/{schedule_id}": ok({}),
+    });
+    const onDecided = vi.fn();
+    const { user } = renderWithProviders(
+      <SuggestionCard suggestion={matchSuggestion()} onDecided={onDecided} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-3" } },
       body: { decision: "accept", reject_scope: "exact" },
     });
+    expect(await screen.findByText("Confirmed.")).toBeInTheDocument();
+    expect(onDecided).toHaveBeenCalledWith("accepted");
+    expect(screen.getByText("Confirm City Utilities automatically from now on?")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Within 2%" }));
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/{schedule_id}", {
+      params: { path: { schedule_id: "sch-1" } },
+      body: { auto_confirm: "within", auto_confirm_percent: "2" },
+    });
+    expect(
+      await screen.findByText("City Utilities is now confirmed automatically within 2%."),
+    ).toBeInTheDocument();
   });
 
-  it("rejects exactly this pair", async () => {
-    mockApi({ [DECIDE]: decided("rejected") });
+  it("undoes a confirm back to the question", async () => {
+    mockApi({ [DECIDE]: decided("accepted"), [UNDO]: ok(matchSuggestion()) });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Reject" }));
-    expect(screen.queryByRole("button", { name: /Never/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Not this row" }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(screen.queryByText(/automatically from now on/)).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/undo", {
+      params: { path: { suggestion_id: "s-3" } },
+    });
+    expect(await screen.findByRole("button", { name: "Confirm" })).toBeInTheDocument();
+  });
+
+  it("rejects in one click, then the right row can be picked", async () => {
+    mockApi({
+      [DECIDE]: decided("rejected"),
+      "GET /transactions": ok({
+        items: [{ id: "t-9", date: "2026-07-20", payee: "City Utilities", amount: "-180.00" }],
+        next_cursor: null,
+      }),
+      "POST /matching/match": ok({}),
+    });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    await user.click(screen.getByRole("button", { name: "Not this one" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-3" } },
       body: { decision: "reject", reject_scope: "exact" },
     });
+    expect(await screen.findByText("Not this one.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Pick the right one" }));
+    await user.click(await screen.findByRole("button", { name: /Jul 20, 2026/ }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/match", {
+      body: { expected_id: "e-1", posted_id: "t-9" },
+    });
+    expect(await screen.findByText("Matched to the transaction you picked.")).toBeInTheDocument();
+  });
+
+  it("shows a bulk decision made outside the card", () => {
+    renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} outcome="accepted" />);
+    expect(screen.getByText("Confirmed.")).toBeInTheDocument();
   });
 
   it("shows the server's refusal when the proposal is gone", async () => {
@@ -389,8 +458,106 @@ describe("SuggestionCard — match (#246)", () => {
       ),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Confirm payment match" }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByText(/no longer proposed/)).toBeInTheDocument();
+  });
+});
+
+describe("SuggestionCard — price change (#715)", () => {
+  const priceChange = (over: Partial<SuggestionOut> = {}) =>
+    matchSuggestion({
+      id: "pc-1",
+      kind: "price_change",
+      headline: "Example Streaming on Checking: the price changed from -15.99 to -17.99",
+      draft: {
+        version: 1,
+        schedule_id: "sch-2",
+        account: "assets.checking",
+        label: "Example Streaming",
+        from_amount: "-15.99",
+        to_amount: "-17.99",
+        occurrences: 2,
+      },
+      ...over,
+    });
+  const decided = (status: string) =>
+    ok({
+      suggestion: priceChange({ status }),
+      schedule: null,
+      rule: null,
+      projected_links: null,
+      match: null,
+    });
+
+  it("shows the old and new price and updates the schedule", async () => {
+    mockApi({ [DECIDE]: decided("accepted") });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={priceChange()} />);
+    expect(screen.getByText("Example Streaming")).toBeInTheDocument();
+    expect(screen.getByText(/-\$15\.99 → -\$17\.99/)).toBeInTheDocument();
+    expect(screen.getByText(/the last 2 charges/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Update the schedule" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
+      params: { path: { suggestion_id: "pc-1" } },
+      body: { decision: "accept", reject_scope: "exact" },
+    });
+    expect(await screen.findByText("Updated to -$17.99.")).toBeInTheDocument();
+  });
+
+  it("dismisses that price", async () => {
+    mockApi({ [DECIDE]: decided("rejected") });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={priceChange()} />);
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(await screen.findByText("Dismissed.")).toBeInTheDocument();
+  });
+
+  it("offers to update the amount after a confirm that differs", async () => {
+    mockApi({
+      [DECIDE]: ok({
+        suggestion: matchSuggestion({ status: "accepted" }),
+        price_change_offer: { schedule_id: "sch-1", from_amount: "-180.00", to_amount: "-95.00" },
+      }),
+      "PATCH /schedules/{schedule_id}": ok({}),
+    });
+    const { user } = renderWithProviders(
+      <SuggestionCard
+        suggestion={matchSuggestion({ draft: { ...matchSuggestion().draft, reason: "price_changed" } })}
+      />,
+    );
+    expect(screen.getByText("The amount differs from the schedule's fixed amount.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(
+      await screen.findByText("Change City Utilities from -$180.00 to -$95.00?"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Update the schedule" }));
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/{schedule_id}", {
+      params: { path: { schedule_id: "sch-1" } },
+      body: { amount: "-95.00" },
+    });
+    expect(await screen.findByText("City Utilities is now -$95.00.")).toBeInTheDocument();
+  });
+});
+
+describe("matchDifference and confirmableInBulk (#705)", () => {
+  const draft = (over: Record<string, unknown> = {}) => ({ ...matchSuggestion().draft, ...over });
+
+  it("words the difference by magnitude, for money in and out", () => {
+    expect(matchDifference(draft() as never)).toEqual({ text: "$85.00 less (47%) · 3 days late", large: true });
+    expect(
+      matchDifference(
+        draft({ expected_amount: "4628.59", posted_amount: "4635.79", posted_date: "2026-07-14" }) as never,
+      ),
+    ).toEqual({ text: "$7.20 more · 1 day early", large: false });
+    expect(
+      matchDifference(draft({ posted_amount: "-180.0000", posted_date: "2026-07-15" }) as never).text,
+    ).toBe("Same amount");
+  });
+
+  it("leaves a large difference or a reason to look closer to the person", () => {
+    const small = { posted_amount: "-183.00" };
+    expect(confirmableInBulk(matchSuggestion({ draft: draft(small) }))).toBe(true);
+    expect(confirmableInBulk(matchSuggestion())).toBe(false); // 47%
+    expect(confirmableInBulk(matchSuggestion({ draft: draft({ ...small, reason: "payee" }) }))).toBe(false);
+    expect(confirmableInBulk(transferPairSuggestion())).toBe(false);
   });
 });
 

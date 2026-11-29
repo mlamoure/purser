@@ -248,3 +248,23 @@ export function sumMoney(values: readonly (string | null | undefined)[]): string
   const frac = digits.slice(digits.length - places);
   return `${negative ? "-" : ""}${int}${places > 0 ? `.${frac}` : ""}`;
 }
+
+/** The magnitude of a decimal string ("-380.00" -> "380.00"). */
+export function absMoney(value: string): string {
+  return moneySign(value) < 0 ? negateMoney(value) : value;
+}
+
+/** How many whole percent `part` is of `whole`, by magnitude, rounded
+ * half-up ("587.13" of "-1077.13" -> 55), exactly: both are scaled to
+ * integers at their widest fraction and divided as BigInts (#705). null when
+ * either is malformed or `whole` is zero. */
+export function percentOf(part: string, whole: string): number | null {
+  const p = parse(part);
+  const w = parse(whole);
+  if (!p || !w || isZero(w)) return null;
+  const places = Math.max(p.frac.length, w.frac.length);
+  const scaledPart = BigInt(p.int + p.frac.padEnd(places, "0"));
+  const scaledWhole = BigInt(w.int + w.frac.padEnd(places, "0"));
+  // round(part * 100 / whole) half-up = floor((part * 200 + whole) / (whole * 2))
+  return Number((scaledPart * 200n + scaledWhole) / (scaledWhole * 2n));
+}

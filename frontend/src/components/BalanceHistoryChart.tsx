@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDownRight, ArrowUpRight } from "lucide-react";
@@ -15,6 +15,7 @@ import {
   type ChartPoint,
 } from "../lib/balanceChart";
 import { cn } from "../lib/utils";
+import { useWidth } from "../lib/useWidth";
 import { Card, ErrorText } from "./ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -62,24 +63,6 @@ function axisDate(iso: string, spanDays: number): string {
   const [monthDay, year] = full.split(", ");
   if (!year) return full;
   return spanDays > 200 ? `${monthDay.split(" ")[0]} ${year}` : monthDay;
-}
-
-/** The container's width, followed as it resizes (720 where ResizeObserver
- * is missing, as in tests), so the SVG draws at 1:1 and text stays crisp. */
-function useWidth<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [width, setWidth] = useState(720);
-  useEffect(() => {
-    const node = ref.current;
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      const next = Math.round(entry.contentRect.width);
-      if (next > 0) setWidth(next);
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width] as const;
 }
 
 /** The account page's balance history (#594): the reported end-of-day

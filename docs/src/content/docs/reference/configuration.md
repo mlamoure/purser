@@ -6,7 +6,7 @@ description: Every PURSER_* environment variable, and which settings are runtime
 Purser is configured through `PURSER_*` environment variables (a `.env` file
 next to the process also works). A subset can be **overridden at runtime** in
 the admin UI (under **Settings**: **General**, **Security**, **Connections**,
-**Market data** and **Categories**) or via the admin-scoped
+**Market data**, **Categories** and **Agents & API**) or via the admin-scoped
 `/config` REST API; overrides persist in the database and win over the environment.
 **Settings -> Categories** has three tabs: **Categories** (with the review
 setting), **Rules**, and, for an admin, **AI categorization**, whose **Test
@@ -68,7 +68,8 @@ Docker Compose, see
 ## Runtime-editable
 
 Environment value is the bootstrap default; the admin UI or `PUT /config` can
-override each of these live. Secrets (`ai_api_key`, `oidc_client_secret`, `price_api_key`) are
+override each of these live. Secrets (`ai_api_key`, `oidc_client_secret`, `price_api_key`,
+`price_fallback_api_key`) are
 write-only and encrypted at rest.
 
 | Variable | Default | Purpose |
@@ -90,9 +91,14 @@ write-only and encrypted at rest.
 | `PURSER_OIDC_AUTO_PROVISION` | `false` | Auto-create a member account for an SSO identity whose email matches no account, ignoring letter case (requires the provider to assert `email_verified`). Off by default: such sign-ins get "account not provisioned" — pre-create users in the admin UI (**Settings -> Users**) instead. |
 | `PURSER_GRAFANA_URL` | unset | Grafana base URL for deep links on tool responses; links omitted when unset. |
 | `PURSER_PRICE_PROVIDER` | `none` | Daily closes for holdings entered in Purser (and SimpleFIN holdings reported with no value): `none` (no provider; enter closes by hand), `tiingo` (US stocks, ETFs and mutual funds) or `eodhd` (exchanges worldwide and US mutual funds). The provider sees ticker symbols only. See [Enter holdings in Purser](../../how-to/manual-holdings/). |
-| `PURSER_PRICE_FALLBACK_PROVIDER` | `none` | A second provider asked for what the provider does not carry or fails to answer: `none`, `tiingo` or `eodhd`, never the same as `PURSER_PRICE_PROVIDER`. Runtime-editable through **Settings -> Market data** or `PUT /config` (`price_fallback_provider`). |
+| `PURSER_PRICE_FALLBACK_PROVIDER` | `none` | A second provider asked for what the provider does not carry or fails to answer: `none`, `tiingo` or `eodhd`; choose one other than `PURSER_PRICE_PROVIDER` (**Settings -> Market data** and `PUT /config` refuse the same one). Runtime-editable through **Settings -> Market data** or `PUT /config` (`price_fallback_provider`). |
 | `PURSER_PRICE_STALE_DAYS` | `7` | A position entered in Purser whose newest close is older than this many days is flagged `stale` (and `price.stale` fires once). 1 to 365. |
 | `PURSER_FEED_STALE_DAYS` | `4` | A mapped SimpleFIN account whose bank balance date is more than this many days old is stale: `feed.stale` fires once per frozen date and `whats_new` lists it until the bank updates. 1 to 90. Runtime-editable through `PUT /config` (`feed_stale_days`). See [Connect a bank with SimpleFIN](../../how-to/simplefin/). |
+| `PURSER_PRICE_CHANGE_MIN_AMOUNT` | `1.00` | A fixed-amount schedule's charge has a different amount when the difference reaches this amount or `PURSER_PRICE_CHANGE_MIN_PERCENT` of the scheduled amount, whichever is smaller. Runtime-editable through `PUT /config` (`price_change_min_amount`). See [Price changes](../../how-to/schedules-and-bills/#price-changes). |
+| `PURSER_PRICE_CHANGE_MIN_PERCENT` | `2` | The percent half of that threshold, more than 0 and at most 100. Runtime-editable (`price_change_min_percent`). |
+| `PURSER_PRICE_CHANGE_CONFIRM_AFTER` | `2` | How many of a fixed schedule's latest charges must agree on a new amount before it is a price change (1 to 6). Runtime-editable (`price_change_confirm_after`). |
+| `PURSER_PRICE_CHANGE_DEFAULT` | `alert` | What a new price does on a schedule created without `on_price_change`: `alert`, `ask` or `ignore`. Runtime-editable (`price_change_default`). |
+| `PURSER_EVENT_CALLBACK_ORIGINS` | unset | Where agents may have Purser send MCP event webhooks: exact `https` origins (scheme, host and port, no path), comma-separated, for example `https://agent-gateway.example.com,https://192.168.1.30:8443`. Empty by default, so webhook delivery is off until you name an origin; an agent can always poll for events instead. A callback URL is compared with the list by its origin exactly (a different port is a different origin), and the list is the destination check: your agent gateway may be on a private address on your home network, so Purser does not require a public one. An entry that is not an https origin stops startup with an `error:` line naming it. Taking an origin off the list ends the subscriptions that deliver to it. The check covers the whole origin: any agent with a `read` token may have Purser POST its signed verification challenge to any path on it, so list only an origin that does nothing but receive events (a dedicated port or host name for your gateway's event endpoint), never one that also serves an admin interface or other API. Runtime-editable through **Settings -> Agents & API** or `PUT /config` (`event_callback_origins`, a list). See [Have your agent watch for events](../../how-to/watch-for-events/). |
 | `PURSER_TIMEZONE` | `UTC` | The household time zone, an IANA name such as `America/New_York`. Its calendar date is "today" everywhere Purser reasons about days: due and overdue bills, matching's late bills, snoozes, the digest's week ahead, net worth and balance defaults, reconciliation's "no future dates", price and feed staleness, and the Grafana forecast view. Timestamps (audit log, fetches, sessions) are stored in UTC and shown in the household time zone by the admin app; the scheduled job times stay UTC (06:45 matching and the rest), except the daily SimpleFIN sync, whose time (**Settings -> Connections**) is a clock time in the household time zone and keeps it across daylight-saving changes; changing the zone keeps that clock time in the new zone. The default keeps an existing install on the day it already had. Runtime-editable through **Settings -> General** or `PUT /config` (`timezone`); an unknown zone is refused with 422, and an unknown `PURSER_TIMEZONE` stops startup. Any token with read scope gets the current ledger day and zone from `GET /clock`, for a client that dates its own writes. |
 
 The price providers' **API keys** have no environment variables on purpose:
@@ -103,6 +109,17 @@ and `price_fallback_api_key`). They are write-only: responses report only
 
 The SimpleFIN **sync schedule** (daily / every 12h / every 6h / hourly) is
 runtime-only — set it in **Settings -> Connections**.
+
+**Ask me before** (`ask_before`: `never`, the default; `when_supported`;
+`always`) is runtime-only too, with no environment variable: whether Purser
+asks the person, in the agent's app, before a consequential write is their
+choice, set in **Settings -> Agents & API** or with `PUT /config`;
+`DELETE /config/ask_before` returns to `never`. It is a courtesy confirmation,
+not a security boundary: the answer is whatever the agent's app reports (the
+audit records it as `reported_by: "client"`), so it does not hold against a
+compromised agent runtime or a script holding the token, and the same writes
+are open to a `write` token over REST without asking. See
+[Ask before an agent writes](../../how-to/ask-before-writes/).
 
 ## Compose extras
 

@@ -52,3 +52,30 @@ describe("Settings, General: labelled fields (#538)", () => {
     expect(screen.queryByLabelText("Issuer URL")).not.toBeInTheDocument();
   });
 });
+
+describe("Settings, General: price changes (#715)", () => {
+  it("shows the thresholds and saves them", async () => {
+    mockApi({ "GET /config": ok(CONFIG), "PUT /config": ok(CONFIG) });
+    const { user } = renderWithProviders(<General />);
+    const amount = await screen.findByLabelText("Smallest change");
+    expect(amount).toHaveValue("1.00");
+    expect(screen.getByLabelText("or percent")).toHaveValue("2");
+    expect(screen.getByLabelText("Charges at the new price before alerting")).toHaveValue("2");
+    expect(screen.getByLabelText("New schedules")).toHaveValue("alert");
+    await user.clear(amount);
+    await user.type(amount, "0.50");
+    await user.selectOptions(screen.getByLabelText("Charges at the new price before alerting"), "1");
+    const card = screen.getByRole("heading", { name: "Price changes" }).closest("div")!;
+    await user.click(within(card).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
+        body: {
+          price_change_min_amount: "0.50",
+          price_change_min_percent: "2",
+          price_change_confirm_after: 1,
+          price_change_default: "alert",
+        },
+      }),
+    );
+  });
+});

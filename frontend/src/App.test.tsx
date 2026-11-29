@@ -175,6 +175,7 @@ describe("Primary navigation (#542)", () => {
       "Holdings",
       "Search",
       "Scheduled transactions",
+      "Budgets",
       "Import",
       "Settings",
     ]);
@@ -198,6 +199,17 @@ describe("Primary navigation (#542)", () => {
       "aria-current",
     );
     await waitFor(() => expect(document.title).toBe("Accounts · Purser"));
+  });
+
+  it("opens the Budgets page from the nav, after Scheduled transactions (#706)", async () => {
+    signedIn(MEMBER, { "GET /budgets": ok([]), "GET /categories": ok([]) });
+    const { user } = renderWithProviders(<App />, { route: "/selection" });
+
+    await screen.findByRole("navigation", { name: "Main" });
+    await user.click(within(mainNav()).getByRole("link", { name: "Budgets" }));
+    expect(await screen.findByRole("heading", { name: "Budgets", level: 1 })).toBeInTheDocument();
+    expect(within(mainNav()).getByRole("link", { name: "Budgets" })).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(document.title).toBe("Budgets · Purser"));
   });
 
   it("folds the links behind a Menu button on a phone, closing after a choice", async () => {
@@ -386,6 +398,7 @@ describe("Moved routes (#542)", () => {
     "GET /prices/status": fail(503, "unavailable"),
     "GET /prices/symbols": fail(503, "unavailable"),
     "GET /tokens": ok([]),
+    "GET /events/subscriptions": ok([]),
     "GET /users": ok([]),
     "GET /audit/options": fail(503, "unavailable"),
     "GET /audit/activity": fail(503, "unavailable"),
@@ -394,6 +407,7 @@ describe("Moved routes (#542)", () => {
     "GET /networth/potential": fail(503, "unavailable"),
     "GET /suggestions/counts": fail(503, "unavailable"),
     "GET /matching/unmatched": fail(503, "unavailable"),
+    "GET /matching/auto-confirmed": fail(503, "unavailable"),
     "GET /transactions/review-summary": fail(503, "unavailable"),
   };
 

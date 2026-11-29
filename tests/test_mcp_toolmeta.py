@@ -1,0 +1,401 @@
+# ruff: noqa: F811  (pytest fixtures re-exported from sibling modules)
+"""Tool titles and behaviour hints (issue #718, decision 147).
+
+Every tool publishes a title and all four MCP hints from one table,
+``purser/mcp/toolmeta.py``. These tests pin the table to the registry, the
+import-time error for a tool without an entry, the wire form, and the two
+claims a host acts on without asking:
+
+- read-only: every ``kind="read"`` tool is called against a seeded instance,
+  and no table changes except the tool's own audit call row (and the token's
+  ``last_used_at``, which authentication writes before any tool runs);
+- idempotent: every tool published idempotent is called twice with the same
+  arguments, and the second call changes no table but the audit log. Two
+  need a bank feed and are proven where the feed harness lives
+  (``FEED_PROVEN``).
+"""
+
+import asyncio
+import json
+from collections.abc import Callable
+from datetime import timedelta
+from typing import Any
+
+import httpx2
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
+
+from purser.mcp import toolmeta
+from tests.conftest import today
+from tests.test_mcp import LiveServer, live_server  # noqa: F401 (fixture re-export)
+from tests.test_privacy import (  # noqa: F401 (fixture re-export)
+    SPLIT_CASH,
+    _call_all,
+    _read_calls,
+    seeded,
+)
+
+# Idempotent tools whose repeat needs a bank feed: proven by these tests.
+FEED_PROVEN = {
+    "set_starting_balance": (
+        "tests/test_starting_balance.py::TestMcp::test_the_tool_sets_repeats_and_removes"
+    ),
+    "map_feed_accounts": "tests/test_feed_mapping.py::TestMcp::test_plan_then_apply_over_mcp",
+}
+
+
+def _registry() -> dict[str, Any]:
+    from purser.mcp.server import mcp
+
+    return {t.name: t for t in asyncio.run(mcp.list_tools())}
+
+
+def _hints(name: str) -> dict[str, Any]:
+    wire = _registry()[name].to_mcp_tool().model_dump(by_alias=True, exclude_none=True)
+    return dict(wire["annotations"])
+
+
+def _fingerprint(engine: Engine, *, skip_audit: bool) -> dict[str, str]:
+    """One digest per public table, order-independent. Left out: audit
+    receipts, the audit log's call rows (``mcp.*``; the whole log when
+    ``skip_audit``), and the token's last_used_at."""
+    out: dict[str, str] = {}
+    with engine.connect() as conn:
+        tables = conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        ).scalars()
+        for table in list(tables):
+            if table == "audit_receipts" or (skip_audit and table == "audit_log"):
+                continue
+            where = " WHERE action NOT LIKE 'mcp.%'" if table == "audit_log" else ""
+            row = "(to_jsonb(x) - 'last_used_at')" if table == "api_tokens" else "x"
+            out[table] = conn.execute(
+                text(
+                    f"SELECT md5(coalesce(string_agg(md5({row}::text), '' "
+                    f"ORDER BY md5({row}::text)), '')) FROM \"{table}\" x{where}"
+                )
+            ).scalar_one()
+    return out
+
+
+def _changed(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(t for t in after if after[t] != before.get(t))
+
+
+class TestTable:
+    def test_every_tool_has_an_entry_and_every_entry_a_tool(self) -> None:
+        assert set(toolmeta.TOOLS) == set(_registry())
+
+    def test_titles_are_distinct_display_names(self) -> None:
+        titles = [meta.title for meta in toolmeta.TOOLS.values()]
+        assert len(set(titles)) == len(titles)
+        assert all(t and t[0].isupper() and len(t) <= 40 for t in titles), titles
+
+    def test_a_tool_without_an_entry_fails_at_import(self) -> None:
+        from purser.mcp._registry import EMITS, audited_tool
+        from purser.privacy import NOTHING
+
+        async def not_in_the_table() -> dict[str, Any]:
+            return {}
+
+        with pytest.raises(LookupError) as err:
+            audited_tool(kind="write", entity="system", scope="write", emits=NOTHING)(
+                not_in_the_table
+            )
+        message = str(err.value)
+        assert "'not_in_the_table'" in message
+        assert "tests/test_mcp_toolmeta.py" in message  # the file that declares it
+        assert "purser/mcp/toolmeta.py" in message
+        assert '"not_in_the_table": write("<Title>", destructive=<bool>' in message
+        assert "not_in_the_table" not in EMITS and "not_in_the_table" not in _registry()
+
+    def test_an_entry_of_the_other_kind_fails_at_import(self) -> None:
+        from purser.mcp._registry import tool_annotations
+
+        with pytest.raises(TypeError, match=r"is kind='read'.*make it read\(\.\.\.\)"):
+            tool_annotations("trigger_sync", "read", "purser/mcp/tools_write.py")
+        with pytest.raises(TypeError, match=r"is kind='write'.*make it write\(\.\.\.\)"):
+            tool_annotations("describe", "write", "purser/mcp/tools_read.py")
+
+    def test_no_write_tool_is_published_read_only(self) -> None:
+        from purser.mcp._registry import SCOPES
+
+        for name, scope in SCOPES.items():
+            hints = _hints(name)
+            assert hints["readOnlyHint"] is (scope == "read"), name
+            if hints["readOnlyHint"]:
+                assert hints["destructiveHint"] is False and hints["idempotentHint"] is True
+
+
+class TestWire:
+    def test_tools_list_carries_title_and_all_four_hints_in_name_order(
+        self, live_server: LiveServer, admin_client: TestClient
+    ) -> None:
+        token = admin_client.post("/tokens", json={"name": "lister", "scopes": ["read"]}).json()[
+            "token"
+        ]
+
+        async def run() -> tuple[Any, list[Any]]:
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+
+            async with (
+                httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+                streamable_http_client(f"{live_server.url}/mcp", http_client=http) as (r, w),
+                ClientSession(r, w) as session,
+            ):
+                init = await session.initialize()
+                return init.server_info, (await session.list_tools()).tools
+
+        server_info, tools = asyncio.run(run())
+        assert server_info.title == "Purser"
+        assert [i.mime_type for i in server_info.icons] == ["image/svg+xml", "image/png"]
+        assert all(i.src.startswith("data:image/") for i in server_info.icons)
+        names = [t.name for t in tools]
+        assert names == sorted(names) and set(names) == set(toolmeta.TOOLS)
+        for tool in tools:
+            meta = toolmeta.TOOLS[tool.name]
+            assert tool.title == meta.title
+            hints = tool.annotations
+            assert hints is not None and hints.title == meta.title
+            for hint in ("read_only_hint", "destructive_hint", "idempotent_hint"):
+                assert isinstance(getattr(hints, hint), bool), (tool.name, hint)
+            assert hints.open_world_hint is meta.open_world
+
+
+def _extra_read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The read tools the privacy canary does not call."""
+    return [
+        ("feed_status", {}),
+        ("account_balance", {"account": "assets.checking"}),
+        ("list_categories", {}),
+        ("search_docs", {"query": "budget"}),
+        ("present", {"transaction_ids": seeded["tx_ids"][:2], "note": "two rows"}),
+        ("list_holdings", {}),
+        ("list_holdings", {"account": "assets.broker"}),
+        ("realized_gains", {"account": "assets.broker", "year": today().year}),
+        ("read_skill", {"name": "budgets"}),
+    ]
+
+
+class TestReadOnly:
+    def test_read_tools_write_nothing_but_their_audit_row(
+        self, seeded: dict[str, Any], live_server: LiveServer, migrated_engine: Engine
+    ) -> None:
+        token = seeded["token"]
+        calls = [
+            (tool, args)
+            for tool, args in _read_calls(seeded) + _extra_read_calls(seeded)
+            if _hints(tool)["readOnlyHint"]
+        ]
+        # read_series reads what another call hands out.
+        [forecast] = _call_all(
+            live_server.url,
+            token,
+            [("forecast_balance", {"account": "assets.checking", "days": 30})],
+        )
+        calls.append(("read_series", {"uri": forecast["structured"]["daily_uri"]}))
+        read_only = {name for name in toolmeta.TOOLS if _hints(name)["readOnlyHint"]}
+        assert {tool for tool, _ in calls} == read_only
+
+        for tool, args in calls:
+            before = _fingerprint(migrated_engine, skip_audit=False)
+            [answer] = _call_all(live_server.url, token, [(tool, args)])
+            assert not answer["error"], (tool, answer["text"])
+            assert _changed(before, _fingerprint(migrated_engine, skip_audit=False)) == [], tool
+
+
+Step = tuple[str, dict[str, Any] | Callable[[], dict[str, Any]]]
+
+
+class TestIdempotent:
+    def test_a_repeat_changes_nothing_more(
+        self,
+        seeded: dict[str, Any],
+        live_server: LiveServer,
+        migrated_engine: Engine,
+        admin_client: TestClient,
+    ) -> None:
+        token = seeded["token"]
+        url = live_server.url
+        got: dict[str, Any] = {}
+
+        def call(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            [answer] = _call_all(url, token, [(tool, args)])
+            assert not answer["error"], (tool, answer["text"])
+            structured = answer["structured"]
+            return structured if structured is not None else json.loads(answer["text"][0])
+
+        # Setup the repeats need, through tools that are not under test.
+        call(
+            "split_transaction",
+            {
+                "transaction_id": seeded["tx_ids"][3],
+                "lines": [
+                    {"category": "expenses.dining", "amount": "-60.00"},
+                    {"category": "expenses.groceries", "amount": "-1.29"},
+                ],
+            },
+        )
+        recount = call(
+            "record_position",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRY",
+                "quantity": "12",
+                "as_of": (today() - timedelta(days=5)).isoformat(),
+            },
+        )
+        emptied = call(
+            "record_position",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRZ",
+                "quantity": "0",
+                "as_of": (today() - timedelta(days=5)).isoformat(),
+            },
+        )
+        resp = admin_client.patch(f"/positions/{emptied['position_id']}", json={"closed": True})
+        assert resp.status_code == 200, resp.text
+        second = admin_client.get(f"/schedules/{seeded['schedules'][1]}").json()
+        lots = {
+            "account": "assets.broker",
+            "as_of": (today() - timedelta(days=3)).isoformat(),
+            "completeness": "partial",
+            "captured_at": "2026-11-01T15:00:00+00:00",
+            "source_note": "synthetic holdings page",
+            "positions": [
+                {
+                    "symbol": "CNRY",
+                    "lots": [
+                        {
+                            "external_ref": "SYN-LOT-1",
+                            "acquired_on": (today() - timedelta(days=200)).isoformat(),
+                            "quantity": "4",
+                            "basis_per_share": "9.50",
+                            "acquisition": "buy",
+                        }
+                    ],
+                }
+            ],
+        }
+        awards = {
+            "account": "assets.broker",
+            "as_of": (today() - timedelta(days=3)).isoformat(),
+            "captured_at": "2026-11-01T16:00:00+00:00",
+            "completeness": "complete",
+            "awards": [
+                {
+                    "grant_ref": "SYN-GRANT-1",
+                    "symbol": "CNRY",
+                    "granted_on": "2025-02-01",
+                    "granted_quantity": "20",
+                    "plan": "Synthetic award plan",
+                    "schedule": [
+                        {
+                            "vest_date": (today() - timedelta(days=2)).isoformat(),
+                            "quantity": "10",
+                        },
+                        {
+                            "vest_date": (today() + timedelta(days=120)).isoformat(),
+                            "quantity": "10",
+                        },
+                    ],
+                }
+            ],
+        }
+
+        def commit(tool: str, capture: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+            """Previewed just before the commit: earlier steps move the holdings."""
+
+            def args() -> dict[str, Any]:
+                plan = call(tool, capture)
+                return {**capture, "dry_run": False, "expect_hash": plan["plan_hash"]}
+
+            return args
+
+        def lot_id() -> dict[str, Any]:
+            page = call("list_lots", {"account": "assets.broker", "symbol": "CNRY"})
+            return {"lot_id": page["lots"][0]["lot_id"]}
+
+        def future_vest() -> dict[str, Any]:
+            page = call("list_awards", {"account": "assets.broker", "award": "SYN-GRANT-1"})
+            vest = next(v for v in page["vests"] if v["status"] == "scheduled")
+            return {"vest_id": vest["vest_id"], "status": "forfeited"}
+
+        def reconcile() -> dict[str, Any]:
+            return {
+                "account": "assets.checking",
+                "as_of": today().isoformat(),
+                "statement_balance": "4000.00",
+            }
+
+        def adjustment() -> dict[str, Any]:
+            return {"transaction_id": got["reconcile_account"]["adjustment_tx_id"]}
+
+        steps: list[Step] = [
+            ("reconcile_account", reconcile),
+            ("accept_reconciliation_adjustment", adjustment),
+            ("reverse_value_change", {"transaction_id": seeded["value_change"]}),
+            ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
+            ("unsplit_transaction", {"transaction_id": seeded["tx_ids"][3]}),
+            (
+                "record_split",
+                {
+                    "account": "assets.broker",
+                    "symbol": "CNRS",
+                    "ratio": "1:2",
+                    "effective_date": (today() - timedelta(days=10)).isoformat(),
+                    "cash_in_lieu": SPLIT_CASH,
+                },
+            ),
+            ("skip_instance", {"transaction_id": second["instances"][1]["transaction_id"]}),
+            ("update_schedule", {"schedule_id": seeded["schedules"][1], "amount": "-25.00"}),
+            ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "pause"}),
+            ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "resume"}),
+            ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "end"}),
+            ("update_account", {"account": "assets.checking", "name": "Everyday", "hidden": True}),
+            ("reverse_position_event", {"event_id": recount["event_id"]}),
+            ("reopen_position", {"position_id": emptied["position_id"]}),
+            ("upsert_lots", commit("upsert_lots", lots)),
+            ("void_lot", lot_id),
+            ("upsert_awards", commit("upsert_awards", awards)),
+            (
+                "record_vest",
+                {
+                    "account": "assets.broker",
+                    "award": "SYN-GRANT-1",
+                    "vest_date": (today() - timedelta(days=2)).isoformat(),
+                    "gross_quantity": "10",
+                    "withheld_quantity": "3",
+                    "fmv": "11.00",
+                },
+            ),
+            ("update_award_vest", future_vest),
+            ("dispose_asset", {"account": "assets.house", "as_of": today().isoformat()}),
+        ]
+        idempotent_writes = {
+            name
+            for name in toolmeta.TOOLS
+            if not _hints(name)["readOnlyHint"] and _hints(name)["idempotentHint"]
+        }
+        assert {tool for tool, _ in steps} | set(FEED_PROVEN) == idempotent_writes
+
+        for tool, spec in steps:
+            args = spec() if callable(spec) else spec
+            got[tool] = call(tool, args)
+            before = _fingerprint(migrated_engine, skip_audit=True)
+            [again] = _call_all(url, token, [(tool, args)])  # refused or a no-op
+            after = _fingerprint(migrated_engine, skip_audit=True)
+            assert _changed(before, after) == [], (tool, again["text"])
+
+    def test_the_feed_tools_are_proven_where_the_feed_harness_lives(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).parent.parent
+        for tool, where in FEED_PROVEN.items():
+            path, cls, test = where.split("::")
+            source = (root / path).read_text()
+            assert f"class {cls}" in source and f"def {test}(" in source, where
+            assert f'"{tool}"' in source, where

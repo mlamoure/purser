@@ -15,7 +15,7 @@ them differently. You mark them, and you write a rule for the rest; marking
 one row proposes that rule for you.
 
 This page covers brokerage accounts whose holdings come from the feed. On an
-account whose holdings you [track by hand](../../how-to/manual-holdings/), record the
+account whose holdings are [entered in Purser](../../how-to/manual-holdings/), record the
 trade itself (a buy or sell position event, or an agent's `record_sale`) and
 link the bank row as its cash: the shares and the cash then move together.
 Marking a row there is refused.

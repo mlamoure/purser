@@ -136,6 +136,13 @@ def _register_builtin_jobs() -> None:
 
     # An asset whose value is older than its revalue_after_days (#568).
     register_job("assets.stale_check", {"hour": 7, "minute": 20}, stale_check_job)
+
+    from purser.budgets import threshold_check_job
+
+    # The active budget's expense lines that went over or are projected to
+    # (#706, decision 145): after the sync, matching and materialization
+    # (actuals and scheduled bills current), before net-worth materialization.
+    register_job("budgets.threshold_check", {"hour": 7, "minute": 25}, threshold_check_job)
     from purser.networth import materialize_job
 
     # Nightly net_worth_daily materialization (Grafana's flagship source).

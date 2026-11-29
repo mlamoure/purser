@@ -90,13 +90,58 @@ class WebhookSubscription(Base):
     cursor_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
+class EventSubscription(Base):
+    """An MCP Events webhook subscription (#721, decision 150): one per
+    (token, callback URL, event name, canonical arguments), keyed by the
+    derived ``handle`` the protocol calls the subscription ``id``. Owned by
+    the token that created it; delivery stops when that token is revoked or
+    expires, when the subscription's lease (``expires_at``) passes, or when
+    its callback origin leaves the allowlist."""
+
+    __tablename__ = "event_subscriptions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    handle: Mapped[str]
+    token_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_tokens.id"))
+    event_name: Mapped[str]
+    # Canonical subscription arguments: filters may name accounts and amounts.
+    arguments: Mapped[dict[str, Any]] = mapped_column("arguments_enc", EncryptedJSON)
+    url: Mapped[str] = mapped_column("url_enc", EncryptedText)
+    origin: Mapped[str]
+    callback_key: Mapped[str]
+    secret_enc: Mapped[bytes] = mapped_column(BYTEA)
+    previous_secret_enc: Mapped[bytes | None] = mapped_column(BYTEA)
+    previous_secret_until: Mapped[datetime | None]
+    cursor_at: Mapped[datetime]
+    cursor_id: Mapped[uuid.UUID]
+    verified_at: Mapped[datetime | None]
+    expires_at: Mapped[datetime]
+    status: Mapped[str] = mapped_column(server_default="active")
+    ended_at: Mapped[datetime | None]
+    end_reason: Mapped[str | None]
+    last_delivery_at: Mapped[datetime | None]
+    last_error: Mapped[str | None]
+    failed_since: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    refreshed_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
 class WebhookDelivery(Base):
     __tablename__ = "webhook_deliveries"
 
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True, server_default=text("gen_random_uuid()")
     )
-    subscription_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("webhook_subscriptions.id"))
+    # Exactly one of the two (CHECK, migration 0070): an admin webhook's
+    # delivery or an MCP event subscription's (#721).
+    subscription_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("webhook_subscriptions.id")
+    )
+    event_subscription_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("event_subscriptions.id")
+    )
     event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id"))
     status: Mapped[str] = mapped_column(server_default="pending")
     attempts: Mapped[int] = mapped_column(server_default=text("0"))
@@ -286,7 +331,22 @@ class Schedule(Base):
     # counts — it is still due), else the next rrule occurrence. Refreshed by
     # materialization and by every instance edit (#231).
     next_due: Mapped[date | None]
+    # Stored, never enacted (DESIGN §11): what the auto-confirm rule below is not.
     autopost_policy: Mapped[str] = mapped_column(server_default="wait_for_match")
+    # What the matcher does when a bank row arrives for an occurrence whose
+    # amount or date is an estimate (#705, decision 142): ask (propose it for
+    # review), within (confirm when the difference is within the amount or the
+    # percent of the scheduled amount) or any (confirm whatever the amount);
+    # the date must be within auto_confirm_days. CHECK-enforced: within needs a
+    # tolerance, the others carry none.
+    auto_confirm: Mapped[str] = mapped_column(server_default="ask")
+    auto_confirm_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    auto_confirm_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    auto_confirm_days: Mapped[int] = mapped_column(SmallInteger, server_default="3")
+    # A fixed amount that posts at a new price (#715, decision 146): alert
+    # (match it; once the new amount repeats, a price_change suggestion),
+    # ask (propose the match for review) or ignore (match it silently).
+    on_price_change: Mapped[str] = mapped_column(server_default="alert")
     source: Mapped[str]
     status: Mapped[str] = mapped_column(server_default="active")
     ended_at: Mapped[datetime | None]
@@ -768,6 +828,16 @@ class Match(Base):
     state: Mapped[str]
     decided_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # When the match was confirmed or rejected (#705); NULL while proposed and
+    # on rows decided before migration 0066.
+    decided_at: Mapped[datetime | None]
+    # The schedule rule that confirmed it (within | any, decision 142); NULL
+    # for the matcher's certain tier and for a person's confirm.
+    auto_rule: Mapped[str | None]
+    # Why the matcher proposed instead of confirming (estimate | ambiguous |
+    # payee | difference | price_changed), or returned: a person sent the
+    # pair back to review.
+    review_reason: Mapped[str | None]
 
 
 class Event(Base):
@@ -1221,3 +1291,56 @@ class MemoryLink(Base):
     payee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
 
     memory: Mapped[Memory] = relationship(back_populates="links")
+
+
+class Budget(Base):
+    """A tracking budget (#706, DESIGN §3.8, decision 143): a named set of
+    targets on categories, measured against the ledger. It never assigns
+    money, holds a balance or writes to the ledger. At most one is active
+    (partial unique index); an archived one is never active (CHECK)."""
+
+    __tablename__ = "budgets"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=sa_text("gen_random_uuid()")
+    )
+    name: Mapped[str]
+    notes: Mapped[str | None]
+    # The first day of a month: monthly lines have no budget before it.
+    starts_on: Mapped[date]
+    is_active: Mapped[bool] = mapped_column(server_default=sa_text("false"))
+    archived_at: Mapped[datetime | None]
+    copied_from_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("budgets.id", ondelete="SET NULL")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
+
+
+class BudgetLine(Base):
+    """One effective-dated version of a budget's target on a category.
+
+    The version in effect for a month is the latest dated on or before it; a
+    yearly version is dated January 1. ``amount`` None ends the line from
+    ``effective_from``; ``month_amounts`` (monthly versions only) holds twelve
+    per-calendar-month amounts, January first, a None element falling back to
+    ``amount``."""
+
+    __tablename__ = "budget_lines"
+    __table_args__ = (UniqueConstraint("budget_id", "account_id", "effective_from"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=sa_text("gen_random_uuid()")
+    )
+    budget_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("budgets.id", ondelete="CASCADE"))
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    effective_from: Mapped[date]
+    period: Mapped[str]  # monthly | yearly
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    month_amounts: Mapped[list[Decimal | None] | None] = mapped_column(ARRAY(Numeric(20, 4)))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))

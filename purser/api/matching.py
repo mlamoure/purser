@@ -3,6 +3,7 @@
 
 import uuid
 from datetime import date as date_type
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -17,7 +18,7 @@ from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
 from purser.db import get_session
 from purser.ledger import LedgerError, NotFoundError
-from purser.models import Match, Posting, Transaction
+from purser.models import Match, Posting, Suggestion, Transaction
 
 DbSession = Annotated[Session, Depends(get_session)]
 
@@ -160,6 +161,32 @@ class ConfirmTransferRequest(BaseModel):
             "outgoing cash) and the difference books to this category. Omit for an "
             "ordinary transfer (opposite amounts)."
         ),
+    )
+
+
+class RuleConfirmedOut(BaseModel):
+    """A match a schedule's auto-confirm rule settled (#705, decision 142),
+    from the schedule account's side."""
+
+    match_id: uuid.UUID
+    schedule_id: uuid.UUID
+    label: str = Field(description="the payee, else a transfer's other account")
+    account_id: uuid.UUID
+    account_name: str
+    expected_date: date_type
+    expected_amount: Decimal
+    posted_date: date_type
+    posted_amount: Decimal
+    posted_description: str | None = Field(description="the bank's text for its row")
+    variance: Decimal = Field(description="posted - expected")
+    rule: Literal["within", "any"]
+    decided_at: datetime
+
+
+class ReturnedToReviewOut(BaseModel):
+    match_id: uuid.UUID = Field(description="the new proposal, review_reason=returned")
+    suggestion_id: uuid.UUID | None = Field(
+        default=None, description="its open kind=match card in the suggestions inbox"
     )
 
 
@@ -343,6 +370,72 @@ def manual_match(body: ManualMatchRequest, token: WriteToken, session: DbSession
         raise _handle(exc) from exc
     session.commit()
     return MatchOut.from_model(match)
+
+
+@router.get(
+    "/auto-confirmed",
+    dependencies=[
+        disclose(
+            Emits(
+                payee=True,
+                description=("[].posted_description", "[].label"),
+                amount=("[].expected_amount", "[].posted_amount", "[].variance"),
+            )
+        )
+    ],
+)
+def list_auto_confirmed(
+    token: ReadToken,
+    session: DbSession,
+    days: Annotated[
+        int, Query(ge=1, le=90, description="how far back, by when the rule confirmed")
+    ] = matching.RULE_CONFIRMED_DAYS,
+    account: Annotated[str | None, Query(description="account id or path")] = None,
+) -> list[RuleConfirmedOut]:
+    """What a schedule's auto-confirm rule settled lately (decision 142),
+    newest first: each scheduled amount against what the bank posted, so a
+    difference nobody reviewed is still in view. POST
+    /matching/{match_id}/review sends one back to review."""
+    from purser import ledger as ledger_service
+
+    try:
+        account_id = (
+            ledger_service.resolve_account(session, account).id if account is not None else None
+        )
+        rows = matching.list_rule_confirmed(session, days=days, account_id=account_id)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    return [RuleConfirmedOut(**r) for r in rows]
+
+
+@router.post("/{match_id}/review")
+def return_to_review(
+    match_id: uuid.UUID, token: WriteToken, session: DbSession
+) -> ReturnedToReviewOut:
+    """Send a confirmed match back to review (write scope, #705): the
+    settlement is released as by unmatch, and the same pair is proposed
+    again with its card open in the suggestions inbox. The matcher leaves a
+    returned pair to the person, and a schedule rule never confirms that
+    occurrence again. 422 when the bank row has moved on (unmatch instead)."""
+    from purser import suggestions as suggestions_service
+
+    try:
+        proposal = matching.return_to_review(session, match_id=match_id, token=token)
+        expected = session.get(Transaction, proposal.expected_id)
+        assert expected is not None
+        card = session.execute(
+            select(Suggestion).where(
+                Suggestion.fingerprint
+                == suggestions_service.match_fingerprint(expected, proposal.posted_id)
+            )
+        ).scalar_one_or_none()
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    return ReturnedToReviewOut(
+        match_id=proposal.id,
+        suggestion_id=card.id if card is not None and card.status == "open" else None,
+    )
 
 
 @router.post("/{match_id}/unmatch")

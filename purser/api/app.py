@@ -113,6 +113,7 @@ def create_app() -> FastAPI:
     from purser.api.accounts import categories_router
     from purser.api.accounts import router as accounts_router
     from purser.api.assets import router as assets_router
+    from purser.api.budgets import router as budgets_router
     from purser.api.categorize import router as categorize_router
     from purser.api.config import clock_router
     from purser.api.config import router as config_router
@@ -148,6 +149,7 @@ def create_app() -> FastAPI:
     app.include_router(feed_router)
     app.include_router(matching_router)
     app.include_router(schedules_router)
+    app.include_router(budgets_router)
     app.include_router(suggestions_router)
     app.include_router(forecast_router)
     app.include_router(networth_router)

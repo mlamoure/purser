@@ -37,6 +37,82 @@ def account_balances(
     return {row[0]: Decimal(row[1]) for row in session.execute(stmt)}
 
 
+def category_legs(
+    *,
+    subtree: str | None = None,
+    start: date_type | None = None,
+    end: date_type | None = None,
+    expense_only: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """The ONE definition of "category activity" every spending report reads
+    (``category_rollup``, ``spending_summary``, budget actuals, #706): the
+    ``FROM ... WHERE`` over category-leg postings of ``pending`` and
+    ``posted`` transactions dated in [start, end], aliased ``p`` (postings),
+    ``a`` (accounts) and ``t`` (transactions), with its bind parameters.
+
+    Categories only (a system virtual account is never spending or income);
+    ``subtree`` limits to ``path <@ subtree`` (the caller validates it);
+    ``expense_only`` limits to expense categories. A transfer has no
+    category leg, so it never counts. Expense legs read positive for
+    spending, income legs negative for money received."""
+    conditions = [
+        "a.is_virtual",
+        "a.type = 'category_expense'" if expense_only else _CATEGORY_ONLY,
+        "t.status IN ('pending', 'posted')",
+    ]
+    params: dict[str, Any] = {}
+    if subtree is not None:
+        conditions.append("a.path <@ CAST(:subtree AS ltree)")
+        params["subtree"] = subtree
+    if start is not None:
+        conditions.append("t.date >= :start")
+        params["start"] = start
+    if end is not None:
+        conditions.append("t.date <= :end")
+        params["end"] = end
+    from_where = (
+        "FROM postings p "
+        "JOIN accounts a ON a.id = p.account_id "
+        "JOIN transactions t ON t.id = p.transaction_id "
+        f"WHERE {' AND '.join(conditions)}"
+    )
+    return from_where, params
+
+
+def category_totals(
+    session: Session,
+    *,
+    start: date_type,
+    end: date_type,
+    by_month: bool = False,
+) -> list[dict[str, Any]]:
+    """Category activity in [start, end] per category path (and per month
+    when ``by_month``): ``path``, ``type``, ``month`` (the month's first day,
+    or None), ``total`` (raw posting sign) and ``count`` (transactions).
+    Same conditions as ``spending_summary`` (``category_legs``), so a
+    subtree's sum here equals that report's ``grand_total``."""
+    from_where, params = category_legs(start=start, end=end)
+    month_expr = "date_trunc('month', t.date)::date" if by_month else "NULL::date"
+    rows = session.execute(
+        text(
+            f"SELECT a.path::text AS path, a.type AS type, {month_expr} AS month, "
+            "SUM(p.amount) AS total, COUNT(DISTINCT t.id) AS tx_count "
+            f"{from_where} GROUP BY 1, 2, 3"
+        ),
+        params,
+    ).all()
+    return [
+        {
+            "path": r.path,
+            "type": r.type,
+            "month": r.month,
+            "total": Decimal(r.total),
+            "count": r.tx_count,
+        }
+        for r in rows
+    ]
+
+
 def category_rollup(
     session: Session,
     *,
@@ -45,25 +121,11 @@ def category_rollup(
     end: date_type | None = None,
 ) -> dict[str, Any]:
     """Spending rollup for a category subtree — ONE indexed ltree query."""
-    conditions = [
-        "a.path <@ CAST(:subtree AS ltree)",
-        _CATEGORY_ONLY,
-        "t.status IN ('pending', 'posted')",
-    ]
-    params: dict[str, Any] = {"subtree": check_path(subtree)}
-    if start is not None:
-        conditions.append("t.date >= :start")
-        params["start"] = start
-    if end is not None:
-        conditions.append("t.date <= :end")
-        params["end"] = end
+    from_where, params = category_legs(subtree=check_path(subtree), start=start, end=end)
     row = session.execute(
         text(
             "SELECT COALESCE(SUM(p.amount), 0) AS total, COUNT(DISTINCT t.id) AS tx_count "
-            "FROM postings p "
-            "JOIN accounts a ON a.id = p.account_id "
-            "JOIN transactions t ON t.id = p.transaction_id "
-            f"WHERE {' AND '.join(conditions)}"
+            f"{from_where}"
         ),
         params,
     ).one()
@@ -116,28 +178,11 @@ def spending_summary(
     else:
         key_expr = {"category": "a.path::text", "month": "to_char(t.date, 'YYYY-MM')"}[group_by]
         group_count_expr = f"COUNT(DISTINCT {key_expr})"
-    conditions = [
-        "a.is_virtual",
-        "t.status IN ('pending', 'posted')",
-    ]
-    params: dict[str, Any] = {}
-    if category_subtree is not None:
-        conditions.append("a.path <@ CAST(:subtree AS ltree)")
-        conditions.append(_CATEGORY_ONLY)
-        params["subtree"] = category_subtree
-    else:
-        conditions.append("a.type = 'category_expense'")
-    if start is not None:
-        conditions.append("t.date >= :start")
-        params["start"] = start
-    if end is not None:
-        conditions.append("t.date <= :end")
-        params["end"] = end
-    from_where = (
-        "FROM postings p "
-        "JOIN accounts a ON a.id = p.account_id "
-        "JOIN transactions t ON t.id = p.transaction_id "
-        f"WHERE {' AND '.join(conditions)}"
+    from_where, params = category_legs(
+        subtree=category_subtree,
+        start=start,
+        end=end,
+        expense_only=category_subtree is None,
     )
     # Grand total over ALL matching postings — same conditions, no limit — so
     # a truncated group list never yields a wrong "how much did I spend" sum.

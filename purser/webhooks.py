@@ -154,7 +154,13 @@ def process_due(session: Session, *, client: httpx.Client | None = None) -> dict
     due = list(
         session.execute(
             select(WebhookDelivery)
-            .where(WebhookDelivery.status == "pending", WebhookDelivery.next_attempt_at <= now)
+            .where(
+                # Admin webhooks only: MCP event deliveries have their own
+                # pass and limits (event_subscriptions.run_pass, #721).
+                WebhookDelivery.subscription_id.is_not(None),
+                WebhookDelivery.status == "pending",
+                WebhookDelivery.next_attempt_at <= now,
+            )
             .order_by(WebhookDelivery.created_at)
             .limit(100)
         ).scalars()
@@ -277,12 +283,31 @@ def emit_late_bills(session: Session) -> int:
     return emitted
 
 
+def run_cycle(session: Session) -> dict[str, int]:
+    """One delivery cycle. The admin webhooks go first and commit (late-bill
+    ageing, fan-out, delivery); then the MCP Events pass (#721), with its own
+    batch, time budget and fan-out bounds, which catches its own failures, so
+    agents' subscriptions can neither delay nor undo the admin webhooks.
+    The counts add both kinds."""
+    from purser import event_subscriptions
+
+    late = emit_late_bills(session)
+    session.commit()
+    fanned = fan_out(session)
+    session.commit()
+    stats = process_due(session)
+    session.commit()
+    events = event_subscriptions.run_pass(session)
+    return {
+        "late_bills_emitted": late,
+        "deliveries_created": fanned + events["deliveries_created"],
+        **{k: stats[k] + events[k] for k in ("delivered", "retried", "failed")},
+    }
+
+
 def delivery_job() -> None:
-    """Scheduled: age late bills, fan out, deliver due webhooks."""
+    """Scheduled every two minutes: one delivery cycle."""
     from purser.db import get_sessionmaker
 
     with get_sessionmaker()() as session:
-        emit_late_bills(session)
-        fan_out(session)
-        process_due(session)
-        session.commit()
+        run_cycle(session)

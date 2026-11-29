@@ -43,6 +43,8 @@ EXPECTED_TABLES = {
     "price_answered",  # the date ranges each provider answered for good (#390)
     "security_settings",  # per-symbol aliases and price-by-hand (#686, decision 139)
     "ledger_clock",  # the env time zone the readmodel's ledger day reads (#471)
+    "budgets",  # tracking budgets (#706, decision 143)
+    "budget_lines",  # their effective-dated targets per category (#706)
 }
 
 

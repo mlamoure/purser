@@ -13,6 +13,7 @@ export const MAIN_LINKS: [string, string][] = [
   ["/holdings", "Holdings"],
   ["/search", "Search"],
   ["/schedules", "Scheduled transactions"],
+  ["/budgets", "Budgets"],
   ["/import", "Import"],
   ["/settings", "Settings"],
 ];

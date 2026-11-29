@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_value_type
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -92,6 +92,7 @@ KIND_MATCH = "match"
 KIND_TRANSFER_PAIR = "transfer_pair"
 KIND_SPLIT = "split"
 KIND_TRADE_RULE = "trade_rule"
+KIND_PRICE_CHANGE = "price_change"
 KINDS = (
     KIND_SCHEDULE,
     KIND_TRANSFER_LINK,
@@ -99,6 +100,7 @@ KINDS = (
     KIND_TRANSFER_PAIR,
     KIND_SPLIT,
     KIND_TRADE_RULE,
+    KIND_PRICE_CHANGE,
 )
 SOURCE_MARK = "mark"
 TRADE_RULE_DETECTOR = "securities_trade_mark"
@@ -283,6 +285,16 @@ class MatchDraft(BaseModel):
     posted_date: date_value_type
     posted_amount: Decimal
     variance: Decimal
+    # What the card shows beside the two rows (#705), absent from older
+    # drafts: the schedule the occurrence belongs to, the bank's own text for
+    # its row, the expected's description when it says more than the label,
+    # whether the scheduled amount is an estimate, and why the matcher asked
+    # (matches.review_reason).
+    schedule_id: uuid.UUID | None = None
+    posted_description: str | None = None
+    note: str | None = None
+    amount_estimated: bool = False
+    reason: str | None = None
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
@@ -297,6 +309,11 @@ class MatchDraft(BaseModel):
             "posted_date": self.posted_date.isoformat(),
             "posted_amount": str(self.posted_amount),
             "variance": str(self.variance),
+            "schedule_id": str(self.schedule_id) if self.schedule_id else None,
+            "posted_description": self.posted_description,
+            "note": self.note,
+            "amount_estimated": self.amount_estimated,
+            "reason": self.reason,
         }
 
 
@@ -1186,6 +1203,131 @@ def draft_from_create_args(
 # --------------------------------------------------------------------------
 
 
+class PriceChangeDraft(BaseModel):
+    """A fixed-amount schedule whose latest charges posted at a new price
+    (#715, decision 146): accept sets the schedule's amount to ``to_amount``;
+    reject dismisses that price. ``occurrences`` is how many charges agreed.
+    Amounts are the schedule account's leg, as the schedule states them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    schedule_id: uuid.UUID
+    account: str
+    label: str
+    from_amount: Decimal
+    to_amount: Decimal
+    occurrences: int
+
+    def stored(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "schedule_id": str(self.schedule_id),
+            "account": self.account,
+            "label": self.label,
+            "from_amount": str(self.from_amount),
+            "to_amount": str(self.to_amount),
+            "occurrences": self.occurrences,
+        }
+
+
+def price_change_prefix(schedule_id: uuid.UUID) -> str:
+    return f"price_change:{schedule_id}:"
+
+
+def price_change_fingerprint(schedule_id: uuid.UUID, amount: Decimal) -> str:
+    """The schedule plus the new price, the price as a blind index: a
+    dismissed price stays dismissed, and another one asks again."""
+    from purser import crypto
+
+    cents = amount.quantize(Decimal("0.01"))
+    return f"{price_change_prefix(schedule_id)}{crypto.blind_index(str(cents))}"
+
+
+def upsert_price_change_suggestion(
+    session: Session,
+    *,
+    schedule: Schedule,
+    from_amount: Decimal,
+    to_amount: Decimal,
+    occurrences: int,
+    actor_token_id: uuid.UUID | None,
+) -> tuple[Suggestion, bool]:
+    """The open card for a schedule's new price: created (True), refreshed,
+    or re-opened; a dismissed (rejected) price stays as it is."""
+    account = session.get(Account, schedule.account_id)
+    assert account is not None
+    other = (
+        session.get(Account, schedule.counterparty_account_id)
+        if schedule.counterparty_account_id
+        else None
+    )
+    label = (
+        (schedule.payee.name if schedule.payee is not None else None)
+        or (other.name if other is not None else None)
+        or schedule.name
+    )
+    draft = PriceChangeDraft(
+        schedule_id=schedule.id,
+        account=account.path,
+        label=label,
+        from_amount=from_amount,
+        to_amount=to_amount,
+        occurrences=occurrences,
+    ).stored()
+    fingerprint = price_change_fingerprint(schedule.id, to_amount)
+    row = session.execute(
+        select(Suggestion).where(Suggestion.fingerprint == fingerprint)
+    ).scalar_one_or_none()
+    if row is None:
+        created = _create(
+            session,
+            kind=KIND_PRICE_CHANGE,
+            draft=draft,
+            source=SOURCE_DETECTED,
+            fingerprint=fingerprint,
+            subject_account_id=schedule.account_id,
+            subject_payee_id=schedule.payee_id,
+            counterparty_account_id=schedule.counterparty_account_id,
+            evidence=None,
+            confidence=None,
+            detector="price_change",
+            detector_version=1,
+            actor_token_id=actor_token_id,
+            event_payload={"account": account.path, "schedule_id": str(schedule.id)},
+        )
+        return created, True
+    if row.status == STATUS_REJECTED:
+        return row, False
+    if row.status == STATUS_OPEN:
+        if row.draft != draft:
+            row.draft = draft
+            row.updated_at = datetime.now(UTC)
+            session.flush()
+        return row, False
+    _reopen(
+        session,
+        row,
+        draft=draft,
+        evidence=None,
+        confidence=None,
+        subject_account_id=schedule.account_id,
+        subject_payee_id=schedule.payee_id,
+        counterparty_account_id=schedule.counterparty_account_id,
+        actor_token_id=actor_token_id,
+    )
+    return row, False
+
+
+def withdraw_price_change(
+    session: Session, row: Suggestion, *, actor_token_id: uuid.UUID | None
+) -> bool:
+    """Withdraw a price-change card that no longer applies: the schedule's
+    amount was updated, its charges went back, or it stopped being a fixed
+    schedule that alerts."""
+    return _withdraw_orphan(session, row, actor_token_id=actor_token_id, reason="no_price_change")
+
+
 def _match_slot_prefix(expected: Transaction) -> str:
     """Everything in a match fingerprint but the bank row. A schedule
     instance is named by its SLOT — schedule and occurrence — because an
@@ -1266,9 +1408,11 @@ def _card_worthy(match: Match, expected: Transaction, posted: Transaction) -> bo
 
 
 def _match_card(
-    match: Match, expected: Transaction, posted: Transaction
+    session: Session, match: Match, expected: Transaction, posted: Transaction
 ) -> tuple[MatchDraft, dict[str, Any], Decimal, uuid.UUID, uuid.UUID | None] | None:
     """(draft, evidence, confidence, subject account, counterparty account)."""
+    from purser import matching, occurrences  # function-local: both import this module
+
     real = [p for p in expected.postings if not p.account.is_virtual]
     on_posted = {p.account_id: p for p in posted.postings if not p.account.is_virtual}
     shared = [p for p in real if p.account_id in on_posted]
@@ -1282,7 +1426,13 @@ def _match_card(
     # A proposal's persisted variance can predate an edited expectation.
     # The card must describe the two amounts it is actually showing.
     variance = posted_amount - expected_amount
-    label = (expected.payee.name if expected.payee else None) or expected.description or ""
+    # Who the occurrence is for (#705): the payee, else a transfer's other
+    # account — the bill's description is shown beside it only when it says more.
+    label = matching.match_label(expected, other.account if other is not None else None)
+    description = (expected.description or "").strip() or None
+    amount_estimated = False
+    if expected.schedule_id is not None:
+        amount_estimated = occurrences.describe(session, expected)["amount_estimated"]
     draft = MatchDraft(
         expected_id=expected.id,
         posted_id=posted.id,
@@ -1293,6 +1443,11 @@ def _match_card(
         posted_date=posted.date,
         posted_amount=posted_amount,
         variance=variance,
+        schedule_id=expected.schedule_id,
+        posted_description=(posted.description or "").strip() or None,
+        note=description if description is not None and description != label else None,
+        amount_estimated=amount_estimated,
+        reason=match.review_reason,
     )
     evidence = {
         "occurrences": [
@@ -1330,7 +1485,7 @@ def upsert_match_suggestion(
     expected, posted = loaded
     if not _card_worthy(match, expected, posted):
         return None
-    parts = _match_card(match, expected, posted)
+    parts = _match_card(session, match, expected, posted)
     if parts is None:
         return None
     draft, evidence, confidence, subject_account_id, counterparty_account_id = parts
@@ -1533,7 +1688,7 @@ def on_proposal_closed(
         return
     if outcome == STATUS_REJECTED:
         if row is None:
-            parts = _match_card(match, expected, posted)
+            parts = _match_card(session, match, expected, posted)
             if parts is None:
                 return
             draft, evidence, confidence, subject_account_id, counterparty_account_id = parts
@@ -2320,6 +2475,39 @@ def decide(
         else:
             row.status = STATUS_REJECTED
             row.reject_scope = "exact"
+    elif row.kind == KIND_PRICE_CHANGE and decision != "snooze":
+        if decision == "edit_then_accept":
+            raise SuggestionError(
+                "a price change has nothing to edit — set the schedule's amount with"
+                " update_schedule instead"
+            )
+        from purser import price_changes  # function-local: it imports this module
+        from purser import schedules as schedules_service
+
+        change = PriceChangeDraft.model_validate(row.draft)
+        schedule = session.get(Schedule, change.schedule_id)
+        current = price_changes.fixed_amount(schedule) if schedule is not None else None
+        if schedule is None or schedule.status == "ended" or current is None:
+            _withdraw_orphan(session, row, actor_token_id=token.id, reason="no_price_change")
+            raise SuggestionWithdrawn(
+                "this schedule no longer has a fixed amount to change; the suggestion is withdrawn"
+            )
+        if decision == "accept":
+            # Decided before the update, so the update's own check does not
+            # withdraw the card being accepted.
+            row.status = STATUS_ACCEPTED
+            row.result_entity_type = "schedule"
+            row.result_entity_id = schedule.id
+            session.flush()
+            if current != change.to_amount:
+                created = schedules_service.update_schedule(
+                    session, schedule_id=schedule.id, token=token, amount=change.to_amount
+                ).schedule
+            else:
+                created = schedule
+        else:
+            row.status = STATUS_REJECTED
+            row.reject_scope = "exact"
     elif row.kind == KIND_MATCH and decision != "snooze":
         if decision == "edit_then_accept":
             raise SuggestionError(
@@ -2418,6 +2606,75 @@ def decide(
         },
     )
     return row, created
+
+
+def undo_match_decision(
+    session: Session, *, suggestion_id: uuid.UUID, token: ApiToken
+) -> Suggestion:
+    """Take back a person's decision on a match card (#705): an accepted
+    card's match goes back to review (``matching.return_to_review``) and a
+    rejected card's pair is proposed again, which also forgets the rejection.
+    Either way the card is open again, its proposal marked ``returned`` so
+    the matcher leaves it to the person. Refused when the rows moved on — the
+    bank row matched elsewhere, the scheduled transaction settled — and for
+    any other card or status. Write scope."""
+    from purser import matching  # function-local: matching imports this module
+
+    if not security.can_write(token.scopes):
+        raise SuggestionError("undoing a decision requires write scope")
+    row = get_suggestion(session, suggestion_id)
+    if row.kind != KIND_MATCH:
+        raise SuggestionError("only a match card's decision can be undone")
+    before = {"status": row.status}
+    if row.status == STATUS_ACCEPTED:
+        if row.result_entity_id is None:
+            raise SuggestionError("this card records no match to undo")
+        match = session.get(Match, row.result_entity_id)
+        if match is None or match.state != "confirmed":
+            raise SuggestionError("that match is no longer confirmed; nothing to undo")
+        proposal = matching.return_to_review(session, match_id=match.id, token=token)
+    elif row.status == STATUS_REJECTED:
+        draft = MatchDraft.model_validate(row.draft)
+        expected = session.get(Transaction, draft.expected_id)
+        posted = session.get(Transaction, draft.posted_id)
+        if expected is None or posted is None:
+            raise SuggestionError("the transactions behind this card are gone; nothing to undo")
+        # The rejection is forgotten first, so proposing the pair reopens this
+        # card rather than meeting its memory.
+        row.status = STATUS_WITHDRAWN
+        session.flush()
+        proposal = matching.propose_pair(
+            session,
+            expected=matching._load_tx(session, expected.id),
+            posted=matching._load_tx(session, posted.id),
+            reason="returned",
+            actor_token_id=token.id,
+            via="undo_reject",
+        )
+    else:
+        raise SuggestionError(f"suggestion is {row.status}; only a decided card can be undone")
+    # The open card is this one for a schedule occurrence (its fingerprint
+    # names the slot, which the unmatch clone keeps); a one-off expected row
+    # gets a card of its own, since the clone is a new row.
+    reopened_for = session.get(Transaction, proposal.expected_id)
+    assert reopened_for is not None
+    open_row = session.execute(
+        select(Suggestion).where(
+            Suggestion.fingerprint == match_fingerprint(reopened_for, proposal.posted_id)
+        )
+    ).scalar_one_or_none()
+    if open_row is None or open_row.status != STATUS_OPEN:
+        raise SuggestionError("the pair could not be put back in review")
+    audit.record(
+        session,
+        actor_token_id=token.id,
+        action="suggestion.undo",
+        entity_type="suggestion",
+        entity_id=row.id,
+        before=before,
+        after={"status": open_row.status, "open_suggestion_id": str(open_row.id)},
+    )
+    return open_row
 
 
 # --------------------------------------------------------------------------
@@ -2544,16 +2801,19 @@ def list_suggestions(
 ) -> list[Suggestion]:
     """One page of the inbox, by confidence (unscored rows last), then age;
     ``offset`` skips the rows of earlier pages — the order is total, so the
-    pages never overlap or skip a row while nothing changes."""
+    pages never overlap or skip a row while nothing changes. ``difference``
+    puts match cards with the largest difference (relative to the scheduled
+    amount) first (#705) and orders every other kind as ``confidence``; the
+    draft is encrypted, so that order is made here, over the filtered rows."""
     _check_kind(kind)
     _check_status(status)
     if offset < 0:
         raise SuggestionError("offset must not be negative")
-    if sort not in {"confidence", "oldest"}:
-        raise SuggestionError("sort must be confidence or oldest")
+    if sort not in SORTS:
+        raise SuggestionError(f"sort must be one of {', '.join(SORTS)}")
     order = [Suggestion.created_at, Suggestion.id]
     stmt = select(Suggestion).order_by(
-        *([Suggestion.confidence.desc().nulls_last(), *order] if sort == "confidence" else order)
+        *([Suggestion.confidence.desc().nulls_last(), *order] if sort != "oldest" else order)
     )
     if status != "all":
         stmt = stmt.where(Suggestion.status == status)
@@ -2573,7 +2833,33 @@ def list_suggestions(
         stmt = stmt.where(
             or_(Suggestion.snooze_until.is_(None), Suggestion.snooze_until <= clock.ledger_today())
         )
+    if sort == "difference":
+        rows = list(session.execute(stmt).scalars())
+        # Stable: rows of equal difference (and every non-match row, keyed 0)
+        # keep the confidence order.
+        rows.sort(key=_difference_key)
+        return rows[offset : offset + min(limit, LIST_MAX_ROWS)]
     return list(session.execute(stmt.offset(offset).limit(min(limit, LIST_MAX_ROWS))).scalars())
+
+
+SORTS = ("confidence", "oldest", "difference")
+
+
+def _difference_key(row: Suggestion) -> Decimal:
+    """A match card's sort key under ``difference``: minus its difference
+    relative to the scheduled amount, so the largest comes first; every other
+    kind sorts after the matches."""
+    if row.kind != KIND_MATCH:
+        return Decimal(1)
+    draft = row.draft or {}
+    try:
+        expected = abs(Decimal(str(draft.get("expected_amount"))))
+        variance = abs(Decimal(str(draft.get("variance"))))
+    except (InvalidOperation, TypeError):
+        return Decimal(0)
+    if expected == 0:
+        return -variance
+    return -(variance / expected)
 
 
 def open_counts(session: Session, *, account_ref: str | None = None) -> dict[str, int]:
@@ -2696,11 +2982,26 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
         cents = Decimal("0.01")
         expected = Decimal(str(draft.get("expected_amount"))).quantize(cents)
         posted = Decimal(str(draft.get("posted_amount"))).quantize(cents)
-        variance = Decimal(str(draft.get("variance"))).quantize(cents)
+        scheduled = estimate_text(expected) if draft.get("amount_estimated") else str(expected)
+        # The difference in words (#705): "+587.13" on a payment meant paid less.
+        more = abs(posted) - abs(expected)
+        difference = (
+            "same amount"
+            if more == 0
+            else f"{abs(more)} {'more' if more > 0 else 'less'} than scheduled"
+        )
         return (
-            f"Match {draft.get('label')} ({expected} due {draft.get('expected_date')}) to the "
-            f"{posted} bank row of {draft.get('posted_date')} on {names(draft.get('account'))}"
-            f" — variance {variance}"
+            f"{draft.get('label')}: {posted} on {draft.get('posted_date')} against {scheduled}"
+            f" scheduled {draft.get('expected_date')} on {names(draft.get('account'))}"
+            f" — {difference}"
+        )
+    if row.kind == KIND_PRICE_CHANGE:
+        cents = Decimal("0.01")
+        was = Decimal(str(draft.get("from_amount"))).quantize(cents)
+        now = Decimal(str(draft.get("to_amount"))).quantize(cents)
+        return (
+            f"{draft.get('label')} on {names(draft.get('account'))}: the price changed from"
+            f" {was} to {now} (the last {draft.get('occurrences')} charges)"
         )
     if row.kind == KIND_TRADE_RULE:
         # The text predicate stays in the draft (withheld like other bank
@@ -2754,7 +3055,7 @@ def serialize(
     if row.kind == KIND_MATCH and row.status == STATUS_OPEN:
         match = _live_proposal_for(session, row)
         loaded = _match_rows(session, match) if match is not None else None
-        parts = _match_card(match, *loaded) if match is not None and loaded else None
+        parts = _match_card(session, match, *loaded) if match is not None and loaded else None
         if parts is not None:
             draft = parts[0].stored()
             evidence = parts[1]

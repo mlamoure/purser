@@ -7,16 +7,19 @@ lets ``purser/mcp/server.py`` be a composition root rather than a 1,100-line
 registry (issue #90).
 """
 
+import base64
 import copy
 import functools
 import inspect
 import time
 import typing
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
+from importlib import resources
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -24,13 +27,23 @@ import jsonschema
 import pydantic_core
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.tools import ToolResult
-from mcp.types import CallToolResult, TextContent
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import Tool, ToolResult
+from mcp.types import (
+    CallToolResult,
+    Icon,
+    InputRequiredResult,
+    ListToolsRequest,
+    TextContent,
+    ToolAnnotations,
+)
 from pydantic import TypeAdapter
 from sqlalchemy.orm import Session
 
+import purser
 from purser import audit, privacy
 from purser.admin import security
+from purser.mcp import asking, toolmeta
 
 # --------------------------------------------------------------------------
 # Principal plumbing: the ASGI wrapper authenticates the Bearer token and
@@ -106,8 +119,48 @@ async def _run[T](fn: Callable[[Session], T]) -> T:
     return await anyio.to_thread.run_sync(wrapper)
 
 
+def _icon(name: str, mime_type: str, size: str) -> Icon:
+    """A package file as a ``data:`` URI: hosts render the icon without
+    fetching anything from the instance or elsewhere (#718)."""
+    data = (resources.files("purser.mcp") / name).read_bytes()
+    encoded = base64.b64encode(data).decode()
+    return Icon(src=f"data:{mime_type};base64,{encoded}", mime_type=mime_type, sizes=[size])
+
+
+# The app's favicon (frontend/src/assets/favicon.svg, and the 32x32 image in
+# frontend/public/favicon.ico). Every 2026-07-28 result repeats serverInfo in
+# its _meta, so the icons stay small: an SVG for any size, a PNG for hosts that
+# render only raster images (the specification requires PNG and JPEG of every
+# client that renders icons).
+SERVER_ICONS = [
+    _icon("icon.svg", "image/svg+xml", "any"),
+    _icon("icon-32.png", "image/png", "32x32"),
+]
+
+
+class _ToolsByName(Middleware):
+    """``tools/list`` in name order (#718). FastMCP lists tools in registration
+    order, which follows the import graph of the tool modules: stable for one
+    build, but moved by any import change. The 2026-07-28 specification asks
+    for a deterministic order (clients cache the list, and prompt caches hit
+    only on an identical prefix); sorting makes the order a contract the
+    snapshot test pins."""
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[ListToolsRequest],
+        call_next: CallNext[ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        return sorted(await call_next(context), key=lambda tool: tool.name)
+
+
 mcp = FastMCP(
     "purser",
+    # requestState (#722) sealed under the instance key, not a per-process one.
+    request_state_security=asking.request_state_security(),
+    version=purser.__version__,
+    icons=SERVER_ICONS,
+    middleware=[_ToolsByName()],
     instructions=(
         "Purser is a double-entry personal-finance ledger presented through a flat "
         "API. Call describe first in a fresh session: it returns the data model, "
@@ -123,9 +176,17 @@ mcp = FastMCP(
         "amounts (a count, a category, which account, a total), pass withhold "
         "with those fields and work with payee references and transaction ids; "
         "call present to show the user details instead of repeating them. "
-        "Nothing is withheld unless you ask, and aggregates are always exact."
+        "Nothing is withheld unless you ask, and aggregates are always exact. "
+        "Step-by-step how-tos for particular jobs (a weekly review, budgets, bills "
+        "and card statements, brokerage holdings, hand-valued assets, splits and "
+        "paychecks) are skills: load one when a task needs it, through the MCP "
+        "Skills extension or with read_skill(name); describe lists them. Bank "
+        "sync is limited (SimpleFIN Bridge allows 24 fetches a day): call "
+        "trigger_sync when the user asks for fresh data, not on every question."
     ),
 )
+# serverInfo.title: FastMCP's constructor takes no title, the low-level server does.
+mcp._mcp_server.title = "Purser"
 
 
 SCOPE_CHECKS: dict[str, Callable[[list[str]], bool]] = {
@@ -185,6 +246,11 @@ def _ensure_text_block(result: Any) -> Any:
 # Every registered tool's disclosure declaration, by name: the canary test
 # walks it to prove each emitting tool is exercised (#437).
 EMITS: dict[str, privacy.Emits] = {}
+# Every registered tool's scope, by name: tests check no write-scope tool is
+# published read-only (#718).
+SCOPES: dict[str, str] = {}
+# The writes that ask the person first when they chose so (#722), by name.
+ASKS: dict[str, asking.Ask] = {}
 
 WITHHOLD_DOC = (
     "\n\nwithhold: fields to leave out of this answer — any of payee (payees "
@@ -277,6 +343,48 @@ async def disclose(payload: dict[str, Any], emits: privacy.Emits) -> dict[str, A
     return scrubbed  # type: ignore[no-any-return]
 
 
+def _source_path(fn: Callable[..., Any]) -> str:
+    """The tool's file relative to the repository, for import-time errors."""
+    path = Path(inspect.getfile(fn))
+    parts = path.parts
+    return "/".join(parts[parts.index("purser") :]) if "purser" in parts else str(path)
+
+
+def tool_annotations(name: str, kind: str, source: str) -> tuple[str, ToolAnnotations]:
+    """The title and the four MCP hints for a tool, from ``toolmeta.TOOLS``
+    (#718, decision 147). ``readOnlyHint`` is derived from the audit ``kind``,
+    never written in the table. A tool without an entry, or with an entry of
+    the other kind, is an error at import that says what to write and where."""
+    meta = toolmeta.TOOLS.get(name)
+    if kind == "read":
+        template = f'"{name}": read("<Title>", open_world=False),'
+    else:
+        template = (
+            f'"{name}": write("<Title>", destructive=<bool>, idempotent=<bool>, open_world=<bool>),'
+        )
+    if meta is None:
+        raise LookupError(
+            f"MCP tool {name!r} ({source}) has no entry in purser/mcp/toolmeta.py. "
+            f"Add one to TOOLS there, in the group for {Path(source).name}: {template} "
+            "The module docstring says what each hint means; check the tool's behaviour "
+            "in code before setting one."
+        )
+    if (meta.destructive is None) != (kind == "read"):
+        wrong, right = ("write", "read") if kind == "read" else ("read", "write")
+        raise TypeError(
+            f"MCP tool {name!r} ({source}) is kind={kind!r}, but its entry in "
+            f"purser/mcp/toolmeta.py is a {wrong}(...) entry; make it {right}(...): {template}"
+        )
+    read_only = kind == "read"
+    return meta.title, ToolAnnotations(
+        title=meta.title,
+        read_only_hint=read_only,
+        destructive_hint=False if read_only else meta.destructive,
+        idempotent_hint=True if read_only else meta.idempotent,
+        open_world_hint=meta.open_world,
+    )
+
+
 def audited_tool(
     *,
     kind: str,
@@ -284,6 +392,7 @@ def audited_tool(
     scope: str,
     emits: privacy.Emits,
     meta: dict[str, Any] | None = None,
+    ask: asking.Ask | None = None,
 ) -> Callable[[Callable[..., Any]], Any]:
     """Register an MCP tool: deny-by-default scope enforcement, minimal
     disclosure, plus an audit call row on every call (issue #122) — tool
@@ -313,6 +422,14 @@ def audited_tool(
     pinned by the tools/list snapshot test; ``include`` is added through
     ``__signature__``. ``meta`` passes through to ``mcp.tool`` for the
     widget-bearing tools.
+
+    The tool's title and behaviour hints come from ``purser/mcp/toolmeta.py``
+    (#718): a tool with no entry there fails at import, naming the entry to
+    add; ``readOnlyHint`` is ``kind == "read"``.
+
+    ``ask`` declares a write that asks the person first when they chose so
+    in Settings (#722, ``purser.mcp.asking``); every tool's ``account``
+    argument may be put to the person as a choice when it is ambiguous.
     """
     if scope not in SCOPE_CHECKS:  # a typo fails at import, not at call time
         raise ValueError(f"unknown scope {scope!r}; expected one of {sorted(SCOPE_CHECKS)}")
@@ -323,6 +440,8 @@ def audited_tool(
     scrubs = bool(emits.fields()) and not emits.passthrough
 
     def decorate(fn: Callable[..., Any]) -> Any:
+        # First, so a tool missing from the table registers nothing at all.
+        title, annotations = tool_annotations(fn.__name__, kind, _source_path(fn))
         output_schema = _declared_output_schema(fn)
 
         @functools.wraps(fn)
@@ -342,6 +461,7 @@ def audited_tool(
             named: list[str] = []
             withheld: set[str] = set()
             dictionary: privacy.Dictionary | None = None
+            asked = asking.Asked()
             withhold = kwargs.pop("withhold", None) if takes_withhold else None
             include = kwargs.pop("include", None) if takes_include else None
             try:
@@ -356,9 +476,15 @@ def audited_tool(
                     else None
                 )
                 call_kwargs = privacy.resolve_inputs(kwargs, dictionary or privacy.Dictionary())
+                # Ask the person first (#722): nothing below runs before the answer.
+                call_kwargs, answered = await asking.gate(
+                    tool=fn.__name__, ask=ask, kwargs=call_kwargs, asked=asked
+                )
+                if isinstance(answered, InputRequiredResult):
+                    return answered  # 2026-07-28: the client retries with the answer
                 withheld_reset = privacy.current_withheld.set(withheld)
                 try:
-                    result = await fn(*args, **call_kwargs)
+                    result = answered if answered is not None else await fn(*args, **call_kwargs)
                 finally:
                     privacy.current_withheld.reset(withheld_reset)
                 if output_schema is not None and isinstance(result, CallToolResult):
@@ -426,6 +552,8 @@ def audited_tool(
                         detail["args"] = clipped
                     if error is not None:
                         detail["error"] = error
+                    if (ask_record := asked.record()) is not None:
+                        detail["ask"] = ask_record
                     if ok and isinstance(result, list):
                         detail["rows"] = len(result)
                     from purser import sharing
@@ -476,6 +604,9 @@ def audited_tool(
                     await anyio.to_thread.run_sync(audit.record_receipt, event)
 
         EMITS[fn.__name__] = emits
+        SCOPES[fn.__name__] = scope
+        if ask is not None:
+            ASKS[fn.__name__] = ask
         added = [n for n, on in (("withhold", takes_withhold), ("include", takes_include)) if on]
         if added:
             wrapper.__signature__ = _with_params(fn, added)  # type: ignore[attr-defined]
@@ -488,7 +619,7 @@ def audited_tool(
                 **fn.__annotations__,
                 **dict.fromkeys(added, list[str] | None),
             }
-        register_kwargs: dict[str, Any] = {}
+        register_kwargs: dict[str, Any] = {"title": title, "annotations": annotations}
         if meta is not None:
             register_kwargs["meta"] = meta
         if output_schema is not None:

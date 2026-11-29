@@ -47,6 +47,18 @@ CONTRACT = {
         "cost_basis",
         "market_value",
     ],
+    # Budgets (#706, decision 145): the amount in effect per budget,
+    # category and month, to set beside v1_spending_by_category_month.
+    "v1_budget_month": [
+        "budget_id",
+        "budget_name",
+        "is_active",
+        "month",
+        "category_path",
+        "kind",
+        "period",
+        "amount",
+    ],
 }
 
 

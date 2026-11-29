@@ -12,6 +12,7 @@ an AI provider setup before or after it is saved (#640, decision 133).
 import dataclasses
 from datetime import date as date_type
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -40,6 +41,7 @@ NULLABLE_KEYS = frozenset(
     {"ai_model", "ai_api_key", "grafana_url", "oidc_issuer", "oidc_client_id"}
 )
 AiProvider = Literal["none", "openai", "local", "anthropic"]
+AskBefore = Literal["never", "when_supported", "always"]
 # Per provider answer: long enough for a model on modest hardware, short
 # enough that one stuck call cannot hold a sync's categorize pass for an hour.
 AI_TIMEOUT_MIN_SECONDS = 5
@@ -74,9 +76,19 @@ class ConfigValues(BaseModel):
     price_stale_days: int
     # Feed freshness (#480): days a bank balance may age before feed.stale.
     feed_stale_days: int
+    # Price changes on fixed-amount schedules (#715, decision 146).
+    price_change_min_amount: Decimal
+    price_change_min_percent: Decimal
+    price_change_confirm_after: int
+    price_change_default: Literal["alert", "ask", "ignore"]
     # The household time zone (#471, decision 105): an IANA name whose
     # calendar date is the ledger day. Job times stay UTC.
     timezone: str
+    # "Ask me before" (#722, decision 151): never (default) · when_supported · always.
+    ask_before: AskBefore
+    # Where MCP event webhooks may be delivered (#721, decision 150): exact
+    # https origins; empty = webhook delivery off (events/poll still works).
+    event_callback_origins: list[str] = []
 
 
 class EncryptionStatus(BaseModel):
@@ -169,9 +181,50 @@ class ConfigUpdate(BaseModel):
     price_api_key: str | None = None
     price_stale_days: int | None = Field(None, ge=1, le=365)
     feed_stale_days: int | None = Field(None, ge=1, le=90)
+    price_change_min_amount: Decimal | None = Field(
+        None,
+        ge=0,
+        decimal_places=2,
+        max_digits=12,
+        description="A fixed schedule's charge differs when the difference reaches this "
+        "amount or price_change_min_percent of the scheduled amount, whichever is smaller",
+    )
+    price_change_min_percent: Decimal | None = Field(
+        None, gt=0, le=100, decimal_places=2, max_digits=5, description="See min_amount"
+    )
+    price_change_confirm_after: int | None = Field(
+        None,
+        ge=1,
+        le=6,
+        description="How many latest charges must agree on a new price before it alerts",
+    )
+    price_change_default: Literal["alert", "ask", "ignore"] | None = Field(
+        None, description="on_price_change for schedules created without one"
+    )
     timezone: str | None = Field(
         None, description="IANA time zone name (e.g. America/New_York); the ledger day follows it"
     )
+    ask_before: AskBefore | None = Field(
+        None,
+        description="Ask the person, through the agent's app, before a consequential write "
+        "(closing an asset, a reconciliation adjustment, a starting balance, replacing the "
+        "active budget). never: never ask. when_supported: ask when the agent's app can "
+        "show a question, otherwise go ahead. always: ask, and refuse when the app cannot. "
+        "DELETE /config/ask_before returns to never.",
+    )
+    event_callback_origins: list[str] | None = Field(
+        None,
+        description="Exact https origins (scheme, host and port) MCP event webhooks may be "
+        "delivered to, e.g. https://agent-gateway.example.com; an empty list turns webhook "
+        "delivery off",
+    )
+
+    @field_validator("event_callback_origins")
+    @classmethod
+    def _callback_origins(cls, v: list[str] | None) -> list[str] | None:
+        from purser.network import parse_callback_origins
+
+        return None if v is None else list(parse_callback_origins(v))
 
     @field_validator("timezone")
     @classmethod
@@ -264,7 +317,13 @@ def _config_out(session: Session) -> ConfigOut:
             price_fallback_provider=eff.price_fallback_provider,
             price_stale_days=eff.price_stale_days,
             feed_stale_days=eff.feed_stale_days,
+            price_change_min_amount=Decimal(str(eff.price_change_min_amount)),
+            price_change_min_percent=Decimal(str(eff.price_change_min_percent)),
+            price_change_confirm_after=eff.price_change_confirm_after,
+            price_change_default=eff.price_change_default,
             timezone=eff.timezone,
+            ask_before=appsettings.ask_before(),
+            event_callback_origins=list(eff.event_callback_origins),
         ),
         overridden=sorted(k for k in persisted if k not in appsettings.PRICE_KEY_BINDINGS.values()),
         ai_api_key_set=bool(eff.ai_api_key),
@@ -456,7 +515,11 @@ def update_config(body: ConfigUpdate, admin: AdminToken, session: DbSession) -> 
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 f"{key} cannot be null; DELETE /config/{key} resets it to the env default",
             )
-        changes[key] = value.model_dump() if isinstance(value, SyncSchedule) else value
+        if isinstance(value, SyncSchedule):
+            value = value.model_dump()
+        elif isinstance(value, Decimal):
+            value = str(value)  # money stays a decimal string in the JSON column
+        changes[key] = value
     _bind_price_keys(changes)
     if changes:
         appsettings.set_values(session, changes, actor_token_id=admin.id)

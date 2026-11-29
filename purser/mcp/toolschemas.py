@@ -13,6 +13,8 @@ apply.
 
 from typing import Any, NotRequired, TypedDict
 
+from pydantic import ConfigDict
+
 # --------------------------------------------------------------------------
 # forecast_balance (#73)
 # --------------------------------------------------------------------------
@@ -348,6 +350,25 @@ class DigestFeed(TypedDict):
     truncated: bool
 
 
+class DigestBudgetLine(TypedDict):
+    # An active budget's expense line that went over or is projected to
+    # (budget.threshold, #706): one per category and period.
+    category: str
+    period: str  # YYYY-MM for a monthly line, YYYY for a yearly one
+    level: str  # projected_over | over
+    budget: str
+    actual: str
+    scheduled_remaining: str
+    overage: str  # actual (plus scheduled_remaining when projected) less budget
+    budget_id: str
+
+
+class DigestBudget(TypedDict):
+    count: int
+    lines: list[DigestBudgetLine]  # largest overage first, capped at 3
+    truncated: bool
+
+
 class WhatsNewResult(TypedDict):
     cursor: str | None
     transactions: DigestTransactions
@@ -368,6 +389,7 @@ class WhatsNewResult(TypedDict):
     upcoming: DigestUpcoming
     sync: DigestSync
     feed: DigestFeed
+    budget: DigestBudget
     events_truncated: bool
 
     # --------------------------------------------------------------------------
@@ -895,3 +917,190 @@ class VestStatusResult(TypedDict):
     vest_id: str
     award_id: str
     status: str
+
+
+# --------------------------------------------------------------------------
+# Budgets (#706, decision 143)
+# --------------------------------------------------------------------------
+
+
+class BudgetLineInput(TypedDict):
+    """One entry of save_budget's line batch: only the listed lines change.
+
+    ``category`` is a category path or id at any level. ``period`` is
+    monthly or yearly (default: the line's current period, monthly for a new
+    line). ``amount`` is the target per period as a decimal string, never
+    negative (spending for an expense line, money received for an income
+    line); required unless ``remove``. ``month_amounts`` (monthly lines
+    only) is twelve per-calendar-month amounts, January first, null falling
+    back to ``amount``. ``effective_from`` (YYYY-MM-DD) is the first of a
+    month for a monthly line or January 1 for a yearly one; default the
+    current ledger month or year. ``remove`` ends the line from
+    ``effective_from``. Unknown keys are refused: a misspelt
+    effective_from must not silently date an edit this month."""
+
+    __pydantic_config__ = ConfigDict(extra="forbid")  # type: ignore[misc]
+
+    category: str
+    period: NotRequired[str]
+    amount: NotRequired[str]
+    month_amounts: NotRequired[list[str | None] | None]
+    effective_from: NotRequired[str]
+    remove: NotRequired[bool]
+
+
+class BudgetRef(TypedDict):
+    id: str
+    # Withheld with description (#706): a budget's name is the user's text.
+    name: NotRequired[str]
+    is_active: bool
+    # budget_status, when the budget starts inside the view: rows covering
+    # exactly its start to the view's end then carry no covered_from/to.
+    starts_on: NotRequired[str]
+
+
+class BudgetRemainder(TypedDict):
+    """A parent line's "everything else": its budget less its
+    sub-allocations', against its actual less theirs."""
+
+    budget: NotRequired[str]
+    actual: str
+
+
+class BudgetStatusLine(TypedDict):
+    """One line judged on its period, compact (#706 polish round): every
+    row carries ``category``, ``budget``, ``actual``, ``left`` and
+    ``state``, and the markers that apply: ``kind`` only for an income
+    line, ``period`` outside the month view, ``parent`` for a
+    sub-allocation, ``carved_from`` for a line carved out of its ancestor
+    (another period), ``covered_from``/``covered_to`` when the line has a
+    target on only part of the window (not repeated when it is the budget's
+    own start to the window's end: ``budget.starts_on``),
+    ``scheduled_remaining`` when
+    schedules still expect something this period. An over or projected-over
+    row adds, as far as the response budget allows, ``vs_expected``,
+    ``per_day``, ``ytd_variance`` (``ytd_covered_from``), ``carved_out`` and
+    ``everything_else``; the table behind ``status_uri`` has every field of
+    every row. ``state`` is on_track, over or projected_over for an expense
+    line, on_track or above_plan for an income line. The line's own figures
+    (all but ``actual``) are withheld with amount."""
+
+    category: str
+    kind: NotRequired[str]
+    period: NotRequired[str]
+    parent: NotRequired[str]
+    carved_from: NotRequired[str]
+    carved_out: NotRequired[list[str]]
+    covered_from: NotRequired[str]
+    covered_to: NotRequired[str]
+    budget: NotRequired[str]
+    actual: str
+    scheduled_remaining: NotRequired[str]
+    left: NotRequired[str]
+    state: str
+    vs_expected: NotRequired[str]
+    per_day: NotRequired[str]
+    ytd_variance: NotRequired[str]
+    ytd_covered_from: NotRequired[str]
+    everything_else: NotRequired[BudgetRemainder]
+
+
+class BudgetCoveringLine(TypedDict):
+    """With ``category``: the budgeted line above the subtree that covers
+    it. ``actual`` is its activity inside the subtree; ``budget``, ``left``
+    and ``state`` are the whole line's (not a target for the subtree;
+    withheld with amount), ``line_actual`` its whole actual."""
+
+    category: str
+    kind: NotRequired[str]
+    period: str
+    budget: NotRequired[str]
+    actual: str
+    line_actual: str
+    left: NotRequired[str]
+    state: str
+
+
+class BudgetSideTotals(TypedDict):
+    budget: str
+    actual: str
+
+
+class BudgetExpenseTotals(TypedDict):
+    budget: str
+    actual: str
+    scheduled_remaining: NotRequired[str]
+    left: str
+    days_remaining: NotRequired[int]
+    per_day: NotRequired[str]
+    actual_with_unbudgeted: NotRequired[str]
+
+
+class BudgetStatusTotals(TypedDict):
+    income: BudgetSideTotals
+    expense: BudgetExpenseTotals
+    net: BudgetSideTotals
+
+
+class BudgetYearlyTotals(TypedDict):
+    """The yearly lines' totals in the month view: ``income`` and ``net``
+    only when a yearly income line exists."""
+
+    income: NotRequired[BudgetSideTotals]
+    expense: BudgetExpenseTotals
+    net: NotRequired[BudgetSideTotals]
+
+
+class BudgetUnbudgetedCategory(TypedDict):
+    category: str
+    actual: str
+
+
+class BudgetUnbudgeted(TypedDict):
+    total: str
+    categories: list[BudgetUnbudgetedCategory]
+    category_count: int
+
+
+class BudgetWarning(TypedDict):
+    code: str
+    category: str
+    budget: NotRequired[str]
+    allocated: NotRequired[str]
+
+
+class BudgetCounts(TypedDict):
+    lines: int
+    over: int
+    projected_over: int
+    above_plan: int
+
+
+class BudgetStatusResult(TypedDict):
+    budget: BudgetRef
+    view: str  # month | year | range
+    period: str | None
+    start: str
+    end: str
+    ledger_day: str
+    paced: bool
+    prorated: NotRequired[bool]
+    category: NotRequired[str]
+    totals: BudgetStatusTotals
+    # Month view only, when the budget has yearly lines (judged on the year).
+    yearly_totals: NotRequired[BudgetYearlyTotals]
+    lines: list[BudgetStatusLine]
+    yearly_lines: list[BudgetStatusLine]
+    covering_line: NotRequired[BudgetCoveringLine]
+    unbudgeted: BudgetUnbudgeted
+    # Only when there are any: the first few; warning_count has them all,
+    # status_uri lists every one.
+    warnings: NotRequired[list[BudgetWarning]]
+    warning_count: NotRequired[int]
+    counts: BudgetCounts
+    # Rows the response budget left out (totals and counts cover them).
+    truncated: bool
+    status_uri: str
+    history_uri: str
+    # Fields this answer withheld because the call asked (withhold; #437, #613).
+    withheld: NotRequired[list[str]]

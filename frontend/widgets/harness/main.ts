@@ -62,8 +62,14 @@ async function mount(): Promise<void> {
   bridge = new AppBridge(
     null,
     { name: "purser-widget-harness", version: "0.2.0" },
-    { serverTools: {}, serverResources: {} },
-    { hostContext: { theme: themeSelect.value as "light" | "dark" } },
+    { serverTools: {}, serverResources: {}, openLinks: {} },
+    {
+      hostContext: {
+        theme: themeSelect.value as "light" | "dark",
+        displayMode: "inline",
+        availableDisplayModes: ["inline", "fullscreen"],
+      },
+    },
   );
   bridge.oncalltool = async (params) => {
     log(`tools/call ${params.name} ${JSON.stringify(params.arguments ?? {})}`);
@@ -82,6 +88,16 @@ async function mount(): Promise<void> {
   bridge.onupdatemodelcontext = async (params) => {
     log(`ui/update-model-context ${JSON.stringify(params.content ?? [])}`);
     return {};
+  };
+  bridge.onopenlink = async (params) => {
+    log(`ui/open-link ${params.url}`);
+    return {};
+  };
+  bridge.onrequestdisplaymode = async (params) => {
+    log(`ui/request-display-mode ${params.mode}`);
+    iframe.style.height = params.mode === "fullscreen" ? "90vh" : "460px";
+    bridge?.setHostContext({ displayMode: params.mode });
+    return { mode: params.mode };
   };
   bridge.oninitialized = () => {
     log("view initialized — sending tool result");

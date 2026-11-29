@@ -50,6 +50,10 @@ DESCRIPTIONS = [
     "CANARY-DESC-INDIA",
 ]
 RULE_TEXT = "CANARYMATCHTEXT"
+# A budget's name and notes are the user's text (#706): withheld with
+# description.
+BUDGET_NAME = "Canary Budget Quokka"
+BUDGET_NOTES = "CANARY-BUDGET-NOTES"
 # (payee, category, amount, description, status)
 ROWS = [
     ("Zephyrine Bakery", "expenses.dining", "-317.43", "CANARY-DESC-ALPHA", "posted"),
@@ -374,6 +378,20 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         )
         assert r.status_code in ok, r.text
         value_changes.append(r.json()["transaction_id"])
+    # The active budget the budget tools report on (#706).
+    r = c.post(
+        "/budgets",
+        json={
+            "name": BUDGET_NAME,
+            "notes": BUDGET_NOTES,
+            "activate": True,
+            "lines": [
+                {"category": "expenses.dining", "amount": "600.00"},
+                {"category": "expenses.groceries", "amount": "700.00"},
+            ],
+        },
+    )
+    assert r.status_code in ok, r.text
     agent = c.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]}).json()
     return {
         "token": agent["token"],
@@ -416,10 +434,17 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             {"match_field": "description", "match_mode": "contains", "match_text": "CANARY-DESC"},
         ),
         ("list_suggestions", {}),
+        ("needs_attention", {"limit": 10}),
+        ("attention_details", {"ids": seeded["tx_ids"][:10]}),
         ("detect_schedules", {}),
         # Lots and awards (#393): refs are external ids, plan labels narrative.
         ("list_lots", {"account": "assets.broker", "symbol": "CNRY", "status": "all"}),
         ("list_awards", {"account": "assets.broker"}),
+        # Budgets (#706): names and notes are narrative, a line's own
+        # figures single amounts; actuals and totals are aggregates.
+        ("list_budgets", {}),
+        ("budget_status", {}),
+        ("suggest_budget", {}),
     ]
 
 
@@ -508,6 +533,14 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             },
         ),
         (
+            "save_budget",
+            {
+                "budget": BUDGET_NAME,
+                "notes": f"{BUDGET_NOTES} {DESCRIPTIONS[0]}",
+                "lines": [{"category": "expenses.dining", "amount": "650.00"}],
+            },
+        ),
+        (
             "record_split",
             {
                 "account": "assets.broker",
@@ -522,7 +555,13 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
 
 def _assert_clean(answers: list[dict[str, Any]]) -> None:
     leaks = []
-    secrets = PAYEES + SCHEDULE_PAYEES + SCHEDULE_NAMES + DESCRIPTIONS + [RULE_TEXT]
+    secrets = (
+        PAYEES
+        + SCHEDULE_PAYEES
+        + SCHEDULE_NAMES
+        + DESCRIPTIONS
+        + [RULE_TEXT, BUDGET_NAME, BUDGET_NOTES]
+    )
     for answer in answers:
         dumped = _dump(answer)
         for secret in secrets:

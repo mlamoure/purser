@@ -1,7 +1,7 @@
 # Retired/renamed feature language that must not appear in docs prose
-# (docs/src/content/docs/). One case-insensitive extended regex per line;
-# '#' and blank lines are ignored. Checked by scripts/check_docs_content.sh
-# in the CI docs job.
+# (docs/src/content/docs/) or the agent skills (purser/skills/). One
+# case-insensitive extended regex per line; '#' and blank lines are ignored.
+# Checked by scripts/check_docs_content.sh in the CI docs job.
 #
 # When a PR retires or renames a user-facing feature, add the term here in
 # the SAME PR (the contributor definition of done).
@@ -83,3 +83,15 @@ review_guidance
 reviewer checklist
 aged sweep
 review pass
+
+# Match accept no longer marks the bank row reviewed (review marks removed in
+# #694), and holdings are "entered in Purser", never tracked by hand (#689).
+bank row reviewed
+\btrack by hand\b
+
+# The Needs attention match group and its card (#705): renamed "Confirm
+# scheduled transactions", its button "Confirm"; "Expected payments not seen"
+# is "Scheduled transactions not seen".
+payment matches
+confirm payment match
+expected payments not seen

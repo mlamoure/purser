@@ -9,9 +9,9 @@
  * confirm — accepts into a DRAFT rule; activating it is a second, explicit
  * step that confirms how many past pairs it will link (decision 46), the
  * same confirm the Rules page asks for. A `match` suggestion mirrors an
- * open match proposal (decision 86): the expected row against the bank row
- * and the variance; accept confirms it, reject rejects that pair for good,
- * and there is nothing to edit. A `transfer_pair` suggestion is a transfer
+ * open match proposal (decision 86): the scheduled row against the bank row
+ * and the difference in words; Confirm and Not this one each leave an Undo
+ * (#705), and there is nothing to edit. A `transfer_pair` suggestion is a transfer
  * candidate (#386, decision 102): two bank rows of exactly opposite amounts
  * that nothing links on its own; accept links them as one transfer, reject
  * remembers they are not one, and there is nothing to edit. A `split`
@@ -26,15 +26,16 @@
  * headline names them, and the card's own lines turn the draft's paths into
  * names with the #541 helpers. The draft keeps the paths accepting needs. */
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, errorDetail } from "../lib/api";
-import { formatMoney, moneySign, negateMoney } from "../lib/money";
+import { absMoney, formatMoney, moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import type { components } from "../api/schema";
 import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
 import SplitEditor from "./SplitEditor";
+import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
 import CategorySelect from "./CategorySelect";
 import { useAccountNames, usePathNames } from "../lib/names";
@@ -282,21 +283,26 @@ function RejectButtons({
 
 export function SuggestionCard({
   suggestion,
+  outcome,
   onDecided,
 }: {
   suggestion: SuggestionOut;
-  onDecided?: () => void;
+  /** A match card's decision made outside it (a bulk confirm, #705). */
+  outcome?: MatchOutcome;
+  onDecided?: (outcome?: MatchOutcome) => void;
 }) {
   if (suggestion.kind === "transfer_link")
     return <TransferLinkCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "match")
-    return <MatchCard suggestion={suggestion} onDecided={onDecided} />;
+    return <MatchCard suggestion={suggestion} outcome={outcome} onDecided={onDecided} />;
   if (suggestion.kind === "transfer_pair")
     return <TransferPairCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "split")
     return <SplitCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "trade_rule")
     return <TradeRuleCard suggestion={suggestion} onDecided={onDecided} />;
+  if (suggestion.kind === "price_change")
+    return <PriceChangeCard suggestion={suggestion} onDecided={onDecided} />;
   return <ScheduleCard suggestion={suggestion} onDecided={onDecided} />;
 }
 
@@ -592,15 +598,162 @@ type MatchDraft = {
   posted_date: string;
   posted_amount: string;
   variance: string;
+  // #705: absent from cards drafted before it.
+  schedule_id?: string | null;
+  posted_description?: string | null;
+  note?: string | null;
+  amount_estimated?: boolean;
+  reason?: string | null;
+};
+type AutoConfirmOffer = components["schemas"]["AutoConfirmOfferOut"];
+type PriceChangeOffer = components["schemas"]["PriceChangeOfferOut"];
+export type MatchOutcome = "accepted" | "rejected";
+
+/** Days from one ISO date to another (calendar arithmetic on dates, never money). */
+function daysBetween(from: string, to: string): number {
+  const utc = (d: string) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10));
+  return Math.round((utc(to) - utc(from)) / 86_400_000);
+}
+
+/** How far a match card's bank row is from what was scheduled, in words
+ * (#705): "$587.13 less (55%) · 1 day early". `large` is a difference of a
+ * quarter of the scheduled amount or more — the server's variance threshold —
+ * which the card colours and the bulk confirm leaves to the person. */
+export function matchDifference(draft: MatchDraft): { text: string; large: boolean } {
+  const more = sumMoney([absMoney(draft.posted_amount), negateMoney(absMoney(draft.expected_amount))]);
+  const sign = moneySign(more);
+  const percent = percentOf(more, draft.expected_amount);
+  const large = percent !== null && percent >= 25;
+  const amount =
+    sign === 0
+      ? "Same amount"
+      : `${formatMoney(absMoney(more))} ${sign > 0 ? "more" : "less"}` +
+        (percent !== null && percent >= 10 ? ` (${percent}%)` : "");
+  const days = daysBetween(draft.expected_date, draft.posted_date);
+  const when =
+    days === 0 ? "" : ` · ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ${days < 0 ? "early" : "late"}`;
+  return { text: amount + when, large };
+}
+
+/** Why the matcher asked instead of confirming, said only when it changes
+ * what to check (#705): an estimate or a difference speaks for itself. */
+const REASON_TEXT: Record<string, string> = {
+  ambiguous: "Another bank transaction looks just as likely.",
+  payee: "The bank's description doesn't match the payee.",
+  price_changed: "The amount differs from the schedule's fixed amount.",
 };
 
-/** A match suggestion: the bill Purser expected against the bank row the
- * matcher thinks paid it. Accept confirms the match (the bill is paid by
- * that bank row); reject is remembered, so the pair is not
- * proposed again; snooze only hides the card — the proposal keeps holding
- * the bank row. To pair the bill with a different row, use Mark paid in the
- * register: there is nothing to edit here. */
-function MatchCard({
+/** A bulk confirm takes only cards nothing argues against: no reason to look
+ * closer and a difference under a quarter of the amount. */
+export function confirmableInBulk(suggestion: SuggestionOut): boolean {
+  if (suggestion.kind !== "match") return false;
+  const draft = suggestion.draft as unknown as MatchDraft;
+  return !(draft.reason && draft.reason in REASON_TEXT) && !matchDifference(draft).large;
+}
+
+/** After a confirm (#705): offer to confirm this schedule automatically from
+ * now on, within the percentage its history fits, or at any amount. */
+function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: string }) {
+  const qc = useQueryClient();
+  const [done, setDone] = useState<string | null>(null);
+  const [skipped, setSkipped] = useState(false);
+  const save = useMutation({
+    mutationFn: async (body: components["schemas"]["ScheduleUpdate"]) => {
+      const { error } = await api.PATCH("/schedules/{schedule_id}", {
+        params: { path: { schedule_id: offer.schedule_id } },
+        body,
+      });
+      if (error) throw new Error(errorDetail(error));
+    },
+    onSuccess: (_, body) => {
+      qc.invalidateQueries({ queryKey: ["schedules"] });
+      qc.invalidateQueries({ queryKey: ["suggestions"] });
+      qc.invalidateQueries({ queryKey: ["auto-confirmed"] });
+      setDone(
+        body.auto_confirm === "any"
+          ? `${label} is now confirmed automatically at any amount.`
+          : `${label} is now confirmed automatically within ${offer.suggested_percent}%.`,
+      );
+    },
+  });
+  if (skipped) return null;
+  if (done) return <p className="w-full text-xs text-muted-foreground">{done}</p>;
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 text-xs">
+      <span>Confirm {label} automatically from now on?</span>
+      {offer.suggested_percent != null && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={save.isPending}
+          onClick={() =>
+            save.mutate({ auto_confirm: "within", auto_confirm_percent: offer.suggested_percent })
+          }
+        >
+          Within {offer.suggested_percent}%
+        </Button>
+      )}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={save.isPending}
+        onClick={() => save.mutate({ auto_confirm: "any" })}
+      >
+        Any amount
+      </Button>
+      <Button size="sm" variant="ghost" onClick={() => setSkipped(true)}>
+        No thanks
+      </Button>
+      {save.error && <ErrorText>{save.error.message}</ErrorText>}
+    </div>
+  );
+}
+
+/** After a confirm whose bank amount differs from a fixed schedule's (#715):
+ * offer to make it the schedule's amount from now on. */
+function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: string }) {
+  const qc = useQueryClient();
+  const [done, setDone] = useState(false);
+  const [skipped, setSkipped] = useState(false);
+  const save = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.PATCH("/schedules/{schedule_id}", {
+        params: { path: { schedule_id: offer.schedule_id } },
+        body: { amount: offer.to_amount },
+      });
+      if (error) throw new Error(errorDetail(error));
+    },
+    onSuccess: () => {
+      for (const key of ["schedules", "suggestions"]) qc.invalidateQueries({ queryKey: [key] });
+      setDone(true);
+    },
+  });
+  if (skipped) return null;
+  if (done)
+    return (
+      <p className="w-full text-xs text-muted-foreground">
+        {label} is now {formatMoney(offer.to_amount)}.
+      </p>
+    );
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 text-xs">
+      <span>
+        Change {label} from {formatMoney(offer.from_amount)} to {formatMoney(offer.to_amount)}?
+      </span>
+      <Button size="sm" variant="outline" disabled={save.isPending} onClick={() => save.mutate()}>
+        Update the schedule
+      </Button>
+      <Button size="sm" variant="ghost" onClick={() => setSkipped(true)}>
+        No thanks
+      </Button>
+      {save.error && <ErrorText>{save.error.message}</ErrorText>}
+    </div>
+  );
+}
+
+/** A schedule's fixed amount whose latest charges posted at a new price
+ * (#715, decision 146): update the schedule, or dismiss that price. */
+function PriceChangeCard({
   suggestion,
   onDecided,
 }: {
@@ -609,96 +762,243 @@ function MatchCard({
 }) {
   const qc = useQueryClient();
   const accountName = useAccountNames();
-  const draft = suggestion.draft as unknown as MatchDraft;
-  const [rejecting, setRejecting] = useState(false);
-  const { decide, error } = useDecide(suggestion.id, () => {
+  const draft = suggestion.draft as {
+    label: string;
+    account: string;
+    from_amount: string;
+    to_amount: string;
+    occurrences: number;
+  };
+  const [outcome, setOutcome] = useState<"accepted" | "rejected" | null>(null);
+  const { decide, error } = useDecide(suggestion.id, (data) => {
     qc.invalidateQueries({ queryKey: ["suggestions"] });
-    qc.invalidateQueries({ queryKey: ["late-bills"] });
     qc.invalidateQueries({ queryKey: ["schedules"] });
+    setOutcome(data.suggestion.status === "accepted" ? "accepted" : "rejected");
     onDecided?.();
   });
-  const sameAmount = /^-?0(?:\.0+)?$/.test(draft.variance);
-
   return (
     <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
-      <Table className="mt-2 text-xs">
-        <thead>
-          <tr>
-            <Th />
-            <Th>Date</Th>
-            <Th className="text-right">Amount</Th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <Td>Expected · {draft.label}</Td>
-            <Td>{formatDate(draft.expected_date)}</Td>
-            <Td className="text-right font-mono">{formatMoney(draft.expected_amount)}</Td>
-          </tr>
-          <tr>
-            <Td>Bank row</Td>
-            <Td>{formatDate(draft.posted_date)}</Td>
-            <Td className="text-right font-mono">{formatMoney(draft.posted_amount)}</Td>
-          </tr>
-        </tbody>
-      </Table>
-      <p className="mt-1 text-xs text-muted-foreground">
-        on {accountName(draft.account)} ·{" "}
-        {sameAmount ? "same amount" : <>variance {formatMoney(draft.variance, { signDisplay: "always" })}</>}
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span className="font-medium">{draft.label}</span>
+        <span className="text-xs text-muted-foreground">{accountName(draft.account)}</span>
+      </div>
+      <p className="mt-1">
+        {formatMoney(draft.from_amount)} → {formatMoney(draft.to_amount)}
+        <span className="text-xs text-muted-foreground"> · the last {draft.occurrences} charges</span>
       </p>
-
-      <Link
-        className="mt-2 inline-block text-xs underline"
-        to={`/selection?id=${draft.expected_id}&id=${draft.posted_id}`}
-      >
-        Inspect expectation and bank transaction
-      </Link>
-      <p className="mt-1 text-xs text-muted-foreground">
-        Confirming settles this expectation with the bank row. Use Unmatch in the register to
-        correct a mistake.
-      </p>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {!rejecting && (
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {outcome === null && (
           <>
             <Button
               size="sm"
               disabled={decide.isPending}
-              title="Confirms the match: the bill is paid by this bank row"
               onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
             >
-              Confirm payment match
+              Update the schedule
             </Button>
             <Button
               size="sm"
               variant="ghost"
               disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "snooze", reject_scope: "exact" })}
-            >
-              Snooze 30d
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setRejecting(true)}>
-              Reject
-            </Button>
-          </>
-        )}
-        {rejecting && (
-          <>
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={decide.isPending}
-              title="Not this bank row — it will not be proposed for this bill again"
               onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
             >
-              Not this row
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setRejecting(false)}>
-              Cancel
+              Dismiss
             </Button>
           </>
         )}
+        {outcome === "accepted" && (
+          <span role="status">Updated to {formatMoney(draft.to_amount)}.</span>
+        )}
+        {outcome === "rejected" && <span role="status">Dismissed.</span>}
       </div>
+      {error && <ErrorText>{error}</ErrorText>}
+    </div>
+  );
+}
+
+/** A match card (#705, decision 86): is this bank transaction the scheduled
+ * one? The two rows side by side with the bank's own description, the
+ * difference in words, and why Purser asked when that matters. Confirm and
+ * Not this one each leave an Undo; after Not this one the right row can be
+ * picked. Nothing to edit, and no snooze: an open proposal already counts as
+ * settled in the forecast. `outcome` is a decision made for the card from
+ * outside it (the group's bulk confirm). */
+function MatchCard({
+  suggestion,
+  outcome: decidedOutside,
+  onDecided,
+}: {
+  suggestion: SuggestionOut;
+  outcome?: MatchOutcome;
+  onDecided?: (outcome?: MatchOutcome) => void;
+}) {
+  const qc = useQueryClient();
+  const accountName = useAccountNames();
+  const draft = suggestion.draft as unknown as MatchDraft;
+  const [outcome, setOutcome] = useState<MatchOutcome | "picked" | null>(decidedOutside ?? null);
+  const [offer, setOffer] = useState<AutoConfirmOffer | null>(null);
+  const [priceOffer, setPriceOffer] = useState<PriceChangeOffer | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (decidedOutside) setOutcome(decidedOutside);
+  }, [decidedOutside]);
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["suggestions"] });
+    qc.invalidateQueries({ queryKey: ["late-bills"] });
+    qc.invalidateQueries({ queryKey: ["schedules"] });
+    qc.invalidateQueries({ queryKey: ["needs-review"] });
+    qc.invalidateQueries({ queryKey: ["register"] });
+  };
+  const decide = useMutation({
+    mutationFn: async (decision: "accept" | "reject") => {
+      const { data, error: err } = await api.POST("/suggestions/{suggestion_id}/decide", {
+        params: { path: { suggestion_id: suggestion.id } },
+        body: { decision, reject_scope: "exact" },
+      });
+      if (err) throw new Error(errorDetail(err));
+      return data as DecisionOut;
+    },
+    onSuccess: (data, decision) => {
+      setError(null);
+      const done: MatchOutcome = decision === "accept" ? "accepted" : "rejected";
+      setOutcome(done);
+      setOffer(data.auto_confirm_offer ?? null);
+      setPriceOffer(data.price_change_offer ?? null);
+      refresh();
+      onDecided?.(done);
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+  const undo = useMutation({
+    mutationFn: async () => {
+      const { error: err } = await api.POST("/suggestions/{suggestion_id}/undo", {
+        params: { path: { suggestion_id: suggestion.id } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      setOutcome(null);
+      setOffer(null);
+      setPriceOffer(null);
+      refresh();
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+  const pick = useMutation({
+    mutationFn: async (postedId: string) => {
+      const { error: err } = await api.POST("/matching/match", {
+        body: { expected_id: draft.expected_id, posted_id: postedId },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      setPicking(false);
+      setOutcome("picked");
+      refresh();
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+  const difference = matchDifference(draft);
+  const reason = draft.reason ? REASON_TEXT[draft.reason] : undefined;
+  const busy = decide.isPending || undo.isPending || pick.isPending;
+
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span className="font-medium">{draft.label}</span>
+        <span className="text-xs text-muted-foreground">{accountName(draft.account)}</span>
+      </div>
+      <Table className="mt-2 text-xs">
+        <thead className="sr-only">
+          <tr>
+            <Th>Row</Th>
+            <Th>Date</Th>
+            <Th>Description</Th>
+            <Th>Amount</Th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <Td className="w-20 text-muted-foreground">Scheduled</Td>
+            <Td className="w-28 whitespace-nowrap">{formatDate(draft.expected_date)}</Td>
+            <Td className="text-muted-foreground">{draft.note ?? ""}</Td>
+            <Td className="text-right font-mono">
+              {draft.amount_estimated ? (
+                <EstimatedAmount value={draft.expected_amount} />
+              ) : (
+                formatMoney(draft.expected_amount)
+              )}
+            </Td>
+          </tr>
+          <tr>
+            <Td className="w-20 text-muted-foreground">Bank</Td>
+            <Td className="w-28 whitespace-nowrap">{formatDate(draft.posted_date)}</Td>
+            <Td className="text-muted-foreground">{draft.posted_description ?? ""}</Td>
+            <Td className="text-right font-mono">{formatMoney(draft.posted_amount)}</Td>
+          </tr>
+        </tbody>
+      </Table>
+      <p className={`mt-1 text-xs ${difference.large ? "text-warning" : "text-muted-foreground"}`}>
+        {difference.text}
+      </p>
+      {reason && <p className="mt-1 text-xs text-warning">{reason}</p>}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {outcome === null && (
+          <>
+            <Button size="sm" disabled={busy} onClick={() => decide.mutate("accept")}>
+              Confirm
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => decide.mutate("reject")}>
+              Not this one
+            </Button>
+          </>
+        )}
+        {outcome === "accepted" && (
+          <>
+            <span role="status">Confirmed.</span>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => undo.mutate()}>
+              Undo
+            </Button>
+          </>
+        )}
+        {outcome === "rejected" && (
+          <>
+            <span role="status">Not this one.</span>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => undo.mutate()}>
+              Undo
+            </Button>
+            {!picking && (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setPicking(true)}>
+                Pick the right one
+              </Button>
+            )}
+          </>
+        )}
+        {outcome === "picked" && <span role="status">Matched to the transaction you picked.</span>}
+        <Link
+          className="ml-auto text-xs underline"
+          to={`/selection?id=${draft.expected_id}&id=${draft.posted_id}`}
+        >
+          Details
+        </Link>
+        {outcome === "accepted" && priceOffer && (
+          <PriceChangePrompt offer={priceOffer} label={draft.label} />
+        )}
+        {outcome === "accepted" && offer && <AutoConfirmPrompt offer={offer} label={draft.label} />}
+      </div>
+      {outcome === "rejected" && picking && (
+        <div className="mt-2">
+          <PaidPicker
+            accountPath={draft.account}
+            around={draft.expected_date}
+            onPick={(postedId) => pick.mutate(postedId)}
+            onCancel={() => setPicking(false)}
+          />
+        </div>
+      )}
       {error && <ErrorText>{error}</ErrorText>}
     </div>
   );

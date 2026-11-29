@@ -60,7 +60,7 @@ token with fewer [scopes](../security/).
 | --- | --- | --- |
 | `payee` | Payee names. Each payee becomes a stable reference such as `py_8k2mq4x7ra`, the same on every call. | The reference, which the agent can filter and act with. |
 | `description` | Bank descriptions, posting memos, bill (schedule) names and rule text. | Accounts and categories: you name them, and they carry most of the meaning. |
-| `amount` | Individual amounts: a row's amount, posting amounts, running balances (they give each row's amount away by subtraction) and individual bill or forecast amounts. | Totals and balances. |
+| `amount` | Individual amounts: a row's amount, posting amounts, running balances (they give each row's amount away by subtraction), individual bill or forecast amounts, and a credit card's statement balances and minimum due. | Totals and account balances. |
 
 Totals are always exact: spending totals, account balances, net worth,
 balance history and the forecast's balances. When the question is about a

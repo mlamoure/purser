@@ -1,0 +1,201 @@
+---
+name: brokerage-holdings
+description: >-
+  Read and maintain brokerage holdings in Purser: answer from list_holdings,
+  price a fund the feed sends with no value, mark buy and sell rows as
+  securities trades, and, for a broker whose feed sends cash but no holdings
+  (an employee stock plan, say), enter positions, sales, stock splits, tax lots
+  and equity award vests from the broker's statements. Use when the user asks
+  about their holdings or investments, shares a brokerage statement, holdings
+  page, lot list or vest notice, or says a row is a buy or a sale.
+license: AGPL-3.0-only
+---
+
+# Purser: brokerage holdings
+
+A brokerage account's holdings come **from SimpleFIN** (the default) or are
+**entered in Purser** (`holdings_source` `manual`, which an admin sets on the
+account). Amounts and quantities are decimal strings. Every write below needs
+the `write` scope; without it, tell the human the figures instead.
+
+## Reading holdings
+
+`list_holdings` answers in three tiers: a one-line headline, then per open
+brokerage account `{account, source, as_of, market_value, positions,
+stale_price, no_price, value_out_of_range, top[]}`, `totals.market_value` and
+`truncated` (it does not return one row per symbol). `source` is `feed` or
+`manual`; `top` lists the largest positions fitted to the response budget.
+
+- Pass `account` for one account's positions with each `cost_basis`, in symbol
+  order, a page at a time: call again with `cursor` set to `next_cursor` until
+  it is null (`totals` is then that account's own). Pages are not a snapshot:
+  changes between calls can affect which positions appear.
+- A position with `market_value: null` adds nothing to net worth: say so, never
+  read it as 0. Without a price it has none yet; with
+  `value_out_of_range: true` it has a close but the value is too large to
+  store: ask the human to check the share count (recording a close will not fix
+  it).
+- On a feed account a `no_price` position is one the feed sends with no value
+  (a plan-only fund no provider prices). Record its unit price from the plan's
+  site with `record_price(symbol, date, close)` under its ticker (the feed's
+  spelling is matched trimmed and upper-cased); weekly is enough. The row then
+  shows `price_source` and turns `stale` when the price is old. `whats_new`
+  lists such positions once as `unpriced_holdings`.
+- A position marked `unpriceable` has a description where the ticker should
+  be: no recorded price can value it, so never call `record_price` for it;
+  tell the human instead.
+
+## Buy and sell rows on a feed account
+
+When holdings come from the feed, a buy or sell row ("YOU BOUGHT", "Buy",
+"Reinvestment"...) is cash the feed's holdings already count, so it is a
+securities trade, never spending or income. Purser never guesses which rows
+those are.
+
+- When the human says a row is a buy or sell:
+  `update_transaction(transaction_id, securities_trade=true)` (never
+  `category="equity.securities"`, which is refused).
+- The answer's `suggestion_id` is a `trade_rule` card the mark proposed (a
+  draft rule marking rows like it on that account). Point the human at it, or
+  accept it with `decide_suggestion` when they ask: it lands as a draft that a
+  person activates.
+- To write such a rule directly: `propose_rule(type="categorize",
+  securities_trade=true, account=<the brokerage account>, match_field,
+  match_mode, match_text)`, matching the broker's own wording (`preview_rule`
+  first).
+- Undo a mark with `update_transaction(transaction_id, category=<the right
+  category>)`.
+- Marking is refused on any other account (one whose holdings are entered in
+  Purser records the trade with `record_sale` instead), a transfer, a split or
+  an expected row.
+
+After each sync Purser may post a "Balance adjustment" on such an account
+(payee "Balance adjustment"): it puts the cash in step with the broker's
+balance less its holdings, for example when the broker sent a deposit but
+never its buy row. Leave it as it is; never offset it with a manual entry. The
+human can switch it off per account (`update_account(account,
+balance_true_up=false)`); past adjustments stay.
+
+## Holdings entered in Purser
+
+For a broker whose feed sends cash but no holdings, read the holdings page or
+statement and call:
+
+- `record_position(account, symbol, quantity, as_of, source_note=...)`: "I
+  hold N shares as of D"; backdating is allowed. Pass the total `cost_basis`
+  whenever the page shows it. Omitted, a re-count of an unchanged count keeps
+  the basis, a changed count makes it unknown, and 0 shares have none.
+- `record_price(symbol, date, close)` when a close is shown and no provider
+  supplies one.
+
+A `warning` in the answer means the position adds nothing yet: no price yet,
+or, with `value_out_of_range`, a share count to check. A conflict error means
+the position would hold shares on a day a closed position in that symbol held
+them or sold out: positions never overlap, so record the new one after the day
+the closed one sold out.
+
+## Sales
+
+A sale moves cash: `record_sale(account, symbol, quantity, price, trade_date)`
+puts the net proceeds on the account, booked against the system account
+`equity.securities` (never income).
+
+1. Run it with `dry_run=true` first and tell the human the shares before and
+   after and the cash.
+2. An error led by `cash_already_recorded` (or a dry run's `already_recorded`)
+   means the account already shows a row of that amount. If it is the sale's
+   cash, call again with `transaction_id` set to that row's id to link it; if
+   it is a different payment of the same amount, call again with
+   `force_cash=true` (audited).
+3. `proceeds_to="none"` is for a sale with no cash (shares withheld for tax).
+
+If the broker's row of that cash arrives after you recorded the sale, the
+import links it in place of Purser's own row by itself; do not reverse or
+re-record the sale for it. Until a sale's cash lands, `list_holdings` shows it
+as `in_transit` inside the position's `market_value` (a line with quantity 0
+after a sale of every share): it is the sale's cash, not a gain.
+
+A row marked `securities_trade` (category `equity.securities`) that a recorded
+trade holds moves only with its trade: never recategorize it or
+`confirm_transfer` it. If the trade is right, leave it. If it is wrong (a sale
+recorded twice, at the wrong price or date), `reverse_position_event(event_id)`
+(the `event_id` from `record_sale`'s answer) undoes the shares and the cash;
+then record it again. A closed position is reopened first with
+`reopen_position(position_id)` (the `position_id` is in `record_sale`'s answer
+and in the "position is closed" refusal), then closed again by a person once
+corrected.
+
+## Stock splits
+
+`record_split(account, symbol, ratio, effective_date)`. `ratio` is new:old
+shares, `"2:1"` for a 2-for-1 split and `"1:10"` for a 1-for-10 reverse split;
+`effective_date` is the first day the shares trade split (the broker's
+ex-date), never the record or pay date. Every share becomes that many and every
+lot keeps its total basis and holding period: never record a split as a
+`record_position` recount, which loses the basis per share. When the broker
+paid cash for a fractional share, pass `cash_in_lieu` (a decimal string,
+to the cent) and, if the position
+tracks lots, `lot_method` or `lots`, as for a sale. Tell the human the shares
+before and after from the answer. A wrong split is undone with
+`reverse_position_event(event_id)` (its cash in lieu goes with it), then
+recorded again.
+
+## Tax lots
+
+Load a broker's lot list with `upsert_lots(account, as_of, captured_at,
+completeness, positions=[{symbol, lots: [{external_ref, acquired_on, quantity,
+basis_per_share | cost_basis, plan, acquisition}]}])`:
+
+- `quantity` is the shares remaining in each lot on `as_of`. Omit the basis
+  when the page does not show it (never send 0). Give `external_ref` when the
+  broker shows a lot reference, otherwise a stable `ordinal` for lots of one
+  date and plan.
+- `completeness` is `complete` only when the list is the broker's whole list
+  for that symbol.
+- It is a dry run by default: tell the human the counts and conflicts, then
+  commit with `dry_run=false` and `expect_hash` set to the answer's
+  `plan_hash`, sending the same arguments (the same `captured_at`).
+  `preview_stale` means something changed: dry-run again.
+- Conflicts are never applied and never guessed away. A `quantity_decrease` or
+  `missing_from_capture` means a sale or transfer out is not recorded yet:
+  record it naming the lot (`record_sale(account, symbol, quantity, price,
+  trade_date, lots=[{lot: <reference or lot_id>, quantity}])`, or
+  `record_transfer_out` when there was no sale), then capture again; never
+  invent a price. Re-sending an applied capture is a no-op.
+
+On a position that tracks lots every `record_sale` names its lots (the
+broker's own lot choice when shown; else ask the human or use `lot_method`).
+
+## Equity awards
+
+- `upsert_awards` loads grants and the vests still to come (same contract as
+  `upsert_lots`).
+- `record_vest(account, award=<grant reference or award_id>, vest_date,
+  gross_quantity, withheld_quantity, fmv)` when a vest happens. If the lot list
+  already holds that vest's lot, pass `lot=<its reference or lot_id>` to link
+  it (no shares added); a `possible_duplicate` refusal means exactly that. A
+  vest whose every unit was withheld is recorded with withheld = gross (no
+  shares). A refusal that the units exceed the grant means the figures
+  disagree with the broker's: ask, do not adjust them.
+- `unvested_known: false` or `complete: false` means the broker never gave a
+  vested count: say the unvested total is not known rather than quoting the
+  scheduled units as all of it.
+- `list_awards` pages: follow `next_cursor` (an award's schedule pages the
+  same way). A vest that will never happen is forfeited with
+  `update_award_vest`; it counts once even when the broker also reports it as
+  cancelled.
+
+## Reading lots back and correcting
+
+`list_lots`, `list_awards` and `realized_gains` read it back: unvested units are
+never net worth, and `capture` (when the lots were read) is not the price
+date. References are withheld from your answers unless you pass
+`include=["external_ids"]`; you can always pass them as input.
+
+- A wrong vest: reverse it (`reverse_position_event`) and record it again with
+  `record_vest`; the same lot reference may be reused.
+- A wrong buy is reversed the same way, but no MCP tool records one: recording
+  it again needs the REST API (`POST /positions/{id}/events`, `kind: "buy"`)
+  or the person.
+- A wrongly adopted lot: `void_lot` (after reversing any sale that drew on
+  it). A wrong basis: `correct_lot_basis`.

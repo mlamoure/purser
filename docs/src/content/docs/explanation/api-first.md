@@ -37,7 +37,10 @@ it disabled. See [Configuration](../../reference/configuration/).
 
 Tool responses are budgeted. Aggregate tools return **summaries, not row dumps**,
 targeting well under 500 tokens for a typical answer, and no tool forces the
-caller to do cross-row math. This keeps answers cheap enough to ask freely and
+caller to do cross-row math. The 500 is a target, not a ceiling: a tool whose
+complete answer is a short table of computed rows (a budget's lines, what needs
+attention) may run past it, up to a limit set for that tool, and is not cut
+short to reach the target. This keeps answers cheap enough to ask freely and
 small enough to fit an agent's working context.
 
 ## Three-tier answers
@@ -46,8 +49,8 @@ Visualization-worthy tools answer in three tiers, so a caller takes exactly what
 it can use:
 
 1. a one-sentence **text headline** — enough to narrate;
-2. compact **`structuredContent`** — a declared, validated shape within the token
-   budget;
+2. compact **`structuredContent`** — a declared, validated shape sized to the
+   token budget above;
 3. a **`_meta.ui.resourceUri`** naming a self-contained widget for MCP Apps hosts.
 
 Full-resolution series stay out of the structured payload behind `purser://`
@@ -72,9 +75,10 @@ questions about operating Purser from this documentation.
 The web UI covers setup, connections, settings, tokens and auditing. It also
 provides account registers, schedules, positions and a forecast chart for
 direct inspection. Its navigation is **Dashboard**, **Accounts** (each opens
-its register), **Search** (every account at once, with the
+its register), **Holdings** (every brokerage account's positions in one
+place), **Search** (every account at once, with the
 [search syntax](../../how-to/search-transactions/)), **Scheduled
-transactions**, **Import**, and one **Settings**
+transactions**, **Budgets**, **Import**, and one **Settings**
 area: General, Connections, Categories (with Rules and AI categorization as
 its tabs), Agent memory, Market data, Agents & API, Security, Users and Audit
 log. A member sees the sections their own

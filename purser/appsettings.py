@@ -77,11 +77,25 @@ OVERLAY_KEYS = (
     "price_fallback_provider",
     "price_stale_days",
     "feed_stale_days",
+    # Price changes on fixed-amount schedules (#715, decision 146).
+    "price_change_min_amount",
+    "price_change_min_percent",
+    "price_change_confirm_after",
+    "price_change_default",
     # The household time zone (#471, decision 105): the ledger day follows it.
     "timezone",
+    # Allowed MCP event webhook origins (#721, decision 150).
+    "event_callback_origins",
 )
+# "Ask me before" (#722, decision 151): whether Purser asks the person, through
+# the agent's client (MCP elicitation), before a consequential write. A
+# standalone key like the sync schedule: the person's own choice in Settings,
+# with no PURSER_* environment default. Absent means "never".
+ASK_BEFORE_KEY = "ask_before"
+ASK_BEFORE_VALUES = ("never", "when_supported", "always")
 ALL_KEYS = (
     SYNC_SCHEDULE_KEY,
+    ASK_BEFORE_KEY,
     PRICE_API_KEY,
     PRICE_FALLBACK_API_KEY,
     *PRICE_KEY_BINDINGS.values(),
@@ -207,6 +221,18 @@ def sync_schedule() -> SyncSchedule:
     if raw is None:
         return DEFAULT_SYNC_SCHEDULE
     return SyncSchedule.model_validate(raw)
+
+
+def ask_before() -> Literal["never", "when_supported", "always"]:
+    """The "Ask me before" setting (#722): ``never`` unless a person chose
+    otherwise in Settings. An unrecognised stored value reads as ``never``,
+    today's behaviour, rather than failing every tool call."""
+    raw = overrides().get(ASK_BEFORE_KEY)
+    if raw == "when_supported":
+        return "when_supported"
+    if raw == "always":
+        return "always"
+    return "never"
 
 
 def _masked(key: str, value: Any) -> Any:

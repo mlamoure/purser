@@ -72,7 +72,7 @@ PAYEE_LIST_ARGS = frozenset({"payees"})
 # A rule's match text may BE a reference (payee equals X), never contain one.
 WHOLE_REF_ARGS = frozenset({"match_text"})
 # Free-text arguments: a reference inside one is refused.
-FREE_TEXT_ARGS = frozenset({"description", "memo", "note", "text", "name"})
+FREE_TEXT_ARGS = frozenset({"description", "memo", "note", "notes", "text", "name"})
 # A name is replaced inside a longer string from this length on (with word
 # boundaries); an exact value is always replaced.
 MIN_SUBSTRING = 2
@@ -116,8 +116,11 @@ class Emits:
     amount: tuple[str, ...] = ()
     balance: tuple[str, ...] = ()
     external_ids: tuple[str, ...] = ()
-    # Top-level keys of static text (guidance) that is never value-scrubbed:
-    # a payee named like a common word must not rewrite the conventions.
+    # Keys of static text (guidance) that is never value-scrubbed: a payee
+    # named like a common word must not rewrite the conventions. A top-level
+    # key, or a path in the same dotted ``[]`` form as the others
+    # (``groups[].items[].actions``: a ready-made tool call whose arguments
+    # and fixed label must reach the agent intact, #719).
     skip: tuple[str, ...] = ()
     # The body is scrubbed by what the tool calls (read_series -> the
     # purser:// resources, which honour the call's withhold and include): the
@@ -256,6 +259,9 @@ _SUGGESTION_AMOUNT_KEYS = (
     "posted_amount",
     "variance",
     "amount_exact",
+    # A price_change card's old and new price (#715).
+    "from_amount",
+    "to_amount",
 )
 _SUGGESTION_NAME_KEYS = ("name", "label", "memo")
 
@@ -627,19 +633,21 @@ class Scrubber:
         for field_name, path in self._drop_paths():
             if _drop(value, path):
                 self.hits.add(field_name)
-        if isinstance(value, dict) and self.emits.skip:
-            kept = {k: value[k] for k in self.emits.skip if k in value}
-            out = self._strings({k: v for k, v in value.items() if k not in kept})
-            return {k: kept.get(k, out.get(k)) for k in value}
-        return self._strings(value)
+        return self._strings(value, "", frozenset(self.emits.skip))
 
-    def _strings(self, value: Any) -> Any:
+    def _strings(self, value: Any, at: str = "", skip: frozenset[str] = frozenset()) -> Any:
+        """Scrub every string by value, except under a ``skip`` path: ``at``
+        is where ``value`` sits, spelled like the declared paths."""
+        if at and at in skip:
+            return value
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
-            return [self._strings(v) for v in value]
+            return [self._strings(v, f"{at}[]", skip) for v in value]
         if isinstance(value, dict):
-            return {k: self._strings(v) for k, v in value.items()}
+            return {
+                k: self._strings(v, f"{at}.{k}" if at else str(k), skip) for k, v in value.items()
+            }
         return value
 
 

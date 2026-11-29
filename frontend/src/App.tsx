@@ -13,6 +13,7 @@ import Accounts from "./pages/Accounts";
 import AccountRegister from "./pages/AccountRegister";
 import Search from "./pages/Search";
 import Schedules from "./pages/Schedules";
+import Budgets from "./pages/Budgets";
 import ImportQif from "./pages/ImportQif";
 import Selection from "./pages/Selection";
 import SettingsLayout, {
@@ -40,6 +41,7 @@ const PAGE_TITLES: [string, string][] = [
   ["/holdings", "Holdings"],
   ["/search", "Search"],
   ["/schedules", "Scheduled transactions"],
+  ["/budgets", "Budgets"],
   ["/import", "Import"],
   ["/selection", "Selected transactions"],
 ];
@@ -146,6 +148,7 @@ export default function App() {
           <Route path="/holdings" element={<Holdings />} />
           <Route path="/search" element={<Search />} />
           <Route path="/schedules" element={<Schedules />} />
+          <Route path="/budgets" element={<Budgets />} />
           <Route path="/import" element={<ImportQif />} />
           <Route path="/selection" element={<Selection />} />
           <Route path="/settings" element={<SettingsLayout />}>

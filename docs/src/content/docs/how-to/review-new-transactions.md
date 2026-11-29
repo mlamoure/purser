@@ -72,8 +72,8 @@ never flagged.
 
 ## Finding them
 
-In the web app, a row that needs review carries a badge in its register that
-says why (**needs review · no category** or **needs review · reconciliation
+In the web app, a row that needs review carries a **needs review** badge in
+its register with the reason beneath it (**no category** or **reconciliation
 adjustment**), and **Needs review only** narrows the register to those rows.
 The dashboard's **Needs attention** counts them by reason and account, and
 links each account to its register narrowed that way.

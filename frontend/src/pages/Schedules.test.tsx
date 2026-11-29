@@ -38,6 +38,9 @@ const schedule = (instances: InstanceOut[]): ScheduleDetail => ({
   currency: "USD",
   next_due: "2026-11-05",
   autopost_policy: "wait_for_match",
+  auto_confirm: "ask",
+  auto_confirm_days: 3,
+  on_price_change: "alert",
   source: "manual",
   status: "active",
   ended_at: null,
@@ -405,6 +408,84 @@ describe("Scheduled transactions page (#535)", () => {
     expect((patch?.[1] as { body: Record<string, unknown> }).body).toMatchObject({
       payee: "Acme Gym",
       memo: "",
+    });
+  });
+});
+
+describe("When it posts (#705)", () => {
+  it("sets a tolerance the bank row may differ by, and needs one to save", async () => {
+    mockApi({
+      ...pageRoutes([listed({ amount_type: "estimated", amount: null })]),
+      "PATCH /schedules/{schedule_id}": ok(listed({})),
+    });
+    const { user } = renderWithProviders(<Schedules />);
+
+    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    const when = screen.getByLabelText("When it posts");
+    expect(when).toHaveValue("ask");
+    expect(screen.queryByLabelText("Dates within (days)")).not.toBeInTheDocument();
+    await user.selectOptions(when, "within");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByText("Enter an amount or a percent to save.")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("or percent"), "2");
+    await user.clear(screen.getByLabelText("Dates within (days)"));
+    await user.type(screen.getByLabelText("Dates within (days)"), "1");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
+    const body = (patch?.[1] as { body: Record<string, unknown> }).body;
+    expect(body).toMatchObject({
+      auto_confirm: "within",
+      auto_confirm_amount: null,
+      auto_confirm_percent: "2",
+      auto_confirm_days: 1,
+    });
+    expect(body).not.toHaveProperty("autopost_policy");
+  });
+
+  it("shows a schedule's rule when editing it", async () => {
+    mockApi(pageRoutes([listed({ auto_confirm: "any", auto_confirm_days: 2 })]));
+    const { user } = renderWithProviders(<Schedules />);
+    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("When it posts")).toHaveValue("any");
+    expect(screen.getByLabelText("Dates within (days)")).toHaveValue(2);
+    expect(screen.getByText("Only when the payee matches and no other transaction is as likely.")).toBeInTheDocument();
+  });
+});
+
+describe("If the amount changes (#715)", () => {
+  it("sets what a new price does on a fixed schedule", async () => {
+    mockApi({
+      ...pageRoutes([listed({ payee: "Acme Gym", amount_type: "fixed", amount: "-60.0000", counterparty_account_id: null, category_path: "expenses.fitness", estimate_basis: null })]),
+      "PATCH /schedules/{schedule_id}": ok(listed({})),
+    });
+    const { user } = renderWithProviders(<Schedules />);
+    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    const select = screen.getByLabelText("If the amount changes");
+    expect(select).toHaveValue("alert");
+    expect(within(select).queryByRole("option", { name: "Household default" })).not.toBeInTheDocument();
+    await user.selectOptions(select, "ask");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
+    expect((patch?.[1] as { body: Record<string, unknown> }).body).toMatchObject({
+      on_price_change: "ask",
+    });
+  });
+
+  it("leaves a new schedule on the household default unless changed", async () => {
+    mockApi({ ...pageRoutes([]), "POST /schedules": ok({}, 201) });
+    const { user } = renderWithProviders(<Schedules />);
+    await user.click(await screen.findByRole("button", { name: "New scheduled transaction" }));
+    expect(screen.getByLabelText("If the amount changes")).toHaveValue("");
+    await user.type(screen.getByLabelText("Payee"), "Acme Gym");
+    await user.type(screen.getByLabelText("Amount (negative = money out)"), "-60.00");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    const post = apiMock.POST.mock.calls.find(([path]) => path === "/schedules");
+    expect((post?.[1] as { body: Record<string, unknown> }).body).toMatchObject({
+      on_price_change: null,
     });
   });
 });

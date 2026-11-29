@@ -16,7 +16,16 @@ from purser import audit, events, locks
 from purser.core import ledger as core
 from purser.feed import drift
 from purser.ledger.errors import LedgerError, NotFoundError, PathConflictError, RowBusy, check_path
-from purser.models import Account, LtreeType, Posting, Schedule, Suggestion, Transaction
+from purser.models import (
+    Account,
+    Budget,
+    BudgetLine,
+    LtreeType,
+    Posting,
+    Schedule,
+    Suggestion,
+    Transaction,
+)
 
 # ---------------------------------------------------------------------------
 # Accounts & categories
@@ -1078,7 +1087,8 @@ def delete_category(
     session: Session, *, category_id: uuid.UUID, actor_token_id: uuid.UUID | None
 ) -> None:
     """Delete an UNUSED category: no children, no postings, no schedule
-    templates. Used categories are history — rename them instead."""
+    templates, no budget lines (#706: the refusal names the budget). Used
+    categories are history — rename them instead."""
     account = get_account(session, category_id)
     if not account.is_virtual:
         raise LedgerError(f"{account.path} is not a category")
@@ -1098,6 +1108,21 @@ def delete_category(
     ).scalar_one_or_none()
     if template is not None:
         raise LedgerError(f"{account.path} is a schedule's category template")
+    budgets = list(
+        session.execute(
+            select(Budget.name)
+            .join(BudgetLine, BudgetLine.budget_id == Budget.id)
+            .where(BudgetLine.account_id == account.id)
+            .distinct()
+            .order_by(Budget.name)
+        ).scalars()
+    )
+    if budgets:
+        named = ", ".join(repr(name) for name in budgets)
+        raise LedgerError(
+            f"{account.path} has a line in budget {named}: remove the line (or delete the "
+            "budget) first"
+        )
     audit.record(
         session,
         actor_token_id=actor_token_id,

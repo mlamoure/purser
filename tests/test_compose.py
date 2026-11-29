@@ -24,6 +24,8 @@ SETUP_PAGES = [
     "docs/src/content/docs/tutorials/ai-setup.md",
     "docs/src/content/docs/tutorials/quickstart.md",
     "skills/purser/SKILL.md",
+    # The source export_skills.py generates skills/purser/SKILL.md from (#723).
+    "scripts/purser-skill.template.md",
     "docker-compose.yml",
 ]
 

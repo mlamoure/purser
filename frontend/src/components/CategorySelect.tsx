@@ -64,6 +64,7 @@ export default function CategorySelect({
   disabled,
   id,
   securitiesTrade = false,
+  transfers = true,
   "aria-label": ariaLabel = "Category",
 }: {
   value: string; // category path, or "[other.account.path]" for transfers
@@ -78,6 +79,10 @@ export default function CategorySelect({
    * sell row is cash the holdings already count. Never a category anywhere
    * else. */
   securitiesTrade?: boolean;
+  /** Offer transfer targets (the register's Quicken-style transfers). A
+   * picker that takes categories only (a budget line, #706) turns them off,
+   * and then reads no accounts at all. */
+  transfers?: boolean;
   id?: string;
   "aria-label"?: string;
 }) {
@@ -93,6 +98,7 @@ export default function CategorySelect({
       if (error) throw new Error(errorDetail(error));
       return data ?? [];
     },
+    enabled: transfers,
   });
 
   const categoryList = categories.data ?? [];
@@ -148,14 +154,16 @@ export default function CategorySelect({
           <option value={SECURITIES_TRADE_VALUE}>Securities trade</option>
         </optgroup>
       )}
-      <optgroup label="Transfers">
-        {accounts.error && <option disabled>Could not load accounts</option>}
-        {transferOptions.map((a) => (
-          <option key={a.id} value={`[${a.path}]`}>
-            {transferLabel(a.name, direction)}
-          </option>
-        ))}
-      </optgroup>
+      {transfers && (
+        <optgroup label="Transfers">
+          {accounts.error && <option disabled>Could not load accounts</option>}
+          {transferOptions.map((a) => (
+            <option key={a.id} value={`[${a.path}]`}>
+              {transferLabel(a.name, direction)}
+            </option>
+          ))}
+        </optgroup>
+      )}
     </select>
   );
 }

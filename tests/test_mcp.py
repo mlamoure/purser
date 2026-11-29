@@ -32,6 +32,8 @@ SPLIT_DAY = date(2026, 7, 15)
 EXPECTED_TOOLS = {
     # resources (the purser:// series as a tool, #354)
     "read_series",
+    # tools_skills (agent skills for clients without the Skills extension, #723)
+    "read_skill",
     # tools_read
     "describe",
     "list_accounts",
@@ -52,6 +54,14 @@ EXPECTED_TOOLS = {
     "forecast_balance",
     "list_recurring",
     "whats_new",
+    # tools_budgets (#706)
+    "list_budgets",
+    "budget_status",
+    "suggest_budget",
+    "save_budget",
+    # tools_attention (#719)
+    "needs_attention",
+    "attention_details",
     # tools_assets (#566)
     "record_value_change",
     "reverse_value_change",
@@ -1673,24 +1683,27 @@ def test_llms_txt_generated_from_tool_source(clean_db: None, client: TestClient)
 
 def test_tool_schemas_unchanged_by_audit_wrapper() -> None:
     """The audited_tool wrapper must be schema-transparent: tools/list output
-    is pinned to the pre-wrapper snapshot (issue #122)."""
+    is pinned to the pre-wrapper snapshot (issue #122), with each tool's
+    title and behaviour hints, in the order tools/list returns them: by name
+    (#718)."""
     from pathlib import Path
 
     from purser.mcp.server import mcp
 
     async def dump() -> list[dict[str, Any]]:
-        tools = await mcp.list_tools()
-        return sorted(
-            (
-                {"name": t.name, "description": t.description, "inputSchema": t.parameters}
-                for t in tools
-            ),
-            key=lambda t: t["name"],
-        )
+        out = []
+        for t in await mcp.list_tools():
+            wire = t.to_mcp_tool().model_dump(by_alias=True, exclude_none=True, mode="json")
+            out.append({k: wire.get(k) for k in SNAPSHOT_KEYS})
+        return out
 
     live = asyncio.run(dump())
+    assert [t["name"] for t in live] == sorted(t["name"] for t in live)
     snapshot = json.loads((Path(__file__).parent / "fixtures/mcp_tools_snapshot.json").read_text())
     assert live == snapshot
+
+
+SNAPSHOT_KEYS = ("name", "title", "description", "annotations", "inputSchema")
 
 
 def test_search_docs_tool(

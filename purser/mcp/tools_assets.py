@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from purser.mcp import asking
 from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
 from purser.privacy import Emits
 
@@ -110,6 +111,30 @@ async def reverse_value_change(transaction_id: str) -> dict[str, Any]:
     return await _run(op)
 
 
+def _dispose_question(session: Session, kwargs: dict[str, Any]) -> str | None:
+    """The question before closing an asset (#722), in the Sell or dispose
+    form's words, from a dry run of the same disposal."""
+    from purser import assets
+
+    result = assets.dispose(
+        session,
+        account_ref=kwargs["account"],
+        as_of=date_type.fromisoformat(kwargs["as_of"]),
+        note=kwargs.get("note"),
+        dry_run=True,
+        token=_token_row(session, _principal()),
+    )
+    currency = result.account.currency
+    outcome = "loss" if result.gain < 0 else "gain"
+    return (
+        f"Close {asking.label(result.account.name, result.account.path)} on "
+        f"{result.as_of.isoformat()}? Left on the asset: "
+        f"{asking.money(result.value_before, currency)}, posted as a change in value of "
+        f"{asking.money(result.closing_change, currency, signed=True)}. Total {outcome}: "
+        f"{asking.money(result.gain, currency, signed=True)}. The account closes at zero."
+    )
+
+
 @audited_tool(
     kind="write",
     entity="account",
@@ -117,6 +142,11 @@ async def reverse_value_change(transaction_id: str) -> dict[str, Any]:
     emits=Emits(
         amount=("closing_change",),
         balance=("value_before", "gain", "money_put_in"),
+    ),
+    ask=asking.Ask(
+        what="close a hand-valued asset",
+        question=_dispose_question,
+        where="on the asset's page in Purser (Sell or dispose)",
     ),
 )
 async def dispose_asset(

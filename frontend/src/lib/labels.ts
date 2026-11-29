@@ -90,11 +90,20 @@ export const AMOUNT_BASIS_LABELS: Record<string, string> = {
 export const amountBasisLabel = (basis: string | null | undefined) =>
   basis ? (AMOUNT_BASIS_LABELS[basis] ?? humanize(basis).toLowerCase()) : "—";
 
-/** When a schedule's instance posts (schedules.autopost_policy). */
-export const AUTOPOST_LABELS: Record<string, string> = {
-  wait_for_match: "Wait for the bank row",
-  auto_post: "Post automatically",
-  reminder_only: "Reminder only",
+/** What happens when a scheduled transaction posts (schedules.auto_confirm,
+ * #705). The stored autopost_policy is not enacted, so it is not offered. */
+/** What a fixed amount posting at a new price does (schedules.on_price_change,
+ * #715). */
+export const PRICE_CHANGE_LABELS: Record<"alert" | "ask" | "ignore", string> = {
+  alert: "Alert me",
+  ask: "Ask me before confirming",
+  ignore: "Don't tell me",
+};
+
+export const AUTO_CONFIRM_LABELS: Record<"ask" | "within" | "any", string> = {
+  ask: "Ask me to confirm",
+  within: "Confirm if the amount is close",
+  any: "Confirm at any amount",
 };
 
 /** The last label of an ltree path, as words: the fallback name for a path

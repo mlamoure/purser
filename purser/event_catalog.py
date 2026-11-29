@@ -1,0 +1,651 @@
+"""The MCP Events catalog (issue #721, decision 150).
+
+The event types an agent can subscribe to through the MCP Events extension
+(``purser/mcp/events.py``): what a person would ask their agent to watch.
+Each type is ONE declaration below — its description, the JSON Schema of its
+payload (``data``), the filters a subscription may pass (applied on the
+server before delivery), which payload keys are single amounts (withheld
+when a subscription asks), and how its payload is built from a stored event.
+
+Payloads are for triage: ids, account and category paths, dates, codes, and
+amounts unless the subscription withholds them. Never a payee name, a
+description or a free-text bank message: the agent fetches detail with the
+tools (``get_transaction``, ``list_schedules``, ``list_suggestions``...).
+They are a projection of the stored event, built when the event is served,
+not the stored payload itself; ``GET /events`` and the admin webhooks keep
+the stored shape unchanged. A projection that looks a row up (a
+transaction's account, a schedule's category) reads it as it is when the
+event is served; a row removed since serves nulls.
+
+Adding an event type: append one ``EventType`` to ``CATALOG`` and a case to
+``tests/test_event_catalog.py`` that emits a real one. Evolve schemas
+additively (new optional keys only) for the life of a name.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from purser import privacy
+from purser import suggestions as suggestion_kinds
+from purser.models import Account, Event, Match, Posting, Schedule, Transaction
+
+# -- schema fragments -------------------------------------------------------
+
+DECIMAL_PATTERN = r"^-?\d+(\.\d+)?$"
+UUID_S: dict[str, Any] = {"type": "string", "format": "uuid"}
+UUID_N: dict[str, Any] = {"type": ["string", "null"], "format": "uuid"}
+PATH_S: dict[str, Any] = {"type": "string", "description": "An account or category path."}
+PATH_N: dict[str, Any] = {
+    "type": ["string", "null"],
+    "description": "An account or category path; null when there is none.",
+}
+DATE_S: dict[str, Any] = {"type": "string", "format": "date"}
+DATE_N: dict[str, Any] = {"type": ["string", "null"], "format": "date"}
+DEC_S: dict[str, Any] = {"type": "string", "pattern": DECIMAL_PATTERN, "description": "Decimal."}
+DEC_N: dict[str, Any] = {"type": ["string", "null"], "pattern": DECIMAL_PATTERN}
+STR_S: dict[str, Any] = {"type": "string"}
+STR_N: dict[str, Any] = {"type": ["string", "null"]}
+INT_S: dict[str, Any] = {"type": "integer"}
+INT_N: dict[str, Any] = {"type": ["integer", "null"]}
+
+WITHHOLD_ARG: dict[str, Any] = {
+    "type": "array",
+    "items": {"type": "string", "enum": list(privacy.WITHHOLDABLE)},
+    "uniqueItems": True,
+    "description": (
+        "Fields to leave out of every delivered payload: amount (single amounts; "
+        "balances and totals stay). Payloads never carry payee names or descriptions, "
+        "so payee and description are accepted and leave nothing out."
+    ),
+}
+WITHHELD_KEY: dict[str, Any] = {
+    "type": "array",
+    "items": {"type": "string"},
+    "description": "Present when the subscription withheld fields: the fields left out.",
+}
+
+
+# -- filters ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Filter:
+    """One subscription argument that narrows the stream. ``matches`` sees
+    the projected payload (before withholding) and the argument's value."""
+
+    name: str
+    schema: dict[str, Any]
+    matches: Callable[[dict[str, Any], Any], bool]
+
+
+def _under(value: Any, path: str) -> bool:
+    return isinstance(value, str) and (value == path or value.startswith(path + "."))
+
+
+def account_filter(*keys: str) -> Filter:
+    """``account``: the payload's account (or any of ``keys``) is that path
+    or beneath it."""
+    keys = keys or ("account",)
+    return Filter(
+        name="account",
+        schema={
+            "type": "string",
+            "minLength": 1,
+            "description": "Only events for this account path or an account beneath it "
+            "(assets.checking, liabilities).",
+        },
+        matches=lambda data, arg: any(_under(data.get(k), arg) for k in keys),
+    )
+
+
+def category_filter(key: str = "category") -> Filter:
+    return Filter(
+        name="category",
+        schema={
+            "type": "string",
+            "minLength": 1,
+            "description": "Only events for this category path or one beneath it "
+            "(expenses.dining).",
+        },
+        matches=lambda data, arg: _under(data.get(key), arg),
+    )
+
+
+def _abs_at_least(value: Any, floor: str) -> bool:
+    try:
+        return value is not None and abs(Decimal(str(value))) >= Decimal(floor)
+    except InvalidOperation:
+        return False
+
+
+def min_amount_filter(key: str, what: str) -> Filter:
+    return Filter(
+        name="min_amount",
+        schema={
+            "type": "string",
+            "pattern": r"^\d+(\.\d+)?$",
+            "description": f"Only events whose {what} is at least this much, either sign "
+            '(a decimal string, "100.00").',
+        },
+        matches=lambda data, arg: _abs_at_least(data.get(key), arg),
+    )
+
+
+def enum_filter(name: str, key: str, values: tuple[str, ...], what: str) -> Filter:
+    return Filter(
+        name=name,
+        schema={"type": "string", "enum": list(values), "description": f"Only this {what}."},
+        matches=lambda data, arg: data.get(key) == arg,
+    )
+
+
+# -- the event type ---------------------------------------------------------
+
+Projection = Callable[[Session, Event], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class EventType:
+    name: str
+    description: str
+    properties: dict[str, dict[str, Any]]
+    project: Projection
+    required: tuple[str, ...] = ()
+    filters: tuple[Filter, ...] = ()
+    # Payload keys that are single amounts: withheld with "amount".
+    amounts: tuple[str, ...] = ()
+    delivery: tuple[str, ...] = field(default=("poll", "webhook"))
+
+    @property
+    def emits(self) -> privacy.Emits:
+        return privacy.Emits(amount=self.amounts)
+
+    def input_schema(self) -> dict[str, Any]:
+        props = {f.name: f.schema for f in self.filters}
+        props["withhold"] = WITHHOLD_ARG
+        return {"type": "object", "properties": props, "additionalProperties": False}
+
+    def payload_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {**self.properties, "withheld": WITHHELD_KEY},
+            # A withheld amount is left out, so amounts are never required.
+            "required": [k for k in self.required if k not in self.amounts],
+            "additionalProperties": False,
+        }
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "delivery": list(self.delivery),
+            "inputSchema": self.input_schema(),
+            "payloadSchema": self.payload_schema(),
+        }
+
+    def matches(self, data: dict[str, Any], arguments: dict[str, Any]) -> bool:
+        return all(f.matches(data, arguments[f.name]) for f in self.filters if f.name in arguments)
+
+
+# -- lookups the projections share --------------------------------------------
+
+
+def _uuid(value: Any) -> str | None:
+    return str(value) if value is not None else None
+
+
+def _amount(value: Decimal | None) -> str | None:
+    return str(value) if value is not None else None
+
+
+def tx_facts(session: Session, tx_id: uuid.UUID | None) -> dict[str, Any]:
+    """A transaction's account (the real leg money left, for a transfer),
+    counterparty account, category (when it has exactly one) and that leg's
+    amount, as the ledger holds them now; nulls when the row is gone."""
+    out: dict[str, Any] = {
+        "account": None,
+        "counterparty_account": None,
+        "category": None,
+        "amount": None,
+        "currency": None,
+    }
+    if tx_id is None:
+        return out
+    rows = session.execute(
+        select(Posting.amount, Posting.currency, Account.path, Account.is_virtual)
+        .join(Account, Account.id == Posting.account_id)
+        .where(Posting.transaction_id == tx_id)
+        .order_by(Posting.amount, Account.path)
+    ).all()
+    real = [r for r in rows if not r.is_virtual]
+    virtual = [r for r in rows if r.is_virtual]
+    if real:
+        out["account"] = str(real[0].path)
+        out["amount"] = _amount(real[0].amount)
+        out["currency"] = real[0].currency
+        if len(real) > 1:
+            out["counterparty_account"] = str(real[1].path)
+    if len(virtual) == 1:
+        out["category"] = str(virtual[0].path)
+    return out
+
+
+def _account_path(session: Session, account_id: uuid.UUID | None) -> str | None:
+    if account_id is None:
+        return None
+    account = session.get(Account, account_id)
+    return str(account.path) if account is not None else None
+
+
+# -- projections --------------------------------------------------------------
+
+
+def _bill_late(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    facts = tx_facts(session, event.entity_id)
+    tx = session.get(Transaction, event.entity_id) if event.entity_id else None
+    return {
+        "transaction_id": _uuid(event.entity_id),
+        "schedule_id": _uuid(tx.schedule_id) if tx is not None else None,
+        "account": facts["account"],
+        "category": facts["category"],
+        "date": p.get("date"),
+        "aging_days": p.get("aging_days"),
+        "amount": facts["amount"] if facts["amount"] is not None else p.get("amount"),
+    }
+
+
+def _forecast_shortfall(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    return {
+        "account_id": _uuid(event.entity_id),
+        "account": p.get("account"),
+        "date": p.get("date"),
+        "low": p.get("low"),
+        "min_balance": p.get("min_balance"),
+    }
+
+
+def _budget_threshold(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    keys = ("category", "period", "level", "budget", "actual", "scheduled_remaining")
+    return {"budget_id": p.get("budget_id") or _uuid(event.entity_id)} | {k: p.get(k) for k in keys}
+
+
+def _feed_auth_required(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    return {
+        "connection_id": _uuid(event.entity_id),
+        "institution": p.get("institution"),
+        "code": p.get("code"),
+    }
+
+
+def _feed_stale(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    return {
+        "connection_id": _uuid(event.entity_id),
+        "account": p.get("account"),
+        "institution": p.get("institution"),
+        "balance_date": p.get("balance_date"),
+        "stale_days": p.get("stale_days"),
+    }
+
+
+def _balance_drift(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    out = {
+        "account_id": _uuid(event.entity_id),
+        "account": p.get("account"),
+        "currency": p.get("currency"),
+        "reported": p.get("reported"),
+        "ledger_posted": p.get("ledger_posted"),
+        "ledger_pending": p.get("ledger_pending"),
+        "delta": p.get("delta"),
+        "mode": p.get("mode"),
+        "balance_date": p.get("balance_date"),
+    }
+    if p.get("basis_pinned") is True:
+        out["basis_pinned"] = True
+    return out
+
+
+def _suggestion_created(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    amount = p.get("amount") if p.get("amount") is not None else p.get("posted_amount")
+    return {
+        "suggestion_id": _uuid(event.entity_id),
+        "kind": p.get("kind"),
+        "source": p.get("source"),
+        "account": p.get("account"),
+        "counterparty_account": p.get("counterparty_account"),
+        "amount": amount,
+        "expected_date": p.get("expected_date"),
+        "transaction_id": p.get("transaction_id"),
+        "template_id": p.get("template_id"),
+        "confidence": p.get("confidence"),
+    }
+
+
+def _recurring_price_changed(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    schedule = session.get(Schedule, event.entity_id) if event.entity_id else None
+    return {
+        "schedule_id": p.get("schedule_id") or _uuid(event.entity_id),
+        "match_id": p.get("match_id"),
+        "account": _account_path(session, schedule.account_id) if schedule else None,
+        "category": str(schedule.category_path)
+        if schedule is not None and schedule.category_path
+        else None,
+        "old_estimate": p.get("old_estimate"),
+        "new_estimate": p.get("new_estimate"),
+        "delta": p.get("delta"),
+        # A fixed amount's new price (#715) carries its price_change card.
+        "fixed": p.get("fixed") is True,
+        "suggestion_id": p.get("suggestion_id"),
+    }
+
+
+def _variance_threshold(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    match = session.get(Match, event.entity_id) if event.entity_id else None
+    facts = tx_facts(session, match.expected_id if match is not None else None)
+    return {
+        "match_id": _uuid(event.entity_id),
+        "expected_id": _uuid(match.expected_id) if match is not None else None,
+        "posted_id": _uuid(match.posted_id) if match is not None else None,
+        "account": facts["account"],
+        "category": facts["category"],
+        "expected_amount": p.get("expected_amount"),
+        "variance": p.get("variance"),
+        "ratio": p.get("ratio"),
+    }
+
+
+def _asset_stale(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    return {
+        "account_id": _uuid(event.entity_id),
+        "account": p.get("account"),
+        "last_valued": p.get("last_valued"),
+        "revalue_after_days": p.get("revalue_after_days"),
+    }
+
+
+def _transaction_posted(session: Session, event: Event) -> dict[str, Any]:
+    facts = tx_facts(session, event.entity_id)
+    return {
+        "transaction_id": _uuid(event.entity_id),
+        "date": event.payload.get("date"),
+        "account": facts["account"],
+        "counterparty_account": facts["counterparty_account"],
+        "category": facts["category"],
+        "amount": facts["amount"],
+        "currency": facts["currency"],
+    }
+
+
+# -- the catalog --------------------------------------------------------------
+
+SUGGESTION_KINDS: tuple[str, ...] = suggestion_kinds.KINDS
+BUDGET_LEVELS = ("projected_over", "over")
+
+CATALOG: tuple[EventType, ...] = (
+    EventType(
+        name="bill.late",
+        description="An expected bill or payment passed its date without a matching bank "
+        "row (checked every two minutes; once per transaction).",
+        properties={
+            "transaction_id": UUID_S,
+            "schedule_id": UUID_N,
+            "account": PATH_N,
+            "category": PATH_N,
+            "date": DATE_S,
+            "aging_days": INT_S,
+            "amount": DEC_N,
+        },
+        required=("transaction_id", "account", "category", "date", "aging_days"),
+        project=_bill_late,
+        filters=(account_filter(), category_filter(), min_amount_filter("amount", "amount")),
+        amounts=("amount",),
+    ),
+    EventType(
+        name="forecast.shortfall",
+        description="The nightly forecast (07:15 UTC) projects an account below its floor "
+        "(min_balance) within 30 days; once per account and first shortfall date.",
+        properties={
+            "account_id": UUID_S,
+            "account": PATH_S,
+            "date": DATE_S,
+            "low": DEC_S,
+            "min_balance": DEC_S,
+        },
+        required=("account_id", "account", "date", "low", "min_balance"),
+        project=_forecast_shortfall,
+        filters=(account_filter(),),
+    ),
+    EventType(
+        name="budget.threshold",
+        description="A line of the active budget is over, or projected over (the daily check "
+        "at 07:25 UTC); once per category, period and level.",
+        properties={
+            "budget_id": UUID_S,
+            "category": PATH_S,
+            "period": STR_S,
+            "level": {"type": "string", "enum": list(BUDGET_LEVELS)},
+            "budget": DEC_S,
+            "actual": DEC_S,
+            "scheduled_remaining": DEC_S,
+        },
+        required=(
+            "budget_id",
+            "category",
+            "period",
+            "level",
+            "budget",
+            "actual",
+            "scheduled_remaining",
+        ),
+        project=_budget_threshold,
+        filters=(
+            category_filter(),
+            enum_filter("level", "level", BUDGET_LEVELS, "level (projected_over or over)"),
+        ),
+    ),
+    EventType(
+        name="feed.auth_required",
+        description="A bank login in SimpleFIN Bridge needs the person to sign in again; once "
+        "per episode. The person acts in SimpleFIN Bridge, not in Purser.",
+        properties={"connection_id": UUID_S, "institution": STR_N, "code": STR_N},
+        required=("connection_id", "institution", "code"),
+        project=_feed_auth_required,
+    ),
+    EventType(
+        name="feed.stale",
+        description="A synced account's bank balance date stopped moving for more than "
+        "feed_stale_days days; once per account and frozen date.",
+        properties={
+            "connection_id": UUID_S,
+            "account": PATH_N,
+            "institution": STR_N,
+            "balance_date": DATE_S,
+            "stale_days": INT_S,
+        },
+        required=("connection_id", "account", "institution", "balance_date", "stale_days"),
+        project=_feed_stale,
+        filters=(account_filter(),),
+    ),
+    EventType(
+        name="balance.drift",
+        description="After a sync, a synced account's bank-reported balance disagrees with the "
+        "ledger; once per drift episode. delta is measured on the basis mode names.",
+        properties={
+            "account_id": UUID_S,
+            "account": PATH_S,
+            "currency": STR_N,
+            "reported": DEC_S,
+            "ledger_posted": DEC_S,
+            "ledger_pending": DEC_S,
+            "delta": DEC_S,
+            "mode": STR_S,
+            "basis_pinned": {"type": "boolean"},
+            "balance_date": DATE_N,
+        },
+        required=(
+            "account_id",
+            "account",
+            "reported",
+            "ledger_posted",
+            "ledger_pending",
+            "delta",
+            "mode",
+            "balance_date",
+        ),
+        project=_balance_drift,
+        filters=(account_filter(), min_amount_filter("delta", "difference")),
+        amounts=("delta",),
+    ),
+    EventType(
+        name="suggestion.created",
+        description="A new card lands in the suggestions inbox (a detected bill, a match, a "
+        "transfer pair, a rule proposal...); decide it with list_suggestions and "
+        "decide_suggestion.",
+        properties={
+            "suggestion_id": UUID_S,
+            "kind": STR_S,
+            "source": STR_S,
+            "account": PATH_N,
+            "counterparty_account": PATH_N,
+            "amount": DEC_N,
+            "expected_date": DATE_N,
+            "transaction_id": UUID_N,
+            "template_id": UUID_N,
+            "confidence": DEC_N,
+        },
+        required=("suggestion_id", "kind", "source"),
+        project=_suggestion_created,
+        filters=(
+            enum_filter("kind", "kind", SUGGESTION_KINDS, "suggestion kind"),
+            account_filter("account", "counterparty_account"),
+        ),
+        amounts=("amount",),
+    ),
+    EventType(
+        name="recurring.price_changed",
+        description="A recurring charge posted at a new amount: an estimated schedule's "
+        "estimate moved (match_id names the match), or a fixed amount's latest charges agree "
+        "on a new price (fixed true; suggestion_id names the price_change card to decide).",
+        properties={
+            "schedule_id": UUID_S,
+            "match_id": UUID_N,
+            "account": PATH_N,
+            "category": PATH_N,
+            "old_estimate": DEC_S,
+            "new_estimate": DEC_S,
+            "delta": DEC_S,
+            "fixed": {"type": "boolean"},
+            "suggestion_id": UUID_N,
+        },
+        required=(
+            "schedule_id",
+            "match_id",
+            "account",
+            "category",
+            "old_estimate",
+            "new_estimate",
+            "delta",
+        ),
+        project=_recurring_price_changed,
+        filters=(account_filter(), category_filter(), min_amount_filter("delta", "change")),
+        amounts=("old_estimate", "new_estimate", "delta"),
+    ),
+    EventType(
+        name="variance.threshold",
+        description="A confirmed match's posted amount differs from the expected amount by "
+        "more than the variance threshold.",
+        properties={
+            "match_id": UUID_S,
+            "expected_id": UUID_N,
+            "posted_id": UUID_N,
+            "account": PATH_N,
+            "category": PATH_N,
+            "expected_amount": DEC_S,
+            "variance": DEC_S,
+            "ratio": DEC_N,
+        },
+        required=(
+            "match_id",
+            "expected_id",
+            "posted_id",
+            "account",
+            "category",
+            "expected_amount",
+            "variance",
+            "ratio",
+        ),
+        project=_variance_threshold,
+        filters=(account_filter(), category_filter(), min_amount_filter("variance", "variance")),
+        amounts=("expected_amount", "variance"),
+    ),
+    EventType(
+        name="asset.stale",
+        description="A hand-valued asset's value is older than its revalue_after_days (the "
+        "daily check at 07:20 UTC); once per stale value.",
+        properties={
+            "account_id": UUID_S,
+            "account": PATH_S,
+            "last_valued": DATE_N,
+            "revalue_after_days": INT_S,
+        },
+        required=("account_id", "account", "last_valued", "revalue_after_days"),
+        project=_asset_stale,
+        filters=(account_filter(),),
+    ),
+    EventType(
+        name="transaction.posted",
+        description="A transaction reached posted: a bank row cleared, an import, or one "
+        "entered as posted.",
+        properties={
+            "transaction_id": UUID_S,
+            "date": DATE_S,
+            "account": PATH_N,
+            "counterparty_account": PATH_N,
+            "category": PATH_N,
+            "amount": DEC_N,
+            "currency": STR_N,
+        },
+        required=("transaction_id", "date", "account", "counterparty_account", "category"),
+        project=_transaction_posted,
+        filters=(
+            account_filter("account", "counterparty_account"),
+            category_filter(),
+            min_amount_filter("amount", "amount"),
+        ),
+        amounts=("amount",),
+    ),
+)
+
+BY_NAME: dict[str, EventType] = {t.name: t for t in CATALOG}
+
+
+def get(name: str) -> EventType | None:
+    return BY_NAME.get(name)
+
+
+def disclose(event_type: EventType, data: dict[str, Any], withheld: set[str]) -> dict[str, Any]:
+    """The payload with the subscription's withheld fields left out, by the
+    same engine as the tools (``privacy.scrub``). Payloads carry no names, so
+    no dictionary is needed; a dropped amount is named in ``withheld``."""
+    scrubber = privacy.Scrubber(
+        withheld=withheld, emits=event_type.emits, dictionary=privacy.Dictionary()
+    )
+    scrubbed: dict[str, Any] = privacy.scrub(data, scrubber)
+    return scrubbed
