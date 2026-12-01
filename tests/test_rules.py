@@ -64,6 +64,7 @@ class TestPredicateProperties:
             core_rules.Predicate(direction=core_rules.Direction.DEBIT),
             core_rules.Predicate(direction=core_rules.Direction.CREDIT),
             core_rules.Predicate(effective_from=when),
+            core_rules.Predicate(effective_to=when),
         ]
         assert core_rules.matches(base, candidate)
         for predicate in narrower:
@@ -74,8 +75,8 @@ class TestPredicateProperties:
     @given(haystack=TEXTS, needle=TEXTS)
     @settings(max_examples=200, deadline=None)
     def test_contains_never_matches_inside_a_token(self, haystack: str, needle: str) -> None:
-        """The footgun core/matching.py documents: an account named "Chase"
-        must not match "PURCHASE RETURN". Boundary-aware `contains` means a
+        """The footgun core/matching.py documents: an account named "Ridge"
+        must not match "BRIDGE TOLL". Boundary-aware `contains` means a
         hit implies the needle is a whole token run of the haystack."""
         from purser.core.ledger import normalize_payee
 
@@ -94,17 +95,17 @@ class TestPredicateProperties:
 class TestTokenBoundaries:
     """The cases that motivated a structured predicate over a regex."""
 
-    def test_chase_does_not_match_purchase_return(self) -> None:
+    def test_ridge_does_not_match_bridge_toll(self) -> None:
         candidate = core_rules.Candidate(
             account_id="a",
             amount=Decimal("-10.00"),
             date=date(2026, 8, 1),
-            description="PURCHASE RETURN",
+            description="BRIDGE TOLL",
         )
         predicate = core_rules.Predicate(
             match_field=core_rules.MatchField.DESCRIPTION,
             match_mode=core_rules.MatchMode.CONTAINS,
-            match_text="chase",
+            match_text="ridge",
         )
         assert not core_rules.matches(predicate, candidate)
 
@@ -151,6 +152,17 @@ class TestTokenBoundaries:
             predicate, core_rules.Candidate(date=cutoff - timedelta(days=1), **base)
         )
         assert core_rules.matches(predicate, core_rules.Candidate(date=cutoff, **base))
+
+    def test_effective_to_excludes_strictly_newer_rows(self) -> None:
+        """The inclusive last day an import override's date range takes
+        (issue #892); no rule row stores one."""
+        last = date(2026, 8, 1)
+        predicate = core_rules.Predicate(effective_to=last)
+        base = {"account_id": "a", "amount": Decimal("-1.00")}
+        assert core_rules.matches(predicate, core_rules.Candidate(date=last, **base))
+        assert not core_rules.matches(
+            predicate, core_rules.Candidate(date=last + timedelta(days=1), **base)
+        )
 
 
 class TestEvaluationOrder:

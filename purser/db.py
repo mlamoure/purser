@@ -1,17 +1,45 @@
 """SQLAlchemy engine and session plumbing."""
 
-from collections.abc import Iterator
+import uuid
+from collections.abc import Collection, Iterator
 from functools import lru_cache
+from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import ColumnElement, Engine, all_, any_, create_engine, event, literal
+from sqlalchemy.dialects.postgresql import ARRAY, TEXT
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session, sessionmaker
 
 from purser.config import get_settings
 
+_UUID_ARRAY = ARRAY(PG_UUID(as_uuid=True))
+_TEXT_ARRAY = ARRAY(TEXT)
+
+
+def id_in(column: Any, ids: Collection[uuid.UUID]) -> ColumnElement[bool]:
+    """``column = ANY(:ids)``, the ids bound as ONE array parameter. An IN
+    list binds one parameter per id, and the driver refuses a statement with
+    more than 65,535 (issue #924): a removal of a long history must not stop
+    at a row count."""
+    return column == any_(literal(list(ids), _UUID_ARRAY))  # type: ignore[no-any-return]
+
+
+def id_not_in(column: Any, ids: Collection[uuid.UUID]) -> ColumnElement[bool]:
+    """``column <> ALL(:ids)``, as :func:`id_in` (true for an empty list)."""
+    return column != all_(literal(list(ids), _UUID_ARRAY))  # type: ignore[no-any-return]
+
+
+def text_in(column: Any, values: Collection[str]) -> ColumnElement[bool]:
+    """``column = ANY(:values)`` for text (content hashes), as :func:`id_in`."""
+    return column == any_(literal(list(values), _TEXT_ARRAY))  # type: ignore[no-any-return]
+
 
 @lru_cache
 def get_engine() -> Engine:
-    return create_engine(get_settings().database_url, pool_pre_ping=True)
+    # hide_parameters: a database error's text (logged when a job or a sync
+    # fails) names the statement but never its bound values, which can be a
+    # row's figures or a provider's ids (#688 slice 2 review, L3).
+    return create_engine(get_settings().database_url, pool_pre_ping=True, hide_parameters=True)
 
 
 @lru_cache

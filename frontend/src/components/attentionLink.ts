@@ -1,24 +1,30 @@
-/** The Dashboard's addressable locations (#719, decision 148). The MCP
- * `needs_attention` tool hands out links that carry ids only:
+/** Needs attention's addressable locations (#719, #750; decisions 148 and
+ * 154). The MCP `needs_attention` tool hands out links that carry ids only:
  *
- * - `/?attention=<group>&card=<id>` opens the Needs attention card with that
- *   group expanded (a suggestion kind, `late_bills`, `auto_confirmed` or
- *   `review`) and that card scrolled into view;
+ * - `/needs-attention?type=<type>&card=<id>` opens the Needs attention page
+ *   filtered to that type, with that card scrolled into view;
+ * - `/?attention=<key>&card=<id>`, the Dashboard links issued before #750,
+ *   forward to the page with the same key as its type: the page resolves an
+ *   old group key to its type through the summary's `legacy_keys`;
  * - `/?attention=review&account=<id>[&transaction=<id>][&status=pending]`
  *   forwards to that account's register filtered to the rows that need
  *   review (or to an agent's pending rows), with the row scrolled into view.
  *   The link lands on `/` because a browser that loads `/accounts/<id>`
- *   directly reaches the REST route of that path, not the admin UI.
+ *   directly reaches the REST route of that path, not the Purser UI.
+ * - `/?attention=feed&account=<id>` forwards to that account's page with its
+ *   feed settings in view (a sign change's item, #638).
  *
- * Both are path-style like `present`'s links: main.tsx moves the root's
+ * All are path-style like `present`'s links: main.tsx moves the path and its
  * query into the hash route before the router starts (lib/hashRoute.ts).
  */
 import { useEffect } from "react";
 import { useSearchParams } from "react-router-dom";
+import { attentionPath } from "../lib/attention";
 
-export function useAttentionTarget(): { group: string | null; card: string | null } {
+/** The page's `type` and `card` parameters. */
+export function useAttentionTarget(): { type: string | null; card: string | null } {
   const [params] = useSearchParams();
-  return { group: params.get("attention"), card: params.get("card") };
+  return { type: params.get("type"), card: params.get("card") };
 }
 
 /** The DOM id of a linked card: a suggestion, a late bill or a match. */
@@ -45,4 +51,23 @@ export function reviewRedirect(params: URLSearchParams): string | null {
   const transaction = params.get("transaction");
   if (transaction) query.set("transaction", transaction);
   return `/accounts/${encodeURIComponent(account)}?${query}`;
+}
+
+/** Where a feed-settings link forwards: the account's page with its feed
+ * settings in view, or null for any other link. */
+export function feedSettingsRedirect(params: URLSearchParams): string | null {
+  const account = params.get("account");
+  if (params.get("attention") !== "feed" || !account) return null;
+  return `/accounts/${encodeURIComponent(account)}?feed_settings=1`;
+}
+
+/** Where a Dashboard link with `attention=` forwards: the register for a
+ * review link with an account, the account's feed settings for a feed link,
+ * else the Needs attention page with that key as its type (and the card
+ * kept); null for a plain Dashboard visit. */
+export function attentionRedirect(params: URLSearchParams): string | null {
+  const review = reviewRedirect(params) ?? feedSettingsRedirect(params);
+  if (review) return review;
+  const key = params.get("attention");
+  return key ? attentionPath(key, params.get("card")) : null;
 }

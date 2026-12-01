@@ -14,6 +14,7 @@ from purser import assets, balances, clock, ledger, networth, reconciliation, st
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
+from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import get_session
 from purser.feed.snapshot import BankSnapshot, account_snapshot
 from purser.models import Account, ApiToken
@@ -389,7 +390,7 @@ class AccountUpdate(BaseModel):
     )
     path: str | None = Field(
         default=None,
-        description="Move the account to this ltree path, e.g. `liabilities.citicard`. "
+        description="Move the account to this ltree path, e.g. `liabilities.card`. "
         "Accounts beneath it move along and keep their relative paths. Refused with 409 "
         "when an account already sits at or under the new path, and with 422 for a "
         "malformed path or a destination under a category root such as `expenses`. "
@@ -401,6 +402,15 @@ class CloseAccount(BaseModel):
     # Optional: only needed when the account carries a nonzero live balance.
     # Path or UUID of a category; the default path is auto-created if absent.
     adjustment_category: str | None = None
+    as_of: date | None = Field(
+        default=None,
+        description=(
+            "Close the account as of this past ledger day (issue #857), the day it was "
+            "really closed: it stops counting in net worth from then, and a closing "
+            "adjustment, if one is needed, is dated that day. Refused in the future and "
+            "before the account's last transaction. Omitted: today."
+        ),
+    )
 
 
 class CloseResult(BaseModel):
@@ -414,6 +424,11 @@ class RollupOut(BaseModel):
     transaction_count: int
     start: date | None
     end: date | None
+    balance_adjustments: BalanceAdjustmentsOut | None = Field(
+        default=None,
+        description="Balance adjustments under the subtree in the same dates, never in "
+        "`total` (decision 182); null when the subtree cannot hold them or names them itself.",
+    )
 
 
 def _handle(exc: ledger.LedgerError) -> HTTPException:
@@ -1017,13 +1032,16 @@ def close_account(
     background_tasks: BackgroundTasks,
 ) -> CloseResult:
     """Close a real account: void expected instances, post a guided balancing
-    adjustment (when nonzero), unmap any feed link, then make it read-only."""
+    adjustment (when nonzero), unmap any feed link, then make it read-only.
+    `as_of` closes it as of a past day (the adjustment, if any, is dated
+    that day), never in the future or before its last transaction."""
     try:
         result = ledger.close_account(
             session,
             account_id=account_id,
             adjustment_category=body.adjustment_category,
             token=token,
+            closed_on=body.as_of,
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -1205,6 +1223,12 @@ class StartingBalanceRequest(BaseModel):
         description="Return exactly what the call would do, refusals included, without "
         "writing anything.",
     )
+    reset: bool = Field(
+        default=False,
+        description="Set an existing starting balance again in place, counting the ledger as "
+        "it is now (what a void Purser could not judge asks for). Refused, changing nothing, on "
+        "a reconciled account when the figure would move.",
+    )
 
 
 class StartingBalanceResult(BaseModel):
@@ -1223,6 +1247,9 @@ class StartingBalanceResult(BaseModel):
     bank_balance_date: date | None
     transaction_id: uuid.UUID | None
     dry_run: bool
+    # A forced removal on a reconciled account (``force=true``): the balance
+    # that reconciliation recorded moved, so it now reads stale.
+    reconciliation_affected: bool = False
 
     @classmethod
     def from_outcome(cls, outcome: starting_balance.Outcome) -> "StartingBalanceResult":
@@ -1236,6 +1263,7 @@ class StartingBalanceResult(BaseModel):
             bank_balance_date=outcome.balance_date,
             transaction_id=outcome.transaction_id,
             dry_run=outcome.dry_run,
+            reconciliation_affected=outcome.reconciliation_affected,
         )
 
 
@@ -1274,9 +1302,16 @@ def set_starting_balance(
     move.
 
     Safe to repeat: an account that has one is answered with it (``status:
-    unchanged``). Mapping a new account in the UI does this by default."""
+    unchanged``). Mapping a new account in the UI does this by default.
+
+    ``reset: true`` sets an existing one again in place, from the bank's
+    latest balance and the ledger as it is now (decision 174): the remedy a
+    void names when it cannot tell what the starting balance counted. It is
+    checked first and refused (422 ``reconciled``) before anything changes
+    on a reconciled account when the figure would move."""
     try:
-        outcome = starting_balance.set_from_bank(
+        call = starting_balance.reset_from_bank if body.reset else starting_balance.set_from_bank
+        outcome = call(
             session, account_id=account_id, actor_token_id=token.id, dry_run=body.dry_run
         )
     except starting_balance.StartingBalanceError as exc:
@@ -1294,13 +1329,25 @@ def remove_starting_balance(
     token: WriteToken,
     session: DbSession,
     dry_run: Annotated[bool, Query()] = False,
+    force: Annotated[bool, Query()] = False,
 ) -> StartingBalanceResult:
     """Take an account's starting balance out again: the entry is reversed to
-    zero and Purser stops keeping it. ``status: none`` when there was none."""
+    zero and Purser stops keeping it. ``status: none`` when there was none.
+    Refused (422 ``reconciled``), changing nothing, on a reconciled account:
+    removing it would move the reconciled balance and a new one could not be
+    set; ``POST`` with ``reset: true`` sets it again in place instead.
+    ``force=true`` removes it anyway (decision 61) and answers
+    ``reconciliation_affected: true``: that reconciliation now reads stale."""
     try:
         outcome = starting_balance.remove(
-            session, account_id=account_id, actor_token_id=token.id, dry_run=dry_run
+            session,
+            account_id=account_id,
+            actor_token_id=token.id,
+            dry_run=dry_run,
+            force=force,
         )
+    except starting_balance.StartingBalanceError as exc:
+        raise _starting_balance_refusal(exc) from exc
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     if not outcome.dry_run:
@@ -1391,4 +1438,136 @@ def category_rollup(
         transaction_count=result["transaction_count"],
         start=start,
         end=end,
+        balance_adjustments=result["balance_adjustments"],
     )
+
+
+# ---------------------------------------------------------------------------
+# Share movements held for review (#688 slice 2, decision 183)
+# ---------------------------------------------------------------------------
+
+
+class ShareMovementBriefOut(BaseModel):
+    """A share movement a provider stated (Plaid's investment transactions)."""
+
+    id: uuid.UUID
+    kind: str
+    occurred_on: date
+    posted_on: date
+    symbol: str
+    quantity: Decimal
+    amount: Decimal | None = Field(
+        default=None, description="The provider's cash amount, ledger sign, as stated."
+    )
+    provider_type: str | None = None
+    provider_subtype: str | None = None
+
+
+class ShareMovementResolutionOut(BaseModel):
+    action: str
+    cancels_id: uuid.UUID | None = None
+
+
+class ShareMovementReviewOut(ShareMovementBriefOut):
+    """A movement held for a person: `review` says why (`unresolved_cancel`,
+    `type_missing`, `type_unknown`, `no_security`, `amount_sign`); `actions`
+    what it may be resolved as; `candidates`, for a cancellation, the
+    movements it may name."""
+
+    review: str
+    actions: list[str]
+    candidates: list[ShareMovementBriefOut] = []
+    # Resolved already (listed with `include_resolved`): the current
+    # resolution, which a person may change (`change: true`).
+    resolution: ShareMovementResolutionOut | None = None
+
+
+class ShareMovementReviewList(BaseModel):
+    items: list[ShareMovementReviewOut]
+
+
+class ShareMovementResolveRequest(BaseModel):
+    action: Literal["cancels", "cash_only", "acknowledged"]
+    cancels_id: uuid.UUID | None = Field(
+        default=None, description="With `cancels`: the movement the cancellation takes back."
+    )
+    note: str | None = Field(default=None, max_length=500)
+    change: bool = Field(
+        default=False,
+        description="The movement is resolved already: this resolution supersedes the current "
+        "one. Nothing in the ledger moves.",
+    )
+
+
+class ShareMovementResolveOut(BaseModel):
+    movement_id: uuid.UUID
+    action: str
+    cancels_id: uuid.UUID | None = None
+    supersedes_id: uuid.UUID | None = None
+    cash_rows_imported: int = 0
+
+
+@router.get(
+    "/{account_id}/share-movements/review",
+    dependencies=[disclose(Emits(amount=("items[].amount", "items[].candidates[].amount")))],
+)
+def share_movements_to_review(
+    account_id: uuid.UUID,
+    token: ReadToken,
+    session: DbSession,
+    include_resolved: Annotated[bool, Query()] = False,
+) -> ShareMovementReviewList:
+    """The share movements of a brokerage account linked through Plaid that a
+    person should look at (#688 slice 2): an unresolved cancellation (Plaid
+    named no movement it cancels, or none that agrees), an adjustment with no
+    type or no security, a trade whose cash sign disagrees with its type.
+    Each says what it may be resolved as; a cancellation lists the movements
+    it may name."""
+    from purser.feed import movements
+
+    account = ledger.get_account(session, account_id)
+    return ShareMovementReviewList(
+        items=[
+            ShareMovementReviewOut(**item)
+            for item in movements.to_review(session, account.id, include_resolved=include_resolved)
+        ]
+    )
+
+
+@router.post("/{account_id}/share-movements/{movement_id}/resolve")
+def resolve_share_movement(
+    account_id: uuid.UUID,
+    movement_id: uuid.UUID,
+    body: ShareMovementResolveRequest,
+    token: WriteToken,
+    session: DbSession,
+    background_tasks: BackgroundTasks,
+) -> ShareMovementResolveOut:
+    """Resolve a share movement held for review (write scope, audited
+    `share_movement.resolve`). An unresolved cancellation either names the
+    movement it cancels (`cancels` with `cancels_id`: neither counts, and its
+    cash row imports as the opposite-sign row) or is accepted as cash only
+    (`cash_only`: its cash row imports as stated, no movement is cancelled).
+    Any other movement held for review is `acknowledged`. A resolution is a
+    new record, never an edit of the movement; `change: true` records one
+    that supersedes the current resolution (a person changed their mind),
+    which moves nothing in the ledger."""
+    from purser.feed import movements
+
+    ledger.get_account(session, account_id)
+    try:
+        out = movements.resolve(
+            session,
+            account_id=account_id,
+            movement_id=movement_id,
+            action=body.action,
+            cancels_id=body.cancels_id,
+            note=body.note,
+            actor_token_id=token.id,
+            change=body.change,
+        )
+    except movements.ResolutionError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    session.commit()
+    background_tasks.add_task(networth.consume_watermark)
+    return ShareMovementResolveOut(**out)

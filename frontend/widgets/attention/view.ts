@@ -1,5 +1,7 @@
-/* Needs attention widget view (#720, decision 149): the needs_attention
- * tool's groups and cards, one button per entry in an item's actions. A
+/* Needs attention widget view (#720, #750; decisions 149 and 154): the
+ * needs_attention tool's types, in its order, with the level setting their
+ * colour (problems in the warning colour, recommendations and what was done
+ * quieter, after their level's title), and their cards, one button per entry in an item's actions. A
  * click calls that exact tool with those exact arguments through the host
  * (callServerTool, guardrail 11), so scope, audit and disclosure are the
  * tool's own. An action that needs a category shows a picker fed by
@@ -18,15 +20,14 @@ import type {
   AttentionDetail,
   AttentionGroup,
   AttentionItem,
+  AttentionLevelKey,
   NeedsAttentionResult,
 } from "../lib/contracts";
 import type { DisplayMode, ToolOutcome, WidgetHost } from "../lib/host";
 import { clear, estimate, h, money, shortDate } from "../lib/kit";
 
-const HELP: Record<string, string> = {
-  late_bills: "Past their date with no bank transaction yet. Check the account before acting.",
-  auto_confirmed: "Confirmed by each schedule's rule in the last 7 days. Nothing to decide.",
-};
+/** Recommendations and what was done: never counted, drawn quieter. */
+const quiet = (level: AttentionLevelKey) => level === "recommended" || level === "done";
 const REASONS: Record<string, string> = {
   uncategorized: "no category",
   reconciliation_adjustment: "reconciliation adjustment",
@@ -107,7 +108,7 @@ function metaLine(item: AttentionItem, group: string): string {
   const parts: string[] = [];
   if (item.headline === undefined && item.payee && item.description) parts.push(item.payee);
   if (item.account) parts.push(item.account);
-  if (group === "auto_confirmed") {
+  if (group === "confirmed_automatically") {
     if ("posted_amount" in item) parts.push(money(item.posted_amount));
     if (item.posted_date) parts.push(shortDate(item.posted_date));
     if (item.variance && item.variance !== "0.00") parts.push(`${money(item.variance, { sign: true })} difference`);
@@ -119,6 +120,21 @@ function metaLine(item: AttentionItem, group: string): string {
   if (item.reason) parts.push(REASONS[item.reason] ?? item.reason);
   if (item.paused) parts.push("scheduled transaction paused");
   return parts.join(" · ");
+}
+
+function levelTitle(data: NeedsAttentionResult, key: AttentionLevelKey): string {
+  return data.levels.find((l) => l.key === key)?.title ?? key;
+}
+
+/** "7 items need attention: 2 problems, 5 to decide", from the levels the
+ * tool counted; all clear when nothing counts. */
+export function summaryLine(data: NeedsAttentionResult): string {
+  if (!data.total) return "All clear: nothing needs a decision.";
+  const parts = data.levels
+    .filter((l) => l.counted > 0)
+    .map((l) => (l.key === "problem" ? `${l.counted} problem${l.counted === 1 ? "" : "s"}` : `${l.counted} ${l.title.toLowerCase()}`));
+  const head = `${data.total} item${data.total === 1 ? "" : "s"} need${data.total === 1 ? "s" : ""} attention`;
+  return parts.length ? `${head}: ${parts.join(", ")}` : head;
 }
 
 async function call(host: WidgetHost, action: AttentionAction, args: Record<string, unknown>): Promise<ToolOutcome> {
@@ -210,9 +226,7 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
       h(
         "p",
         { class: "attention-summary", style: "margin:2px 0 0;font-size:13px;color:var(--text-secondary);" },
-        data.total
-          ? `${data.total} item${data.total === 1 ? "" : "s"} wait${data.total === 1 ? "s" : ""} for a decision`
-          : "All clear: nothing needs a decision.",
+        summaryLine(data),
       ),
     ),
     modes.includes("fullscreen")
@@ -220,22 +234,84 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
       : null,
   );
 
-  const groups = data.groups.map((g) => groupCard(g));
+  const groups: HTMLElement[] = [];
+  data.groups.forEach((g, i) => {
+    // A quieter level starts under its title (Recommendations, Done for you).
+    if (quiet(g.level) && (i === 0 || data.groups[i - 1].level !== g.level)) {
+      const level = data.levels.find((l) => l.key === g.level);
+      if (level)
+        groups.push(
+          h(
+            "p",
+            {
+              class: "attention-level",
+              style: "margin:16px 0 0;font-size:11px;font-weight:500;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-muted);",
+            },
+            level.title,
+          ),
+        );
+    }
+    groups.push(groupCard(g));
+  });
 
   function groupCard(group: AttentionGroup): HTMLElement {
     const items = group.items.map((item) => itemCard(group.key, itemWithDetails(item)));
     const left = group.count - group.items.length;
+    const problem = group.level === "problem";
+    const soft = quiet(group.level);
+    const accounts = group.accounts ?? [];
+    const otherAccounts = (group.account_count ?? accounts.length) - accounts.length;
     return h(
       "section",
-      { class: "card attention-group", "data-group": group.key, style: "margin-top:12px;padding:0.75rem 1rem;" },
+      {
+        class: "card attention-group",
+        "data-group": group.key,
+        "data-level": group.level,
+        style: `margin-top:12px;padding:0.75rem 1rem;${soft ? "background:transparent;border-style:dashed;" : ""}`,
+      },
       h(
         "div",
-        { style: "display:flex;align-items:center;gap:8px;" },
-        h("h3", { style: "margin:0;font-size:14px;font-weight:500;" }, group.title),
-        h("span", { class: `badge ${group.key === "late_bills" || group.key === "review" ? "badge-warning" : "banner-muted"}` }, String(group.count)),
+        { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
+        problem
+          ? h("span", {
+              "aria-hidden": "true",
+              style: "width:8px;height:8px;border-radius:50%;background:var(--text-warning);flex:none;",
+            })
+          : null,
+        h(
+          "h3",
+          { style: `margin:0;font-size:14px;font-weight:500;${soft ? "color:var(--text-secondary);" : ""}` },
+          problem ? h("span", { class: "sr-only" }, `${levelTitle(data, "problem")}: `) : null,
+          group.title,
+        ),
+        h("span", { class: `badge ${problem ? "badge-warning" : "banner-muted"}` }, String(group.count)),
       ),
-      HELP[group.key] ? h("p", { style: "margin:4px 0 0;font-size:12px;color:var(--text-muted);" }, HELP[group.key]) : null,
+      h("p", { style: "margin:4px 0 0;font-size:12px;color:var(--text-muted);" }, group.help),
+      group.days !== undefined
+        ? h(
+            "p",
+            { class: "attention-window", style: "margin:4px 0 0;font-size:12px;color:var(--text-secondary);" },
+            `${group.counted} in the last ${group.days} days · ${group.count} in all`,
+          )
+        : null,
       ...items,
+      // Accounts with rows: each opens its register in Purser.
+      accounts.length
+        ? h(
+            "div",
+            { class: "attention-accounts", style: "display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center;" },
+            ...accounts.map((a) =>
+              h(
+                "button",
+                { class: "pill", onclick: () => open(a.url) },
+                `${a.name}: ${a.count} ${group.key === "agent_proposals" ? (a.count === 1 ? "proposal" : "proposals") : "to review"}`,
+              ),
+            ),
+            otherAccounts > 0
+              ? h("span", { style: "font-size:12px;color:var(--text-muted);" }, `and ${otherAccounts} more account${otherAccounts === 1 ? "" : "s"}`)
+              : null,
+          )
+        : null,
       left > 0
         ? h(
             "button",
@@ -304,7 +380,7 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
           controls.push(h("button", { class: cls, disabled: busy, onclick: () => void pick(item) }, `${action.label}…`));
         } else {
           // A value the widget cannot offer (the bank row that paid a bill):
-          // the admin UI has the picker for it.
+          // the Purser UI has the picker for it.
           controls.push(
             h(
               "button",

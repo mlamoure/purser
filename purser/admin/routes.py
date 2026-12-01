@@ -10,9 +10,15 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, crypto
-from purser.admin import security, service
-from purser.admin.auth import SESSION_COOKIE, AdminToken, CurrentToken
+from purser import appsettings, audit, crypto, network
+from purser.admin import password, security, service, setup_code
+from purser.admin.auth import (
+    SESSION_COOKIE,
+    AdminSessionToken,
+    AdminToken,
+    CurrentToken,
+    SessionToken,
+)
 from purser.admin.oidc import STATE_TTL_SECONDS, LoginAttempt, OidcClient, state_cookie
 from purser.admin.throttle import LoginThrottle, LoginThrottled
 from purser.config import get_settings
@@ -33,8 +39,17 @@ tokens_router = APIRouter(prefix="/tokens", tags=["tokens"])
 
 class SetupRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=password.MIN_LENGTH)
     display_name: str | None = None
+    setup_code: str = Field(
+        min_length=1,
+        max_length=64,
+        description=(
+            "The one-time setup code Purser prints to its log when it starts while no "
+            "user exists (`docker compose logs purser | grep setup_code`). Case, spaces "
+            "and hyphens are ignored."
+        ),
+    )
 
 
 class LoginRequest(BaseModel):
@@ -53,6 +68,10 @@ class UserOut(BaseModel):
     # legacy link whose next sign-in records it (#429).
     oidc_issuer: str | None = None
     created_at: datetime
+    # When the user's outstanding password reset code lapses (#785); null
+    # when none is outstanding, and always on the caller's own row (#870).
+    # Filled by GET /users only.
+    password_reset_expires_at: datetime | None = None
 
     @classmethod
     def from_model(cls, u: User) -> "UserOut":
@@ -70,9 +89,47 @@ class UserOut(BaseModel):
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str | None = Field(default=None, min_length=8)
+    password: str | None = Field(default=None, min_length=password.MIN_LENGTH)
     display_name: str | None = None
     role: str = "member"
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(max_length=1024)
+    new_password: str = Field(min_length=password.MIN_LENGTH, max_length=1024)
+
+
+class PasswordChanged(BaseModel):
+    # The user's other browser sign-ins this ended; API tokens are untouched.
+    sessions_ended: int
+
+
+class PasswordResetRedeem(BaseModel):
+    email: EmailStr
+    code: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The one-time reset code an administrator or `purser reset-password` "
+        "gave. Case, spaces and hyphens are ignored.",
+    )
+    new_password: str = Field(min_length=password.MIN_LENGTH, max_length=1024)
+
+
+class PasswordResetIssued(BaseModel):
+    reset_code: str = Field(
+        description="The one-time code, shown only in this response. Give it to the person "
+        "with `reset_url`; Purser keeps only a digest of it."
+    )
+    expires_at: datetime
+    reset_url: str
+    sessions_ended: int
+
+
+class AuthMethods(BaseModel):
+    password: bool
+    oidc: bool
+    # The docs page for a forgotten password (#785), on the configured docs site.
+    forgot_password_url: str
 
 
 class TokenOut(BaseModel):
@@ -143,22 +200,94 @@ def setup_status(session: DbSession) -> dict[str, bool]:
 
 
 @auth_router.get("/methods")
-def auth_methods() -> dict[str, bool]:
+def auth_methods() -> AuthMethods:
     """Public probe: which sign-in methods the login page should offer.
     Password auth is always available; SSO reflects the effective OIDC state
-    (env defaults + runtime Config overrides). Exposes nothing but booleans."""
-    return {"password": True, "oidc": appsettings.effective().oidc_enabled}
+    (env defaults + runtime Config overrides). Exposes nothing but these
+    booleans and the docs link for a forgotten password, the same for every
+    caller."""
+    return AuthMethods(
+        password=True,
+        oidc=appsettings.effective().oidc_enabled,
+        forgot_password_url=network.forgot_password_url(get_settings().docs_url),
+    )
 
 
-@auth_router.post("/setup", status_code=status.HTTP_201_CREATED)
-def setup_first_admin(body: SetupRequest, session: DbSession, response: Response) -> UserOut:
-    """Create the first admin. Only available while no users exist (wizard step 1)."""
+_SETUP_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status.HTTP_403_FORBIDDEN: {
+        "description": "The setup code is wrong, or none has been issued (Purser prints "
+        "one to its log when `purser serve` starts while no user exists)."
+    },
+    status.HTTP_409_CONFLICT: {"description": "Setup was already completed."},
+    status.HTTP_429_TOO_MANY_REQUESTS: {
+        "description": "Too many wrong setup codes from this client address. Refused "
+        "without comparing the code; retry after `Retry-After` seconds.",
+        "headers": {
+            "Retry-After": {
+                "description": "Seconds until a setup attempt is admitted again.",
+                "schema": {"type": "integer"},
+            }
+        },
+    },
+}
+
+
+@auth_router.post("/setup", status_code=status.HTTP_201_CREATED, responses=_SETUP_RESPONSES)
+def setup_first_admin(
+    body: SetupRequest, request: Request, session: DbSession, response: Response
+) -> UserOut:
+    """Create the first admin. Only available while no users exist (wizard step 1).
+
+    The one write that needs no credential, so it needs the setup code
+    instead (DESIGN decision 157): the code Purser prints to its log at start
+    while no user exists. A wrong code gets 403 and, after repeated failures
+    from one client address, 429 with a `Retry-After` header. Each wrong code
+    and the first refusal of each lockout are audited (`auth.setup_failed` /
+    `auth.setup_throttled`), without the code. The code stops working when
+    the admin is created."""
     # Serialize bootstrap across requests and API processes. A count-before-insert
     # alone lets two concurrent callers both become the first administrator.
     # The transaction lock is released by commit/rollback, including failures.
-    session.execute(text("SELECT pg_advisory_xact_lock(1347773011, 1)"))
+    session.execute(text(setup_code.BOOTSTRAP_LOCK))
     if service.user_count(session) > 0:
         raise HTTPException(status.HTTP_409_CONFLICT, "setup already completed")
+    throttle: LoginThrottle = request.app.state.setup_throttle
+    # The throttle key is the client address. The routes read no forwarding
+    # header; api.middleware.ForwardedHeaders applies X-Forwarded-For only
+    # from the proxies FORWARDED_ALLOW_IPS names, from none while it is unset
+    # (#784, decision 164): a caller on loopback no longer names its own key.
+    # A trusted proxy can name any key, which is why only the proxy belongs
+    # on that list. Either way the code's 80 bits, not the throttle, are what
+    # keep a guesser out.
+    ip = request.client.host if request.client else None
+    try:
+        attempt = throttle.begin("", ip or "unknown")
+    except LoginThrottled as exc:
+        # Only the first refusal of a lockout is audited: every later one
+        # would be a row an unauthenticated caller writes at will.
+        if exc.first_refusal:
+            setup_code.record_refused(
+                session, ip=ip, reason="throttled", retry_after=exc.retry_after
+            )
+            session.commit()
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"too many wrong setup codes; try again in {exc.retry_after} seconds",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from None
+    # Nothing below runs, and nothing about the request is revealed, until
+    # the code matches: the comparison is the only place its value matters.
+    matched = setup_code.matches(session, body.setup_code)
+    if not matched:
+        issued = matched is not None
+        setup_code.record_refused(
+            session, ip=ip, reason="wrong_code" if issued else "no_code_issued"
+        )
+        session.commit()
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            setup_code.WRONG_CODE if issued else setup_code.NO_CODE_ISSUED,
+        )
     user = service.create_user(
         session,
         email=body.email,
@@ -167,9 +296,20 @@ def setup_first_admin(body: SetupRequest, session: DbSession, response: Response
         role="admin",
         actor_token_id=None,
     )
+    # create_user deleted the setup code with the user it created: the code
+    # is spent in this transaction.
+    audit.record(
+        session,
+        actor_token_id=None,
+        action="auth.setup",
+        entity_type="user",
+        entity_id=user.id,
+        after={"email": body.email, "ip": ip},
+    )
     login = service.login_with_password(session, email=body.email, password=body.password)
     assert login is not None  # freshly created with this password
     session.commit()
+    throttle.succeeded(attempt)
     _set_session_cookie(response, login[1])
     return UserOut.from_model(user)
 
@@ -197,8 +337,9 @@ def login(body: LoginRequest, request: Request, session: DbSession, response: Re
     seconds) and the password is not checked. Failed and throttled attempts are
     audited as `auth.login_failed` / `auth.login_throttled`."""
     throttle: LoginThrottle = request.app.state.login_throttle
-    # The ASGI peer. uvicorn rewrites it from X-Forwarded-For only for proxies
-    # in its own FORWARDED_ALLOW_IPS list; the app parses no forwarding header.
+    # The client address: rewritten from X-Forwarded-For only for the
+    # proxies FORWARDED_ALLOW_IPS lists, for none while it is unset
+    # (api.middleware.ForwardedHeaders, #784).
     ip = request.client.host if request.client else None
     try:
         attempt = throttle.begin(body.email, ip)
@@ -238,6 +379,162 @@ def logout(token: CurrentToken, session: DbSession, response: Response) -> dict[
     return {"status": "logged out"}
 
 
+def _too_many(what: str, retry_after: int) -> HTTPException:
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        f"too many {what}; try again in {retry_after} seconds",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+_PASSWORD_CHANGE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status.HTTP_401_UNAUTHORIZED: {
+        "description": "Not signed in, or this sign-in ended while the current password was "
+        "being checked (the password was changed or reset elsewhere, or a reset code was "
+        "issued). Nothing was changed."
+    },
+    status.HTTP_403_FORBIDDEN: {
+        "description": "The current password is wrong, or the caller is an API token "
+        "(only a person's own sign-in may change a password)."
+    },
+    status.HTTP_409_CONFLICT: {"description": "The account signs in only through SSO."},
+    status.HTTP_429_TOO_MANY_REQUESTS: _LOGIN_RESPONSES[status.HTTP_429_TOO_MANY_REQUESTS],
+}
+
+
+@auth_router.post("/password", responses=_PASSWORD_CHANGE_RESPONSES)
+def change_password(
+    body: PasswordChange,
+    request: Request,
+    token: SessionToken,
+    session: DbSession,
+    response: Response,
+) -> PasswordChanged:
+    """Change your own password (a signed-in person only; DESIGN decision 164).
+
+    Needs the current password, checked under sign-in's throttle for your
+    email and address (decision 59: 429 + `Retry-After` before any check). A
+    wrong one is 403 (`auth.password_change_failed`). On success every
+    browser sign-in of yours ends and this browser gets a fresh session
+    cookie in place of its old one, so a copy of the old cookie stops
+    working; an outstanding reset code stays valid; API tokens keep working.
+    Audited as `user.password_change`, without either password. An API token
+    gets 403 whatever its scopes; an SSO-only account gets 409.
+
+    A change, a reset or an issued code that lands while the current password
+    is being checked wins: this request then changes nothing, with 401 when it
+    ended this sign-in and otherwise 403 as for a wrong current password."""
+    user = session.get(User, token.user_id)
+    assert user is not None
+    if not user.password_hash:
+        raise HTTPException(status.HTTP_409_CONFLICT, password.NO_PASSWORD)
+    throttle: LoginThrottle = request.app.state.login_throttle
+    ip = request.client.host if request.client else None
+    try:
+        # "unknown" for a request with no client address (a unix socket,
+        # another ASGI server), as the setup route does: one shared key, not
+        # no key.
+        attempt = throttle.begin(user.email, ip or "unknown")
+    except LoginThrottled as exc:
+        password.record_change_refused(
+            session, token=token, user=user, ip=ip, retry_after=exc.retry_after
+        )
+        session.commit()
+        raise _too_many("wrong passwords", exc.retry_after) from None
+    verified = password.check_current(session, user, body.current_password)
+    if verified is None:
+        password.record_change_refused(session, token=token, user=user, ip=ip)
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, password.WRONG_CURRENT)
+    try:
+        ended, raw = password.change(
+            session,
+            token=token,
+            user=user,
+            verified_hash=verified,
+            new_password=body.new_password,
+        )
+    except password.SessionEnded as exc:
+        # This sign-in was ended under the lock by whatever got there first;
+        # like any request from an ended session, 401 and nothing written.
+        session.rollback()
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+    except password.PasswordSuperseded as exc:
+        # The password verified is no longer the account's: refused and
+        # audited like a wrong one, and the throttle's charge stands.
+        session.rollback()
+        password.record_change_refused(session, token=token, user=user, ip=ip)
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+    session.commit()
+    throttle.succeeded(attempt)
+    _set_session_cookie(response, raw)
+    return PasswordChanged(sessions_ended=ended)
+
+
+_PASSWORD_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status.HTTP_403_FORBIDDEN: {
+        "description": "The email and code do not match an outstanding, unexpired reset. "
+        "The same answer whether the email, the code or both are wrong."
+    },
+    status.HTTP_429_TOO_MANY_REQUESTS: {
+        "description": "Too many wrong codes from this client address. Refused "
+        "without comparing the code; retry after `Retry-After` seconds.",
+        "headers": _LOGIN_RESPONSES[status.HTTP_429_TOO_MANY_REQUESTS]["headers"],
+    },
+}
+
+
+@auth_router.post("/password/reset", responses=_PASSWORD_RESET_RESPONSES)
+def redeem_password_reset(
+    body: PasswordResetRedeem, request: Request, session: DbSession, response: Response
+) -> UserOut:
+    """Choose a new password with a one-time reset code (no credential;
+    DESIGN decision 164). The code comes from an administrator (Settings,
+    Users) or from `purser reset-password` on the host.
+
+    Throttled per client address with sign-in's backoff, apart from
+    sign-in's own counts: 429 + `Retry-After` before the code is compared.
+    There is deliberately no per-email count: it would let anyone who knows
+    an email block that person's recovery, and the code's 80 bits are what
+    stop a guesser. Every refusal is the same 403, so the answer never says whether
+    the email has an account, a code, or which part was wrong; each is audited
+    as `auth.password_reset_failed` (the first refusal of each lockout as
+    `auth.password_reset_throttled`), with the email as entered, never the
+    code. The right code sets the password, ends every sign-in of the user,
+    spends the code (`user.password_reset`) and signs this browser in. API
+    tokens keep working."""
+    throttle: LoginThrottle = request.app.state.reset_throttle
+    ip = request.client.host if request.client else None
+    try:
+        # Per address only, so a request with no client address (a unix
+        # socket, another ASGI server) shares the key "unknown", as on the
+        # setup route: without it such requests would not be limited at all.
+        attempt = throttle.begin(body.email, ip or "unknown")
+    except LoginThrottled as exc:
+        # Only the first refusal of a lockout is audited: every later one
+        # would be a row an unauthenticated caller writes at will.
+        if exc.first_refusal:
+            password.record_reset_refused(
+                session, email=body.email, ip=ip, retry_after=exc.retry_after
+            )
+            session.commit()
+        raise _too_many("wrong reset codes", exc.retry_after) from None
+    user = password.redeem(
+        session, email=body.email, code=body.code, new_password=body.new_password
+    )
+    if user is None:
+        session.rollback()
+        password.record_reset_refused(session, email=body.email, ip=ip)
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, password.REFUSED)
+    raw = service._mint_session(session, user, "password")
+    session.commit()
+    throttle.succeeded(attempt)
+    _set_session_cookie(response, raw)
+    return UserOut.from_model(user)
+
+
 class EncryptionKeyOut(BaseModel):
     key: str
     fingerprint: str
@@ -249,7 +546,7 @@ def encryption_key(token: AdminToken, session: DbSession) -> EncryptionKeyOut:
     """Reveal the encryption key ONCE, for the wizard's record-your-key step
     (the wizard holds an admin session right after POST /auth/setup). 410 Gone
     after acknowledgment bounds the exposure window — afterwards the key lives
-    only in the operator's environment."""
+    only in the operator's deployment (PURSER_ENCRYPTION_KEY or its key file)."""
     canary = session.execute(select(EncryptionCanary)).scalar_one_or_none()
     if canary is not None and canary.key_acknowledged_at is not None:
         raise HTTPException(status.HTTP_410_GONE, "encryption key already acknowledged")
@@ -370,15 +667,52 @@ def oidc_callback(
 
 
 @users_router.get("")
-def list_users(_: AdminToken, session: DbSession) -> list[UserOut]:
+def list_users(token: AdminToken, session: DbSession) -> list[UserOut]:
+    """Every user (admin scope). `password_reset_expires_at` says when a
+    user's outstanding reset code lapses; it is always null on the caller's
+    own row (DESIGN decision 164): only the person redeeming a code, another
+    administrator or the host acts on it, and whoever signs in with an
+    account's old password is not told that a reset is under way."""
     users = session.execute(select(User).order_by(User.created_at)).scalars()
-    return [UserOut.from_model(u) for u in users]
+    pending = password.pending_resets(session)
+    out = []
+    for u in users:
+        row = UserOut.from_model(u)
+        if u.id != token.user_id:
+            row.password_reset_expires_at = pending.get(u.id)
+        out.append(row)
+    return out
 
 
-@users_router.post("", status_code=status.HTTP_201_CREATED)
+ADMIN_NEEDS_SESSION = (
+    "making someone an administrator needs an administrator signed in to Purser's web app; "
+    "an API token can create members only"
+)
+
+
+@users_router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        status.HTTP_403_FORBIDDEN: {
+            "description": "Not admin scope, or an API token asked for `role: admin` "
+            "(only an administrator's own sign-in makes someone an administrator)."
+        }
+    },
+)
 def create_user(body: UserCreate, admin: AdminToken, session: DbSession) -> UserOut:
+    """Create a user (admin scope; audited as `user.create`).
+
+    Any admin-scoped credential may create a member. Making someone an
+    administrator needs an administrator's own browser sign-in (DESIGN
+    decision 164): an API token of any scope gets 403 for `role: admin`.
+    Otherwise an admin token could create an administrator with a password
+    it chose, sign in as that person and take over any account through a
+    reset code."""
     if body.role not in ("member", "admin"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "role must be member|admin")
+    if body.role == "admin" and admin.kind != "session":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, ADMIN_NEEDS_SESSION)
     # Emails are unique regardless of case (#429, D4).
     if service.find_user_by_email(session, body.email) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "email already exists")
@@ -412,6 +746,95 @@ def unlink_user_oidc(user_id: uuid.UUID, admin: AdminToken, session: DbSession) 
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     session.commit()
     return UserOut.from_model(user)
+
+
+_ISSUE_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status.HTTP_403_FORBIDDEN: {
+        "description": "Not an administrator's own sign-in (an API token is refused "
+        "whatever its scopes)."
+    },
+    status.HTTP_404_NOT_FOUND: {"description": "No such user."},
+    status.HTTP_409_CONFLICT: {
+        "description": "The user signs in only through SSO, or is the caller (who uses "
+        "`POST /auth/password` instead), or a code `purser reset-password` issued is "
+        "outstanding for the user (only the host replaces or withdraws it)."
+    },
+}
+
+
+@users_router.post(
+    "/{user_id}/password-reset",
+    status_code=status.HTTP_201_CREATED,
+    responses=_ISSUE_RESET_RESPONSES,
+)
+def issue_password_reset(
+    user_id: uuid.UUID, admin: AdminSessionToken, session: DbSession
+) -> PasswordResetIssued:
+    """Issue a one-time password reset code for another user (an
+    administrator's own sign-in only; DESIGN decision 164).
+
+    The code is in this response only; give it to the person with
+    `reset_url`, where they choose a new password that you never see. It
+    works once, for 24 hours, and replaces any earlier code, except one that
+    `purser reset-password` issued on the host and that is still outstanding
+    (409: only the host replaces or withdraws it). The user's browser
+    sign-ins end now; their current password keeps working until the code is
+    used, and their API tokens keep working. Audited as
+    `user.password_reset_issued`, without the code."""
+    user = session.get(User, user_id)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+    if user.id == admin.user_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, password.OWN_ACCOUNT)
+    try:
+        issued = password.issue_reset(session, user=user, via="admin", actor_token_id=admin.id)
+    except password.PasswordError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    session.commit()
+    return PasswordResetIssued(
+        reset_code=issued.code,
+        expires_at=issued.expires_at,
+        reset_url=network.reset_page_url(get_settings().public_url),
+        sessions_ended=issued.sessions_ended,
+    )
+
+
+_CANCEL_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    status.HTTP_403_FORBIDDEN: _ISSUE_RESET_RESPONSES[status.HTTP_403_FORBIDDEN],
+    status.HTTP_404_NOT_FOUND: {"description": "No such user, or no code is outstanding."},
+    status.HTTP_409_CONFLICT: {
+        "description": "The user is the caller (a code for your own account is withdrawn by "
+        "another administrator, or lapses), or the code was issued by `purser reset-password` "
+        "on the host, which alone withdraws it before it lapses."
+    },
+}
+
+
+@users_router.delete("/{user_id}/password-reset", responses=_CANCEL_RESET_RESPONSES)
+def cancel_password_reset(
+    user_id: uuid.UUID, admin: AdminSessionToken, session: DbSession
+) -> dict[str, str]:
+    """Withdraw another user's outstanding reset code (an administrator's own
+    sign-in; audited as `user.password_reset_cancelled`). 404 for an unknown
+    user or when no code is outstanding; 409 for your own account, as when
+    issuing: your current password keeps working until a code is redeemed, so
+    whoever knows it must not be able to withdraw a code an administrator or
+    the host command issued for you (DESIGN decision 164). Also 409 for a
+    code `purser reset-password` issued that is still outstanding, whoever
+    asks: only the host withdraws it (`purser reset-password EMAIL --cancel`)."""
+    if user_id == admin.user_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, password.OWN_CODE)
+    user = session.get(User, user_id)
+    try:
+        cancelled = user is not None and password.cancel_reset(
+            session, user=user, actor_token_id=admin.id
+        )
+    except password.HostCodeOutstanding as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    if not cancelled:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no outstanding reset code")
+    session.commit()
+    return {"status": "cancelled"}
 
 
 # --------------------------------------------------------------------------

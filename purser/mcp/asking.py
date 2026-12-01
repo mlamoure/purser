@@ -132,7 +132,7 @@ def money(amount: Decimal, currency: str, *, signed: bool = False) -> str:
 
 
 def label(name: str, path: str) -> str:
-    """An account as the admin UI names it, with its path to tell two apart."""
+    """An account as the Purser UI names it, with its path to tell two apart."""
     return f"{name} ({path})" if name and name != path else path
 
 

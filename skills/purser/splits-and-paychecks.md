@@ -27,6 +27,22 @@ Splitting needs the `write` scope. A split is never a transfer.
 `unsplit_transaction(transaction_id)` removes it and restores every backing
 row. The bank's own pending row is split only after it posts.
 
+## When the contribution arrives later
+
+An `[account]` line can stay unbacked (`get_transaction` marks it
+`unbacked: true`). When that account's row arrives, Purser offers it as a
+`kind='split_backing'` suggestion (`list_suggestions(kind="split_backing")`):
+`decide_suggestion(suggestion_id, decision="accept")` attaches it,
+`decision="reject"` remembers it is not the line's row. Show the human the
+row and the line before accepting. Only if the household turned automatic
+attach on (Settings, `split_backing_auto_attach`) does the sync attach a
+certain row by itself; `whats_new` then reports those as `splits_backed`, and
+`splits_unattached` the ones taken back because the row turned out to be one
+side of a transfer: tell the human either way. To attach or detach a row yourself, call `split_transaction` with
+the same lines and the changed `backing_ids`: no correction is written and the
+split keeps its id. A row you detach is never attached to that line again
+automatically, so only detach when the human says the attach was wrong.
+
 ## A paycheck
 
 A deposit of `2500.00` from a gross of `4000.00` is split into

@@ -21,7 +21,7 @@ Lots and awards are a sub-ledger:
 
 The design and every rule are in
 [DESIGN.md section 8](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-(decision 107).
+(decisions 107 and 167).
 
 ## Load a broker's lot list
 
@@ -65,6 +65,15 @@ curl -X POST https://purser.example.com/accounts/<account-id>/lot-captures \
   plan and `ordinal`. Rows of one date and plan without a reference need
   distinct ordinals, kept in a stable order between captures. Several lots
   from the same vest stay separate.
+- **Purchases you recorded first.** A buy recorded before the capture may
+  not have known the broker's reference or plan label. A row that matches no
+  lot otherwise takes the one lot a buy opened on its acquisition date with
+  no reference and no plan, when that lot holds exactly the row's shares:
+  the plan shows `assign_ref` and `assign_plan`, and the lot takes the
+  broker's reference and plan instead of a second lot being adopted. A buy
+  recorded with the reference but no plan takes the row's plan too. Two
+  such lots are `ambiguous_identity`. The quantity only confirms a single
+  date match; it never identifies a lot by itself.
 - **Basis.** Give `basis_per_share`, `cost_basis` (the total for the
   remaining shares), or both if they agree. A total you give is kept exactly
   as given. Leave both out when the basis is unknown: it stays unknown and is
@@ -96,6 +105,8 @@ nothing is applied for that symbol:
 | `basis_locked` | The basis differs, and a disposal already drew on the lot | Reversing the disposal, correcting the basis, recording the disposal again |
 | `insufficient_unallocated` | A partial capture's new lots need more shares than sit outside lots | Using a complete capture, or recording the shares first |
 | `ambiguous_identity` / `identity_mismatch` | Rows and lots cannot be told apart, or a reference names a lot of another date or plan | Adding references or ordinals |
+| `identity_collision` | A row is a buy's plan-less lot, but giving it the row's plan would take another lot's date, plan and ordinal | Giving the row its broker reference, or voiding the lot it duplicates |
+| `possible_duplicate` | A partial capture's new row may be a lot a buy already opened that day | Giving the row that lot's shares or reference, or reversing the buy and recording it again linked to the captured lot |
 | `stale_capture` | The capture is older than one already applied: an earlier `as_of`, or the same day read at an earlier `captured_at` | Nothing: it is compared, never applied |
 
 `skip_conflicts: true` applies the symbols that have no conflicts. It skips
@@ -136,10 +147,74 @@ curl -X POST https://purser.example.com/positions/<position-id>/events \
   as a move to another broker. It is never a sale.
 
 Over MCP: `record_sale(..., lots=[{lot, quantity}])` or
-`record_sale(..., lot_method="fifo")`, and `record_transfer_out`. No MCP tool
-records a buy. Over REST, a `buy` (`POST /positions/{id}/events` with
-`"kind": "buy"`) on a lot-tracked position opens its own lot. Pass
-`"unallocated": true` to keep its shares outside every lot.
+`record_sale(..., lot_method="fifo")`, and `record_transfer_out`.
+
+## Record a purchase against a captured lot
+
+A purchase is one fact: the lot (its date, shares and price) and the cash it
+used. On a position that tracks lots, a `buy` (`POST /positions/{id}/events`
+with `"kind": "buy"`, MCP `record_buy`) either opens its own lot or **is** a
+lot the broker's list already holds:
+
+- **The capture came first.** Pass `"link_lot": "<lot id or reference>"`
+  (MCP `lot`). No second lot opens, and the cash moves exactly as for any
+  buy (`funded_from: "cash"`, or `transaction_id` to link the broker's row).
+  The lot must be adopted from a capture, acquired on the buy's date (or the
+  `acquired_on` you give in `lot`), hold the bought shares (fewer if some
+  were sold before the capture), and be linked to no other buy and no vest.
+  A known basis must agree with the price paid (`409 basis_differs`); an
+  unknown one takes it. The price paid, fees included, is the basis: Purser
+  computes no tax.
+- **Shares count once.** The buy's shares count from its own date, so net
+  worth does not dip between the purchase and the capture. The capture's
+  count already includes them: the buy is accepted only when a count dated
+  from the buy to the lot's capture day, recorded after the buy, absorbs
+  them, otherwise it is `409 link_not_absorbed` naming the first day they
+  would count twice (record the broker's count with `record_position`, or
+  record the buy without linking). A linked buy dated on the capture's own
+  day goes first in that day, so every count of that day already holds it.
+- **The lot counts as the purchase from the buy's date.** Its basis is in
+  the position's basis from that day, and a sale between the buy and the
+  capture day can draw on it, exactly as if the buy had been recorded first.
+  Whichever you record first, every day shows the same shares, basis and
+  unallocated shares, and a sale has the same basis, gain and term.
+- **One case does not line up by itself.** A sale between the buy and the
+  capture day that you recorded before the link drew on no lot, and Purser
+  never moves it onto the lot for you. If the position tracked no lots
+  then, the link is refused (`422 unallocated_disposal`) naming the sale; if
+  you had recorded it as `unallocated`, the link is recorded and its answer
+  lists it in `unallocated_before_capture`. Reverse that sale and record it
+  again naming the lot.
+- **The buy came first.** Record it as usual: it opens a lot. A later
+  capture that lists it gives that lot the broker's reference and plan (see
+  [Load a broker's lot list](#load-a-brokers-lot-list)).
+- **Duplicates are refused.** A buy that would open a lot while the position
+  holds a lot acquired that day (a captured one no buy links yet, or one a
+  purchase or vest already is) is `409 possible_duplicate`, naming the lots.
+  Link the captured lot, do not record an existing purchase again, or pass
+  `"force_new_lot": true` for a genuinely different purchase of the same day.
+- **Starting lot tracking.** The first lot a buy opens starts lot tracking on
+  the position: its earlier shares sit outside every lot and later sales
+  name lots. REST says so with `lot_tracking_started`; `record_buy` refuses
+  `lot_ref`, `plan`, `acquisition` and `acquired_on` on a position that
+  tracks no lots unless you pass `start_lot_tracking=true`.
+- `"unallocated": true` keeps a buy's shares outside every lot.
+
+```bash
+curl -X POST https://purser.example.com/positions/<position-id>/events \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind": "buy", "occurred_on": "2026-11-05", "quantity": "4", "price": "25",
+       "fees": "1", "funded_from": "cash", "link_lot": "L-1003"}'
+```
+
+`GET /positions/{id}/lots` shows the buy on a linked lot (`linked_by`: the
+event, its date and its cash row; MCP `list_lots` `linked_by`). Reversing the
+buy undoes its cash and releases the lot, which stays and counts from its
+capture day again; a basis the buy filled goes back to unknown, so the
+corrected buy fills it at its own price. The reversal is refused while a sale
+draws on the lot before the capture day, or draws on a basis the buy filled.
+The lot cannot be voided while the buy stands. In the Purser UI, **Record buy** on the
+Positions tab offers "This purchase is lot…" with the day's captured lots.
 
 ## Load awards and record vests
 
@@ -252,8 +327,10 @@ corrections update the lot and retain the previous and new basis in the audit lo
   while a disposal still draws on the lot: reverse the disposal first.
 - **A lot adopted from a capture** is voided with `POST /lots/{id}/void` (MCP
   `void_lot`). Then capture again with a new `captured_at` to record the
-  right lot. The void is refused while a disposal draws on the lot or a vest
-  is linked to it.
+  right lot. The void is refused while a disposal draws on the lot, a vest
+  is linked to it, or a buy records its purchase (reverse that buy first).
+- **A wrong buy linked to a captured lot**: reverse it; the lot stays and is
+  free again, so record the right buy linking it.
 - **A wrong basis** is corrected with `PATCH /lots/{id}` (MCP
   `correct_lot_basis`), only while no disposal has drawn on the lot.
   Otherwise reverse the disposals, correct the basis, and record them again.

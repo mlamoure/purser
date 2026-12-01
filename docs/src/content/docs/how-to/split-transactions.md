@@ -46,7 +46,8 @@ reports count `900.00` of taxes and `4000.00` of salary.
 
 ## Split in the app
 
-In an account register, open a row's **Split…** action. Pick a category or an
+In an account register, choose **Split…** from a row's more-actions menu
+(**⋯**); a row that is already split opens from its **Split** button. Pick a category or an
 account for each line (accounts are in the picker's Transfers group), type
 its amount and an optional memo, and add or remove lines. **Left to assign**
 shows how much of the row is not on a line yet; **Save split** stays disabled until
@@ -106,19 +107,94 @@ and the split now carries the bank's row.
   the line's amount on that account (the line's amount with the sign
   flipped: a `-600.00` line backs with rows totalling `+600.00`).
 - A backing row is a single downloaded or imported row on that account — not
-  a transfer, not a split, not one that pays a scheduled bill (unmatch it
-  first).
+  a transfer, not a split, not one that pays a scheduled bill or settles a
+  transaction you entered by hand (unmatch it first). The same rule decides
+  which rows the candidates list shows, which rows a suggestion offers and
+  which the sync attaches on its own.
+- On an account with a [starting balance](../../how-to/starting-balance/),
+  a row can back the line only when the starting balance can follow it: the
+  split and the row both dated before the day it starts from, or both on or
+  after it with the split made after the starting balance was set.
+  Otherwise backing would leave the account off the bank's balance by the
+  line's amount, so such a row is not offered or attached, and naming it is
+  refused. To back the line anyway, remove the starting balance, back the
+  line, then set the starting balance again (it then counts the ledger as
+  it is). This mostly concerns an account whose history in Purser starts
+  within days of the split, such as a newly opened 401(k).
 - The candidates endpoint, and the editor's checkboxes, list the eligible
   rows within 7 days of the split row, nearest amount first; rows already
   backing the split come first. `split_transaction` lists exact-amount
   candidates for each unbacked account line in its result.
 - A line can stay unbacked: its leg is then Purser's own, like a transfer
-  you entered by hand. Nothing backs a line automatically — when the
-  account's row arrives later, edit the split and back it.
+  you entered by hand, until that account's row arrives (see
+  [When the other account's row arrives](#when-the-other-accounts-row-arrives)).
 - A pending row may back a line (some feeds send contributions as pending
   rows that never post). If the bank later posts it as a new row, that row
   takes the pending's place in the split at the next sync, so it still
   counts once.
+
+## When the other account's row arrives
+
+You often split a paycheck before the 401(k) feed has delivered the
+contribution. When the contribution arrives days later, Purser recognises it
+as the other side of the waiting `[401k]` line and offers to **attach** it:
+the row is merged into the split, exactly as if you had named it in
+`backing_ids`. The split itself is not rewritten (it keeps its id and gains no
+correction), and the 401(k) account counts the money once.
+
+- **A card, one click.** By default every such row is a **split_backing**
+  card in
+  [Needs attention](../../how-to/suggestions/), under **Possible transfers**:
+  the one row of exactly the line's amount within 7 days of the split, two
+  rows that both fit, one row that fits two lines, a row that could also be
+  a transfer, or a day's rows from one sync that together add up to the line
+  exactly (a feed that sends one row per fund). Only splits you or your
+  agent made in the last 30 days are considered; a split a QIF import
+  brought in never is.
+  **Attach to the split** attaches the rows; **Not this one** is remembered.
+  To pick a different row, edit the split and change the line's backing.
+  A row that only partly covers the line never backs it: change the line's
+  amount instead.
+- **On its own, if you turn it on.** **Settings -> General -> Split lines**
+  (`split_backing_auto_attach`, off by default) lets the sync attach a row
+  without asking when it is certain: posted (not pending), the only row of
+  exactly the line's amount within 7 days, fitting no other waiting line,
+  not possibly one side of a transfer, and with no other paycheck from the
+  same payer nearer to it than the split (weekly pay whose earlier line still
+  waits). It is off because a wrong attach leaves every balance right, so
+  nothing would flag it. When it is on, the sync attaches the row before
+  the brokerage balance check runs, so no balance adjustment is posted for
+  it, and for 7 days each sync checks whether the row turned out to be one
+  side of a transfer (its other side arrived later): if so it is detached,
+  exactly as it was, and offered as a card instead (`whats_new`
+  `splits_unattached`); that row is then never attached on its own again.
+- **Brokerage balance check.** While a card offers a row on a brokerage whose
+  cash Purser keeps in step with the broker's balance, that check leaves the
+  row's amount alone until you answer, instead of posting an adjustment it
+  would take back once you attach the row; anything else the check finds is
+  still adjusted.
+- **Seeing what happened.** In the split editor each account line says
+  whether it is **waiting for a row**, **backed by** a row you chose, or
+  **backed automatically** on a date. With automatic attach on, what was
+  attached in the last 7 days is listed under **Done for you** with **Undo**,
+  and MCP `whats_new` reports it as `splits_backed`. A split whose account line still has no row a week
+  after its date shows **no matching row yet** in the register (only for
+  accounts connected to a bank feed: a line on an account with no feed is
+  Purser's own by design).
+- **Undo.** **Undo** (or **Detach** in the editor, or the same split saved
+  with the row taken out of `backing_ids`) brings the row back exactly as it
+  was, pending or posted, and Purser remembers it: that row is never
+  attached to that line again automatically, even after the account's rows
+  are purged and synced again; **Not this one** said of a pending row holds
+  for the posted row the bank replaces it with. Saving a split whose lines are unchanged and
+  whose backing alone differs attaches or detaches those rows without
+  writing a correction, over REST and MCP alike.
+- **Known: a row dated before the split.** On a brokerage whose cash Purser
+  keeps in step with the broker's balance, a contribution dated a day or two
+  before the paycheck it belongs to moves to the paycheck's date when it is
+  attached, so if the broker's balance date falls between the two, one sync
+  posts a balance adjustment and a later one takes it back. The same happens
+  without attaching.
 
 ## Remove a split
 

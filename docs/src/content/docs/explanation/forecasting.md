@@ -42,8 +42,9 @@ after. An account without a floor is never scanned, so set one on every account
 you want watched.
 
 The floor is the account's `min_balance`, a decimal string in ledger sign. Set
-it when you create the account (`POST /accounts`) or at any time after: the
-**Set floor** control in the account's register header, `PATCH /accounts/{id}`
+it when you create the account (`POST /accounts`) or at any time after:
+**Account options -> Set minimum balance…** on the account's register page
+(**Change minimum balance…** once one is set), `PATCH /accounts/{id}`
 with `{"min_balance": "500.00"}`, or the MCP tool
 `update_account(account, min_balance="500.00")`, so an agent can act on "warn
 me if checking goes under $500". Changing it needs the `write` scope, like a
@@ -123,10 +124,10 @@ beside its balance, and the forecast reports the lowest point of each pass.
 `forecast_balance` puts that under `low.range` — `low` and `low_date` for
 the pessimistic pass, `high` for the optimistic one — and when only the
 pessimistic pass dips below the floor, the headline says which event would
-cause it: "It could dip to -125.00 on 2026-10-26 if Citi payment comes in
-high." The `forecast.shortfall` event stays on the expected amounts, so a
-wide range never raises an alert on its own. The forecast widget and the
-Scheduled transactions page chart shade the band behind the line, and an event's
+cause it: "It could dip to -125.00 on 2026-10-26 if Example Card payment
+comes in high." The `forecast.shortfall` event stays on the expected amounts,
+so a wide range never raises an alert on its own. The forecast widget and the
+Bills & forecast page chart shade the band behind the line, and an event's
 tooltip names its basis and range.
 
 ## What the event list shows
@@ -176,8 +177,8 @@ section 6 (schedules and forecasting). The tool contract is in the
 
 ## Independent amount and date uncertainty
 
-Forecast events carry the same per-occurrence certainty shown in Scheduled transactions,
-including rule-only projected events. The Estimate badge explains whether amount,
+Forecast events carry the same per-occurrence certainty the **Bills & forecast**
+page shows for a schedule's occurrences, including rule-only projected events. The Estimate badge explains whether amount,
 date or both remain estimated. Confirmed upcoming events remain scheduled until
 matched; confirmation itself does not post money. A confirmed amount has no
 historical amount range even if its date is still uncertain.

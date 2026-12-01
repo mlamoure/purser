@@ -1,6 +1,6 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { apiMock, mockApi, ok } from "../../test/api";
+import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { configOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import EventSubscriptions, { parseOrigins } from "./EventSubscriptions";
@@ -21,6 +21,10 @@ const SUBSCRIPTION = {
   expires_at: "2026-11-29T10:00:00Z",
   last_delivery_at: null,
   last_error: "timeout",
+  failed_since: "2026-11-28T11:00:00Z",
+  held_since: null,
+  events_unreadable: 0,
+  events_skipped: 0,
 };
 
 describe("Settings, event subscriptions (#721)", () => {
@@ -29,6 +33,7 @@ describe("Settings, event subscriptions (#721)", () => {
     mockApi({
       "GET /config": ok(configOut({ event_callback_origins: ["https://agent-gateway.example.com"] })),
       "GET /events/subscriptions": ok([SUBSCRIPTION]),
+      "GET /events/callback-requests": ok([]),
       "DELETE /events/subscriptions/{subscription_id}": remove,
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -50,16 +55,61 @@ describe("Settings, event subscriptions (#721)", () => {
     });
   });
 
+  it("shows a held subscription and the events it could not read (#757)", async () => {
+    mockApi({
+      "GET /config": ok(configOut()),
+      "GET /events/subscriptions": ok([
+        {
+          ...SUBSCRIPTION,
+          last_error: null,
+          held_since: "2026-11-28T12:00:00Z",
+          events_unreadable: 2,
+          events_skipped: 1,
+        },
+      ]),
+      "GET /events/callback-requests": ok([]),
+    });
+    renderWithProviders(<EventSubscriptions />);
+
+    expect(
+      await screen.findByText(/^Held since .*Purser cannot read this subscription/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("2 events cannot be read yet: retried for a day.")).toBeInTheDocument();
+    expect(screen.getByText("1 event skipped: it could not be read.")).toBeInTheDocument();
+    // An admin can still end it.
+    expect(screen.getByRole("button", { name: "End" })).toBeEnabled();
+  });
+
+  it("says nothing more for a subscription Purser reads", async () => {
+    mockApi({
+      "GET /config": ok(configOut()),
+      "GET /events/subscriptions": ok([{ ...SUBSCRIPTION, last_error: null }]),
+      "GET /events/callback-requests": ok([]),
+    });
+    renderWithProviders(<EventSubscriptions />);
+
+    expect(await screen.findByText("bill.late")).toBeInTheDocument();
+    expect(screen.queryByText(/Held since/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/could not be read|cannot be read/)).not.toBeInTheDocument();
+  });
+
   it("saves the callback origins, empty meaning webhooks are off", async () => {
     const put = vi.fn(() => ok({}));
     mockApi({
       "GET /config": ok(configOut()),
       "GET /events/subscriptions": ok([]),
+      "GET /events/callback-requests": ok([]),
       "PUT /config": put,
     });
     renderWithProviders(<EventSubscriptions />);
 
-    expect(await screen.findByText("No agent is subscribed to events.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("No agent has a webhook subscription. Agents that poll are not listed."),
+    ).toBeInTheDocument();
+    // Events are not off: polling needs nothing; only webhooks wait for a receiver (#771).
+    expect(screen.getByText("Polling is on.")).toBeInTheDocument();
+    expect(screen.getByText("Webhooks need a receiver you allow.")).toBeInTheDocument();
+    expect(screen.getByText(/not\s+Purser's own address/)).toBeInTheDocument();
     const field = await screen.findByLabelText("Event callback origins");
     fireEvent.change(field, {
       target: { value: "https://agent-gateway.example.com\nhttps://192.168.1.30:8443" },
@@ -82,3 +132,112 @@ describe("Settings, event subscriptions (#721)", () => {
     ]);
   });
 });
+
+const REQUEST = {
+  id: "0d9c8b7a-6f5e-4d3c-8b2a-1f0e9d8c7b6a",
+  origin: "https://agent-gateway.example.com",
+  token_id: OWNER,
+  token_name: "my-agent",
+  status: "pending",
+  asks: 3,
+  first_asked_at: "2026-11-28T10:00:00Z",
+  last_asked_at: "2026-11-29T09:00:00Z",
+};
+
+describe("Settings, events: receivers agents asked for (#781)", () => {
+  it("shows a waiting request and allows it with one click", async () => {
+    // The request is gone and the origin is on the list once it is allowed.
+    let requests = [REQUEST];
+    let origins: string[] = [];
+    const approve = vi.fn(() => {
+      requests = [];
+      origins = [REQUEST.origin];
+      return ok({ origin: REQUEST.origin, origins, added: true });
+    });
+    mockApi({
+      "GET /config": () => ok(configOut({ event_callback_origins: origins })),
+      "GET /events/subscriptions": ok([]),
+      "GET /events/callback-requests": () => ok(requests),
+      "POST /events/callback-requests/{request_id}/approve": approve,
+    });
+    const { user } = renderWithProviders(<EventSubscriptions />);
+
+    const waiting = await screen.findByRole("region", { name: "Waiting for you" });
+    expect(within(waiting).getByText("my-agent")).toBeInTheDocument();
+    expect(within(waiting).getByText("https://agent-gateway.example.com")).toBeInTheDocument();
+    expect(within(waiting).getByText(/3 times so far/)).toBeInTheDocument();
+    // What allowing means, before the click.
+    expect(within(waiting).getByText(/events carry amounts,\s+dates and account paths/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Event callback origins")).toHaveValue("");
+
+    await user.click(
+      screen.getByRole("button", { name: "Allow https://agent-gateway.example.com for my-agent" }),
+    );
+    expect(apiMock.POST).toHaveBeenCalledWith("/events/callback-requests/{request_id}/approve", {
+      params: { path: { request_id: REQUEST.id } },
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Event callback origins")).toHaveValue(REQUEST.origin),
+    );
+    expect(screen.queryByRole("region", { name: "Waiting for you" })).not.toBeInTheDocument();
+  });
+
+  it("dismisses a request, and keeps a dismissed one out of the way but allowable", async () => {
+    let requests = [REQUEST];
+    const dismiss = vi.fn(() => {
+      requests = [{ ...REQUEST, status: "dismissed" }];
+      return ok({ status: "dismissed" });
+    });
+    mockApi({
+      "GET /config": ok(configOut()),
+      "GET /events/subscriptions": ok([]),
+      "GET /events/callback-requests": () => ok(requests),
+      "DELETE /events/callback-requests/{request_id}": dismiss,
+    });
+    const { user } = renderWithProviders(<EventSubscriptions />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Dismiss https://agent-gateway.example.com for my-agent" }),
+    );
+    expect(apiMock.DELETE).toHaveBeenCalledWith("/events/callback-requests/{request_id}", {
+      params: { path: { request_id: REQUEST.id } },
+    });
+    expect(await screen.findByText("Dismissed (1)")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Waiting for you" })).not.toBeInTheDocument();
+    // Changing one's mind: Allow is still there, Dismiss is not.
+    expect(
+      screen.getByRole("button", { name: "Allow https://agent-gateway.example.com for my-agent" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Dismiss / })).not.toBeInTheDocument();
+  });
+
+  it("shows nothing extra when no agent asked, and says how a request gets here", async () => {
+    mockApi({
+      "GET /config": ok(configOut()),
+      "GET /events/subscriptions": ok([]),
+      "GET /events/callback-requests": ok([]),
+    });
+    renderWithProviders(<EventSubscriptions />);
+
+    expect(await screen.findByText(/the address it asks for appears here with an Allow button/)).toBeInTheDocument();
+    expect(screen.queryByText("Waiting for you")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Dismissed/)).not.toBeInTheDocument();
+  });
+
+  it("says why allowing failed and leaves the request in place", async () => {
+    mockApi({
+      "GET /config": ok(configOut()),
+      "GET /events/subscriptions": ok([]),
+      "GET /events/callback-requests": ok([REQUEST]),
+      "POST /events/callback-requests/{request_id}/approve": fail(404, "no callback request with that id"),
+    });
+    const { user } = renderWithProviders(<EventSubscriptions />);
+
+    await user.click(await screen.findByRole("button", { name: /^Allow / }));
+    expect(
+      await screen.findByText("Could not allow it: no callback request with that id"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Waiting for you" })).toBeInTheDocument();
+  });
+});
+

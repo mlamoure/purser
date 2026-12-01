@@ -91,28 +91,53 @@ def _amount(value: Decimal | None) -> str | None:
     return str(value) if value is not None else None
 
 
+def _database_refusal(exc: Exception) -> str:
+    """What an MCP answer says when the database refuses a statement no check
+    upstream anticipated (#728): the server's one-line reason at most. Never
+    ``str(exc)``, which quotes the statement, its parameters (encrypted
+    columns included) and, in DETAIL, the failing row."""
+    import psycopg
+
+    orig = getattr(exc, "orig", None)
+    primary = orig.diag.message_primary if isinstance(orig, psycopg.Error) else None
+    if not primary:
+        return "the database could not complete this request"
+    return f"the database refused this request ({primary})"
+
+
 async def _run[T](fn: Callable[[Session], T]) -> T:
     """Run a sync service call on a worker thread with its own session.
 
     Every tool and purser:// resource executes through here, which makes it
     the MCP twin of the REST ltree-refusal handler (issue #214): Postgres
     refusing ltree text the path validator admitted becomes a clean
-    LedgerError message instead of a tool error quoting the raw SQL."""
+    LedgerError message instead of a tool error quoting the raw SQL. Any
+    other database error is a BACKSTOP case (#728): a tool is expected to
+    refuse bad input in its own words first, and what still reaches the
+    database answers with its one-line reason, never the statement or its
+    parameters. The original stays chained for the server log."""
 
     def wrapper() -> T:
         from sqlalchemy.exc import DBAPIError
 
         from purser.db import get_sessionmaker
-        from purser.ledger import LedgerError, ltree_input_refusal
+        from purser.ledger import (
+            CONCURRENT_CONFLICT_MESSAGE,
+            LedgerError,
+            concurrent_conflict,
+            ltree_input_refusal,
+        )
 
         with get_sessionmaker()() as session:
             try:
                 result = fn(session)
                 session.commit()
             except DBAPIError as exc:
-                message = ltree_input_refusal(exc)
-                if message is None:
-                    raise
+                message = (
+                    CONCURRENT_CONFLICT_MESSAGE
+                    if concurrent_conflict(exc)
+                    else ltree_input_refusal(exc) or _database_refusal(exc)
+                )
                 raise LedgerError(message) from exc
             return result
 
@@ -462,6 +487,8 @@ def audited_tool(
             withheld: set[str] = set()
             dictionary: privacy.Dictionary | None = None
             asked = asking.Asked()
+            # What the tool's own rendered text returned or left out (#981).
+            notes = privacy.CallNotes()
             withhold = kwargs.pop("withhold", None) if takes_withhold else None
             include = kwargs.pop("include", None) if takes_include else None
             try:
@@ -483,9 +510,11 @@ def audited_tool(
                 if isinstance(answered, InputRequiredResult):
                     return answered  # 2026-07-28: the client retries with the answer
                 withheld_reset = privacy.current_withheld.set(withheld)
+                notes_reset = privacy.current_notes.set(notes)
                 try:
                     result = answered if answered is not None else await fn(*args, **call_kwargs)
                 finally:
+                    privacy.current_notes.reset(notes_reset)
                     privacy.current_withheld.reset(withheld_reset)
                 if output_schema is not None and isinstance(result, CallToolResult):
                     # Server-side contract check the SDK-bundled FastMCP used to do:
@@ -505,8 +534,8 @@ def audited_tool(
                         emits=emits,
                         dictionary=dictionary or privacy.Dictionary(),
                     )
-                    shown = _scrub_result(result, scrubber)
-                    named = scrubber.named
+                    shown = privacy.with_left_out(_scrub_result(result, scrubber), notes.left_out)
+                    named = sorted(set(scrubber.named) | notes.left_out)
                 else:
                     shown = result
                 shown = _ensure_text_block(shown)
@@ -559,6 +588,8 @@ def audited_tool(
                     from purser import sharing
 
                     summary = sharing.summarize(shown if ok else None, requested=kwargs)
+                    if ok:
+                        sharing.note_observed(summary, notes.observed)
                     observed = set(summary["sensitive_fields"])
                     if ok:
                         observed |= privacy.present_declared_fields(

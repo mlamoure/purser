@@ -1,6 +1,6 @@
 ---
 title: Set and track a budget
-description: Put monthly and yearly targets on your categories with your agent or in the admin app, then see spending and income against them for a month, a year or any range.
+description: Put monthly and yearly targets on your categories with your agent or in the Purser UI, then see spending and income against them for a month, a year or any range.
 ---
 
 A budget in Purser is a set of **targets on the categories you already use**,
@@ -116,9 +116,9 @@ More asks your agent can answer from the same tools:
 - *"How did we do against the budget for the first half of the year?"*
 - *"Copy my budget as 'Lean' with dining at 60 and compare the two."*
 
-## Build one in the admin app
+## Build one in the Purser UI
 
-Open **Budgets** in the main navigation. With no budget yet, the page explains
+Open **Budgets** in the sidebar. With no budget yet, the page explains
 what a budget is and offers **New budget**. A new budget takes a name, the
 month it starts and a starting point:
 
@@ -129,8 +129,8 @@ month it starts and a starting point:
   which is the copied budget's start unless you choose another month.
 - **Blank**: add categories afterwards.
 
-Tick **Make it the active budget** to start tracking it at once. The header
-then holds the budget picker (the active budget carries an **Active** badge;
+Tick **Make it the active budget** to start tracking it at once. The top of
+the page then holds the budget picker (the active budget carries an **Active** badge;
 archived budgets appear with **Show archived**), the Month or Year view with
 its stepper, and the actions **New**, **Copy**, **Make active**, **Rename**,
 **Archive** and **Delete**.
@@ -158,7 +158,7 @@ Each line is **monthly** or **yearly**, on calendar months and calendar years.
 A monthly line can also carry **seasonal amounts**: twelve per-month figures,
 January first, for a category that moves with the calendar (heating in
 winter, gifts in December). A month left empty uses the line's usual amount.
-In the admin app they live in the line's options; your agent passes
+In the Purser UI they live in the line's options; your agent passes
 `month_amounts`.
 
 A line switches between monthly and yearly only from a January 1.
@@ -212,9 +212,9 @@ scenario. Archiving the active budget leaves none active until you activate
 another; an archived budget is hidden from the list and can be restored.
 Names are unique among budgets that are not archived, so an archived
 budget's name can be used again; restoring a budget whose name is now taken
-is refused until you give it a new name (the admin app offers **Rename and
+is refused until you give it a new name (the Purser UI offers **Rename and
 restore**; an agent passes `name` with `archive=false`).
-Deleting a budget is possible in the admin app and over REST
+Deleting a budget is possible in the Purser UI and over REST
 (`DELETE /budgets/{id}`), never from an agent, and is refused for the active
 budget.
 
@@ -235,6 +235,14 @@ November 10, with nothing spent yet and the rent still to come:
 ```text
 2026-11: 0.00 of 2175.00 spent, 1850.00 in scheduled bills to come, 325.00 left (15.48 a day for 21 days); no lines over, 1 projected to go over.
 ```
+
+Balance adjustments (the category `expenses.reconciliation_adjustments`: a
+reconciliation's difference, an import's balance-only lines) are never
+spending: no line, total or unbudgeted figure counts them, a line on that
+category is refused, and the report shows their total for the period as
+`balance_adjustments`, under the table in the Purser UI. A ledger that
+reconciled with a difference sees those periods' actuals change by that much
+from 2026.12.0 on.
 
 Each line reports its `budget`, what was spent (`actual`), what is `left`
 and its `state`. Your agent's answer keeps each row to those figures and the
@@ -310,7 +318,11 @@ over, or is projected to go over once the scheduled bills land, it emits a
 three ways: the `budget` section of your agent's `whats_new` digest (a count
 and the largest overages), any [webhook](../../reference/events-webhooks/)
 you subscribed to it, and the event stream. Reading a budget never raises an
-alert, scenarios are not checked, and income lines never alert.
+alert, scenarios are not checked, and income lines never alert. An agent or
+an integration that asks to withhold amounts gets the line's category,
+period, level and actual spending, without its budget, what is still
+scheduled or the overage, as `budget_status` leaves out a line's own
+figures.
 
 ## Edit a budget
 
@@ -321,7 +333,7 @@ set, the date it applies from and whether the line was `added`, `changed`,
 December" without another call. **A change applies from
 the current month** (a yearly line from January 1 of this year), so last
 month is still judged on last month's target and the year to date keeps
-every earlier month as it was. In the admin app, **Changes apply from**
+every earlier month as it was. In the Purser UI, **Changes apply from**
 offers the month you are viewing (this month by default, with the amounts in
 effect then when you view a past month) or the budget's start; your agent
 passes `effective_from` (the first of a month, January 1 for a yearly line)

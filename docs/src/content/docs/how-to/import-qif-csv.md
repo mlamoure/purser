@@ -1,13 +1,20 @@
 ---
 title: Import QIF and CSV
-description: Load bank history from a Quicken QIF or CSV export with a mapping-first preview, per-account cutoffs, and content-hash idempotency.
+description: Load bank history from a Quicken QIF or CSV export with a mapping-first preview, per-account cutoffs, payee-level category overrides, and content-hash idempotency.
 ---
 
 When an account has no SimpleFIN feed, or you want history older than the feed
 reaches, import a file your bank exports. Purser reads Quicken **QIF** and two
 **CSV** layouts through `POST /import/qif` and `POST /import/csv` — a two-step
 **preview then commit**, sharing one planner so every rule below applies
-identically to QIF and CSV.
+identically to QIF and CSV. A file with a date before 1900 or after 2100 is
+refused (422) with the file's line, for example `CSV line 3: date '1/1/2150'
+is outside 1900 to 2100`; an investment record in a QIF file with such a date
+is counted and not imported, as one with no date is.
+
+Coming from Quicken for Mac? It has no QIF export, and its CSV export loses
+split lines, transfer links and closed accounts. Purser reads its data file
+directly: see [Move from Quicken for Mac](../move-from-quicken-mac/).
 
 ## Preview, then commit
 
@@ -29,6 +36,15 @@ skipped degrades to a one-leg entry on the imported side. Per-account skip is a
 CSV surface (QIF's request map is not nullable), with one QIF exception: an
 investment account (next section) may simply be left out of the map.
 
+A later import of the same file that maps the skipped account too completes
+those transfers: the transfer is booked as it would have been with both
+accounts mapped, and the earlier one-leg entry is absorbed into it, so the
+other account receives its side and nothing is counted twice. The preview
+counts `completed_transfers` (the side that held the one-leg entry) and
+`transfers` (the side that receives its leg). A one-leg entry that is
+`expected`, matched or on a closed account is not completed; the other side
+is then counted `transfers_left_one_leg` and not booked.
+
 ## Investment accounts
 
 Purser imports bank registers, not investment activity. A QIF file's
@@ -44,6 +60,13 @@ postings (see [the three methods](../../explanation/balances/#the-three-methods)
 so importing the purchases as well would count every contribution twice. The
 investment section never books a transfer of its own, so a contribution no
 longer reaches checking twice either.
+
+What those accounts were worth over the years comes from elsewhere: a Quicken
+for Mac data file holds each account's holdings, prices and cash, and
+[Move from Quicken for Mac](../move-from-quicken-mac/#investment-accounts)
+records them. That import books the purchases' cash itself, outside spending
+and income, so with it an investment account is mapped in both imports and
+nothing counts twice.
 
 ## Cutoffs: manual owns the past, the feed owns the present
 
@@ -82,6 +105,26 @@ is a transfer, evaluated against both accounts' effective cutoffs:
   entry on the older side, which the post-import auto-link pass then pairs with
   the feed counterpart (see [Transfers](../../how-to/transfers/)).
 
+The file's bracket is what pairs the one-leg row: the pass looks on the account
+the bracket names for the row of the opposite amount within 3 days and merges
+the two into one transfer, whatever either row's payee says (an empty payee,
+or a broker's name, carries no sign of a transfer on its own). A one-leg row it
+could not pair is listed in the import's result under `transfers_unpaired`,
+with the nearest row of the opposite amount on that account within 14 days
+(`candidate`) and the body of `POST /matching/confirm-transfer` that pairs the
+two (`confirm_transfer`; the agent's `confirm_transfer` takes the same two
+ids). The candidate is a row Purser already holds, so a token with `write`
+but not `read` gets the list without it: `candidate` and `confirm_transfer`
+are null, and `candidates_withheld` is true. This is also what happens after you [replace an earlier
+import](#replace-an-earlier-import) with `--unlink`: the bank rows its transfers
+had absorbed stand alone again, and the new import pairs its rows with them.
+
+The auto-link pass never absorbs a row of an import into a transfer the same
+import booked: both are rows of the file, which counts both (a second row of
+the same amount beside a transfer is another row in that register, not the
+bank's copy of the transfer). A row of a later import, the feed's or yours is
+absorbed as before.
+
 Zero-amount marker rows are structurally non-importable (the ledger rejects zero
 postings), so the planner filters them into `skipped_zero_amount` before hashing
 -- a $0 Quicken row can never fail a commit or half-form a transfer.
@@ -112,6 +155,322 @@ apply-history touches it. A file imported before split lines were read landed ea
 lines, purge that import's batch first (`purser admin purge-retired-rows`, see
 the [CLI reference](../../reference/cli/)) and import again.
 
+## Fix categories before you import
+
+A file brings its own category for every row. Purser files each one under a
+category of the same name (`Housing:Rent` becomes `expenses.housing.rent`, or
+`income...` for money coming in), or under the path you give for that name in
+`category_map`. That is right when the source was categorized with care. Often
+it was not: a catch-all category, one shop filed under three categories, a
+category coarser than the ones you keep in Purser.
+
+Correcting such rows after the import costs a reversal and a replacement for
+every posted row. `category_overrides` corrects them **by payee, in the same
+request, before any row is written**, so the rows are simply born with the
+right category:
+
+```json
+{
+  "content": "...",
+  "account_map": {"Everyday Checking": "assets.checking", "Example Card": "liabilities.card"},
+  "category_map": {"Shopping": "expenses.shopping"},
+  "category_overrides": [
+    {
+      "payee": {"mode": "contains", "text": "example grocer"},
+      "file_categories": ["Shopping", "Food & Dining"],
+      "category": "expenses.food.groceries",
+      "note": "the grocer was filed under two catch-alls"
+    },
+    {
+      "payee": {"mode": "prefix", "text": "example energy"},
+      "file_account": "Example Card",
+      "direction": "debit",
+      "category": "expenses.utilities.electricity"
+    }
+  ]
+}
+```
+
+Send the same list to the preview and to the commit, on `/import/qif` and
+`/import/csv` alike.
+
+- **The payee is matched the way a [rule](../../how-to/rules/#matching-is-token-aware-not-substring)
+  matches it**: case, accents and punctuation are ignored, and a match stops at
+  word boundaries. `mode` is `equals`, `prefix` or `contains`; `contains
+  "ridge"` does not match `Bridge Toll`. The text is the file's payee, not its
+  memo.
+- **The first entry that matches wins.** Put the narrow entry before the wide
+  one; whatever happened to a row is explained by one entry.
+- **An entry decides a row, or one line of a
+  [split row](#split-transactions).** In a split, each category line is tested
+  on its own: `file_categories` reads the line's category and `direction` the
+  line's own sign, so one line of a paycheck can move while the others stay.
+- **Conditions narrow it**, and all that you set must hold: `file_account`
+  (the file's account name, as in `account_map`), `direction` (`debit` for
+  money out, `credit` for money in, after `invert`), `file_categories` (only
+  lines the file has under one of these names, spelled as the preview's
+  `categories` lists them), and the amount and dates a
+  [rule](../../how-to/rules/) takes: `amount_exact`, or `amount_min` and
+  `amount_max`, on the line's own amount with its sign after `invert` (money
+  out is negative, so `amount_min: "-700.00"` with `amount_max: "-500.00"`
+  takes a payment of 600.00), and `effective_from` and `effective_to`, the
+  first and last day of the rows it takes, both included.
+- **Left alone:** transfers, the transfer lines of a split, and opening
+  balances are never touched. A row or line the file left **without** a
+  category is touched only by an entry whose `file_categories` contains
+  `null`; otherwise it goes where it always did, to the payee's usual category
+  or to uncategorized. The payee's usual category is learned from its other
+  rows, the ones an entry just decided included.
+- **The target** is a category path. One that does not exist yet is created,
+  as for `category_map`, under `income` or `expenses`. Or, instead of a
+  `category`, `"balance_only": true`: the line is a
+  [balance adjustment](#balance-adjustments). Or it is a file
+  account's name in brackets, `[Example Card]`: a row or split line the file
+  left **without** a transfer link becomes a transfer to that account, as if
+  the file had linked it. It pairs with the other account's side of the same
+  transfer: a row of the opposite amount, dated up to `within_days` away (3
+  by default, the window the transfer auto-link pass uses; at most 14; 0 for
+  the same day only), that the other register sends back the same way or
+  that the file links to this account without a row of its own here. The
+  nearest date pairs first, then file order, and a row pairs once at most.
+  The transfer is booked on the earlier of the two dates. With no such row
+  the line books both sides by itself, and it lands as a one-leg row when
+  that account is left out. Send a line to an account whose register holds
+  the other side as its own row only together with that row, or the money is
+  counted twice there: the preview counts the lines that paired and those
+  that did not (below). A row
+  an earlier import booked under a category is never booked again: the
+  transfer is completed from it, the row absorbed into it as a later import
+  completes a one-leg row (see [Mapping first](#mapping-first)), so the money
+  moves once. The account must be one the file has, or one `account_map`
+  names.
+- A misspelled field is refused rather than ignored, and a request takes at
+  most 2,000 entries. How much matching one import may do is bounded too:
+  see [Size limits](#size-limits).
+
+### What the preview tells you
+
+The preview names each entry by its position in your list, counting from 0, and
+never repeats a payee:
+
+- `category_overrides`: per entry, the `rows` and `lines` it decides among
+  those this import will write, their total `amount`, the file categories they
+  come from (`from_categories`), and beside them `already_imported` and
+  `skipped_cutoff`: matching rows an earlier import already holds, and matching
+  rows a cutoff leaves out. `left_out_by_amount` and `left_out_by_dates`
+  count the lines of the file its payee and other conditions take but its
+  amount or its dates leave out, so a range that is off by a sign or a day
+  shows here. An `[account]` entry adds, of the lines it sends that this
+  import writes, `paired_lines` (joined by the other register's side, at
+  most `most_days_apart` days away) and `unpaired_lines` (no side within
+  `within_days`: each books the whole transfer by itself), with
+  `unpaired_dates` (the first 20). An unpaired line whose other side is in
+  the file under a category is money counted twice: widen `within_days`, or
+  send that side back too.
+- `category_overrides_unmatched`: the entries that match nothing in the file,
+  usually a typo or an entry a wider one above it shadows, and beside it
+  `category_overrides_unmatched_detail`, why: per entry, how many of the
+  file's payees its text matches (`payees_matching_text`: then `file_account`,
+  `direction` or `file_categories` left out every line), and how many start
+  with it or contain it as plain characters (`payees_starting_with`,
+  `payees_containing`), with `left_out_by_amount` and `left_out_by_dates`
+  and a `hint` that names the amount or the dates when they are what left
+  every line out. Payee text matches whole words only, so
+  `prefix "EXAMPLE AIR 0"` matches nothing in `EXAMPLE AIR 0000000000000`: the
+  hint then says the text stops inside a word. Shorten it to `EXAMPLE AIR` or
+  finish the word.
+- `category_summary`: per file category, the lines this import will write
+  (`before`), how many keep the file's category (`after`), and where the
+  others go (`moved`). Without any entries it is a plain count and total per
+  file category, which is a good way to find the catch-alls first.
+
+For the request above, a file with three grocer rows under `Shopping` reports:
+
+```json
+{
+  "category_overrides": [
+    {
+      "index": 0,
+      "category": "expenses.food.groceries",
+      "rows": 3,
+      "lines": 3,
+      "amount": "-128.00",
+      "from_categories": [{"file_category": "Shopping", "lines": 3, "amount": "-128.00"}],
+      "already_imported": 0,
+      "skipped_cutoff": 0,
+      "left_out_by_amount": 0,
+      "left_out_by_dates": 0
+    }
+  ],
+  "category_overrides_unmatched": [1]
+}
+```
+
+Two more entries, for an employer whose deposits and paycheck lines need the
+amount and the date to tell apart, and for a card payment the two registers
+date two days apart:
+
+```json
+[
+  {
+    "payee": {"mode": "equals", "text": "Example Employer"},
+    "amount_exact": "2500.00",
+    "category": "income.salary"
+  },
+  {
+    "payee": {"mode": "equals", "text": "Example Employer"},
+    "file_categories": [null],
+    "effective_from": "2024-10-01",
+    "category": "[Example 401k]",
+    "note": "the blank paycheck line is the 401(k) contribution from October 2024"
+  },
+  {
+    "payee": {"mode": "contains", "text": "card autopay"},
+    "file_account": "Everyday Checking",
+    "category": "[Example Card]"
+  },
+  {
+    "payee": {"mode": "contains", "text": "card autopay"},
+    "file_account": "Example Card",
+    "category": "[Everyday Checking]"
+  }
+]
+```
+
+The first leaves the employer's small reimbursements where the file has
+them and reports them as `left_out_by_amount`; the second leaves the earlier
+rounding lines and reports them as `left_out_by_dates`. The last two report
+`"paired_lines": 1, "most_days_apart": 2, "unpaired_lines": 0` each when
+checking pays on the 3rd and the card shows the payment on the 1st: one
+transfer, booked on the 1st, not two.
+
+The commit returns the same `category_overrides` numbers and records them, with
+each entry as you wrote it and its note, in the import's audit entry. Every row
+an entry decided also carries its own audit entry (`transaction.import_override`)
+naming the entry, so the reason for a category can be read from the row.
+
+### Overrides never import a row twice
+
+A row's identity is the file's own content, never the category it lands in. So
+changing, adding or removing entries and importing the same file again creates
+nothing, and it does not rewrite the rows already imported either:
+`already_imported` says how many matching rows will be left exactly as they
+are. The one exception is an `[account]` entry: a matching row an earlier
+import holds becomes the transfer, absorbed into it once, as a staged import
+completes a one-leg row; `already_imported` counts it too. To correct rows
+that are already in the ledger, edit them or
+[apply a rule to history](../../how-to/rules/#applying-a-rule-to-history).
+A row an entry decided counts as categorized by you, like a row that kept its
+file's category: a rule applied to history leaves it alone unless you ask it
+to change your own choices too.
+
+Entries are a decision about one file. They are not turned into rules: to have
+the same judgement apply to future bank rows, [write a rule](../../how-to/rules/)
+against the payee as your bank words it.
+
+Every target in the request (`category_map`, the entries,
+`left_out_category`) is checked before anything is written: a path under
+`equity` (Purser's own accounts), an account, or a new category outside
+`income` and `expenses` is a 422 naming the entry, at once, not after the
+commit has planned the file. The preview takes the same `category_map` and
+checks it the same way.
+
+## Balance adjustments
+
+A register reconciled by plugging, and every Quicken file, holds lines that do
+not record money spent or received but only set or correct a balance: a loan's
+first balance and its payoff, a reconcile plug, a brokerage account's cash
+plug, a vehicle's change in value, an account zeroed when it closed. Quicken
+files them under its category `Adjustment`. Imported under that category they
+are spending or income: a mortgage entered at 500,000.00 reads as a year with
+half a million of spending, and its payoff as negative spending in another.
+
+Name such categories in `balance_only_categories`, in the preview and the
+commit alike:
+
+```json
+{
+  "content": "...",
+  "account_map": {"Everyday Checking": "assets.checking", "Mortgage One": "liabilities.mortgage"},
+  "balance_only_categories": ["Adjustment"]
+}
+```
+
+Their lines go to Purser's one balance-adjustments category,
+`expenses.reconciliation_adjustments` (named **Reconciliation Adjustments**),
+the same category a [reconciliation](../../how-to/reconcile-an-account/) posts its
+difference to. That category corrects the record of a balance, so it is
+**never spending or income**: no spending total, budget, category total or
+income-against-spending figure counts it, and the reports that would hold it
+show it on its own line instead (see
+[Categories](../../explanation/categories/#balance-adjustments)). Each line
+stays a transaction on its own date, so every account's balance is exactly
+what the file says on every date. Opening balances the file marks as such
+still go to the account's opening balance, as before.
+
+- **One line at a time.** An entry of `category_overrides` that matches a line
+  decides it first: with another category it keeps the line out, with
+  `"balance_only": true` (instead of `category`) it sends a line of any
+  category there. That is how a duplicate deposit the source cancelled with a
+  reconcile plug follows the plug: both lines are then balance adjustments,
+  and the pair nets to zero outside income and spending.
+
+  ```json
+  {
+    "payee": {"mode": "equals", "text": "Example Employer"},
+    "amount_exact": "1500.00",
+    "effective_from": "2024-02-01",
+    "effective_to": "2024-02-01",
+    "balance_only": true,
+    "note": "entered twice; the plug on 2024-02-28 cancels it"
+  }
+  ```
+
+- **A split row's lines** are decided one by one: an `Adjustment` line of a
+  split is a line of that split in the balance-adjustments category.
+- **The preview shows what leaves spending** before you commit, and the commit
+  reports the same numbers:
+  - `balance_only`: per file account, year and file category, the lines and
+    their total that go there, and `already_imported` for those an earlier
+    import holds (at most 20,000 such rows: a request that would list more is
+    refused, before anything is written, with what to change; a Quicken data
+    file imported with its investment accounts in one request counts each
+    half by itself, so its list can hold 40,000);
+  - `balance_only_largest`: the largest such lines, so you can see which are
+    worth fixing in the source;
+  - `balance_only_pairs`: a balance adjustment on one account and an equal and
+    opposite line on another account (another adjustment, or a line without a
+    category) dated at most a week apart. That is usually a transfer between
+    the two accounts that was never entered as one: fix it in the source, or
+    send both lines to each other's account with `[Account]` overrides, and
+    neither stays a balance adjustment;
+  - `balance_only_unused`: a category you listed that no line of the file has
+    (a misspelling shows here);
+  - `category_summary` shows the lines moving to the balance-adjustments
+    category.
+- **A name goes in one list:** a category in both `category_map` and
+  `balance_only_categories` is refused. Mapping a category to
+  `expenses.reconciliation_adjustments` in `category_map` does the same thing.
+
+The fewer balance adjustments the better: each one is a place where the
+source's record and the real money disagreed. Clean up what the preview's
+pairs and largest lines point at, and keep the option for the rest.
+
+### Rows an earlier import booked elsewhere
+
+A row's identity never depends on its category, so importing the same file
+again with `balance_only_categories` creates nothing and does not move the
+rows already there: the preview counts them under `already_imported`, and they
+stay in the category they were booked to, counted as spending. To move them,
+[replace the earlier import](#replace-an-earlier-import) (retire it, then
+import the file again with the option), or recategorize the rows to
+**Reconciliation Adjustments** (one by one, or with a
+[rule applied to history](../../how-to/rules/#applying-a-rule-to-history)).
+
+A category of your own that happens to be called "Adjustment" or
+"Adjustments" (`expenses.adjustment`, say) is not affected: only
+`expenses.reconciliation_adjustments` is left out of spending.
+
 ## CSV specifics
 
 `/import/csv` auto-detects two layouts by header row: an **Amex activity export**
@@ -126,7 +485,12 @@ returns `422 csv_layout_unrecognized` with the detected columns so a UI can
 offer a mapping form. Amounts are parsed as `Decimal` only (accountant
 negatives like `(1,234.56)` are read; float-looking garbage is a clear 422).
 CSV has no opening-balance convention, so mind any offset against a known
-statement balance.
+statement balance. A QIF opening balance (a row whose category is its own
+account, `L[Checking]`) books against the system account
+`equity.opening_balances`, never as income or spending. Imports by earlier
+versions of Purser booked it to the category `income.opening_balances`;
+`purser admin move-opening-balances` moves those rows (see the
+[CLI reference](../../reference/cli/#purser-admin-move-opening-balances)).
 
 ## Reminders and the cleared flag
 
@@ -199,3 +563,162 @@ before any ledger write, and re-uploading an identical file archives nothing
 new. The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
 section 7.2.
+
+## Size limits
+
+Three limits bound what one import, preview or commit, can cost the server.
+Over any of them, the request is refused with 422 before anything is written,
+in words that say what to change. Under all of them, the costliest request
+measured, on a busy 16-core host, was a preview that took between about one
+and a half and two minutes and about 1.6 GiB above an idle server: 250,000
+rows in each of two accounts that override entries send to each other with
+`within_days` at its widest (14), the two sides dated days apart, or no line
+finding its opposite amount. With the two sides on the same day it took about
+48 seconds. The memory does not depend on how long the amounts are: it is
+about 1.6 GiB whenever each pair has its own amount. 250,000 rows of two split
+lines each to another account took about 30 seconds and 1 GiB. A slower host
+takes longer; a typical file costs far less.
+
+- **Rows.** A file takes at most 500,000 rows (`PURSER_IMPORT_MAX_ROWS`; see
+  [Configuration](../../reference/configuration/)), a split row counting one
+  for each of its lines. That is more than a 32 MiB QIF of typical rows holds:
+  decades of history for a household's accounts fit in one file. A bigger one
+  is refused as soon as the reader passes the limit. A QIF or CSV file counts
+  the rows of every account it holds, mapped or not, so one over the limit has
+  to be exported in parts: some accounts, or a range of years, at a time. A
+  Quicken data file counts only the accounts the request imports, so you can
+  leave some out of `account_map` with `null` and import them in a second
+  request. The parts can overlap: rows an earlier import brought in are
+  skipped.
+- **Accounts and categories.** A file may name at most 2,000 accounts (in
+  `!Account` blocks, an account column, or as `[Account]` transfer targets)
+  and 20,000 categories (a category with a class, `Food/Trip`, counts as its
+  own), and `account_map` and `account_options` take at most 2,000 entries,
+  `category_map` at most 20,000. Real files name dozens of accounts, so these
+  are fixed, not settings.
+- **Override matching.** With `category_overrides`, every line is checked
+  against the entries whose payee text its payee contains. One import checks
+  at most 10,000,000 such (line, entry) pairs
+  (`PURSER_IMPORT_MAX_OVERRIDE_CHECKS`); the count is made before any
+  matching. Real use stays far below it: 300,000 lines with dozens of entries
+  that each name a merchant count about one or two pairs a line. The count is
+  cautious: it counts the payees that contain an entry's text anywhere, as
+  letters, so a very short or very common text (a single letter, a word most
+  payees share) counts in most lines even where it cannot match. It is reached
+  by many entries like that, or by many entries whose text the same payees
+  contain, such as hundreds of entries for one payee that differ only by
+  amount or dates. Use fewer or longer such entries (one entry can take every
+  amount and date of a payee), import the file in parts, or raise the limit on
+  the server.
+
+Setting either limit to `0` turns it off and reopens the cost it bounds: with
+no row limit, a request's memory grows with its rows up to the request size
+limit; with no check limit, override matching can cost the rows times the
+entries again.
+
+## Replace an earlier import
+
+Say you imported years of history from a text export, spent months correcting
+it (recategorized rows, payments converted to transfers, reconciliations, an
+opening balance typed by hand), and now have a better source, such as the
+Quicken data file. Importing it on top would count the old rows and their
+plugs twice. Remove the old import with everything built on it first, then
+import the better data. Back up first (`pg_dump`). Every command below is a
+dry run until you add `--apply`. An apply prints its plan, plans again once
+it holds the ledger, and refuses if that plan differs from the one it
+printed; it is not compared with a dry run you ran earlier, so read what
+the apply prints.
+
+1. **List the batches.** `purser admin purge-retired-rows --all-accounts`
+   lists every import batch, oldest first, with its date range, the accounts
+   it touches and the import that wrote it. Copy the old import's timestamp.
+
+2. **Dry-run its removal** with everything derived from it:
+
+   ```bash
+   purser admin purge-retired-rows --all-accounts \
+       --batch 2026-03-04T18:22:05.123456+00:00 --include-corrections --unlink
+   ```
+
+   Read the report:
+
+   - how many rows go: the import's rows, every correction made to them
+     (`--include-corrections`) and the transfers merged from them. The
+     opening balances the import booked, and the cash rows of a Quicken
+     data file's investment accounts, are the import's own and go with it;
+     the share counts and prices it recorded stay;
+   - the rows a person or an agent corrected: those choices are lost;
+   - the rows on other accounts that come back because a removed transfer or
+     split held them (`--unlink`). An imported one names its batch: if it
+     belongs to the same old import, add that batch with another `--batch`;
+   - the transfers that had absorbed a row of the old import (made from
+     another account's row, such as the card's bank row for a payment from
+     checking), each with the account, date and amount of the leg the old row
+     backed. Those reverted go back to the rows they were made from
+     (`--unlink`), so the better import counts that money once. Those that
+     **stay** say why and what to do: a transfer you entered as one is
+     removed with `--row` (step 4) if the new data carries it, one another
+     import brought whole goes with that import's batch;
+   - the transfers that **stay** with a leg on an account you are clearing
+     that no row ever backed, dated inside the removed rows' dates: Purser
+     made them from the other account's row (the card's bank row for a
+     payment from checking, by a conversion or a transfer rule) or someone
+     typed them. They are not derived from the old import, so it leaves them,
+     but the better import brings that side of the money again. Each names
+     the account, date and amount and what to do if the new data carries
+     that side: unlink a transfer Purser merged, give a converted one a
+     category, remove a typed one with `--row`;
+   - per account, how much the balance changes, what the starting balance
+     becomes, whether the comparison with the bank changes, and the
+     difference each reconciliation will read afterwards.
+
+   A long list prints its first 10 entries and says `showing 10 of N`; add
+   `--full` to see every one. Do not apply it yet.
+
+3. **Withdraw the reconciliations made on top of the old import.** Any
+   reconciliation the report shows going out of balance had its adjustment
+   computed against the old rows. List an account's reconciliations, then
+   withdraw from the oldest affected one, with the later ones:
+
+   ```bash
+   purser admin withdraw-reconciliation liabilities.card
+   purser admin withdraw-reconciliation liabilities.card --as-of 2025-02-27 --include-later
+   ```
+
+   An adjustment someone accepted or explained needs `--include-reviewed`.
+   Dry-run, then re-run with `--apply`.
+
+4. **Remove the old opening and hand-entered rows** that stood in for that
+   history: an opening balance under `income.opening_balances`, a
+   counter-entry, a patch row. Name each by id (the one the register shows
+   is fine); a row someone later corrected needs `--include-corrections`:
+
+   ```bash
+   purser admin purge-retired-rows liabilities.card --row <transaction-id> --row <transaction-id>
+   ```
+
+   Dry-run, then re-run with `--apply`.
+
+5. **Apply the import's removal**: run step 2's command again, check that it
+   reports what you read before, and add `--apply`. Purser can stay up: the
+   apply holds every other write to the ledger (a sync, an import, an edit)
+   until it commits, and refuses with nothing changed if one keeps the
+   ledger busy for 30 seconds. A write that meets it waits; rarely (a write
+   that already holds a payee or an inbox card the apply removes) Postgres
+   stops one of the two with a database error instead, and that one is
+   simply run again.
+
+6. **Check the comparison with the bank.** In step 2's report, an account
+   with a starting balance from the bank says `bank comparison: unchanged`:
+   its starting balance grew back by what was removed before it, so every
+   balance from its first feed row on is what it was. Confirm it under
+   **Settings -> Connections** (the **Compared with Purser** column) or
+   `GET /connections/{id}/discovered`: each such account reads as it did
+   before. An account without a starting balance now shows the removed
+   history's sum as a difference; the new import brings it back.
+
+7. **Import the better data**: preview it, read the preview (and, for a
+   Quicken data file, its reconciliation report), then commit.
+
+The commands are described in the
+[CLI reference](../../reference/cli/#purser-admin-purge-retired-rows).

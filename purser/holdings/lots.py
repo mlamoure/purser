@@ -7,7 +7,8 @@ The correction paths, all audited, all under the account lock:
   (``reverse_position_event``), refused while a disposal still draws on the
   lot — reverse those disposals first, then record them again.
 - A lot adopted from a capture is voided (``void_lot``), refused while a
-  live disposal draws on it, or while an award vest is linked to it. Record
+  live disposal draws on it, while an award vest is linked to it, or while a
+  standing buy records its purchase (decision 167). Record
   the right lot again with a new capture (a new captured_at: the exact same
   request is a retry and writes nothing).
 - A basis that was wrong is corrected in place (``correct_basis``) only
@@ -20,8 +21,8 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, func, select
+from sqlalchemy.orm import Session, aliased
 
 from purser import audit, clock, events
 from purser import ledger as ledger_service
@@ -53,6 +54,16 @@ class LotView:
     remaining_basis: Decimal | None
     dispositions: int  # live ones
     award_vest_id: uuid.UUID | None
+    # The standing buy that records this captured lot's purchase (decision
+    # 167): its id, date and cash row.
+    linked_by: "BuyLink | None" = None
+
+
+@dataclass(frozen=True)
+class BuyLink:
+    event_id: uuid.UUID
+    occurred_on: date
+    transaction_id: uuid.UUID | None
 
 
 @dataclass(frozen=True)
@@ -156,6 +167,7 @@ def _views(session: Session, position: Position) -> list[LotView]:
             select(AwardVest.lot_id, AwardVest.id).where(AwardVest.lot_id.in_([r.id for r in rows]))
         ).tuples()
     }
+    links = _buy_links(session, [r.id for r in rows])
     out: list[LotView] = []
     for r in rows:
         fact = live.get(r.id)
@@ -170,8 +182,30 @@ def _views(session: Session, position: Position) -> list[LotView]:
             left_basis = book.remaining_basis(fact)
             n = len(book.of(fact.id))
             status = "open" if left > 0 else "closed"
-        out.append(LotView(r, status, left, left_basis, n, vests.get(r.id)))
+        out.append(LotView(r, status, left, left_basis, n, vests.get(r.id), links.get(r.id)))
     return out
+
+
+def _buy_links(session: Session, lot_ids: list[uuid.UUID]) -> dict[uuid.UUID, BuyLink]:
+    """The standing buy linking each of these lots, if any (decision 167)."""
+    if not lot_ids:
+        return {}
+    reversal = aliased(PositionEvent)
+    return {
+        lot_id: BuyLink(event_id, occurred_on, transaction_id)
+        for lot_id, event_id, occurred_on, transaction_id in session.execute(
+            select(
+                PositionEvent.links_lot_id,
+                PositionEvent.id,
+                PositionEvent.occurred_on,
+                PositionEvent.transaction_id,
+            ).where(
+                PositionEvent.links_lot_id.in_(lot_ids),
+                ~exists().where(reversal.reverses_id == PositionEvent.id),
+            )
+        )
+        if lot_id is not None
+    }
 
 
 def list_lots(
@@ -258,6 +292,16 @@ def resolve_lot(session: Session, position: Position, ref: str) -> uuid.UUID:
     return lot_id
 
 
+def counted_start(session: Session, position: Position, lot: Lot) -> date:
+    """The first day the lots timeline counts ``lot``: its stored
+    ``effective_on``, or, while a standing buy links it, that buy's date
+    (decision 167). A change to the lot re-projects from here, so the stored
+    holdings history never keeps an old figure for the days in between."""
+    _facts, book = _book(session, position)
+    fact = book.lot(lot.id)
+    return min(lot.effective_on, fact.effective_on) if fact is not None else lot.effective_on
+
+
 def _lock_lot(session: Session, lot_id: uuid.UUID) -> tuple[Account, Position, Lot]:
     lot = get_lot(session, lot_id)
     account, position = holdings.lock_position(session, lot.position_id)
@@ -304,6 +348,14 @@ def void_lot(
             f"award vest {linked[0]} is linked to lot {lot.id}; set that vest back to "
             "scheduled first (PATCH /award-vests/{id})",
         )
+    buy = holdings.live_buy_link(session, lot.id)
+    if buy is not None:
+        raise holdings.LotRuleError(
+            "lot_linked_to_buy",
+            f"buy {buy.id} records the purchase of lot {lot.id}; reverse that buy first "
+            "(reverse_position_event), then void the lot",
+        )
+    start = counted_start(session, position, lot)
     lot.voided_at = func.now()
     lot.void_note = note or None
     lot.voided_by_token_id = token.id if token else None
@@ -325,7 +377,7 @@ def void_lot(
         entity_id=position.id,
         payload=holdings._event_payload(account, position, change="lot_voided", lot_id=str(lot.id)),
     )
-    projection.project_account(session, account, from_date=lot.effective_on, today=today)
+    projection.project_account(session, account, from_date=start, today=today)
     return lot
 
 
@@ -360,6 +412,7 @@ def correct_basis(
         "basis_per_share": str(lot.basis_per_share) if lot.basis_per_share is not None else None,
         "cost_basis": str(lot.cost_basis) if lot.cost_basis is not None else None,
     }
+    start = counted_start(session, position, lot)
     lot.basis_per_share = basis.basis_per_share
     lot.cost_basis = basis.cost_basis
     lot.basis_source = basis.source
@@ -385,7 +438,7 @@ def correct_basis(
         entity_id=position.id,
         payload=holdings._event_payload(account, position, change="lot_basis", lot_id=str(lot.id)),
     )
-    projection.project_account(session, account, from_date=lot.effective_on, today=today)
+    projection.project_account(session, account, from_date=start, today=today)
     return lot
 
 

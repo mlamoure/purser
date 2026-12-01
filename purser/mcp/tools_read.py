@@ -13,8 +13,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import clock, ledger
-from purser.mcp._registry import _amount, _principal, _run, audited_tool
+from purser import clock, history, ledger, privacy
+from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
 from purser.mcp.tools_skills import skill_index
 from purser.privacy import NOTHING, Emits
 
@@ -37,12 +37,6 @@ def _method_field(row: Any, *, with_as_of: bool = True) -> dict[str, Any]:
         "balance_method": row.method,
         **({"balance_as_of": row.as_of.isoformat()} if with_as_of else {}),
     }
-
-
-def _memories_summary(session: Session) -> dict[str, Any]:
-    from purser import memories as memories_service
-
-    return {"memories": memories_service.serving_block(session)}
 
 
 def _review_summary(session: Session) -> dict[str, Any]:
@@ -119,9 +113,9 @@ async def describe() -> dict[str, Any]:
                 "writes": (
                     "write scope: you act with the user's authority, so write "
                     "directly for the user's request; on your own initiative "
-                    "propose instead (activate=false on propose_rule/"
-                    "propose_memory, propose=true on create_schedule). Every "
-                    "write is audited and reversible"
+                    "propose instead (activate=false on propose_rule, "
+                    "propose=true on create_schedule). Every write is audited "
+                    "and reversible"
                 ),
                 "references": "accounts/categories accept UUID or ltree path",
                 "disclosure": (
@@ -168,7 +162,6 @@ async def describe() -> dict[str, Any]:
             "categories": categories,
             # Pointers, not payloads: a count plus the tool that serves it.
             "review": _review_summary(session),
-            **_memories_summary(session),
             # Name and description only (#723): the text loads on demand.
             "skills": skill_index(),
             "aggregate_tools": [
@@ -311,18 +304,46 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
     return await _run(op)
 
 
+# Plaid ships switched off (#1030): this docstring describes the SimpleFIN
+# case and Plaid-only values provider-neutrally; restore the Plaid wording
+# (git history) when Plaid is released.
 @audited_tool(kind="read", entity="connection", scope="read", emits=NOTHING)
 async def feed_status() -> dict[str, Any]:
-    """Bank feed health in one look: one line per bank login (status ok,
-    needs_login — log in again at the bank through SimpleFIN Bridge — or
-    error, with how many accounts it delivers and how many feed a ledger
-    account), then only the accounts that need attention: not_connected (a
-    feed account no ledger account takes, e.g. a newly opened one; one the
-    user chose to ignore is not listed), stale Nd
+    """Bank feed health in one look: one line per bank login with its
+    provider (simplefin) and status ok, needs_login or error, how
+    many accounts it delivers and how many feed a ledger account. A login
+    that needs the person carries action: simplefin_bridge (sign in again at
+    SimpleFIN Bridge), or another action a provider reports (tell the
+    person what it says; you cannot act on it).
+    history_pending: true, for a provider that reports it, means the
+    account's history may still be arriving; never tell the person it is
+    complete. A login whose holdings did not arrive shows its issue with
+    status error, and not_read for accounts this version does not read.
+    Then only the accounts that need
+    attention: not_connected (a feed account no ledger account takes, e.g. a
+    newly opened one; one the user chose to ignore is not listed), stale Nd
     (the bank balance has not updated for N days), an act.* code (the bank
-    failed to deliver it), ambiguous_id. Account numbers are never shown.
-    Use it for "did a new account show up?" or "which bank needs me?". A
-    not_connected account carries a ref: map_feed_accounts maps it."""
+    failed to deliver it), cash_mismatch D (the provider's cash and the balance
+    less holdings differ by D, so no cash adjustment was made), not_updated (the
+    latest sync got no holdings for it), history_waiting R (its cash
+    transactions wait, its share movements are recorded: no cash figure
+    Purser trusts, reason R such as cash_mismatch or unvested_holdings;
+    turning its balance true-up off lands them without moving today's
+    balance, the person's choice), unresolved_cancel N / type_missing N /
+    type_unknown N / no_security N / amount_sign N (share movements held
+    for the person to resolve in Settings, Connections),
+    cash_other_currency N (cash rows in another currency, not booked),
+    rows_unreadable N (rows skipped for a field Purser cannot read; the
+    rest imported),
+    reconciliation_affected (a reconciled day's balance moved: that
+    reconciliation reads stale), unvested_holdings
+    (holdings counted at their vested figures, so the account reads below
+    the broker's balance), ambiguous_id.
+    One more count is for a provider this version does not offer. Account
+    numbers are never shown. Use it for "did a new account show up?" or "which bank needs
+    me?". A not_connected account carries a ref: map_feed_accounts maps it.
+    Never ask the person for a bank password; they sign in on the feed's or
+    the bank's own page."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.feed import inventory
@@ -401,6 +422,7 @@ async def search_transactions(
     status: list[str] | None = None,
     limit: int = 20,
     offset: int = 0,
+    include_voided: bool = False,
 ) -> dict[str, Any]:
     """Filtered, paginated flat transactions (compact). When `account` names a
     real account each row also carries `balance` — the stored running balance
@@ -425,7 +447,11 @@ async def search_transactions(
     payee:py_... is that payee), plus account:, category:, amount:>100 or
     10..20 (magnitude; is:debit|credit), date:2026-10 or 2026-01..2026-03,
     status:pending,posted, is:needs-review. One word with no hits may add
-    did_you_mean."""
+    did_you_mean.
+
+    include_voided=true also lists the zero rows voids left (void_transaction;
+    each carries `voided` with its reason); they are hidden by default
+    because they move nothing."""
     from purser import privacy
 
     withheld = privacy.current_withheld.get() or set()
@@ -445,9 +471,13 @@ async def search_transactions(
             start=date.fromisoformat(start) if start else None,
             end=date.fromisoformat(end) if end else None,
             statuses=status,
+            include_voided=include_voided,
             limit=min(limit, 50),
             offset=offset,
         )
+        from purser import voids
+
+        void_info = voids.describe(session, [t.id for t in rows]) if include_voided else {}
         # A perspective account is what makes a running balance meaningful:
         # the same transaction has a different balance in each account it
         # touches. Categories are virtual and have no running-balance rows
@@ -505,6 +535,10 @@ async def search_transactions(
                     **({"counterparty": counterparty} if counterparty is not None else {}),
                     # Present only on split rows (decision 87).
                     **({"split": splits} if splits else {}),
+                    # Present only on a void's zero row (decision 174).
+                    **(
+                        {"voided": void_info[t.id].reason or "pending"} if t.id in void_info else {}
+                    ),
                     **(
                         {"remainder": _amount(virtual[0].amount)}
                         if shape is core.TransferShape.SPLIT
@@ -536,8 +570,8 @@ async def search_transactions(
     scope="read",
     emits=Emits(
         payee=True,
-        description=("description", "postings[].memo", "split.lines[].memo"),
-        amount=("postings[].amount", "split.lines[].amount"),
+        description=("description", "postings[].memo", "split.lines[].memo", "void.note"),
+        amount=("postings[].amount", "split.lines[].amount", "void.amount"),
     ),
 )
 async def get_transaction(transaction_id: str) -> dict[str, Any]:
@@ -545,16 +579,41 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
     split also carries `split`: its account and its lines ({category,
     amount, memo?, backing_ids?} — the shape split_transaction takes, so an
     edit can start from it; backing_ids are the bank rows merged into an
-    account line)."""
+    account line). A voided row carries `void` ({void_id, original_id,
+    reason, duplicate_of?, note?, amount}: the zero row a void left and the
+    row it took out both carry it); void_transaction with restore=true
+    undoes it. A split's account line no bank row backs yet says unbacked:
+    true, and suggestion_id when a split_backing suggestion offers a row for
+    it; backed_automatically (a date) marks rows the import attached on its
+    own. To attach or detach, call split_transaction with the same lines and
+    changed backing_ids: no correction pair, the split keeps its id."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
-        from purser import splits
+        from purser import split_backing, splits
 
         t = ledger_service.get_transaction(session, uuid.UUID(transaction_id))
         split: dict[str, Any] = {}
         if t.split_account_id is not None:
             own = splits.own_leg(t)
+            states = split_backing.line_states(session, t)
+
+            def state(line: dict[str, Any]) -> dict[str, Any]:
+                if line["kind"] != "account":
+                    return {}
+                found = states.get((line["target"], line["amount"]), {})
+                if not line["backing_ids"]:
+                    return {
+                        "unbacked": True,
+                        **(
+                            {"suggestion_id": str(found["suggestion_id"])}
+                            if found.get("suggestion_id")
+                            else {}
+                        ),
+                    }
+                auto = found.get("backed_automatically")
+                return {"backed_automatically": auto["at"].date().isoformat()} if auto else {}
+
             split = {
                 "split": {
                     "account": own.account.path if own is not None else None,
@@ -568,9 +627,25 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                                 if line["kind"] == "account"
                                 else {}
                             ),
+                            **state(line),
                         }
                         for line in splits.describe_lines(session, t)
                     ],
+                }
+            }
+        from purser import voids
+
+        info = voids.describe(session, [t.id]).get(t.id)
+        void: dict[str, Any] = {}
+        if info is not None:
+            void = {
+                "void": {
+                    "void_id": str(info.void_id),
+                    "original_id": str(info.original_id) if info.original_id else None,
+                    "reason": info.reason,
+                    **({"duplicate_of": str(info.duplicate_of)} if info.duplicate_of else {}),
+                    **({"note": info.note} if info.note else {}),
+                    "amount": _amount(info.amount) if info.amount is not None else None,
                 }
             }
         return {
@@ -596,7 +671,56 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                 "reverses_id": str(t.reverses_id) if t.reverses_id else None,
             },
             **split,
+            **void,
         }
+
+    return await _run(op)
+
+
+# Keys of a history change an MCP answer omits when null.
+_LEAN_CHANGE_KEYS = frozenset({"detail", "category_source", "channel", "request_id"})
+
+
+@audited_tool(kind="read", entity="transaction", scope="read", emits=history.HISTORY_EMITS)
+async def get_transaction_history(
+    transaction_id: str, cursor: str | None = None, limit: int = history.MCP_DEFAULT_LIMIT
+) -> dict[str, Any]:
+    """Who or what created a transaction, when, and every later change across
+    its correction chain, newest first (the same answer as REST
+    GET /transactions/{id}/history). created: {at, source (person, api_token,
+    bank_feed, file_import, purser), actor, channel (ui, rest, mcp), feed?,
+    file?, purser?}, read from the chain's original row: a bank row a token
+    recategorized was still created by the bank feed; null when that row is
+    not known (corrected more times than one history follows). changes[]: {at, action,
+    label, detail, category_source, actor, channel, request_id}. An actor
+    names its person to every caller and a token's name only to a caller who
+    may manage that token. A change leaves out detail, category_source,
+    channel and request_id when they are null. limit 1-50 (default 5); pass
+    next_cursor as cursor for older changes. may_be_incomplete: changes may
+    be missing (pruned after retention_days, more than one history reads, or
+    more corrections than it follows)."""
+
+    def op(session: Session) -> dict[str, Any]:
+        caller = _token_row(session, _principal())
+        withheld = privacy.current_withheld.get() or set()
+        try:
+            answer = history.transaction_history(
+                session,
+                tx_id=uuid.UUID(transaction_id),
+                caller=caller,
+                cursor=cursor,
+                limit=max(1, min(limit, history.MAX_LIMIT)),
+                withheld=withheld,
+            )
+        except history.BadCursor as exc:
+            raise ledger.LedgerError(str(exc)) from None
+        out = answer.model_dump(mode="json")
+        # Lean for an agent: a change's empty optional keys are left out.
+        out["changes"] = [
+            {k: v for k, v in change.items() if v is not None or k not in _LEAN_CHANGE_KEYS}
+            for change in out["changes"]
+        ]
+        return out
 
     return await _run(op)
 
@@ -691,7 +815,11 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     emits=Emits(payee=True, narrative=True, amount=("[].amount",)),
 )
 async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
-    """Unmatched report with aging. direction=expected -> late bills;
+    """Unmatched report with aging. direction=expected -> expected rows,
+    late ones with late=true (past their date; a purchase a person or an
+    agent entered by hand after the fact only once its date is more than 7
+    days back, the matcher's 5-day window plus 2 for the bank row to
+    arrive; keep rows by late, not by aging_days);
     direction=posted -> unexpected spend to triage. An expected row the
     matcher has proposed a bank row for carries has_proposed_match,
     proposed_posted_id (that bank row's id) and proposal_id (the proposal's
@@ -711,6 +839,7 @@ async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
                 "amount": _amount(r["amount"]),
                 "payee": r["payee"],
                 "aging_days": r["aging_days"],
+                **({"late": True} if r["late"] else {}),
                 "has_proposed_match": r["has_proposed_match"],
                 # Present only when set (guardrail 6).
                 **(

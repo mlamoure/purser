@@ -17,6 +17,9 @@ proposal from what the feed does state and says what it rests on:
   is a loan;
 - **default**: nothing says, so it is offered as checking and marked unsure.
 
+A provider that states the type (Plaid, #688: an investment account) is
+taken at its word: basis **provider**, confident.
+
 An agent never sees the bank's account id or its balance (decision 100). It
 names a delivered account by ``ref`` (``crypto.feed_account_ref``) and either
 accepts the proposal or overrides parts of it; :func:`apply` validates the
@@ -38,6 +41,7 @@ from purser import ledger as ledger_service
 from purser.core import ledger as core
 from purser.feed import drift, envelope
 from purser.feed.inventory import redact_name
+from purser.feed.providers.plaid import MASK, STATED_TYPE
 from purser.models import Account, Connection
 
 LIABILITY_TYPES = frozenset({"credit_card", "loan"})
@@ -77,7 +81,7 @@ class Proposal:
     action: str  # map | ignore | blocked
     name: str
     type: str
-    type_basis: str  # holdings | name | balance | default
+    type_basis: str  # provider | holdings | name | balance | default
     confident: bool  # False when nothing in the feed says what it is
     path: str
     starting_balance: bool
@@ -135,6 +139,10 @@ def propose_type(sf_account: dict[str, Any]) -> tuple[str, str, bool]:
     proposed and marked unsure: only the person knows whether the balance the
     bank reports is cash or cash plus investments, and the type can never be
     changed afterwards."""
+    stated = sf_account.get(STATED_TYPE)
+    if isinstance(stated, str) and stated in MAPPABLE_TYPES:
+        # A provider that states the account's type (Plaid, #688): no guess.
+        return stated, "provider", True
     holdings = bool(sf_account.get("holdings"))
     name = str(sf_account.get("name") or "").lower()
     for type_, pattern in _NAME_RULES:
@@ -170,14 +178,23 @@ def _bank_key(institution: envelope.Institution | None) -> str | None:
 
 def _twin_key(payload: dict[str, Any], sf_account: dict[str, Any]) -> tuple[Any, ...] | None:
     """What two deliveries of one account share: the bank, the name, the
-    currency and the balance. None when the account cannot be compared (no
-    login identity, as in a v1 payload; no balance; no name)."""
+    currency, the balance and, where the provider states it apart from the
+    name (Plaid, #961), the account number's last characters, which this
+    comparison reads and the plan never shows. None when the account cannot
+    be compared (no login identity, as in a v1 payload; no balance; no
+    name)."""
     institution = envelope.institution_of(payload, sf_account)
     balance = _decimal(sf_account.get("balance"))
     name = redact_name(sf_account.get("name"))
     if _login_key(institution) is None or balance is None or not name:
         return None
-    return (_bank_key(institution), name.lower(), sf_account.get("currency"), balance)
+    return (
+        _bank_key(institution),
+        name.lower(),
+        sf_account.get("currency"),
+        balance,
+        sf_account.get(MASK),
+    )
 
 
 def plan(session: Session) -> list[Proposal]:
@@ -200,7 +217,7 @@ def plan(session: Session) -> list[Proposal]:
         raw = latest_sync_fetch(session, connection.id)
         if raw is None:
             continue
-        payload = crypto.decrypt_json(raw.payload_enc)
+        payload = envelope.load(raw)
         delivered = [
             a for a in payload.get("accounts") or [] if isinstance(a, dict) and a.get("id")
         ]
@@ -345,7 +362,7 @@ def current_feed(session: Session, account: Account) -> dict[str, Any] | None:
         return None
     out: dict[str, Any] = {"institution": None, "bank_name": None, "delivered": False}
     raw = latest_sync_fetch(session, account.connection_id)
-    payload = crypto.decrypt_json(raw.payload_enc) if raw is not None else {}
+    payload = envelope.load(raw) if raw is not None else {}
     for sf_account in payload.get("accounts") or []:
         if isinstance(sf_account, dict) and str(sf_account.get("id")) == account.external_id:
             institution = envelope.institution_of(payload, sf_account)

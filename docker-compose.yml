@@ -2,7 +2,7 @@
 # Migrations run automatically on startup.
 #
 # This file is all an installation needs: download it from the release tag
-# (https://raw.githubusercontent.com/mlamoure/purser/v2026.11.8/docker-compose.yml)
+# (https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/docker-compose.yml)
 # into an empty directory. Compose pulls the published multi-arch image below
 # (linux/amd64 + linux/arm64) the first time it is missing locally; nothing is
 # built. In a clone of the repository, `docker compose build` builds the image
@@ -12,7 +12,7 @@
 services:
   purser:
     # Kept equal to "v" + pyproject.toml's version (tests/test_compose.py).
-    image: ghcr.io/mlamoure/purser:v2026.11.8
+    image: ghcr.io/mlamoure/purser:v2026.12.0
     build: .
     restart: unless-stopped
     cap_drop: [ALL]
@@ -22,10 +22,16 @@ services:
         condition: service_healthy
     environment:
       PURSER_DATABASE_URL: postgresql+psycopg://purser:${POSTGRES_PASSWORD:-purser}@postgres:5432/purser
-      # REQUIRED. Generate once with `purser keygen`, record it somewhere
-      # safe, and export it (or put it in .env — see .env.example). Compose
-      # refuses to start without it.
-      PURSER_ENCRYPTION_KEY: ${PURSER_ENCRYPTION_KEY:?generate with 'purser keygen' and record it — see https://mlamoure.github.io/purser/tutorials/ai-setup/}
+      # REQUIRED: the encryption key, in one of two forms. Generate it once
+      # with `purser keygen`, record it somewhere safe, and put it in .env as
+      # PURSER_ENCRYPTION_KEY (see .env.example). Or keep it in a file, with
+      # PURSER_ENCRYPTION_KEY_FILE in .env and an override file that mounts it;
+      # nothing here changes for that: see "Keep the encryption key in a file"
+      # in https://mlamoure.github.io/purser/how-to/docker-compose/
+      # Compose starts without a key; Purser then stops with an `error:` line
+      # (docker compose logs purser) and restarts until one is set.
+      PURSER_ENCRYPTION_KEY: ${PURSER_ENCRYPTION_KEY:-}
+      PURSER_ENCRYPTION_KEY_FILE: ${PURSER_ENCRYPTION_KEY_FILE:-}
       # The address people and agents type. Leave it alone when Purser is used
       # only on this machine; for another machine on the home network set it
       # to http://<this machine's address>:<port> together with

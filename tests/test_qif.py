@@ -5,12 +5,13 @@ degradation, and DB-aware preview counts (issue #125)."""
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text
 
 from purser.core import ledger as core
 from purser.core import qif as core_qif
@@ -516,7 +517,175 @@ class TestTransferCutoffs:
         assert balances["assets.checking"] == Decimal("-500.00")
         assert balances["assets.savings"] == Decimal("500.00")
 
-    def test_both_older_flat_hash_guard_skips_after_prior_split(
+    def test_a_one_leg_row_the_file_links_pairs_with_the_feed_row_without_a_name(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        """#985: the file links the row to [Savings], whose side the feed
+        brings. Neither row's text names a transfer or the other account, so
+        the name signal the auto-link pass asks of two bank rows is missing;
+        the file's link is the signal, and the import pairs them. A row whose
+        feed side is out of the window is listed with the row to confirm."""
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            "D5/4/2026\nT-250.00\nPExample Broker\nL[Savings]\n^\n"
+            "D5/20/2026\nT-75.00\nPExample Broker\nL[Savings]\n^\n"
+            "!Account\nNSavings\nTBank\n^\n!Type:Bank\n"
+            "D5/4/2026\nT250.00\nPExample Broker\nL[Checking]\n^\n"
+            "D5/20/2026\nT75.00\nPExample Broker\nL[Checking]\n^\n"
+        )
+        _seed_feed_flat(
+            account_path="assets.savings",
+            when=date(2026, 5, 4),
+            tag="985-near",
+            amount="250.00",
+            description="ACH CREDIT 4471",
+        )
+        _seed_feed_flat(
+            account_path="assets.savings",
+            when=date(2026, 5, 29),
+            tag="985-far",
+            amount="75.00",
+            description="ACH CREDIT 4472",
+        )
+        resp = client.post(
+            "/import/qif",
+            json={
+                "content": qif,
+                "account_map": ACCOUNT_MAP,
+                "account_options": {"Savings": {"cutoff": "2026-05-01"}},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        stats = resp.json()
+        assert stats["one_leg_transfers"] == 2
+        assert stats["transfers_auto_linked"] == 1
+        checking = client.get("/transactions", params={"account": "assets.checking"}).json()
+        by_amount = {Decimal(row["amount"]): row for row in checking["items"]}
+        assert by_amount[Decimal("-250")]["is_transfer"] is True
+        assert by_amount[Decimal("-250")]["transfer_account_path"] == "assets.savings"
+        assert by_amount[Decimal("-75")]["is_transfer"] is False
+        # The far one: nine days apart, outside the window, listed with the
+        # feed row it would pair with and the call that does it.
+        unpaired = stats["transfers_unpaired"]
+        assert unpaired["count"] == 1
+        (row,) = unpaired["rows"]
+        assert (row["file_account"], row["date"], row["amount"]) == (
+            "Checking",
+            "2026-05-20",
+            "-75.0000",
+        )
+        assert row["names_account"] == "assets.savings"
+        assert row["candidate"]["date"] == "2026-05-29"
+        confirm = client.post("/matching/confirm-transfer", json=row["confirm_transfer"])
+        assert confirm.status_code == 200, confirm.text
+        balances = {
+            a["path"]: Decimal(a["balance"])
+            for a in client.get("/accounts", params={"include_balances": True}).json()
+        }
+        assert balances["assets.checking"] == Decimal("-325.00")
+        assert balances["assets.savings"] == Decimal("325.00")
+
+    def test_a_write_only_token_gets_no_ledger_row_as_a_candidate(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        """#1006: the commit needs only ``write``, and a write-only token may
+        not see what the ledger holds (§7.2). Its one-leg rows are listed
+        without the opposite row the named account holds, and the result
+        says why; a token that also holds ``read`` gets it."""
+        _seed_feed_flat(
+            account_path="assets.savings",
+            when=date(2026, 5, 29),
+            tag="1006-secret",
+            amount="1234.56",
+            description="ACH CREDIT EXAMPLE",
+        )
+
+        def commit(scopes: list[str], day: int) -> dict[str, Any]:
+            raw = client.post("/tokens", json={"name": "t", "scopes": scopes}).json()["token"]
+            resp = client.post(
+                "/import/qif",
+                json={
+                    "content": "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+                    f"D5/{day}/2026\nT-1234.56\nPExample Broker\nL[Savings]\n^\n",
+                    "account_map": ACCOUNT_MAP,
+                    "account_options": {"Savings": {"cutoff": "2026-05-01"}},
+                },
+                headers={"Authorization": f"Bearer {raw}"},
+            )
+            assert resp.status_code == 200, resp.text
+            unpaired: dict[str, Any] = resp.json()["transfers_unpaired"]
+            return unpaired
+
+        withheld = commit(["write"], 20)
+        assert withheld["candidates_withheld"] is True
+        (row,) = withheld["rows"]
+        assert row["candidate"] is None and row["confirm_transfer"] is None
+        assert row["date"] == "2026-05-20"  # its own row: the caller wrote it
+        shown = commit(["read", "write"], 19)
+        assert shown["candidates_withheld"] is False
+        (row,) = shown["rows"]
+        assert row["candidate"]["date"] == "2026-05-29"
+        assert row["confirm_transfer"] is not None
+
+    def test_after_an_import_is_retired_with_unlink_the_new_one_pairs_again(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        """#985 as found: an earlier import's one-leg row was paired with the
+        feed's row; the import is retired with ``--unlink``, which restores
+        the feed's row alone; the new import of the same file pairs its row
+        with it again, with no confirm per row."""
+        from purser.admin import retired_rows
+        from purser.db import get_sessionmaker
+        from purser.models import Transaction
+
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            "D5/4/2026\nT-140,000.00\nPExample Broker\nL[Savings]\n^\n"
+        )
+        body = {
+            "content": qif,
+            "account_map": ACCOUNT_MAP,
+            "account_options": {"Savings": {"cutoff": "2026-05-01"}},
+        }
+        _seed_feed_flat(
+            account_path="assets.savings",
+            when=date(2026, 5, 5),
+            tag="985-unlink",
+            amount="140000.00",
+            description="DEPOSIT 7781",
+        )
+        first = client.post("/import/qif", json=body).json()
+        assert first["transfers_auto_linked"] == 1
+        with get_sessionmaker()() as session:
+            batch = session.execute(
+                select(Transaction.created_at).where(
+                    Transaction.origin == "import",
+                    Transaction.source_fetch_id.is_(None),
+                    Transaction.content_hash.is_not(None),
+                )
+            ).scalar_one()
+            acct = retired_rows.resolve_account(session, "assets.checking")
+            summary = retired_rows.execute_purge(
+                session, acct, [batch], row_ids=[], unlink=True, actor_token_id=None
+            )
+            session.commit()
+        assert summary["rows_restored"] == 1
+        savings = client.get("/transactions", params={"account": "assets.savings"}).json()
+        (restored,) = savings["items"]
+        assert restored["is_transfer"] is False
+
+        again = client.post("/import/qif", json=body).json()
+        assert again["one_leg_transfers"] == 1
+        assert again["transfers_auto_linked"] == 1
+        assert again["transfers_unpaired"] == {
+            "count": 0,
+            "rows": [],
+            "candidates_withheld": False,
+        }
+        (row,) = client.get("/transactions", params={"account": "assets.checking"}).json()["items"]
+        assert row["is_transfer"] is True and row["transfer_account_path"] == "assets.savings"
+
+    def test_both_older_after_a_prior_split_completes_the_transfer(
         self, seeded: None, client: TestClient
     ) -> None:
         # First import as a split -> a one-leg flat on Checking.
@@ -531,13 +700,15 @@ class TestTransferCutoffs:
         assert first["one_leg_transfers"] == 1
 
         # Re-import with both older (Savings cutoff cleared): the guard sees the
-        # existing flat leg and refuses to build a 2-leg that would duplicate it.
+        # existing flat leg and, rather than duplicating it, completes the
+        # transfer (#849): the 2-leg transfer is booked and the one-leg row is
+        # absorbed into it, so Savings receives its side and Checking keeps one.
         second = client.post(
             "/import/qif", json={"content": TRANSFER_QIF, "account_map": ACCOUNT_MAP}
         ).json()
-        assert second["transfers_created"] == 0
-        assert second["per_account"]["Checking"]["skipped_dedup"] == 1
-        assert second["per_account"]["Savings"]["skipped_dedup"] == 1
+        assert (second["transfers_created"], second["completed_transfers"]) == (1, 1)
+        assert second["per_account"]["Checking"]["completed_transfers"] == 1
+        assert second["per_account"]["Savings"]["transfers"] == 1
 
         # Checking balance is still just the single -500 leg (no duplication).
         balances = {
@@ -545,6 +716,12 @@ class TestTransferCutoffs:
             for a in client.get("/accounts", params={"include_balances": True}).json()
         }
         assert balances["assets.checking"] == Decimal("-500.00")
+        assert balances["assets.savings"] == Decimal("500.00")
+        # And again: nothing.
+        third = client.post(
+            "/import/qif", json={"content": TRANSFER_QIF, "account_map": ACCOUNT_MAP}
+        ).json()
+        assert (third["transfers_created"], third["imported"]) == (0, 0)
 
 
 class TestInvert:

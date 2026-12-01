@@ -9,6 +9,7 @@ opens and closes only its own tab.
 import asyncio
 import base64
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -111,6 +112,10 @@ async def exercise_agent(url: str, token: str) -> None:
         assert drafted.structured_content["state"] == "draft"
 
 
+# The small-screen Menu button (#818): "Menu", then ", 3 items" (the Needs
+# attention count) when there is one. The drawer itself is a dialog, and
+# Close menu does not start with the word.
+MENU_BUTTON = re.compile(r"^Menu\b")
 AXE = Path(__file__).resolve().parents[2] / "frontend" / "node_modules" / "axe-core" / "axe.min.js"
 
 
@@ -138,12 +143,23 @@ def focus_is_visible(page: Any) -> bool:
     )
 
 
+NO_OVERFLOW = (
+    "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"
+)
+
+
 def no_horizontal_overflow(page: Any) -> bool:
-    return bool(
-        page.evaluate(
-            "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"
-        )
-    )
+    return bool(page.evaluate(NO_OVERFLOW))
+
+
+def settles_without_overflow(page: Any) -> bool:
+    """After a resize: a chart redraws at the new width a frame or two later
+    (a ResizeObserver), so only an overflow that lasts counts."""
+    try:
+        page.wait_for_function(NO_OVERFLOW, timeout=2000)
+    except Exception:  # playwright's TimeoutError: the overflow stayed
+        return False
+    return True
 
 
 def overflow_culprits(page: Any) -> str:
@@ -163,6 +179,8 @@ def overflow_culprits(page: Any) -> str:
 def test_first_run_agent_access_and_logout() -> None:
     playwright = pytest.importorskip("playwright.sync_api")
     url = os.environ["PURSER_E2E_URL"].rstrip("/")
+    # What `purser serve` printed at start; run_docker.py reads it from the log.
+    setup_code = os.environ["PURSER_E2E_SETUP_CODE"]
     with playwright.sync_playwright() as pw:
         cdp = os.environ.get("PURSER_E2E_CDP_URL")
         browser = pw.chromium.connect_over_cdp(cdp) if cdp else pw.chromium.launch()
@@ -181,9 +199,24 @@ def test_first_run_agent_access_and_logout() -> None:
             # Keyboard: the first Tab lands on a control and its focus shows.
             page.keyboard.press("Tab")
             assert focus_is_visible(page), "the first focused control shows no focus indicator"
+            # The first control is the setup code (#657): the page is open to
+            # anyone who reaches the address, the code is in Purser's log.
+            assert page.evaluate("() => document.activeElement.id") == "setup-code"
             # Labels must be associated with their inputs, not merely adjacent.
             page.get_by_label("Email", exact=True).fill("onboarding@example.com")
             page.get_by_label("Password (8+ characters)").fill("synthetic-onboarding-password")
+            # A wrong code is refused with words that say where the right one is.
+            page.get_by_label("Setup code", exact=True).fill("0000-0000-0000-0000")
+            page.get_by_role("button", name="Create admin", exact=True).click()
+            playwright.expect(page.get_by_role("alert")).to_contain_text(
+                "That setup code is not right"
+            )
+            playwright.expect(page.get_by_role("alert")).to_contain_text(
+                "docker compose logs purser | grep setup_code"
+            )
+            assert context.request.get(url + "/auth/setup/status").json() == {"setup_needed": True}
+            audit(page, "create admin, wrong setup code", findings)
+            page.get_by_label("Setup code", exact=True).fill(setup_code)
             page.get_by_role("button", name="Create admin", exact=True).click()
             playwright.expect(
                 page.get_by_text("Record your encryption key", exact=True)
@@ -217,9 +250,7 @@ def test_first_run_agent_access_and_logout() -> None:
             )
             assert denied.status == 403
             page.get_by_role("button", name="Finish", exact=True).click()
-            playwright.expect(
-                page.get_by_role("link", name="Dashboard", exact=True)
-            ).to_be_visible()
+            playwright.expect(page.get_by_role("link", name="Overview", exact=True)).to_be_visible()
             assert context.request.get(url + "/auth/encryption-key").status == 410
             # Real ledger writes make the subsequent restore drill meaningful.
             for endpoint, body in [
@@ -261,7 +292,11 @@ def test_first_run_agent_access_and_logout() -> None:
             assert (
                 context.request.post(
                     url + "/auth/setup",
-                    data={"email": "second@example.com", "password": "synthetic-other-password"},
+                    data={
+                        "email": "second@example.com",
+                        "password": "synthetic-other-password",
+                        "setup_code": setup_code,  # spent: setup is closed
+                    },
                 ).status
                 == 409
             )
@@ -269,11 +304,14 @@ def test_first_run_agent_access_and_logout() -> None:
                 pool.submit(lambda: asyncio.run(exercise_agent(url, token))).result(timeout=30)
             audit(page, "dashboard", findings)
             page.set_viewport_size({"width": 375, "height": 740})
-            if not no_horizontal_overflow(page):
+            # The Overview's net worth chart (#826) redraws at the new width
+            # after the resize: wait for it before measuring.
+            if not settles_without_overflow(page):
                 findings.append("dashboard: scrolls sideways at 375px " + overflow_culprits(page))
-            # Below md the main navigation folds behind a Menu button (#542/#547),
-            # so on a phone-width viewport Log out is reached through it.
-            page.get_by_role("button", name="Menu", exact=True).click()
+            # Below lg the sidebar folds behind a Menu button (#818), so on a
+            # phone-width viewport Log out is reached through it. The button
+            # carries the Needs attention count when there is one.
+            page.get_by_role("button", name=MENU_BUTTON).click()
             page.get_by_role("button", name="Log out", exact=True).click()
             playwright.expect(
                 page.get_by_role("button", name="Sign in", exact=True)
@@ -286,10 +324,8 @@ def test_first_run_agent_access_and_logout() -> None:
             page.get_by_label("Password", exact=True).fill("synthetic-onboarding-password")
             page.get_by_role("button", name="Sign in", exact=True).click()
             # Still phone-width: the signed-in navigation sits behind Menu.
-            page.get_by_role("button", name="Menu", exact=True).click()
-            playwright.expect(
-                page.get_by_role("link", name="Dashboard", exact=True)
-            ).to_be_visible()
+            page.get_by_role("button", name=MENU_BUTTON).click()
+            playwright.expect(page.get_by_role("link", name="Overview", exact=True)).to_be_visible()
             revoked = context.request.delete(url + "/tokens/" + token_result["id"])
             assert revoked.ok
             assert context.request.get(url + "/accounts", headers=headers).status == 401

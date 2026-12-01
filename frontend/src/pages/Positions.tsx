@@ -9,6 +9,7 @@ import { QueryState } from "../components/QueryState";
 import type { components } from "../api/schema";
 
 type PositionOut = components["schemas"]["PositionOut"];
+type LotOut = components["schemas"]["LotOut"];
 
 /** A quantity or price without trailing zeros, as a string (no float). */
 export function fmtQuantity(value: string | null | undefined): string {
@@ -18,7 +19,8 @@ export function fmtQuantity(value: string | null | undefined): string {
 
 /** The Positions tab of a brokerage account whose holdings are tracked by
  * hand (issue #390, decision 88): each position valued at the newest close,
- * an inline quantity editor (a `set_quantity` event), "Record split" (a
+ * an inline quantity editor (a `set_quantity` event), "Record buy" (a `buy`
+ * event that may be the purchase of a captured lot, #639), "Record split" (a
  * `split` event, #624) and "+ position". */
 export default function PositionsPanel({
   accountId,
@@ -114,6 +116,7 @@ function PositionRow({
 }) {
   const [editing, setEditing] = useState(false);
   const [splitting, setSplitting] = useState(false);
+  const [buying, setBuying] = useState(false);
   const [quantity, setQuantity] = useState(fmtQuantity(p.quantity));
   const today = useLedgerToday();
   // Empty means "today": the ledger day may arrive after the form opens.
@@ -171,7 +174,7 @@ function PositionRow({
           <span className="font-mono font-medium">{p.symbol}</span>
           {p.name && <span className="ml-2 text-xs text-muted-foreground">{p.name}</span>}
         </Td>
-        <Td className="text-right font-mono">
+        <Td className="text-right">
           {editing ? (
             <span className="flex justify-end gap-1">
               <Input
@@ -201,7 +204,7 @@ function PositionRow({
             fmtQuantity(p.quantity)
           )}
         </Td>
-        <Td className="text-right font-mono">
+        <Td className="text-right">
           {p.price ? (
             <span title={`${p.price_source ?? ""} close of ${formatDate(p.price_as_of)}`}>
               {fmtQuantity(p.price)}
@@ -211,7 +214,7 @@ function PositionRow({
             "—"
           )}
         </Td>
-        <Td className="text-right font-mono">
+        <Td className="text-right">
           {p.market_value != null ? (
             formatMoney(p.market_value, { currency })
           ) : p.value_out_of_range ? (
@@ -230,7 +233,7 @@ function PositionRow({
             </Badge>
           )}
         </Td>
-        <Td className="text-right font-mono text-muted-foreground">
+        <Td className="text-right text-muted-foreground">
           {p.unrealized_gain != null ? formatMoney(p.unrealized_gain, { currency }) : "—"}
         </Td>
         <Td>
@@ -254,11 +257,27 @@ function PositionRow({
                   setAsOf("");
                   setCostBasis("");
                   setSplitting(false);
+                  setBuying(false);
                   setEditing(true);
                 }}
               >
                 Set quantity
               </Button>
+              {p.closed_at == null && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Record buy of ${p.symbol}`}
+                  title="Record a purchase: the shares, and the cash it used when it came from this account"
+                  onClick={() => {
+                    setEditing(false);
+                    setSplitting(false);
+                    setBuying(true);
+                  }}
+                >
+                  Record buy
+                </Button>
+              )}
               {p.closed_at == null && !holdsNothing && (
                 <Button
                   size="sm"
@@ -267,6 +286,7 @@ function PositionRow({
                   title="Record a stock split: every share becomes a ratio of shares on its effective date"
                   onClick={() => {
                     setEditing(false);
+                    setBuying(false);
                     setSplitting(true);
                   }}
                 >
@@ -289,6 +309,20 @@ function PositionRow({
           )}
         </Td>
       </tr>
+      {buying && (
+        <tr>
+          <Td colSpan={6}>
+            <RecordBuy
+              p={p}
+              onDone={() => {
+                setBuying(false);
+                onChange();
+              }}
+              onCancel={() => setBuying(false)}
+            />
+          </Td>
+        </tr>
+      )}
       {splitting && (
         <tr>
           <Td colSpan={6}>
@@ -315,6 +349,235 @@ function PositionRow({
 }
 
 const selectClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
+
+/** The message of a refusal: a 409 with a code carries it in `message`. */
+function refusal(error: unknown): string {
+  if (error && typeof error === "object" && "detail" in error) {
+    const detail = (error as { detail: unknown }).detail;
+    if (detail && typeof detail === "object" && "message" in detail) {
+      return String((detail as { message: unknown }).message);
+    }
+  }
+  return errorDetail(error);
+}
+
+/** A captured lot a buy may be the purchase of (decision 167): adopted from
+ * a capture, live, and linked by no buy and no vest. */
+function linkable(lot: LotOut, day: string): boolean {
+  return (
+    lot.origin === "capture" &&
+    lot.acquired_on === day &&
+    (lot.status === "open" || lot.status === "closed") &&
+    lot.linked_by == null &&
+    lot.award_vest_id == null
+  );
+}
+
+function lotLabel(lot: LotOut): string {
+  const parts = [`${fmtQuantity(lot.remaining)} shares`];
+  if (lot.plan) parts.push(lot.plan);
+  if (lot.external_ref) parts.push(lot.external_ref);
+  return `Lot acquired ${formatDate(lot.acquired_on)} (${parts.join(", ")})`;
+}
+
+/** A purchase (#639, decision 167): the shares on the trade date, and its
+ * cost leaving this account's cash when it was paid from it. On a position
+ * that tracks lots, a purchase whose lot a capture already holds is that lot
+ * ("This purchase is lot..."): it is linked, never added beside it; a new
+ * lot beside an unlinked one of that day needs "a different purchase". */
+function RecordBuy({
+  p,
+  onDone,
+  onCancel,
+}: {
+  p: PositionOut;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const today = useLedgerToday();
+  const [quantity, setQuantity] = useState("");
+  const [price, setPrice] = useState("");
+  const [fees, setFees] = useState("");
+  const [tradeDate, setTradeDate] = useState(""); // empty means "today"
+  const [fromCash, setFromCash] = useState(false);
+  // undefined: not chosen yet (the one candidate is preselected); "": a new lot.
+  const [lotChoice, setLotChoice] = useState<string | undefined>(undefined);
+  const [forceNew, setForceNew] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const day = tradeDate || today;
+  const lots = useQuery({
+    queryKey: ["lots", p.id, "all"],
+    enabled: p.tracks_lots,
+    queryFn: async () => {
+      const { data, error: err } = await api.GET(
+        "/positions/{position_id}/lots",
+        {
+          params: {
+            path: { position_id: p.id },
+            query: { status: "all", limit: 200 },
+          },
+        },
+      );
+      if (err) throw new Error(errorDetail(err));
+      return data;
+    },
+  });
+  const candidates = (lots.data?.lots ?? []).filter((lot) =>
+    linkable(lot, day),
+  );
+  const chosen =
+    lotChoice !== undefined &&
+    (lotChoice === "" || candidates.some((l) => l.id === lotChoice))
+      ? lotChoice
+      : candidates.length === 1
+        ? candidates[0].id
+        : "";
+  const record = useMutation({
+    mutationFn: async () => {
+      const { data, error: err } = await api.POST("/positions/{position_id}/events", {
+        params: { path: { position_id: p.id } },
+        body: {
+          kind: "buy",
+          occurred_on: day,
+          quantity: quantity.trim(),
+          price: price.trim(),
+          ...(fees.trim() ? { fees: fees.trim() } : {}),
+          funded_from: fromCash ? "cash" : "none",
+          ...(chosen ? { link_lot: chosen } : {}),
+          ...(!chosen && candidates.length > 0 && forceNew
+            ? { force_new_lot: true }
+            : {}),
+        },
+      });
+      if (err) throw new Error(refusal(err));
+      return data;
+    },
+    onSuccess: (data) => {
+      setError(null);
+      const stray = data?.unallocated_before_capture ?? [];
+      if (stray.length > 0) {
+        // Recorded; a sale before the capture drew on no lot (decision 167).
+        setNotice(
+          `Recorded. ${stray.length} sale(s) between this purchase and the capture day ` +
+            `(${stray.map((d) => formatDate(d.occurred_on)).join(", ")}) took shares from no ` +
+            "lot: reverse and record them again to take them from this lot.",
+        );
+        return;
+      }
+      onDone();
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  return (
+    <div className="space-y-2 rounded-md border border-border p-3">
+      <div className="flex flex-wrap items-end gap-2">
+        <Input
+          aria-label={`Shares bought of ${p.symbol}`}
+          className="w-28"
+          placeholder="Shares"
+          value={quantity}
+          onChange={(e) => setQuantity(e.target.value)}
+        />
+        <Input
+          aria-label={`Price per share of ${p.symbol}`}
+          className="w-28"
+          placeholder="Price"
+          value={price}
+          onChange={(e) => setPrice(e.target.value)}
+        />
+        <Input
+          aria-label={`Fees for ${p.symbol} (optional)`}
+          className="w-28"
+          placeholder="Fees (optional)"
+          value={fees}
+          onChange={(e) => setFees(e.target.value)}
+        />
+        <Input
+          aria-label={`Trade date for ${p.symbol}`}
+          type="date"
+          className="w-40"
+          max={today}
+          value={day}
+          onChange={(e) => setTradeDate(e.target.value)}
+        />
+        <label className="flex items-center gap-1 pb-2 text-sm">
+          <input
+            type="checkbox"
+            checked={fromCash}
+            onChange={(e) => setFromCash(e.target.checked)}
+          />
+          Paid from this account's cash
+        </label>
+      </div>
+      {p.tracks_lots && candidates.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="text-sm" htmlFor={`buy-lot-${p.id}`}>
+            This purchase is lot…
+          </label>
+          <select
+            id={`buy-lot-${p.id}`}
+            className={selectClass}
+            value={chosen}
+            onChange={(e) => setLotChoice(e.target.value)}
+          >
+            {candidates.map((lot) => (
+              <option key={lot.id} value={lot.id}>
+                {lotLabel(lot)}
+              </option>
+            ))}
+            <option value="">A new lot</option>
+          </select>
+          {!chosen && (
+            <label className="flex items-center gap-1 text-sm">
+              <input
+                type="checkbox"
+                checked={forceNew}
+                onChange={(e) => setForceNew(e.target.checked)}
+              />
+              It is a different purchase: open a new lot beside the captured one
+            </label>
+          )}
+        </div>
+      )}
+      <div className="flex gap-1">
+        <Button
+          size="sm"
+          disabled={
+            record.isPending ||
+            !quantity.trim() ||
+            !price.trim() ||
+            (p.tracks_lots && lots.isLoading) ||
+            (!chosen && candidates.length > 0 && !forceNew)
+          }
+          onClick={() => record.mutate()}
+        >
+          Record buy
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        The shares count from the trade date. A purchase whose lot your
+        broker&apos;s lot list already holds is that lot: linking it keeps one
+        lot, and the capture&apos;s count already includes the shares. The cost
+        leaves this account&apos;s cash only when it was paid from it; a payroll
+        plan purchase is not.
+      </p>
+      {notice && (
+        <div className="flex items-center gap-2 text-sm" role="status">
+          <span>{notice}</span>
+          <Button size="sm" variant="outline" onClick={onDone}>
+            Close
+          </Button>
+        </div>
+      )}
+      <ErrorText>{error}</ErrorText>
+    </div>
+  );
+}
 
 /** A stock split (#624, decision 127): new shares for old, effective on the
  * first day the shares trade split. Every share held the day before becomes

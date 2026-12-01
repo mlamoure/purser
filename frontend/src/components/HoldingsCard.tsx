@@ -124,17 +124,17 @@ export function HoldingsCard({
             <dl className="mb-4 grid grid-cols-3 gap-2 sm:gap-3">
               <div className="min-w-0 rounded-lg bg-muted/50 px-2 py-2 sm:px-3">
                 <dt className="text-xs text-muted-foreground">Securities</dt>
-                <dd className="font-mono text-sm font-semibold sm:text-lg">{money(data.market_value)}</dd>
+                <dd className="text-sm font-semibold sm:text-lg">{money(data.market_value)}</dd>
               </div>
               <div className="min-w-0 rounded-lg bg-muted/50 px-2 py-2 sm:px-3">
                 <dt className="text-xs text-muted-foreground">Unrealized gain</dt>
-                <dd className="font-mono text-sm font-semibold sm:text-lg">
+                <dd className="text-sm font-semibold sm:text-lg">
                   <GainText amount={data.unrealized_gain} pct={data.gain_pct} currency={currency} />
                 </dd>
               </div>
               <div className="min-w-0 rounded-lg bg-muted/50 px-2 py-2 sm:px-3">
                 <dt className="text-xs text-muted-foreground">Cash</dt>
-                <dd className="font-mono text-sm font-semibold sm:text-lg">{money(data.cash)}</dd>
+                <dd className="text-sm font-semibold sm:text-lg">{money(data.cash)}</dd>
               </div>
             </dl>
 
@@ -179,9 +179,9 @@ export function HoldingsCard({
                   <Td className="text-muted-foreground">Cash</Td>
                   <Td className={WIDE} />
                   <Td className={WIDE} />
-                  <Td className="text-right font-mono">{money(data.cash)}</Td>
+                  <Td className="text-right">{money(data.cash)}</Td>
                   <Td />
-                  <Td className={cn("text-right font-mono text-muted-foreground", WIDE)}>
+                  <Td className={cn("text-right text-muted-foreground", WIDE)}>
                     {pctText(data.cash_weight_pct)}
                   </Td>
                 </tr>
@@ -189,8 +189,8 @@ export function HoldingsCard({
                   <Td>Total</Td>
                   <Td className={WIDE} />
                   <Td className={WIDE} />
-                  <Td className="text-right font-mono">{money(data.total)}</Td>
-                  <Td className="text-right font-mono">
+                  <Td className="text-right">{money(data.total)}</Td>
+                  <Td className="text-right">
                     <GainText amount={data.unrealized_gain} pct={data.gain_pct} currency={currency} />
                   </Td>
                   <Td className={WIDE} />
@@ -219,16 +219,16 @@ function HoldingRow({ line, currency }: { line: Line; currency: string }) {
           {line.in_transit && <Badge>{`${money(line.in_transit)} in transit`}</Badge>}
         </div>
       </Td>
-      <Td className={cn("text-right font-mono", WIDE)}>{fmtQuantity(line.quantity)}</Td>
-      <Td className={cn("text-right font-mono", WIDE)}>
+      <Td className={cn("text-right", WIDE)}>{fmtQuantity(line.quantity)}</Td>
+      <Td className={cn("text-right", WIDE)}>
         {line.price != null ? money(line.price) : "—"}
         {line.price_as_of && <div className="text-xs text-muted-foreground">{formatDate(line.price_as_of)}</div>}
       </Td>
-      <Td className="text-right font-mono">{money(line.market_value)}</Td>
-      <Td className="text-right font-mono">
+      <Td className="text-right">{money(line.market_value)}</Td>
+      <Td className="text-right">
         <GainText amount={line.unrealized_gain} pct={line.gain_pct} currency={currency} />
       </Td>
-      <Td className={cn("text-right font-mono text-muted-foreground", WIDE)}>{pctText(line.weight_pct)}</Td>
+      <Td className={cn("text-right text-muted-foreground", WIDE)}>{pctText(line.weight_pct)}</Td>
     </tr>
   );
 }

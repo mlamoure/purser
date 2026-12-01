@@ -19,7 +19,7 @@ import purser.config
 from purser.admin import security
 from purser.admin.throttle import LoginThrottle, LoginThrottled, client_key
 from purser.models import AuditLog
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_CREDENTIALS, ADMIN_SETUP
 
 WRONG = "not-the-password-7f3a"
 ALICE = "alice@example.com"
@@ -261,7 +261,7 @@ def app(clean_db: None, migrated_engine: Engine, clock: FakeClock) -> FastAPI:
 @pytest.fixture
 def login_client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as c:
-        assert c.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+        assert c.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
         c.cookies.clear()
         yield c
 
@@ -328,8 +328,9 @@ class TestLoginEndpoint:
             assert _login(login_client, f"guess{n}@example.com").status_code == 401
         # The admin's own correct password from the sprayed address: refused.
         assert _login(login_client, password=ADMIN_CREDENTIALS["password"]).status_code == 429
-        # The app believes no forwarding header itself (uvicorn's
-        # FORWARDED_ALLOW_IPS decides that), so a spoofed one changes nothing.
+        # The app believes no forwarding header itself (uvicorn does, only
+        # from a proxy FORWARDED_ALLOW_IPS names: tests/test_forwarded_trust.py),
+        # so a spoofed one changes nothing.
         spoofed = login_client.post(
             "/auth/login",
             json={"email": ADMIN_CREDENTIALS["email"], "password": ADMIN_CREDENTIALS["password"]},
@@ -405,7 +406,7 @@ def test_limits_come_from_settings(
         from purser.api.app import create_app
 
         with TestClient(create_app()) as client:
-            assert client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+            assert client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
             client.cookies.clear()
             assert _login(client).status_code == 401
             assert _login(client).status_code == 401

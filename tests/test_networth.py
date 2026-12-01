@@ -258,7 +258,7 @@ class TestHoldingsViaFeed:
             "accounts": [
                 {
                     "id": "SF-BROKERAGE",
-                    "name": "Vanguard",
+                    "name": "Example Brokerage",
                     "currency": "USD",
                     "balance": "1200.00",
                     "transactions": [],

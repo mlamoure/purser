@@ -1,18 +1,39 @@
 ---
 title: CLI
-description: One image, multiple roles — purser serve, worker, migrate, plus keygen, seed-demo, and guarded admin commands.
+description: "One image, multiple roles: purser serve, worker and migrate, plus keygen, seed-demo, reset-password, import-quicken and guarded admin commands."
 ---
 
-The `purser` command is the single entrypoint for every role. All role
-commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`**, and a
-wrong-key canary check fails closed before anything serves.
+The `purser` command is the single entrypoint for every role. `purser
+--version` prints the version, the commit the build was made from and when
+(`purser 2026.12.0 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
+`unknown` for a build that was not stamped, such as a plain `docker build` or
+a source checkout); `GET /healthz` reports the same of a running instance. All role
+commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`** (or
+`PURSER_ENCRYPTION_KEY_FILE`), and a wrong-key canary check fails closed before
+anything serves. A setting they cannot use stops them with one `error:` line
+before they bind a port or touch the database: for example a
+[secret file](../../reference/configuration/#secrets-in-files) that is missing, unreadable,
+empty or not a regular file, or a secret set both as a variable and as a file.
 
 ## Role commands
 
 ### purser serve
 
-Apply migrations, then serve the API, the MCP endpoint, the admin SPA, and
+Apply migrations, then serve the API, the MCP endpoint, the Purser UI, and
 the in-process job scheduler. The default single-process deployment.
+
+While no account exists, `serve` prints the one-time **setup code** the
+first-run wizard asks for, as one JSON log line at every start (whatever
+`PURSER_LOG_LEVEL` is):
+
+```text
+{"setup_code": "XXXX-XXXX-XXXX-XXXX", "event": "first-run setup code: enter it in the setup wizard to create the administrator", "level": "info", "timestamp": "2026-01-05T12:00:00Z"}
+```
+
+The code is the same at every start, and in every `serve` process sharing the
+database, until the admin account is created; then it is deleted and the line
+no longer appears. `worker` and `migrate` do not print it. See
+[First-run setup and the setup code](../../explanation/security/#first-run-setup-and-the-setup-code).
 
 ### purser worker
 
@@ -35,23 +56,172 @@ head.
 
 ### purser keygen
 
-Print a fresh Fernet key for `PURSER_ENCRYPTION_KEY`.
+Print a fresh Fernet key for `PURSER_ENCRYPTION_KEY` (or its key file).
 
 ### purser seed-demo
 
-Seed a small realistic demo dataset: a few accounts, two months of synthetic
-transactions, a transfer pair, one recurring bill, one card-payment
-transfer schedule and an active demo budget — enough to exercise
-matching, forecasting, and every read tool without a bank connection.
+Seed a small realistic demo dataset: a few accounts, two complete months of
+synthetic transactions and the current month up to today, a transfer pair a
+month, one recurring bill, one card-payment transfer schedule and an active
+demo budget — enough to exercise matching, forecasting, budgets and every
+read tool without a bank connection. The current month holds the same rows
+as the earlier two, as far as today's date, so what it shows depends on the
+day you seed: the rent, for instance, is a scheduled bill still to come
+until the 19th and a posted transaction from then on. Every month spends the
+same on each category, but the restaurants, the coffee shop and one grocery
+store fall on different days from month to month, as they would in real
+life. The paychecks, the utility bill and the savings transfer repeat on the
+same days, so once each has happened three times the daily schedule
+detection suggests a scheduled transaction for it; the suggestions wait on
+the **Needs attention** page, under Recommended scheduled transactions, for
+you to accept or reject.
 
 Skips silently when the database already holds user data — any real account
 or any transaction. What the migrations seed (the category tree and the
 system account `equity.securities`) does not count. `--force` seeds anyway
 and writes a `seed.force` audit row.
 
+### purser reset-password
+
+```bash
+docker compose exec purser purser reset-password you@example.com
+docker compose exec purser purser reset-password you@example.com --cancel
+kubectl exec deploy/purser-api -- purser reset-password you@example.com   # Helm
+```
+
+Print a one-time reset code for the account with this email, for someone who
+cannot sign in, a sole administrator included. The person enters the email,
+the code and a new password at `PURSER_PUBLIC_URL/reset-password` (the sign-in
+page's **Forgot your password?**). The command takes no password, so none
+reaches shell history; it prints the code to its own output only, never to
+Purser's log or the audit log, and Purser stores only a SHA-256 digest of it.
+
+- The code works once, for one hour. Running the command again replaces it.
+- `--cancel` withdraws the account's outstanding code, whoever issued it,
+  without issuing a new one (audited as `user.password_reset_cancelled` with
+  `via: host`). While a code from this command is outstanding, Purser's web
+  app and API can neither withdraw nor replace it, whoever asks: only this
+  command, or the hour running out, ends it.
+- Every browser session of the account ends now. The current password works
+  until the code is used. API tokens keep working.
+- Audited as `user.password_reset_issued` with `via: host`; redeeming it as
+  `user.password_reset`.
+- It refuses, and changes nothing, for an account that signs in only through
+  SSO (it has no password). For an unknown email it lists the emails that have
+  a password. Exit status 1 in both cases.
+- It does not show or change the encryption key. Like the other roles it needs
+  the key and the database settings, and applies pending migrations first.
+
+See [Forgot your password](../../how-to/forgot-password/).
+
+### purser import-quicken
+
+```bash
+purser import-quicken <data-file>                                    # dry run, no mapping yet
+purser import-quicken <data-file> --write-request request.json        # dry run + a starting request
+purser import-quicken <data-file> --request request.json              # dry run of that request
+purser import-quicken <data-file> --request request.json --apply      # import
+```
+
+Import a Quicken for Mac data file read from this machine's disk: the file
+named `data` inside the `.quicken` bundle, or the bundle folder itself. It
+runs the same import as `POST /import/quicken`, without sending the file
+through a browser or a proxy. See
+[Move from Quicken for Mac](../../how-to/move-from-quicken-mac/).
+
+- **Dry run by default.** It prints what the reader found, each account with
+  what would be imported, and the file's balance at each year end. Nothing is
+  written.
+- `--request FILE` is the REST request as JSON: `account_map` (each Quicken
+  account to an existing account path, to `{"create": {...}}`, or to `null`),
+  `category_map`, `category_overrides` (a `category` may be `[Quicken
+  account]`, sending lines Quicken did not link to that account, or an entry
+  may give `"balance_only": true` instead), `balance_only_categories` (the
+  file categories whose lines go to the balance-adjustments category,
+  `expenses.reconciliation_adjustments`, never spending or income, such as
+  Quicken's `Adjustment`),
+  `account_options` (`cutoff`, `invert`, `uncleared` for the account's own
+  rule on old uncleared rows, `left_out_category` for an account left out),
+  `uncleared_older_than` (`before` a date or `"cutoff"`, or `days`; and
+  `post`, `leave_out` or `expected`), `close_closed`, and `investments`
+  (`security_map`, `account_options`, `price_dates`): with it the same run
+  also records what the investment accounts named in `account_map` held, the
+  file's closes and their cash, in the same transaction, and prints their
+  part after the registers: what the registers add to each investment
+  account in the same run, the handover, the cash cutoff's numbers, what
+  `close_closed` would do, counts and cash Purser already holds past the
+  file's, and feed holdings the file's prices give a value. With
+  `close_closed`, the investment accounts are closed after both halves.
+- `--write-request FILE` (dry run only) writes a starting request: every
+  account with history mapped to the Purser account its suggested path or its
+  name already finds, or set to be created at its suggested type and path
+  (also when one of the two is closed and the other open: such a match is
+  listed in the request's `review` notes and printed, for you to confirm);
+  investment accounts as brokerage accounts with an `investments` block that
+  lists each security without a usable ticker with an empty symbol to fill
+  in; an account closed in Quicken whose uncleared rows would wait as
+  expected given a rule that posts them; an account of a Quicken type Purser
+  does not know left out (`null`) until you give it a type or map it. Edit it,
+  then pass it with
+  `--request`.
+- The dry run also prints, for an account a feed covers, Quicken's and
+  Purser's balance on the day before the first feed row and what each
+  candidate cutoff leaves out, why an override matches nothing, and per
+  override the lines its amount or dates leave out and, for an `[account]`
+  target, the lines that paired with the other register's side and those
+  booked alone, with their dates, and per account and year the lines
+  `balance_only_categories` sends to the balance-adjustments category (and
+  those an earlier import already booked under another category), and
+  adjustments on two accounts that look like one transfer.
+- `--apply` imports, then prints Purser's balance beside the file's on every
+  date, the one-leg transfer rows it could not pair with the account the
+  file names (with the `confirm_transfer` ids of the nearest opposite row),
+  the accounts it closed and the ones it left open. It needs
+  `--request`. The same request again creates nothing: a `create` entry finds
+  the account its first run created.
+- `--json` prints the whole preview or result as JSON instead of the summary.
+
+The file is opened read-only and never changed, and nothing is created
+beside it. Quit Quicken first and copy the whole `.quicken` item: a locked
+file, one with a `data-journal` beside it, an encrypted (password-protected)
+file, a file from a
+Quicken version that stores its data differently and a file that is not a
+Quicken data file each stop with one `error:` line saying what to do, and
+exit status 1.
+
+What the reader met that deserves a look (rows it could not read, dates at
+an unusual time of day, account types it does not know, a `data-wal` beside
+the file) is printed as `warning:` lines, in the dry run and after the
+import.
+
+An operator command: like the other roles it needs the database and the
+encryption key, not a token, and applies pending migrations first. Its audit
+rows (`quicken.import`, and `account.create` and `account.close` for the
+accounts it creates and closes) carry no token.
+
 ## Guarded admin commands
 
 Offline remediation. Back up first.
+
+### purser admin move-opening-balances
+
+```bash
+purser admin move-opening-balances          # dry run: lists the rows
+purser admin move-opening-balances --yes    # moves them
+```
+
+File imports book an account's opening balance against the system account
+`equity.opening_balances`, neither income nor spending. Imports by earlier
+versions of Purser booked it to the category `income.opening_balances`, where it counts
+as income in the account's first year (a card's or a loan's as negative
+income). This moves those rows: every posted row an import created with one
+leg on a real account and one on `income.opening_balances` is corrected
+through the ledger's reversal pair, dated its own date, onto
+`equity.opening_balances`. No account balance changes, the income of that
+year nets to zero, and importing the same file again still creates nothing.
+Rows booked there by hand are left alone. A row on a closed account is
+refused and listed, with exit status 1: reopen the account, run this again,
+close it. Audited as `transaction.opening_balance_moved`, with no actor.
 
 ### purser admin delete-account
 
@@ -72,6 +242,7 @@ purser admin purge-feed-rows <path-or-uuid>                      # dry-run repor
 purser admin purge-feed-rows <path-or-uuid> --since 2026-05-01   # bounded
 purser admin purge-feed-rows <path-or-uuid> --yes                # execute
 purser admin purge-feed-rows <path-or-uuid> --include-corrections --yes
+purser admin purge-feed-rows <path-or-uuid> --keep-earlier-feeds --yes
 ```
 
 Hard-delete an account's **feed-origin** rows (any status) so the archive
@@ -80,6 +251,21 @@ such as a sign-inverted stream. QIF, manual, and agent rows are never
 touched; merge-linked transfers unlink first so the counterpart's bank line
 survives; the raw feed archive stays whole. Dry-run by default. Follow with
 `replay-archive`.
+
+A replay re-imports only the bank account that feeds the account **now**, on
+its connection. If the account's feed was replaced (an admin mapped another
+bank account onto it) or removed, the rows the earlier bank account delivered
+are still in the archive, but no replay brings them back. The dry run counts
+these **earlier feed rows** with the dates they span and a sample, and `--yes`
+refuses while there are any, unless you choose:
+
+- `--keep-earlier-feeds` keeps them and purges only the rows a replay
+  rebuilds.
+- `--include-earlier-feeds` deletes them too, knowing the replay will not
+  re-land them.
+
+`--since` after the earlier feed's last row also avoids them. An account that
+never changed feeds has none, and purges as it always did.
 
 A feed row that was **corrected** after import (recategorized by a person, an
 agent or a rule, or re-booked as a securities trade's cash) is refused: its
@@ -90,6 +276,13 @@ correction chains, and lists the ones a person or an agent corrected.
 correction chain; a correction a person made is then lost, so make it again
 after the replay. A chain that converted the row to a transfer (a leg on
 another account) is refused either way: convert it back to a category first.
+
+A voided feed row (see
+[Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row))
+is a correction too: it is refused without `--include-corrections`, and with
+it the row and its correction chain are purged but the void is kept, by the
+row's bank identity, and the replay voids the re-landed row again. The dry
+run counts them as voided rows kept for the replay.
 
 A feed row that a securities sale or purchase linked as its cash (see
 [Enter holdings in Purser](../../how-to/manual-holdings/)) is refused even with
@@ -117,7 +310,15 @@ idempotent: rows already in the ledger skip, purged rows re-land — with
 their original identities. A posted row that a fetch carried more than a week
 back under a new description, beside an original the ledger holds, skips as
 re-described, just as the sync skipped it (`skipped_redescribed` in the
-summary). Commits per fetch, so an interrupted replay keeps its progress and
+summary). A copy the bank re-sent with the opposite sign of a posted row an
+earlier fetch landed skips the same way (`sign_changed` and
+`skipped_sign_changed`; see
+[When a bank changes its sign convention](../../how-to/simplefin/#when-a-bank-changes-its-sign-convention)),
+and a replay reports nobody again what the live sync already reported.
+`feed_invert` applies to every fetch a replay re-imports, so a history whose
+bank changed convention partway replays with one setting for all of it.
+A re-landed row whose void a purge kept is voided again
+(`voids_reapplied`). Commits per fetch, so an interrupted replay keeps its progress and
 re-running is safe.
 
 A replay re-derives transactions only. A loan balance, a feed-mapped asset's
@@ -129,46 +330,182 @@ or holdings snapshots.
 ### purser admin purge-retired-rows
 
 ```bash
-purser admin purge-retired-rows <path-or-uuid>                                # list batches
-purser admin purge-retired-rows <path-or-uuid> --batch <created_at>           # dry-run report
-purser admin purge-retired-rows <path-or-uuid> --batch <created_at> --apply   # execute
+purser admin purge-retired-rows <path-or-uuid>                                 # list batches
+purser admin purge-retired-rows --all-accounts                                 # list batches, every account
+purser admin purge-retired-rows <path-or-uuid> --batch <created_at>            # dry-run report
+purser admin purge-retired-rows --all-accounts --batch <created_at> \
+    --include-corrections --unlink --apply                                      # retire a whole import
+purser admin purge-retired-rows <path-or-uuid> --row <transaction-id>          # a hand-entered row
 ```
 
-Remove import rows that have **no source fetch**: rows an ingest path that
-no longer exists left behind, whose archived payloads are gone, so
-`purge-feed-rows` — which selects rows by fetch — cannot reach them. Manual
-QIF and CSV imports have no source fetch either, so the unit of removal is a
-**creation batch**: every row one import commits shares that transaction's
-`created_at` timestamp.
+Remove rows that **no feed can rebuild**, together with everything derived
+from them: an earlier import you want to replace with better data, rows an
+ingest path that no longer exists left behind, or rows typed by hand (an
+old-form opening balance, a patch row). `purge-feed-rows` selects rows by
+fetch and cannot reach them.
 
-Without `--batch`, the command lists the account's batches, oldest first,
-each with its row count by status, its date range, and the audit actions
-recorded at the same instant — `qif.import` or `csv.import` marks a manual
-import. The audit trail is pruned after `audit_retention_days`, so an old
-batch may show none. Name the batch you mean with `--batch`, copying the
-timestamp exactly as listed (repeat the flag for several); the dry run then
-prints the counts and a sample of the rows.
+**Choosing what goes.**
 
-`--apply` (alias `--yes`) removes the batch by the ledger's own rules:
+- `--batch <created_at>` (repeatable) names an import's **creation batch**:
+  every row one import commits shares that transaction's `created_at`
+  timestamp. Without `--batch` or `--row`, the command lists the batches,
+  oldest first, each with its row count by status, its date range, the audit
+  actions recorded at the same instant (`qif.import`, `csv.import` or
+  `quicken.import` marks a manual import, `transaction.opening_balance_moved`
+  a `move-opening-balances` run; the audit trail is pruned after
+  `audit_retention_days`, so an old batch may show none) and, with
+  `--all-accounts`, the accounts it touches. Copy the timestamp exactly as
+  listed.
+- Name an account to take the batch's rows on that account only, or pass
+  `--all-accounts` instead of an account to take them on every account. A
+  multi-account file is one batch, so `--all-accounts` removes a transfer
+  between two of its accounts whole.
+- `--row <id>` (repeatable) names a row a person or an agent entered, or an
+  imported row, by the id of any row of its correction chain (the one the
+  register shows is fine; a reversal's id is refused with the id of the row
+  it corrects, to name instead). A bank-feed row is refused (`purge-feed-rows`
+  rebuilds feed rows from the archive), and so are Purser's own entries, each
+  with the command that removes it: a reconciliation adjustment
+  (`withdraw-reconciliation`), a starting balance
+  (`DELETE /accounts/{id}/starting-balance`), a schedule's instance (skip it
+  in the schedule).
 
-- **pending** and **expected** rows are voided through the normal void path
-  and stay as lineage;
-- **posted** rows are hard-deleted through the same guarded delete
-  `purge-feed-rows` uses;
-- rows already **void** are left alone.
+**What goes with them.**
 
-A row with a live link refuses unless you pass `--unlink`: a proposed match
-is rejected, a confirmed match is undone (the bill it settled is expected
-again), and a merged transfer is unlinked — the other account's bank line
-comes back on its own account while this account's side goes with the batch.
-A row that was corrected after import, or that posts to another real
-account, always refuses. The apply run recomputes the plan and refuses if it
-no longer matches what the dry run showed. Each run is audited and emits
-`account.retired_rows_purged`; the raw feed archive is never touched.
+- `--include-corrections`: each corrected row goes with its whole correction
+  chain, whoever made it: a recategorization, a rule's categorization, a
+  split, a conversion to a transfer (the other account's leg goes too, and
+  the dry run says how much leaves that account). Without it a corrected row
+  refuses; the dry run lists the rows a person or an agent corrected, whose
+  choice is lost.
+- A transfer merged from a selected row goes with it, and so does a row that
+  carries a selected row on (a clone an earlier purge or unlink restored).
+- A selected row that backs another account's split goes; that split stays,
+  and no balance moves.
+- A selected row that was **absorbed into a transfer** (the transfer was made
+  from another account's row, and the selected row backed its leg on this
+  account) takes that leg with it: left standing, the leg would count the
+  money again when the better import brings the row back. With `--unlink`
+  the transfer is **reverted to the rows it was made from**: a transfer Purser
+  merged gives its rows back to their accounts, and a transfer a row was
+  converted into goes, so that row is live again exactly as it was before the
+  conversion (the conversion is lost, as a correction is). No other account's
+  balance moves. A transfer that is its other side's only record stays as it
+  was before the absorb, with its leg on this account unbacked again: one a
+  person entered as a transfer (remove it with `--row`), one another import
+  brought whole (name that batch too) or a pending bank row converted in place
+  (unlink it and give it a category first). The dry run names every such
+  transfer, kept or reverted, with the account, date and amount of its leg.
+- A transfer with a leg on a purged account that **no row ever backed**
+  (Purser made it from the other account's row, by a conversion or a
+  transfer rule, or a person typed it), dated between the first and last
+  selected row on that account, is not derived from the selection and stays.
+  The replacement import brings that side of the money again, so the dry run
+  names each one with its account, date and amount and what to do if the new
+  data carries that side: unlink it (`POST
+  /transactions/{id}/unlink-transfer`) when Purser merged it from rows,
+  give it a category instead when it was converted from the other side's
+  row, or remove it with `--row` when a person typed it. The apply's audit
+  row lists them (`unbacked_transfers`).
+
+**Rows outside the selection** are never lost. With `--unlink` (refused
+without it): a row on another account merged into a removed transfer, or
+backing a removed split, comes back as a live row on its own account with
+its status and identity, so that account's balance does not move; the dry run
+names each and, for an imported row, the batch it belongs to (name that
+batch too, with `--all-accounts`, to remove both sides). A bill a removed row
+settled is expected again; a proposed match is rejected.
+
+**An import's own entries on equity go with it:** the opening balances a file
+import booked on `equity.opening_balances`, and the investment half's cash
+rows and handover on `equity.securities`, with the corrections made to them
+(a person's amended amount needs `--include-corrections`). The dry run
+counts them, and an account's starting balance gives way to a removed
+opening balance as to any removed row. A batch whose rows correct rows
+outside the selection, such as the batch a `move-opening-balances` run
+writes, is refused with the batch that holds those rows: purge that one
+with `--include-corrections`. The holdings an investment import recorded (share counts,
+splits, closes) are not ledger rows and stay; the dry run says so.
+
+**Always refused:** a row on a closed account, a securities trade's cash
+(a trade a person recorded), any other leg on an `equity` account that no
+import booked itself (a row marked as a securities trade, a true-up, an
+asset's value), and Purser's own entries listed above.
+
+**The dry run** prints the rows that go (corrections, merged transfers,
+reverted transfers, restored rows), and for every account touched: the number of rows, how much
+its balance changes and from which date, its starting balance before and
+after, whether the bank comparison changes, and the difference every
+reconciliation will read afterwards. An account with a starting balance from
+the bank keeps every balance from the first feed row on, because the starting
+balance grows back by what was removed before it; without one, the balance
+moves by the removed sum until better history replaces it.
+
+Each list prints its first 10 entries and says so (`showing 10 of 33; --full
+lists every one`), the rows named with `--row` and the rows a person or an
+agent corrected included; `--full` prints every entry of every list, in the dry run
+and in the apply's list of restored rows (with the account, date and amount of
+each, and the new id it got).
+
+`--apply` (alias `--yes`) **hard-deletes** every row of that plan, whatever
+its status, so the next import of the same rows is not taken for a
+duplicate; payees only those rows used go too, and so do open inbox
+suggestions drawn only from them. It locks the accounts and holds every
+other write to the ledger (a sync, an import, an edit) until it commits: it
+asks for the ledger without waiting, tries again while another write is in
+progress, and after 30 seconds refuses with nothing changed. A write that
+waited for it and finds its row gone is refused. Under those locks it
+recomputes the plan, refuses if it no longer matches the plan this run
+printed, and rolls back if the delete would remove anything else or cut a
+link the plan did not list. Any number of rows goes in one transaction.
+Each run is audited on every account it touches and emits
+`account.retired_rows_purged` per account; the raw archive is never touched.
+See [Replace an earlier import](../../how-to/import-qif-csv/#replace-an-earlier-import).
+
+### purser admin withdraw-reconciliation
+
+```bash
+purser admin withdraw-reconciliation <path-or-uuid>                            # list reconciliations
+purser admin withdraw-reconciliation <path-or-uuid> --as-of 2025-02-27          # dry-run report
+purser admin withdraw-reconciliation <path-or-uuid> --as-of 2025-02-27 --apply  # execute
+```
+
+Withdraw a reconciliation: delete its adjustment, with whatever explained it
+(a recategorization, a split, a conversion to a transfer), and the claim
+itself. Use it when the adjustment plugged history you have since imported,
+which would otherwise count that money twice. The account's
+"reconciled through" date moves back to the latest reconciliation that
+remains.
+
+It refuses while **later reconciliations** of the account exist, because each
+was computed on a ledger that held this adjustment: `--include-later`
+withdraws them too, `--keep-later` leaves them (the dry run shows the
+difference each will then read). It refuses an adjustment a person
+**accepted or explained** unless you pass `--include-reviewed`. Links from the
+adjustment's history to rows outside it follow the purge's rules (`--unlink`),
+and `--full` lists every entry of the report as it does there.
+Dry run by default; `--apply` (alias `--yes`) executes: it holds every other
+write to the ledger until it commits, and refuses rather than wait longer
+than 30 seconds for one in progress. Audited, and emits
+`account.reconciliation_withdrawn` for each reconciliation withdrawn.
 
 ### purser admin rotate-key
 
 Re-encrypt every encrypted column under a new primary key. Run with both
-keys configured — `PURSER_ENCRYPTION_KEY="<new>,<old>"` — and ciphertexts
-re-wrap without exposing plaintext; blind indexes and content hashes stay
-byte-identical. Drop the old key afterwards.
+keys configured — `PURSER_ENCRYPTION_KEY="<new>,<old>"`, or `<new>,<old>` in
+the file `PURSER_ENCRYPTION_KEY_FILE` names — and ciphertexts re-wrap without
+exposing plaintext; blind indexes and content hashes stay byte-identical.
+Drop the old key afterwards.
+
+**Every running Purser process must hold both keys before you run it.**
+Restart `serve` (and `worker`, if you run one) with the two-key value first,
+or stop them. The command re-encrypts everything in one transaction; from
+then on a process that still holds only the old key cannot read anything
+(its scheduled jobs fail, and the log says
+`webhooks.key_mismatch`) until it is restarted. Nothing is lost by
+that: agents' event subscriptions are held, not ended, and their deliveries
+resume after the restart. Restart the processes with both keys close
+together: one still on the old key alone cannot read what one already
+restarted writes, and a delivery it cannot read is given up after 24 hours.
+Afterwards, remove the old key and restart every process once more. The steps are in
+[Rotate the encryption key](../../how-to/backup-restore/#rotate-the-encryption-key).

@@ -16,6 +16,64 @@ matcher's job is to recognize that these two are the same event and collapse
 them into one truthful row — without ever letting the estimate overwrite what
 really happened.
 
+### Manual entry
+
+**Add transaction** in an account's register enters a row you know about
+before the bank does: a check you wrote, a card payment you just made. On an
+account a bank feed fills it is saved as `expected`, tagged **Manual
+entry**, and stays out of the balance until the matcher settles it against the
+bank's row, exactly as it settles a schedule's instance. The matcher finds
+that row mostly by its payee, so the payee is required for such an entry. On
+an account with no feed there is nothing to wait for, so it is saved as
+`posted`. Until it matches, the row's menu offers Edit, Mark paid (pick the
+bank row yourself) and Delete. The register's status filter **Manual
+entry, not matched yet** lists those rows alone; over REST it is
+`GET /transactions?status=hand_entered`, and with `status=pending` and
+`status=posted` it is the register with them. `POST /transactions` and
+`POST /transactions/transfer` both take `"status": "expected"` for an entry of
+your own. Only rows a person or an agent entered count: a manual import's
+uncleared rows are plain expected rows (**Expected (upcoming)**), which also
+offer Mark paid and Delete. When you undo the match of an entry of yours, the
+row that comes back is still yours, tagged **Manual entry** again.
+
+When your entry settles, the bank's row takes the entry's category, so a
+"Utilities, -42.00" you entered does not come back as an uncategorized bank
+row to review. This happens however it settles: on its own, when you accept
+the matcher's proposal, or when you Mark paid. The bank's row keeps its own
+amount, date, payee and description, since the bank is the record of what
+happened; only when it has no payee does it take yours. A category that a
+rule, the payee's history or the AI model gave the bank's row is replaced,
+because you named the category of this very transaction. A category you or an
+agent already chose on the bank's row stays. The register shows the category
+with a quiet **manual** tag. When the bank's row was still pending and you (or
+an agent) changed its category before it posted, the posted row takes that
+choice instead, tagged **manual** too: either way a person or an API token
+chose it, and the row's history says who and when. A posted bank row is never edited: the
+change is a correction (a reversal and a replacement), exactly as when you
+recategorize it yourself. Undoing the match later leaves the bank row's
+category as it is. A split entry or a transfer entry settles without moving
+any category.
+
+A transfer waits for the bank only when both accounts have a feed: each bank
+reports its side, the two rows are linked into one transfer, and the matcher
+settles your entry against it. With a feed on one side only Purser does not
+save it as a waiting entry: neither the register's form, the category picker
+on an entry ("Transfer to" an account), the REST API nor an agent. The
+matcher would settle it against the one bank row there is, and the other
+account would never get its side. Wait for the bank's row on the account with
+the feed and choose **Transfer to** (or **Transfer from**) the other account
+as its category, which makes it the transfer. With no feed on either side the
+transfer is saved `posted`. A schedule's transfers are not affected.
+
+A purchase you enter after the fact (dated on or before the day you enter it)
+is not a late bill as soon as its date passes: a bank usually posts a
+purchase a day or more after it was made. The entry waits the matcher's date
+window (5 days) plus 2 more days before it counts as late, because a bank row
+dated at the window's edge can still settle it but reaches the feed after its
+own date, and matching runs once a day. An entry dated after the day you
+enter it, such as a bill you record ahead, is late from the day after its
+date, like a schedule's instance.
+
 ## Candidate scoring
 
 For each expectation the matcher looks at rows in the **same account** within a
@@ -66,13 +124,23 @@ discarded — it sharpens future schedule estimates and, past a threshold, emits
 
 A match can name a pending row, and pending rows are not final. When the feed
 replaces a pending with its posted row, a confirmed match moves to the posted
-row and a proposal is decided again. When
+row and a proposal is decided again (if something else is changing that posted
+row at that moment, the match is released and the next matching pass settles
+the bill against the posted row, as you decided). When
 the bank drops the pending, the match is released and the expectation comes
 back, because a dropped charge paid nothing. Voiding a matched pending yourself
 works the same way: the match is released (a proposal is withdrawn) and the
 expectation is due again. Estimates read only posted rows,
 and they read the current version of each: the posted successor of a pending,
 the transfer a row was merged into, the replacement of a corrected row.
+
+Two decisions about one match at the same moment (two people, a person and the
+nightly job, a double-click) never both land: the second is refused with "it
+was decided since" or "it was undone since" and changes nothing, so a confirmed
+match is never turned into a rejection and an unmatch never opens the bill
+twice. Rarely, two changes to the same transactions wait on each other; the
+database then ends one of them, which answers `409` "try again" with nothing
+saved, and repeating it works.
 
 ## Transfers whose sides post on different days
 

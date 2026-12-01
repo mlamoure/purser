@@ -141,6 +141,15 @@ class Event:
     replaces_id: UUID | None = None
     # A split's ratio, (numerator, denominator): 2:1 forward, 1:10 reverse.
     split: tuple[int, int] | None = None
+    # A buy that is the purchase of a lot a capture adopted (decision 167):
+    # that lot's id. The lots timeline counts the lot from this buy's date
+    # (``core.lots.as_purchase``).
+    links_lot: UUID | None = None
+    # A linked buy: the day its lot starts counting in the capture (its
+    # as-of). A recount ordered after the buy and dated on or before it must
+    # absorb the buy's shares (``unabsorbed``); a linked buy dated on that day
+    # goes first in it (``effective_events``).
+    absorbed_by: date | None = None
 
 
 @dataclass(frozen=True)
@@ -179,8 +188,12 @@ def effective_events(events: Iterable[Event]) -> list[Event]:
     as the ledger's register order, with the id as the last tiebreak.
     ``slot`` is ``created_at``, except that a replacement (``replaces_id``)
     takes the slot of the event it replaces, through a chain of replacements
-    (#401). A split takes effect at the START of its effective date (#624):
-    every other event that day is in post-split shares, as on an exchange,
+    (#401). A buy linked to a captured lot and dated on the day the capture
+    counted that lot goes first in that day, after a split (decision 167):
+    every count of that day, the capture's own recount and a count recorded
+    before the capture alike, already holds its shares. A split takes effect
+    at the START of its effective date (#624): every other event that day is
+    in post-split shares, as on an exchange,
     where the effective date is the first day shares trade split."""
     every = list(events)
     by_id = {e.id: e for e in every}
@@ -196,8 +209,53 @@ def effective_events(events: Iterable[Event]) -> list[Event]:
             seen.add(event.id)
         return event.created_at
 
-    live.sort(key=lambda e: (e.occurred_on, e.kind != SPLIT, slot(e), e.created_at, e.id))
+    live.sort(
+        key=lambda e: (
+            e.occurred_on,
+            e.kind != SPLIT,
+            not first_in_day(e),
+            slot(e),
+            e.created_at,
+            e.id,
+        )
+    )
     return live
+
+
+def first_in_day(event: Event) -> bool:
+    """A buy linked to a captured lot, dated on the day the capture counted
+    that lot: it goes first in that day, after a split (decision 167)."""
+    return (
+        event.links_lot is not None
+        and event.absorbed_by is not None
+        and event.occurred_on == event.absorbed_by
+    )
+
+
+def unabsorbed(events: Iterable[Event]) -> tuple[Event, date] | None:
+    """The first effective buy linked to a captured lot (``absorbed_by``)
+    whose shares the count from that lot's first day on does not absorb, and
+    the first day the count differs because of it (decision 167); None when
+    every linked buy is absorbed.
+
+    A linked buy adds its shares on its own date; the capture that adopted
+    its lot already counted them. The two agree from the lot's first day on
+    exactly when a ``set_quantity`` (an absolute count) is ordered after the
+    buy and dated on or before that day (or the buy's own date, when that is
+    later): until one, the buy's shares (times any split since) are a
+    difference no other event can cancel. The day it first differs is that
+    day, or the buy's own date when it is later."""
+    effective = effective_events(events)
+    next_count: date | None = None  # the earliest-dated count ordered after i
+    found: tuple[Event, date] | None = None
+    for event in reversed(effective):
+        if event.absorbed_by is not None:
+            by = max(event.occurred_on, event.absorbed_by)
+            if next_count is None or next_count > by:
+                found = (event, by)
+        if event.kind == SET_QUANTITY:
+            next_count = event.occurred_on
+    return found
 
 
 def round_fraction(value: Fraction, quant: Decimal) -> Decimal:
@@ -964,6 +1022,7 @@ __all__ = [
     "feed_value",
     "fetch_windows",
     "first_event_date",
+    "first_in_day",
     "held_span",
     "market_value",
     "money",
@@ -979,6 +1038,7 @@ __all__ = [
     "split_points",
     "split_quantity",
     "stale",
+    "unabsorbed",
     "unrealized_gain",
     "valued",
 ]

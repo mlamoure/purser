@@ -25,6 +25,31 @@ origin left the allowlist, fans new events out into ``webhook_deliveries``
 A delivery is retried 4 times over about 15 minutes; 410 and 413 are final.
 Redirects are never followed. The allowlist of callback origins
 (``PURSER_EVENT_CALLBACK_ORIGINS``) is the destination check.
+
+A row this process cannot read (#735). A subscription whose stored URL,
+arguments or secret do not decrypt, or that the job cannot judge, is held,
+not ended: nothing is fanned out or sent for it, its waiting deliveries stay
+waiting, and every cycle tries again. It ends as ``faulted`` only after
+UNREADABLE_GRACE of that, and never while this process's own encryption key
+fails the database's canary (a key rotation the worker has not been
+restarted for): then the fault is the process, and a restart with the right
+key resumes everything. A database error stays with the subscription it
+happened in; the others proceed.
+
+An event this process cannot read (#757). Every path opens each event on its
+own, so one that does not decrypt holds up nothing behind it. While this
+process's key fails the canary, every path holds at it and counts nothing.
+With a key that matches, fan-out queues it with its filters still to apply,
+and its delivery is retried and passed only after the same day
+(``count_unreadable_attempt``), with an audit row and the event named in the
+admin list and a renewal's ``deliveryStatus``; ``events/poll`` passes it at
+once and names it in ``skipped``, with a cursor that reads it again. An
+agent finds, renews (which rewrites what does not decrypt) and ends its
+subscription without reading its stored URL or arguments.
+
+Retention (#735). ``prune_expired`` (nightly, ``webhooks.prune_daily``)
+deletes finished deliveries (both kinds) and ended subscriptions older than
+``PURSER_DELIVERY_RETENTION_DAYS``; never a delivery still waiting.
 """
 
 from __future__ import annotations
@@ -43,6 +68,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -50,12 +76,14 @@ from typing import Any
 
 import httpx
 import jsonschema
-from sqlalchemy import func, select, text, tuple_, update
+from cryptography.fernet import InvalidToken
+from sqlalchemy import LargeBinary, func, select, text, tuple_, type_coerce, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm.attributes import set_committed_value
 
-from purser import appsettings, audit, crypto, event_catalog, network, privacy
+from purser import appsettings, audit, crypto, event_catalog, network, privacy, webhook_data
 from purser.admin import security
 from purser.admin import service as admin_service
 from purser.logging import get_logger
@@ -114,6 +142,24 @@ MAX_PENDING_PER_TOKEN = 1000  # the same, across one token's subscriptions (#740
 # costs one attempt per pass, not one per waiting delivery.
 UNREACHABLE = ("connection_refused", "timeout", "tls_error")
 BACKOFF_SECONDS = (60, 120, 240, 480)  # about 15 minutes in all
+# How long a subscription the delivery job cannot read or judge is held and
+# retried before it ends as ``faulted`` (#735). Long enough for an operator
+# to notice a worker running on the wrong key, or a rollout that restarted
+# one process before the other; short enough that a row that is truly
+# corrupt does not linger.
+UNREADABLE_GRACE = timedelta(hours=24)
+# A delivery whose event (or anything its payload reads) does not decrypt
+# under a key that matches the database (#757) is retried on the usual
+# backoff, then hourly, and passed only once it has been unreadable for
+# UNREADABLE_GRACE and tried MAX_ATTEMPTS times: the same day a subscription
+# row gets, so a process restarted late in a key rotation loses nothing.
+UNREADABLE_RETRY = timedelta(hours=1)
+# Retention pruning (#735): rows per DELETE, and DELETEs per table per run.
+# Subscriptions go in smaller batches because each one takes its handle's
+# advisory lock for the batch's transaction.
+PRUNE_BATCH = 5000
+PRUNE_SUBSCRIPTION_BATCH = 500
+PRUNE_MAX_BATCHES = 200
 ZERO_ID = uuid.UUID(int=0)
 MAX_ID = uuid.UUID(int=(1 << 128) - 1)
 CURSOR_PREFIX = "c1."
@@ -126,6 +172,16 @@ LAST_ERRORS = (
     "http_5xx",
     "challenge_failed",
 )
+# ``last_error`` when the fault is Purser's own, not the endpoint's (#735): a
+# database error kept the delivery job from judging the subscription or
+# fanning events out to it. It is retried every cycle and nothing is skipped;
+# the value (with ``failed_since``) is what tells an admin and the agent
+# (``deliveryStatus``) that the subscription is not being served meanwhile.
+INTERNAL_ERROR = "internal_error"
+# session.info key: the subscriptions a database error was noted for in the
+# pass this session is running, so the step that succeeds does not clear what
+# the other step just set.
+_NOTED = "purser.event_subscriptions.database_errors"
 
 
 class EventsError(Exception):
@@ -190,11 +246,16 @@ def db_now(session: Session) -> datetime:
     return now
 
 
+# Client sessions only, as the search text cache's guard reads them
+# (``search.textcache``): an autovacuum worker has a transaction open while
+# it works on a table and never writes an event, so counting it held every
+# event recorded after it started until it finished.
 _BARRIER_SQL = text(
     """
     SELECT LEAST(now(), COALESCE((
       SELECT min(xact_start) FROM pg_stat_activity
       WHERE datname = current_database()
+        AND backend_type = 'client backend'
         AND pid <> pg_backend_pid()
         AND xact_start IS NOT NULL
     ), now()))
@@ -203,8 +264,8 @@ _BARRIER_SQL = text(
 
 
 def barrier(session: Session) -> datetime:
-    """The start of the oldest other transaction still open, or now: events
-    older than this are committed or gone for good."""
+    """The start of the oldest other client transaction still open, or now:
+    events older than this are committed or gone for good."""
     value: datetime = session.execute(_BARRIER_SQL).scalar_one()
     return value
 
@@ -249,19 +310,50 @@ def resume_from(
     return (floor, ZERO_ID), skipped is not None
 
 
-def _scan(session: Session, name: str, after: Position, until: datetime) -> list[Event]:
-    return list(
-        session.execute(
-            select(Event)
-            .where(
-                Event.type == name,
-                tuple_(Event.at, Event.id) > tuple_(after[0], after[1]),
-                Event.at < until,
-            )
-            .order_by(Event.at, Event.id)
-            .limit(SCAN_LIMIT)
-        ).scalars()
-    )
+# The stored payload as the bytes it is, not decrypted by the column's type:
+# ``_scan`` reads it this way so that one event that does not decrypt fails
+# only when that event is opened (``_open``), never the whole scan (#757).
+_RAW_PAYLOAD = type_coerce(Event.__table__.c.payload_enc, LargeBinary).label("payload_raw")
+
+Scanned = tuple[Event, bytes | None]
+
+
+def _scan(session: Session, name: str, after: Position, until: datetime) -> list[Scanned]:
+    """The next events of type ``name`` after ``after`` and before ``until``,
+    each with its payload still encrypted: open each with ``_open`` before
+    reading it."""
+    rows = session.execute(
+        select(Event, _RAW_PAYLOAD)
+        .options(defer(Event.payload))
+        .where(
+            Event.type == name,
+            tuple_(Event.at, Event.id) > tuple_(after[0], after[1]),
+            Event.at < until,
+        )
+        .order_by(Event.at, Event.id)
+        .limit(SCAN_LIMIT)
+    ).all()
+    return [(row[0], row[1]) for row in rows]
+
+
+def _open(event: Event, raw: bytes | None) -> None:
+    """Decrypt a scanned event's payload onto it. Raises InvalidToken when
+    the stored payload does not decrypt with this process's key."""
+    if "payload" in event.__dict__:
+        return  # already loaded in this session
+    payload = crypto.decrypt_json(bytes(raw)) if raw is not None else None
+    set_committed_value(event, "payload", payload)
+
+
+def unreadable_entry(event: Event) -> dict[str, Any]:
+    """What an agent is told about an event Purser passed because it could
+    not be read (#757): which event, never its payload."""
+    return {
+        "eventId": str(event.id),
+        "name": event.type,
+        "timestamp": _iso(event.at),
+        "reason": "unreadable",
+    }
 
 
 def occurrence(
@@ -365,12 +457,33 @@ def poll(
     until = barrier(session)
     rows = _scan(session, sub.event_type.name, start, until)
     events: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    key = _KeyCheck(session)
     position = start
     has_more = len(rows) == SCAN_LIMIT
-    for index, event in enumerate(rows):
-        data = sub.matches(session, event)
-        position = (event.at, event.id)
-        if data is not None:
+    for index, (event, raw) in enumerate(rows):
+        try:
+            _open(event, raw)
+            data = sub.matches(session, event)
+        except Exception as exc:
+            if not _undecryptable(exc):
+                raise
+            if not key.ok():
+                # This process's key is wrong, not the event: hold. The
+                # cursor stays before the event and nothing is skipped; a
+                # process with the right key serves it (#757).
+                has_more = False
+                break
+            # Passed, and named: the agent sees which event it missed and
+            # gets a cursor that reads it again, never its payload (#757).
+            log.warning("event.unreadable", event_id=str(event.id), step="poll")
+            again = encode_cursor(_before((event.at, event.id)))
+            skipped.append({**unreadable_entry(event), "cursor": again})
+            position = (event.at, event.id)
+        else:
+            position = (event.at, event.id)
+            if data is None:
+                continue
             events.append(
                 {
                     "eventId": str(event.id),
@@ -379,21 +492,25 @@ def poll(
                     "data": event_catalog.disclose(sub.event_type, data, sub.withheld),
                 }
             )
-            if len(events) == limit:
-                has_more = has_more or index < len(rows) - 1
-                break
+        # A skipped entry takes a place in the answer like an event.
+        if len(events) + len(skipped) == limit:
+            has_more = has_more or index < len(rows) - 1
+            break
     else:
         if not has_more:
             # Every final event after the start was examined: move to the
             # barrier so a quiet stream's cursor keeps up with time.
             position = max(position, (until, ZERO_ID))
-    return {
+    result: dict[str, Any] = {
         "events": events,
         "cursor": encode_cursor(position),
-        "truncated": truncated,
+        "truncated": truncated or bool(skipped),
         "hasMore": has_more,
         "nextPollMs": NEXT_POLL_MS,
     }
+    if skipped:
+        result["skipped"] = skipped
+    return result
 
 
 def _iso(at: datetime) -> str:
@@ -498,8 +615,8 @@ def _category(exc: BaseException) -> str:
 
 async def _send(url: str, body: bytes, headers: dict[str, str]) -> Reply:
     """One POST under an overall deadline (REQUEST_DEADLINE_SECONDS, however
-    slowly the endpoint trickles headers or body), reading at most
-    MAX_RESPONSE_BYTES of the answer."""
+    slowly the endpoint trickles headers or body, or its name resolves),
+    reading at most MAX_RESPONSE_BYTES of the answer."""
     async with (
         asyncio.timeout(REQUEST_DEADLINE_SECONDS),
         http_client() as client,
@@ -512,6 +629,25 @@ async def _send(url: str, body: bytes, headers: dict[str, str]) -> Reply:
                 content = content[:MAX_RESPONSE_BYTES]
                 break
         return Reply(response.status_code, content)
+
+
+class _DetachedExecutor(ThreadPoolExecutor):
+    """The executor a callback request's event loop resolves names on.
+    ``asyncio.run`` ends by waiting for its loop's executor threads, and a
+    name lookup (``getaddrinfo``, in a thread) cannot be cancelled: with the
+    default executor a resolver that hangs would hold the caller past
+    REQUEST_DEADLINE_SECONDS, for as long as it hangs (#735). This one is
+    never waited for: the lookup's thread ends on its own when the resolver
+    gives up, and the request has already failed as a timeout."""
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        super().shutdown(wait=False, cancel_futures=cancel_futures)
+
+
+def _request_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(_DetachedExecutor(thread_name_prefix="purser-callback-dns"))
+    return loop
 
 
 def post(
@@ -535,7 +671,7 @@ def post(
         "X-MCP-Subscription-Id": handle,
     }
     try:
-        reply = asyncio.run(_send(url, body, headers))
+        reply = asyncio.run(_send(url, body, headers), loop_factory=_request_loop)
     except (httpx.HTTPError, TimeoutError) as exc:
         raise CallbackFailure(_category(exc)) from None
     if 300 <= reply.status_code < 400:
@@ -625,6 +761,13 @@ def _grant(ttl_ms: Any, ttl_given: bool) -> timedelta:
     return min(max(timedelta(milliseconds=max(ttl_ms, 0)), MIN_TTL), MAX_TTL)
 
 
+# Subscribe, renew and unsubscribe find a subscription by its handle, which
+# is derived from the URL and the arguments the agent sends: the stored,
+# encrypted copies of those are not read to find or end it (#757), so an
+# agent can always end or replace a subscription whose row does not decrypt.
+_IDENTITY_ONLY = (defer(EventSubscription.url), defer(EventSubscription.arguments))
+
+
 @contextmanager
 def _locked(session: Session, handle: str) -> Iterator[None]:
     session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": handle})
@@ -654,17 +797,48 @@ def watermark(session: Session, sub: EventSubscription) -> Position:
     return position
 
 
-def delivery_status(sub: EventSubscription) -> dict[str, Any]:
-    """Purser never suspends a subscription (each event is retried on its
-    own, then abandoned), so ``active`` is true while it lives; a failing
-    endpoint shows in ``lastError`` and ``failedSince``."""
+SKIPPED_SHOWN = 10  # passed events a renewal names, newest first
+
+
+def delivery_status(session: Session, sub: EventSubscription) -> dict[str, Any]:
+    """Purser suspends a subscription only while the delivery job cannot read
+    its row (``unreadable_since``, #735): then ``active`` is false and
+    ``heldSince`` says since when (#757). Otherwise each event is retried on
+    its own, then abandoned, and a failing endpoint shows in ``lastError``
+    and ``failedSince``. ``skippedEvents`` names the events, newest first,
+    that were passed because they could not be read (#757), while the
+    delivery log still holds them."""
     status: dict[str, Any] = {
-        "active": True,
+        "active": sub.unreadable_since is None,
         "lastDeliveryAt": _iso(sub.last_delivery_at) if sub.last_delivery_at else None,
         "lastError": sub.last_error,
     }
     if sub.failed_since is not None:
         status["failedSince"] = _iso(sub.failed_since)
+    if sub.unreadable_since is not None:
+        status["heldSince"] = _iso(sub.unreadable_since)
+    skipped = session.execute(
+        select(Event.id, Event.type, Event.at)
+        .join(WebhookDelivery, WebhookDelivery.event_id == Event.id)
+        .where(
+            WebhookDelivery.event_subscription_id == sub.id,
+            WebhookDelivery.status == "failed",
+            WebhookDelivery.unreadable_since.is_not(None),  # the partial index
+            WebhookDelivery.skipped_at.is_not(None),
+        )
+        .order_by(Event.at.desc(), Event.id.desc())
+        .limit(SKIPPED_SHOWN)
+    ).all()
+    if skipped:
+        status["skippedEvents"] = [
+            {
+                "eventId": str(row.id),
+                "name": row.type,
+                "timestamp": _iso(row.at),
+                "reason": "unreadable",
+            }
+            for row in skipped
+        ]
     return status
 
 
@@ -813,12 +987,16 @@ def prepare_subscribe(
             UNSUPPORTED, "Unsupported", {"feature": "deliveryMode", "value": "webhook"}
         )
     if origin not in allowed_origins():
+        # Kept for a person to allow with one click (#781, decision 159).
+        # Nothing is sent to the origin, and it is not allowed by asking.
+        from purser import event_callback_requests
+
+        noted = event_callback_requests.note(sessions, caller.token_id, origin)
         raise forbidden(
             "callback origin not allowed",
             origin=origin,
             setting=network.CALLBACK_SETTING,
-            hint="An admin adds the origin under Settings > Agents & API (event callback "
-            "origins) or in PURSER_EVENT_CALLBACK_ORIGINS.",
+            **event_callback_requests.refusal(noted),
         )
     handle = derive_handle(caller.token_id, url, sub_args.event_type.name, sub_args.canonical)
     callback_key = _callback_key(caller.token_id, url)
@@ -826,7 +1004,9 @@ def prepare_subscribe(
     with sessions() as session:
         now = db_now(session)
         existing = session.execute(
-            select(EventSubscription).where(EventSubscription.handle == handle)
+            select(EventSubscription)
+            .options(*_IDENTITY_ONLY)
+            .where(EventSubscription.handle == handle)
         ).scalar_one_or_none()
         refresh = _live(existing, now)
         verified = refresh or _verified(session, callback_key, now)
@@ -894,22 +1074,27 @@ def finish_subscribe(sessions: Callable[[], Session], plan: SubscribePlan) -> di
     with sessions() as session, _locked(session, plan.handle):
         now = db_now(session)
         sub = session.execute(
-            select(EventSubscription).where(EventSubscription.handle == plan.handle)
+            select(EventSubscription)
+            .options(*_IDENTITY_ONLY)
+            .where(EventSubscription.handle == plan.handle)
         ).scalar_one_or_none()
         truncated = False
         if _live(sub, now):
             assert sub is not None
-            rotated = crypto.decrypt(sub.secret_enc) != secret
-            if rotated:
+            status = delivery_status(session, sub)
+            repaired = _repair(session, sub, plan)
+            rotated = "secret" in repaired or crypto.decrypt(sub.secret_enc) != secret
+            if rotated and "secret" not in repaired:
                 sub.previous_secret_enc = sub.secret_enc
                 sub.previous_secret_until = now + SECRET_GRACE
                 sub.secret_enc = crypto.encrypt(secret)
             sub.expires_at = now + plan.lease
             sub.refreshed_at = now
-            status = delivery_status(sub)
             action = "event_subscription.refresh"
             result_extra: dict[str, Any] = {"deliveryStatus": status}
             after: dict[str, Any] = {"expires_at": sub.expires_at.isoformat(), "rotated": rotated}
+            if repaired:
+                after["repaired"] = repaired
         else:
             if cursor is None:
                 start = head(session)
@@ -936,6 +1121,7 @@ def finish_subscribe(sessions: Callable[[], Session], plan: SubscribePlan) -> di
                 "end_reason": None,
                 "last_error": None,
                 "failed_since": None,
+                "unreadable_since": None,
                 "refreshed_at": now,
             }
             if sub is None:
@@ -972,6 +1158,52 @@ def finish_subscribe(sessions: Callable[[], Session], plan: SubscribePlan) -> di
         }
         session.commit()
     return result
+
+
+_URL_RAW = type_coerce(EventSubscription.__table__.c.url_enc, LargeBinary)
+_ARGUMENTS_RAW = type_coerce(EventSubscription.__table__.c.arguments_enc, LargeBinary)
+
+
+def _repair(session: Session, sub: EventSubscription, plan: SubscribePlan) -> list[str]:
+    """A renewal rewrites the stored URL, arguments or secret that this
+    process cannot decrypt, from the request (#757), and returns which. The
+    handle the row was found by is derived from the same URL and arguments,
+    so the values written are the ones stored; the secret is the agent's
+    current one, with no previous secret kept (the old one cannot be read
+    to sign with). A held subscription then reads again, and the next
+    delivery cycle resumes it from its position.
+
+    Only under a key that matches the database: a process whose key fails
+    the canary would write values the other processes cannot read, so it
+    refuses (an internal error) and changes nothing."""
+    url_enc, arguments_enc = session.execute(
+        select(_URL_RAW, _ARGUMENTS_RAW).where(EventSubscription.id == sub.id)
+    ).one()
+    stored = {"url": url_enc, "arguments": arguments_enc, "secret": sub.secret_enc}
+    if sub.previous_secret_enc is not None:
+        stored["previous_secret"] = sub.previous_secret_enc
+    unreadable = []
+    for name, value in stored.items():
+        try:
+            crypto.decrypt(bytes(value))
+        except InvalidToken:
+            unreadable.append(name)
+    if not unreadable:
+        return []
+    if not key_matches_database(session):
+        log.error("event_subscription.key_mismatch", step="subscribe")
+        raise RuntimeError("this process's encryption key does not match the database")
+    if "url" in unreadable:
+        sub.url = plan.url
+    if "arguments" in unreadable:
+        sub.arguments = plan.subscription.arguments
+    if "secret" in unreadable:
+        sub.secret_enc = crypto.encrypt(plan.secret)
+    if "secret" in unreadable or "previous_secret" in unreadable:
+        sub.previous_secret_enc = None
+        sub.previous_secret_until = None
+    log.info("event_subscription.repaired", subscription=str(sub.id), columns=unreadable)
+    return unreadable
 
 
 def subscribe(
@@ -1015,7 +1247,9 @@ def unsubscribe(
     handle = derive_handle(caller.token_id, url, sub_args.event_type.name, sub_args.canonical)
     with _locked(session, handle):
         sub = session.execute(
-            select(EventSubscription).where(EventSubscription.handle == handle)
+            select(EventSubscription)
+            .options(*_IDENTITY_ONLY)
+            .where(EventSubscription.handle == handle)
         ).scalar_one_or_none()
         if sub is None:
             raise not_found("subscription")
@@ -1059,16 +1293,191 @@ def _forget(session: Session, sub_id: uuid.UUID) -> None:
             session.expunge(obj)
 
 
-def _end_unreadable(session: Session, sub_id: uuid.UUID) -> None:
+def _undecryptable(exc: BaseException) -> bool:
+    """Whether ``exc`` is a stored value this process's key does not open
+    (or a key it cannot use at all)."""
+    kinds = (InvalidToken, crypto.EncryptionKeyMissing, crypto.EncryptionKeyInvalid)
+    cause: BaseException | None = exc
+    for _ in range(8):  # an explicit ``raise ... from`` chain, bounded
+        if cause is None:
+            return False
+        if isinstance(cause, kinds):
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def key_matches_database(session: Session) -> bool:
+    """Whether this process's encryption key opens the database's canary, the
+    check every start makes (``crypto.verify_canary``). False when
+    ``purser admin rotate-key`` ran while this process still holds only the
+    old key: then a value it cannot decrypt says nothing about the row."""
+    try:
+        crypto.verify_canary(session.connection())
+    except (
+        crypto.EncryptionKeyMismatch,
+        crypto.EncryptionKeyMissing,
+        crypto.EncryptionKeyInvalid,
+        InvalidToken,
+    ):
+        return False
+    return True
+
+
+class _KeyCheck:
+    """``key_matches_database``, asked at most once per pass and only when a
+    decryption failure needs the answer."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._ok: bool | None = None
+
+    def ok(self) -> bool:
+        if self._ok is None:
+            self._ok = key_matches_database(self._session)
+            if not self._ok:
+                log.error(
+                    "event_subscription.key_mismatch",
+                    detail="PURSER_ENCRYPTION_KEY in this process does not open the database "
+                    "(a key rotation it was not restarted for?). Event subscriptions are "
+                    "held, none is ended; restart every Purser process with the current key.",
+                )
+        return self._ok
+
+
+def _contained(session: Session, exc: DBAPIError) -> bool:
+    """Whether a database error stayed inside the savepoint it happened in:
+    the connection is alive and the transaction around it still usable.
+    Then the error belongs to one subscription and the pass goes on to the
+    next (#735); otherwise the whole step fails and the next cycle retries."""
+    return not exc.connection_invalidated and session.is_active
+
+
+def _note_database_error(session: Session, sub_id: uuid.UUID, exc: DBAPIError, step: str) -> None:
+    """A database error that stayed with one subscription leaves more than a
+    log line (#735): ``last_error`` becomes INTERNAL_ERROR and ``failed_since``
+    is set if it was not, by column (the row may be what cannot be handled),
+    with one audit row when it first happens, not one per cycle. Fan-out
+    clears both on its first success after it (``fan_out``). The
+    subscription is not ended: the next cycle tries again from the same
+    position, and a renewal's ``deliveryStatus`` shows the agent the fault."""
+    _forget(session, sub_id)
+    session.info.setdefault(_NOTED, set()).add(sub_id)
+    log.warning(
+        "event_subscription.database_error",
+        subscription=str(sub_id),
+        step=step,
+        error=type(exc).__name__,
+    )
+    try:
+        with session.begin_nested():
+            first = session.execute(
+                update(EventSubscription)
+                .where(
+                    EventSubscription.id == sub_id,
+                    EventSubscription.status == "active",
+                    EventSubscription.last_error.is_distinct_from(INTERNAL_ERROR),
+                )
+                .values(
+                    last_error=INTERNAL_ERROR,
+                    failed_since=func.coalesce(EventSubscription.failed_since, func.now()),
+                )
+                .returning(EventSubscription.id)
+            ).first()
+            if first is not None:
+                audit.record(
+                    session,
+                    actor_token_id=None,
+                    action="event_subscription.internal_error",
+                    entity_type="event_subscription",
+                    entity_id=sub_id,
+                    after={"step": step, "error": type(exc).__name__},
+                )
+    except DBAPIError as again:
+        if not _contained(session, again):
+            raise
+        log.warning(
+            "event_subscription.database_error_not_recorded",
+            subscription=str(sub_id),
+            error=type(again).__name__,
+        )
+
+
+def _hold_unreadable(
+    session: Session, sub_id: uuid.UUID, exc: Exception, now: datetime, key: _KeyCheck
+) -> None:
+    """What the sweep does with a subscription it could not read or judge
+    (#735): hold it and try again every cycle, and end it as ``faulted``
+    only once that has lasted UNREADABLE_GRACE.
+
+    - A decryption failure while this process's own key fails the canary
+      (``key``) is the process's fault, not the row's: nothing is marked or
+      ended, however long it lasts.
+    - Otherwise the first failure stamps ``unreadable_since`` (one audit row);
+      while it is set nothing is fanned out or sent for the subscription and
+      its waiting deliveries wait. A later cycle that reads the row clears
+      the stamp (``sweep``).
+    - Still unreadable UNREADABLE_GRACE after the stamp: ``faulted``."""
+    _forget(session, sub_id)
+    if _undecryptable(exc) and not key.ok():
+        return
+    with session.begin_nested():
+        row = session.execute(
+            select(EventSubscription.unreadable_since)
+            .where(EventSubscription.id == sub_id, EventSubscription.status == "active")
+            .with_for_update()
+        ).first()
+        if row is None:
+            return
+        since: datetime | None = row.unreadable_since
+        if since is None:
+            session.execute(
+                update(EventSubscription)
+                .where(EventSubscription.id == sub_id)
+                .values(unreadable_since=now)
+            )
+            retry_until = (now + UNREADABLE_GRACE).isoformat()
+            audit.record(
+                session,
+                actor_token_id=None,
+                action="event_subscription.unreadable",
+                entity_type="event_subscription",
+                entity_id=sub_id,
+                after={"error": type(exc).__name__, "retry_until": retry_until},
+            )
+            log.warning(
+                "event_subscription.unreadable",
+                subscription=str(sub_id),
+                error=type(exc).__name__,
+                retry_until=retry_until,
+            )
+            return
+        if now < since + UNREADABLE_GRACE:
+            return
+    log.warning("event_subscription.faulted", subscription=str(sub_id), error=type(exc).__name__)
+    _end_unreadable(session, sub_id)
+
+
+def _end_unreadable(
+    session: Session,
+    sub_id: uuid.UUID,
+    *,
+    reason: str = "faulted",
+    actor_token_id: uuid.UUID | None = None,
+) -> bool:
     """End a subscription whose stored row cannot be read (its URL, arguments
-    or secret no longer decrypt), without loading it through the ORM."""
+    or secret no longer decrypt), without loading it through the ORM.
+    Returns whether a live subscription was ended."""
     _forget(session, sub_id)
     with session.begin_nested():
-        session.execute(
+        ended = session.execute(
             update(EventSubscription)
             .where(EventSubscription.id == sub_id, EventSubscription.status == "active")
-            .values(status="ended", ended_at=func.now(), end_reason="faulted")
-        )
+            .values(status="ended", ended_at=func.now(), end_reason=reason)
+            .returning(EventSubscription.id)
+        ).first()
+        if ended is None:
+            return False
         session.execute(
             update(WebhookDelivery)
             .where(
@@ -1079,12 +1488,13 @@ def _end_unreadable(session: Session, sub_id: uuid.UUID) -> None:
         )
         audit.record(
             session,
-            actor_token_id=None,
+            actor_token_id=actor_token_id,
             action="event_subscription.end",
             entity_type="event_subscription",
             entity_id=sub_id,
-            after={"reason": "faulted"},
+            after={"reason": reason},
         )
+    return True
 
 
 def _forbidden_error(reason: str) -> dict[str, Any]:
@@ -1120,6 +1530,32 @@ def list_for_admin(session: Session, *, include_ended: bool = False) -> list[dic
     )
     if not include_ended:
         stmt = stmt.where(EventSubscription.status == "active")
+    # Events that could not be read (#757), per subscription: waiting to be
+    # tried again, and passed after the bound. Counts only, never which.
+    # Skipped means passed by ``count_unreadable_attempt`` (``skipped_at``,
+    # with its audit row), never a row failed for another reason.
+    waiting = (WebhookDelivery.status == "pending").label("waiting")
+    skipped = (
+        (WebhookDelivery.status == "failed") & WebhookDelivery.skipped_at.is_not(None)
+    ).label("skipped")
+    unreadable: dict[tuple[uuid.UUID, str], int] = {}
+    for row in session.execute(
+        select(
+            WebhookDelivery.event_subscription_id.label("sub_id"),
+            waiting,
+            skipped,
+            func.count().label("n"),
+        )
+        .where(
+            WebhookDelivery.event_subscription_id.is_not(None),
+            WebhookDelivery.unreadable_since.is_not(None),
+        )
+        .group_by(WebhookDelivery.event_subscription_id, waiting, skipped)
+    ).all():
+        if row.waiting:
+            unreadable[(row.sub_id, "pending")] = row.n
+        elif row.skipped:
+            unreadable[(row.sub_id, "failed")] = row.n
     out = []
     for sub, token_name in session.execute(stmt).all():
         try:
@@ -1141,6 +1577,10 @@ def list_for_admin(session: Session, *, include_ended: bool = False) -> list[dic
                 "expires_at": sub.expires_at,
                 "last_delivery_at": sub.last_delivery_at,
                 "last_error": sub.last_error,
+                "failed_since": sub.failed_since,
+                "held_since": sub.unreadable_since,
+                "events_unreadable": unreadable.get((sub.id, "pending"), 0),
+                "events_skipped": unreadable.get((sub.id, "failed"), 0),
             }
         )
     return out
@@ -1148,8 +1588,21 @@ def list_for_admin(session: Session, *, include_ended: bool = False) -> list[dic
 
 def remove(session: Session, subscription_id: uuid.UUID, *, actor_token_id: uuid.UUID) -> bool:
     """An admin ends a subscription. Returns False when it is unknown or
-    already ended. The receiver is told only while its origin is allowed."""
-    sub = session.get(EventSubscription, subscription_id)
+    already ended. The receiver is told only while its origin is allowed. A
+    row that cannot be read (one the delivery job is holding, #735) is ended
+    all the same, without a notice: its URL and secret are what cannot be
+    read."""
+    try:
+        sub = session.get(EventSubscription, subscription_id)
+    except Exception as exc:
+        if not _undecryptable(exc):
+            raise
+        session.rollback()
+        ended = _end_unreadable(
+            session, subscription_id, reason="removed", actor_token_id=actor_token_id
+        )
+        session.commit()
+        return ended
     if sub is None or sub.status != "active":
         return False
     now = db_now(session)
@@ -1214,12 +1667,19 @@ def _ending(
 
 def sweep(session: Session) -> list[tuple[EventSubscription, dict[str, Any]]]:
     """End what can no longer deliver: lapsed leases (silently), revoked or
-    expired tokens, destinations off the allowlist, subscriptions the catalog
-    no longer serves, and rows that cannot be read (``faulted``). Each
-    subscription is judged in its own savepoint. Returns the ones whose
-    receiver gets a ``terminated`` envelope (after commit)."""
+    expired tokens, destinations off the allowlist and subscriptions the
+    catalog no longer serves. Each subscription is judged in its own
+    savepoint, and a failure stays with it: a database error skips it for
+    this pass and shows on the row (``_note_database_error``), and a row that
+    cannot be read or judged (its URL, arguments
+    or secret do not decrypt, or judging raised) is held and retried, ending
+    as ``faulted`` only after UNREADABLE_GRACE (``_hold_unreadable``).
+    Returns the ones whose receiver gets a ``terminated`` envelope (after
+    commit)."""
     now = db_now(session)
     allowed = set(allowed_origins())
+    key = _KeyCheck(session)
+    session.info[_NOTED] = set()  # a pass starts here
     notify: list[tuple[EventSubscription, dict[str, Any]]] = []
     ids = (
         session.execute(select(EventSubscription.id).where(EventSubscription.status == "active"))
@@ -1227,6 +1687,7 @@ def sweep(session: Session) -> list[tuple[EventSubscription, dict[str, Any]]]:
         .all()
     )
     for sub_id in ids:
+        notice: tuple[EventSubscription, dict[str, Any]] | None = None
         try:
             with session.begin_nested():
                 sub = session.get(EventSubscription, sub_id)
@@ -1236,15 +1697,41 @@ def sweep(session: Session) -> list[tuple[EventSubscription, dict[str, Any]]]:
                 if ending is not None:
                     end(session, sub, reason=ending[0], actor_token_id=None)
                     if ending[1] is not None:
-                        notify.append((sub, ending[1]))
-        except DBAPIError:
-            raise
+                        notice = (sub, ending[1])
+                else:
+                    _keys(sub, now)  # the signing secrets have to read too
+                    if sub.unreadable_since is not None:
+                        _readable_again(session, sub)
+            # Only once the savepoint is released: a subscription whose
+            # ending did not hold must not get a terminated notice.
+            if notice is not None:
+                notify.append(notice)
+        except DBAPIError as exc:
+            if not _contained(session, exc):
+                raise
+            # Its own savepoint is rolled back; judged again next pass.
+            _note_database_error(session, sub_id, exc, "sweep")
+        except SQLAlchemyError:
+            raise  # the session's trouble, not this row's
         except Exception as exc:
-            log.warning(
-                "event_subscription.faulted", subscription=str(sub_id), error=type(exc).__name__
-            )
-            _end_unreadable(session, sub_id)
+            _hold_unreadable(session, sub_id, exc, now, key)
     return notify
+
+
+def _readable_again(session: Session, sub: EventSubscription) -> None:
+    """A held subscription read and judged fine: delivery resumes."""
+    since = sub.unreadable_since
+    sub.unreadable_since = None
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=None,
+        action="event_subscription.readable",
+        entity_type="event_subscription",
+        entity_id=sub.id,
+        after={"unreadable_since": since.isoformat() if since else None},
+    )
+    log.info("event_subscription.readable", subscription=str(sub.id))
 
 
 def _pending(session: Session, sub_id: uuid.UUID) -> int:
@@ -1259,51 +1746,105 @@ def _pending(session: Session, sub_id: uuid.UUID) -> int:
     return count
 
 
-def _enqueue(session: Session, sub_id: uuid.UUID, event_id: uuid.UUID, *, status: str) -> bool:
+def _enqueue(
+    session: Session,
+    sub_id: uuid.UUID,
+    event_id: uuid.UUID,
+    *,
+    status: str,
+    match_pending: bool = False,
+) -> bool:
     """One delivery row. An existing row for the same event (a resubscribe
     replaying events an earlier lease already had) starts over as pending,
-    so a replay is never swallowed by the unique key."""
-    values: dict[str, Any] = {"status": status}
-    inserted = session.execute(
-        pg_insert(WebhookDelivery)
-        .values(event_subscription_id=sub_id, event_id=event_id, **values)
-        .on_conflict_do_update(
-            index_elements=["event_subscription_id", "event_id"],
-            index_where=text("event_subscription_id IS NOT NULL"),
+    so a replay is never swallowed by the unique key, and takes this
+    queueing's time as its ``created_at``, like a row inserted now: the
+    rows of one replay then share their timestamps whether they were reset
+    or (their old row pruned) inserted, and go out in event order. A
+    ``failed`` row (an event whose payload could not be built) is only ever
+    inserted: it never rewrites a row that is there, which may record a real
+    delivery (#735). ``match_pending`` queues an event whose payload could
+    not be read yet, before the subscription's filters were applied (#757):
+    the delivery applies them once it reads. Such a row rewrites only a
+    ``failed`` row, never a ``delivered`` one: a replay over an event the
+    agent already received that has since become unreadable leaves the
+    record of that delivery as it is (it could not be sent again)."""
+    insert = pg_insert(WebhookDelivery).values(
+        event_subscription_id=sub_id,
+        event_id=event_id,
+        status=status,
+        match_pending=match_pending,
+    )
+    target: dict[str, Any] = {
+        "index_elements": ["event_subscription_id", "event_id"],
+        "index_where": text("event_subscription_id IS NOT NULL"),
+    }
+    if status == "pending":
+        insert = insert.on_conflict_do_update(
+            **target,
             set_={
                 "status": status,
                 "attempts": 0,
+                "created_at": func.now(),
                 "next_attempt_at": func.now(),
                 "last_attempt_at": None,
                 "response_status": None,
+                "unreadable_since": None,
+                "skipped_at": None,
+                "match_pending": match_pending,
             },
-            where=WebhookDelivery.status != "pending",
+            where=(
+                WebhookDelivery.status == "failed"
+                if match_pending
+                else WebhookDelivery.status != "pending"
+            ),
         )
-        .returning(WebhookDelivery.id)
-    ).first()
+    else:
+        insert = insert.on_conflict_do_nothing(**target)
+    inserted = session.execute(insert.returning(WebhookDelivery.id)).first()
     return inserted is not None
 
 
-def _fan_out_one(session: Session, sub: EventSubscription, until: datetime, room: int) -> int:
+def _fan_out_one(
+    session: Session, sub: EventSubscription, until: datetime, room: int, key: _KeyCheck
+) -> int:
     """Enqueue at most ``room`` deliveries for one subscription and move its
-    position past what it examined. An event whose payload cannot be built
-    is recorded as a failed delivery (never sent) and passed."""
+    position past what it examined. Each event is opened and judged in its
+    own savepoint, so one that fails holds up nothing behind it:
+
+    - an event whose payload cannot be built is recorded as a failed
+      delivery (never sent) and passed;
+    - an event that does not decrypt (its payload, or a row its payload
+      reads) under a key that matches the database is queued with its
+      filters still to apply (``match_pending``, #757): the delivery retries
+      it and passes it only after the bound, with an audit row;
+    - while this process's own key fails the canary, the subscription stops
+      before that event and nothing is queued or passed for it."""
     sub_args = resolve(sub.event_name, sub.arguments)
     start: Position = (sub.cursor_at, sub.cursor_id)
     rows = _scan(session, sub.event_name, start, until)
     created = 0
     position = start
-    capped = False
-    for event in rows:
+    stopped = False
+    for event, raw in rows:
         if created >= room:
-            capped = True
+            stopped = True
             break
         try:
             with session.begin_nested():
+                _open(event, raw)
                 matched = sub_args.matches(session, event) is not None
         except DBAPIError:
             raise
         except Exception as exc:
+            if _undecryptable(exc):
+                if not key.ok():
+                    stopped = True  # held at this event: the process's key is wrong
+                    break
+                log.warning("event.unreadable", event_id=str(event.id), step="fan_out")
+                if _enqueue(session, sub.id, event.id, status="pending", match_pending=True):
+                    created += 1
+                position = (event.at, event.id)
+                continue
             log.warning(
                 "event_delivery.unbuildable", subscription=sub.handle, error=type(exc).__name__
             )
@@ -1313,7 +1854,7 @@ def _fan_out_one(session: Session, sub: EventSubscription, until: datetime, room
         if matched and _enqueue(session, sub.id, event.id, status="pending"):
             created += 1
         position = (event.at, event.id)
-    if not capped and len(rows) < SCAN_LIMIT:
+    if not stopped and len(rows) < SCAN_LIMIT:
         position = max(position, (until, ZERO_ID))
     sub.cursor_at, sub.cursor_id = position
     return created
@@ -1340,14 +1881,21 @@ def fan_out(session: Session) -> int:
     first so a share one does not need passes to those further behind. A
     cap only delays: a subscription's position stops before the first event
     it did not queue, so the next pass resumes there and nothing is skipped.
-    A subscription that fails here is left where it was (its own savepoint)
-    and the rest proceed."""
+    A subscription that fails here, a database error included (#735), is
+    left where it was (its own savepoint) and the rest proceed; a database
+    error shows on its row until a later fan-out of it succeeds
+    (``_note_database_error``). One the sweep is holding as unreadable is not
+    touched."""
     created = 0
     until = barrier(session)
+    key = _KeyCheck(session)
     pending = _pending_by_token(session)
     live = session.execute(
         select(EventSubscription.id, EventSubscription.token_id)
-        .where(EventSubscription.status == "active")
+        .where(
+            EventSubscription.status == "active",
+            EventSubscription.unreadable_since.is_(None),
+        )
         .order_by(
             EventSubscription.token_id,
             EventSubscription.cursor_at.desc(),
@@ -1373,11 +1921,24 @@ def fan_out(session: Session) -> int:
             try:
                 with session.begin_nested():
                     sub = session.get(EventSubscription, sub_id)
-                    made = _fan_out_one(session, sub, until, room) if sub is not None else 0
-            except DBAPIError:
-                raise
+                    made = _fan_out_one(session, sub, until, room, key) if sub is not None else 0
+                    if (
+                        sub is not None
+                        and sub.last_error == INTERNAL_ERROR
+                        and sub_id not in session.info.get(_NOTED, ())
+                    ):
+                        # Judged and fanned out without a database error.
+                        sub.last_error = None
+                        sub.failed_since = None
+            except SQLAlchemyError as exc:
+                if not isinstance(exc, DBAPIError) or not _contained(session, exc):
+                    raise
+                # A database error for this one subscription: its savepoint
+                # is rolled back, it stays where it was, the rest proceed.
+                _note_database_error(session, sub_id, exc, "fan_out")
+                continue
             except Exception as exc:
-                # Left where it was; the sweep ends a row that cannot be read.
+                # Left where it was; the sweep holds a row that cannot be read.
                 log.warning(
                     "event_subscription.fan_out_failed",
                     subscription=str(sub_id),
@@ -1391,18 +1952,113 @@ def fan_out(session: Session) -> int:
     return created
 
 
+# ``_attempt``'s outcome for a ``match_pending`` delivery whose event, once
+# read, does not pass the subscription's filters: removed, not counted.
+UNMATCHED = "unmatched"
+
+
+class _Undecryptable(Exception):
+    """A delivery attempt met a stored value this process cannot decrypt.
+    ``subscription`` says whose: the subscription's own row or secret (the
+    sweep decides what becomes of it; the delivery waits untouched), or the
+    event and what its payload reads."""
+
+    def __init__(self, *, subscription: bool) -> None:
+        super().__init__("undecryptable")
+        self.subscription = subscription
+
+
+def privacy_record(
+    event_type: event_catalog.EventType | None, occurrences: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """What a call row says about the events served, the same for a poll and
+    for a webhook delivery: the fields left out, and whether a single amount
+    was returned."""
+    returned_amount = event_type is not None and any(
+        key in occurrence["data"] for occurrence in occurrences for key in event_type.amounts
+    )
+    withheld = {
+        field for occurrence in occurrences for field in occurrence["data"].get("withheld", [])
+    }
+    return privacy.audit_record(
+        requested=withheld,
+        withheld=withheld,
+        observed={privacy.AMOUNT} if returned_amount else set(),
+    )
+
+
+def _record_delivered(
+    session: Session,
+    sub: EventSubscription,
+    event_type: event_catalog.EventType,
+    delivery: WebhookDelivery,
+    payload: dict[str, Any],
+) -> None:
+    """The audit call row for an event a receiver accepted (#735): what a
+    poll returning the same event writes (``mcp.events/poll``), under the
+    subscription's token. One per delivery, in the transaction that marks it
+    delivered, so retries add none and a delivery is never recorded twice;
+    with its completion record, since the receiver's 2xx is the evidence.
+    Like the poll's it never undoes the delivery: a row that cannot be
+    written is counted as a capture failure."""
+    session.flush()  # the delivery's own state first: its errors are not the audit's
+    try:
+        with session.begin_nested():
+            audit.add_call(
+                session,
+                actor_token_id=sub.token_id,
+                kind=audit.KIND_READ,
+                action="mcp.events/deliver",
+                entity_type="event",
+                entity_id=None,
+                request_id=uuid.uuid4(),
+                detail={
+                    "method": "events/deliver",
+                    "event": sub.event_name,
+                    "ok": True,
+                    "rows": 1,
+                    "subscription": sub.handle,
+                    "delivery_id": str(delivery.id),
+                    "attempts": delivery.attempts,
+                    "privacy": privacy_record(event_type, [payload]),
+                    "completion_point": "events_webhook",
+                },
+                channel="mcp",
+                outcome="shared",
+                receipt="returned",
+            )
+    except Exception as exc:
+        audit.capture_failed()
+        log.error(
+            "audit capture unavailable", action="mcp.events/deliver", error=type(exc).__name__
+        )
+
+
 def deliver(session: Session, delivery: WebhookDelivery, now: datetime) -> str:
     """Attempt one MCP subscription delivery; returns delivered, retried or
-    failed. Re-checks the subscription, its token and its destination first.
-    Nothing here raises: a delivery whose payload cannot be built counts as a
-    failed attempt on its own row."""
+    failed, or UNMATCHED (the row closed unsent) for a ``match_pending`` delivery
+    whose event, once read, does not pass the subscription's filters (#757).
+    Re-checks the subscription, its token and its destination first.
+    A delivery whose payload cannot be built counts as a failed attempt on
+    its own row. The one thing raised is ``_Undecryptable``: a stored value
+    did not decrypt, which is not an attempt until ``process_due`` says so."""
     return _attempt(session, delivery, now)[0]
 
 
 def _attempt(session: Session, delivery: WebhookDelivery, now: datetime) -> tuple[str, bool]:
     """``deliver``, and whether nothing answered at all (UNREACHABLE)."""
-    sub = session.get(EventSubscription, delivery.event_subscription_id)
-    event = session.get(Event, delivery.event_id)
+    try:
+        sub = session.get(EventSubscription, delivery.event_subscription_id)
+    except Exception as exc:
+        if _undecryptable(exc):
+            raise _Undecryptable(subscription=True) from None
+        raise
+    try:
+        event = session.get(Event, delivery.event_id)
+    except Exception as exc:
+        if _undecryptable(exc):
+            raise _Undecryptable(subscription=False) from None
+        raise
     if sub is None or event is None:
         delivery.status = "failed"
         return "failed", False
@@ -1418,12 +2074,46 @@ def _attempt(session: Session, delivery: WebhookDelivery, now: datetime) -> tupl
         # The sweep ends it on the next pass; send nothing more now.
         delivery.status = "failed"
         return "failed", False
+    if delivery.match_pending:
+        # Queued before its filters could be read (#757): apply them now.
+        try:
+            matched = sub_args.matches(session, event) is not None
+        except Exception as exc:
+            if _undecryptable(exc):
+                raise _Undecryptable(subscription=False) from None
+            log.warning(
+                "event_delivery.unbuildable", subscription=sub.handle, error=type(exc).__name__
+            )
+            delivery.status = "failed"
+            delivery.match_pending = False
+            return "failed", False
+        if not matched:
+            # It would never have been queued: closed unsent, uncounted, and
+            # not a skip. Never deleted, so no record is lost (#757).
+            delivery.status = "failed"
+            delivery.match_pending = False
+            delivery.unreadable_since = None
+            return UNMATCHED, False
+        delivery.match_pending = False
+    if delivery.unreadable_since is not None:
+        # It reads again: a fresh set of attempts for whatever the endpoint
+        # does with it.
+        log.info("event_delivery.readable", delivery_id=str(delivery.id))
+        delivery.unreadable_since = None
+        delivery.attempts = 0
     delivery.attempts += 1
     delivery.last_attempt_at = now
     final = False
     ok = False
     unreachable = False
+    payload: dict[str, Any] = {}
     try:
+        try:
+            keys = _keys(sub, now)
+        except Exception as exc:
+            if _undecryptable(exc):
+                raise _Undecryptable(subscription=True) from None
+            raise
         payload = occurrence(session, sub_args.event_type, event, sub_args.withheld)
         payload["cursor"] = encode_cursor(watermark(session, sub))
         if len(body_bytes(payload)) > MAX_BODY_BYTES:
@@ -1431,7 +2121,7 @@ def _attempt(session: Session, delivery: WebhookDelivery, now: datetime) -> tupl
         response = post(
             sub.url,
             handle=sub.handle,
-            keys=_keys(sub, now),
+            keys=keys,
             message_id=f"msg_{delivery.id.hex}",
             payload=payload,
         )
@@ -1445,7 +2135,11 @@ def _attempt(session: Session, delivery: WebhookDelivery, now: datetime) -> tupl
         sub.last_error = failure.reason
         final = failure.status == 413
         unreachable = failure.status is None and failure.reason in UNREACHABLE
+    except _Undecryptable:
+        raise
     except Exception as exc:  # a poison delivery never wedges the batch
+        if _undecryptable(exc):
+            raise _Undecryptable(subscription=False) from None
         delivery.response_status = None
         log.warning("event_delivery.error", delivery_id=str(delivery.id), error=type(exc).__name__)
     if ok:
@@ -1453,6 +2147,7 @@ def _attempt(session: Session, delivery: WebhookDelivery, now: datetime) -> tupl
         sub.last_delivery_at = now
         sub.last_error = None
         sub.failed_since = None
+        _record_delivered(session, sub, sub_args.event_type, delivery, payload)
         return "delivered", False
     if sub.failed_since is None:
         sub.failed_since = now
@@ -1498,6 +2193,8 @@ def _due_in_turn(session: Session) -> list[tuple[uuid.UUID, uuid.UUID, str]]:
         .where(
             WebhookDelivery.status == "pending",
             WebhookDelivery.next_attempt_at <= func.now(),
+            # Held by the sweep as unreadable (#735): its deliveries wait.
+            EventSubscription.unreadable_since.is_(None),
         )
         .subquery()
     )
@@ -1529,9 +2226,19 @@ def process_due(session: Session) -> dict[str, int]:
     limited to REQUEST_DEADLINE_SECONDS). After an attempt to an origin that
     nothing answered, the same token's other deliveries to that origin wait
     for the next pass, untouched. Each delivery commits on its own, so one
-    that fails, or a database error, never undoes the ones already sent."""
+    that fails, or a database error, never undoes the ones already sent.
+    A delivery that met a value this process cannot decrypt (#735) is left
+    exactly as it was when the subscription's own row or secret was the
+    unreadable thing (the sweep holds or ends that subscription), and when
+    this process's key fails the canary nothing more is attempted in the
+    pass (a restart with the right key resumes it). An event or payload that
+    does not decrypt under a key that does match the database counts a
+    failed attempt and is passed only after the bound
+    (``count_unreadable_attempt``, #757), so it never holds up the
+    deliveries behind it and is never passed silently."""
     stats = {"delivered": 0, "retried": 0, "failed": 0}
     started = time.monotonic()
+    key = _KeyCheck(session)
     due = _due_in_turn(session)
     session.commit()
     unreachable: set[tuple[uuid.UUID, str]] = set()
@@ -1546,16 +2253,126 @@ def process_due(session: Session) -> dict[str, int]:
                 session.rollback()
                 continue
             outcome, no_answer = _attempt(session, delivery, datetime.now(UTC))
-            stats[outcome] += 1
+            if outcome in stats:
+                stats[outcome] += 1
             session.commit()
             if no_answer:
                 unreachable.add((token_id, origin))
+        except _Undecryptable as unread:
+            session.rollback()
+            if not key.ok():
+                break  # this process's key is wrong: hold everything, count nothing
+            try:
+                counted = None
+                if not unread.subscription:
+                    counted = count_unreadable_attempt(session, delivery_id)
+                session.commit()
+            except Exception as exc:
+                session.rollback()
+                log.warning(
+                    "event_delivery.pass_error",
+                    delivery_id=str(delivery_id),
+                    error=type(exc).__name__,
+                )
+                continue
+            if counted is not None:
+                stats[counted] += 1
+            log.warning(
+                "event_delivery.undecryptable",
+                delivery_id=str(delivery_id),
+                subscription_row=unread.subscription,
+                counted=counted is not None,
+            )
         except Exception as exc:
             session.rollback()
             log.warning(
                 "event_delivery.pass_error", delivery_id=str(delivery_id), error=type(exc).__name__
             )
     return stats
+
+
+def _unreadable_backoff(attempts: int) -> timedelta:
+    if attempts <= len(BACKOFF_SECONDS):
+        return timedelta(seconds=BACKOFF_SECONDS[attempts - 1])
+    return UNREADABLE_RETRY
+
+
+def count_unreadable_attempt(session: Session, delivery_id: uuid.UUID) -> str | None:
+    """The one rule for a delivery that could not be built because a stored
+    value did not decrypt while this process's key matches the database
+    (#757), for an agent's delivery and an admin webhook's alike (the caller
+    has checked the key: while it fails the canary nothing is counted).
+
+    One failed attempt, by column (the row's event may not load through the
+    ORM), backed off like any failure and then hourly, so it never holds up
+    the deliveries behind it. The first one stamps ``unreadable_since``. It
+    is passed (``failed``) only once it has been unreadable for
+    UNREADABLE_GRACE and tried MAX_ATTEMPTS times: a rotation that restarted
+    one process before the other has a day to finish, as a subscription row
+    does (#735), and a process that runs seldom still tries it MAX_ATTEMPTS
+    times. One audit row when it starts, one when it is passed, naming the
+    event and never its payload. Returns retried or failed, or None when the
+    row is no longer waiting."""
+    row = session.execute(
+        select(
+            WebhookDelivery.attempts,
+            WebhookDelivery.unreadable_since,
+            WebhookDelivery.event_id,
+            WebhookDelivery.event_subscription_id,
+            WebhookDelivery.subscription_id,
+        )
+        .where(WebhookDelivery.id == delivery_id, WebhookDelivery.status == "pending")
+        .with_for_update()
+    ).first()
+    if row is None:
+        return None
+    now = datetime.now(UTC)
+    attempts = row.attempts + 1
+    since: datetime = row.unreadable_since or now
+    passed = attempts >= MAX_ATTEMPTS and now >= since + UNREADABLE_GRACE
+    values: dict[str, Any] = {
+        "attempts": attempts,
+        "last_attempt_at": now,
+        "response_status": None,
+        "unreadable_since": since,
+    }
+    if passed:
+        values["status"] = "failed"
+        values["skipped_at"] = now  # exactly the rows the audit says were skipped
+    else:
+        values["next_attempt_at"] = now + _unreadable_backoff(attempts)
+    session.execute(
+        update(WebhookDelivery).where(WebhookDelivery.id == delivery_id).values(**values)
+    )
+    if row.event_subscription_id is not None:
+        began, skipped = "event_delivery.unreadable", "event_delivery.skipped"
+        entity_type, entity_id = "event_subscription", row.event_subscription_id
+    else:
+        began, skipped = "webhook.delivery_unreadable", "webhook.delivery_skipped"
+        entity_type, entity_id = "webhook_subscription", row.subscription_id
+    detail = {"event_id": str(row.event_id), "delivery_id": str(delivery_id)}
+    if row.unreadable_since is None:
+        retry_until = (since + UNREADABLE_GRACE).isoformat()
+        audit.record(
+            session,
+            actor_token_id=None,
+            action=began,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            after={**detail, "retry_until": retry_until},
+        )
+        log.warning(began, **detail, retry_until=retry_until)
+    if passed:
+        audit.record(
+            session,
+            actor_token_id=None,
+            action=skipped,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            after={**detail, "attempts": attempts, "reason": "unreadable"},
+        )
+        log.warning(skipped, **detail, attempts=attempts)
+    return "failed" if passed else "retried"
 
 
 def run_pass(session: Session) -> dict[str, int]:
@@ -1590,3 +2407,139 @@ def run_pass(session: Session) -> dict[str, int]:
         session.rollback()
         log.warning("event_delivery.pass_failed", error=type(exc).__name__)
     return stats
+
+
+# -- retention (#735) ----------------------------------------------------------
+#
+# What may go, and why nothing that is still needed does:
+#
+# - A delivery row is deleted only in a final state (``delivered`` or
+#   ``failed``), and the status and the age are checked again by the DELETE
+#   itself, on the row as it is when its turn comes: a replay that has just
+#   set a row back to ``pending`` keeps it, and so does one that has already
+#   delivered it again (a fresh log row). A pending row (an event not yet
+#   delivered) is never deleted, whatever its age.
+# - An agent subscription's final rows are a log and nothing else: fan-out
+#   only moves forward from the subscription's position, the watermark reads
+#   pending rows only, and a replay inserts a row that is gone exactly as it
+#   resets one that is there (``_enqueue``).
+# - An admin webhook's fan-out scans ``events.at >= cursor_at`` and relies on
+#   the row already there to not send the boundary events twice, so its rows
+#   are deleted only for events strictly before the subscription's cursor.
+# - A subscription row is deleted only once ended for the whole retention,
+#   with no delivery row left, past the time its verified callback is
+#   remembered (VERIFIED_FOR), and not while a subscribe or unsubscribe for
+#   the same handle is in progress (the handle's advisory lock).
+
+_PRUNE_AGENT_DELIVERIES = text(
+    """
+    DELETE FROM webhook_deliveries d
+    WHERE d.id IN (
+        SELECT c.id FROM webhook_deliveries c
+        WHERE c.event_subscription_id IS NOT NULL
+          AND c.status IN ('delivered', 'failed')
+          AND COALESCE(c.last_attempt_at, c.created_at) < :cutoff
+        LIMIT :batch)
+      AND d.status IN ('delivered', 'failed')
+      AND COALESCE(d.last_attempt_at, d.created_at) < :cutoff
+    """
+)
+
+_PRUNE_ADMIN_DELIVERIES = text(
+    """
+    DELETE FROM webhook_deliveries d
+    WHERE d.id IN (
+        SELECT c.id FROM webhook_deliveries c
+        JOIN webhook_subscriptions s ON s.id = c.subscription_id
+        JOIN events e ON e.id = c.event_id
+        WHERE c.status IN ('delivered', 'failed')
+          AND COALESCE(c.last_attempt_at, c.created_at) < :cutoff
+          AND e.at < s.cursor_at
+          -- kept while its event is within the news window, by the
+          -- database's clock: the row is how a webhook knows it was told
+          -- about a row a correction now restates (decision 184)
+          AND e.at < now() - :news_window
+        LIMIT :batch)
+      AND d.status IN ('delivered', 'failed')
+      AND COALESCE(d.last_attempt_at, d.created_at) < :cutoff
+    """
+)
+
+_PRUNE_SUBSCRIPTIONS = text(
+    """
+    DELETE FROM event_subscriptions s
+    WHERE s.id IN (
+        SELECT c.id FROM event_subscriptions c
+        WHERE c.status = 'ended'
+          AND c.ended_at < :cutoff
+          AND (c.verified_at IS NULL OR c.verified_at < :verified_before)
+          AND NOT EXISTS (
+            SELECT 1 FROM webhook_deliveries d WHERE d.event_subscription_id = c.id)
+          AND pg_try_advisory_xact_lock(hashtextextended(c.handle, 0))
+        LIMIT :batch)
+      AND s.status = 'ended'
+      AND s.ended_at < :cutoff
+      AND NOT EXISTS (
+        SELECT 1 FROM webhook_deliveries d WHERE d.event_subscription_id = s.id)
+    """
+)
+
+
+def _delete_in_batches(session: Session, statement: Any, params: dict[str, Any], batch: int) -> int:
+    total = 0
+    for _ in range(PRUNE_MAX_BATCHES):
+        result = session.execute(statement, {**params, "batch": batch})
+        session.commit()  # short transactions: delivery never waits on a long lock
+        deleted = int(getattr(result, "rowcount", 0) or 0)
+        total += deleted
+        if deleted < batch:
+            break
+    return total
+
+
+def prune_expired(now: datetime | None = None) -> dict[str, int]:
+    """Delete finished deliveries (agents' and admin webhooks') and ended
+    event subscriptions older than ``delivery_retention_days``, in batches.
+    See the notes above for what is never deleted. Returns the counts; a run
+    that deleted anything writes one audit row."""
+    from purser.db import get_sessionmaker
+
+    retention = appsettings.effective().delivery_retention_days
+    moment = now or datetime.now(UTC)
+    cutoff = moment - timedelta(days=retention)
+    params = {"cutoff": cutoff}
+    with get_sessionmaker()() as session:
+        counts = {
+            "agent_deliveries": _delete_in_batches(
+                session, _PRUNE_AGENT_DELIVERIES, params, PRUNE_BATCH
+            ),
+            "admin_deliveries": _delete_in_batches(
+                session,
+                _PRUNE_ADMIN_DELIVERIES,
+                {**params, "news_window": webhook_data.NEWS_WINDOW},
+                PRUNE_BATCH,
+            ),
+            "subscriptions": _delete_in_batches(
+                session,
+                _PRUNE_SUBSCRIPTIONS,
+                {**params, "verified_before": moment - VERIFIED_FOR},
+                PRUNE_SUBSCRIPTION_BATCH,
+            ),
+        }
+        if any(counts.values()):
+            audit.record(
+                session,
+                actor_token_id=None,
+                action="event_delivery.prune",
+                entity_type="event_subscription",
+                after={**counts, "retention_days": retention},
+            )
+            session.commit()
+    return counts
+
+
+def prune_job() -> None:
+    """Scheduled daily (``webhooks.prune_daily``)."""
+    counts = prune_expired()
+    if any(counts.values()):
+        log.info("pruned delivery log", **counts)

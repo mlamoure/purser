@@ -37,6 +37,13 @@ MAX_TRACKED_KEYS = 10_000
 # computing ever-larger integers for a key that keeps failing.
 _MAX_DOUBLINGS = 30
 
+# Wrong setup codes one client address may send before it is locked out.
+SETUP_MAX_FAILURES = 5
+
+# Wrong password reset codes one client address may send (#785); there is no
+# per-email count (decision 164).
+RESET_IP_MAX_FAILURES = 20
+
 EMAIL = "email"
 IP = "ip"
 
@@ -46,10 +53,16 @@ Key = tuple[str, str]  # (EMAIL | IP, normalized value)
 class LoginThrottled(Exception):
     """The attempt was refused without a password check."""
 
-    def __init__(self, retry_after: int, limited_by: list[str]) -> None:
+    def __init__(
+        self, retry_after: int, limited_by: list[str], *, first_refusal: bool = True
+    ) -> None:
         super().__init__(f"sign-in throttled; retry after {retry_after}s")
         self.retry_after = retry_after
         self.limited_by = limited_by  # which dimensions are locked: email, ip
+        # Whether this is the first attempt refused by the lockout(s) in
+        # force. First-run setup audits only that one (#657), so a caller
+        # that keeps knocking during a lockout writes nothing more.
+        self.first_refusal = first_refusal
 
 
 @dataclass
@@ -57,6 +70,8 @@ class _Count:
     failures: int = 0
     last_failure: float = 0.0
     blocked_until: float = 0.0
+    # The lockout (its ``blocked_until``) an attempt was already refused by.
+    refused_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -127,6 +142,41 @@ class LoginThrottle:
             reset_seconds=settings.login_failure_reset_seconds,
         )
 
+    @classmethod
+    def for_setup(cls, settings: Settings) -> "LoginThrottle":
+        """The tracker for wrong setup codes on ``POST /auth/setup`` (issue
+        #657, decision 157): per client address only, because no account
+        exists yet to count by, with sign-in's backoff. The limit is fixed,
+        not a setting: an operator who switched sign-in throttling off did
+        not mean to open the one unauthenticated write to fast guessing."""
+        return cls(
+            max_failures=0,
+            ip_max_failures=SETUP_MAX_FAILURES,
+            backoff_seconds=settings.login_backoff_seconds,
+            backoff_max_seconds=settings.login_backoff_max_seconds,
+            reset_seconds=settings.login_failure_reset_seconds,
+        )
+
+    @classmethod
+    def for_password_reset(cls, settings: Settings) -> "LoginThrottle":
+        """The tracker for wrong reset codes on ``POST /auth/password/reset``
+        (issue #785, decision 164): per client address only, with sign-in's
+        backoff. No per-email count: the code's 80 bits are what stop a
+        guesser, and a per-email lockout would let anyone who knows an email
+        keep that person from redeeming their code (one wrong guess every 15
+        minutes holds it at the cap). Its own instance, so the person who
+        forgot a password and locked sign-in out trying old ones can still
+        redeem a code, and failed codes never lock sign-in. The limit is
+        fixed, not a setting, for the reason ``for_setup`` gives. A restart
+        clears it, the state being in memory."""
+        return cls(
+            max_failures=0,
+            ip_max_failures=RESET_IP_MAX_FAILURES,
+            backoff_seconds=settings.login_backoff_seconds,
+            backoff_max_seconds=settings.login_backoff_max_seconds,
+            reset_seconds=settings.login_failure_reset_seconds,
+        )
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._counts)
@@ -143,13 +193,19 @@ class LoginThrottle:
         with self._lock:
             wait = 0.0
             limited_by: list[str] = []
+            first_refusal = False
             for key in keys:
                 count = self._counts.get(key)
                 if count is not None and count.blocked_until > now:
                     wait = max(wait, count.blocked_until - now)
                     limited_by.append(key[0])
+                    if count.refused_until != count.blocked_until:
+                        count.refused_until = count.blocked_until
+                        first_refusal = True
             if limited_by:
-                raise LoginThrottled(max(1, math.ceil(wait)), limited_by)
+                raise LoginThrottled(
+                    max(1, math.ceil(wait)), limited_by, first_refusal=first_refusal
+                )
 
             charges: list[tuple[Key, float]] = []
             for key in keys:

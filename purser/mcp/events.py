@@ -31,6 +31,7 @@ tools share, and a refused handshake makes no outbound request.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any
@@ -129,17 +130,24 @@ async def _list(ctx: ServerRequestContext[Any, Any], params: EventsParams) -> di
 
 
 def _record_poll(caller: service.Caller, name: Any, result: dict[str, Any]) -> None:
-    """A poll that returned events is a disclosure: one call row, like a tool's."""
+    """A poll that returned events is a disclosure: one call row, like a
+    tool's. A webhook delivery of the same events writes its equivalent
+    (``service._record_delivered``, action ``mcp.events/deliver``). A poll
+    that passed an event it could not read records which (#757)."""
     principal = current_principal.get()
     event_type = event_catalog.get(name) if isinstance(name, str) else None
-    returned_amount = event_type is not None and any(
-        key in occurrence["data"] for occurrence in result["events"] for key in event_type.amounts
-    )
-    withheld = {
-        field for occurrence in result["events"] for field in occurrence["data"].get("withheld", [])
+    detail: dict[str, Any] = {
+        "method": "events/poll",
+        "event": name,
+        "ok": True,
+        "rows": len(result["events"]),
+        "identity": principal.identity if principal else None,
+        "privacy": service.privacy_record(event_type, result["events"]),
+        "completion_point": "events_poll",
     }
-    import uuid
-
+    if result.get("skipped"):
+        # Events passed because they could not be read (#757): which, by id.
+        detail["skipped"] = [entry["eventId"] for entry in result["skipped"]]
     audit.record_call(
         actor_token_id=caller.token_id,
         kind="read",
@@ -147,19 +155,7 @@ def _record_poll(caller: service.Caller, name: Any, result: dict[str, Any]) -> N
         entity_type="event",
         entity_id=None,
         request_id=uuid.uuid4(),
-        detail={
-            "method": "events/poll",
-            "event": name,
-            "ok": True,
-            "rows": len(result["events"]),
-            "identity": principal.identity if principal else None,
-            "privacy": privacy.audit_record(
-                requested=withheld,
-                withheld=withheld,
-                observed={privacy.AMOUNT} if returned_amount else set(),
-            ),
-            "completion_point": "events_poll",
-        },
+        detail=detail,
         channel="mcp",
         outcome="shared",
     )
@@ -179,7 +175,7 @@ async def _poll(ctx: ServerRequestContext[Any, Any], params: EventsParams) -> di
                 max_age_ms=params.max_age_ms,
                 max_events=params.max_events,
             )
-        if result["events"] and caller is not None:
+        if (result["events"] or result.get("skipped")) and caller is not None:
             _record_poll(caller, params.name, result)
         return result
 

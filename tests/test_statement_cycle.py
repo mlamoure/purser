@@ -22,7 +22,7 @@ from tests.test_schedules import (  # noqa: F401 (fixture re-export)
     with_card,
 )
 
-CARD = "liabilities.citicard"
+CARD = "liabilities.card"
 
 
 def _close_day() -> int:
@@ -144,7 +144,7 @@ class TestStatementCycleSizing:
             e["basis"]
             for day in forecast["days"]
             for e in day["events"]
-            if e["label"] == "Citi Card"
+            if e["label"] == "Example Card"
         ]
         assert bases[:2] == ["statement_close", "cycle_projection"]
         assert "statement_average" in bases[2:]
@@ -152,7 +152,7 @@ class TestStatementCycleSizing:
             e
             for day in forecast["days"]
             for e in day["events"]
-            if e["label"] == "Citi Card" and e["basis"] == "statement_average"
+            if e["label"] == "Example Card" and e["basis"] == "statement_average"
         ]
         # (700 + 500 + 300) / 3 statements on record.
         assert averages[0]["amount"] == "-500.0000"

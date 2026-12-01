@@ -3,8 +3,13 @@
 /* Theme tokens (#543). Every color the SPA paints comes from one of these:
  * components use the Tailwind utilities they generate (`text-success`,
  * `bg-warning-soft`, ...) and never a literal palette color, so the dark
- * scheme below re-colors the whole app. The scheme follows the OS
- * (prefers-color-scheme); there is no in-app switch.
+ * scheme below re-colors the whole app.
+ *
+ * Appearance (#818): the person picks System, Light or Dark (lib/theme.ts),
+ * stored in localStorage and set as `data-theme` on <html> by index.html
+ * before first paint. The dark values apply under `data-theme="dark"`, and
+ * for System under `prefers-color-scheme: dark` unless the choice is light.
+ * The two dark blocks must stay identical (theme.test.ts checks it).
  *
  * Contrast (WCAG AA, 4.5:1 for text) is checked for each text token on
  * background, card and muted, and for each `*-soft` badge pair, in both
@@ -30,6 +35,9 @@
   --color-warning: oklch(0.5 0.13 50);
   --color-warning-soft: oklch(0.96 0.06 90);
   --radius: 0.5rem;
+  /* Inter, bundled with the app (main.tsx imports @fontsource-variable/inter);
+   * the system stack is the fallback while it loads. */
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 :root {
@@ -40,8 +48,34 @@
   --chart-band: oklch(0.6 0.13 250 / 0.16);
 }
 
+/* Native controls follow the chosen scheme, not only the OS's. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-background: oklch(0.17 0.012 260);
+  --color-foreground: oklch(0.94 0.006 250);
+  --color-card: oklch(0.21 0.014 260);
+  --color-muted: oklch(0.27 0.014 260);
+  --color-muted-foreground: oklch(0.74 0.016 260);
+  --color-border: oklch(0.34 0.014 260);
+  --color-primary: oklch(0.76 0.13 165);
+  --color-primary-foreground: oklch(0.18 0.03 165);
+  --color-destructive: oklch(0.72 0.16 22);
+  --color-destructive-foreground: oklch(0.18 0.03 25);
+  --color-destructive-soft: oklch(0.32 0.08 22);
+  --color-ring: oklch(0.76 0.13 165);
+  --color-success: oklch(0.8 0.13 163);
+  --color-success-soft: oklch(0.32 0.06 165);
+  --color-warning: oklch(0.83 0.13 80);
+  --color-warning-soft: oklch(0.33 0.06 70);
+  --chart-band: oklch(0.7 0.12 250 / 0.3);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --color-background: oklch(0.17 0.012 260);
     --color-foreground: oklch(0.94 0.006 250);
     --color-card: oklch(0.21 0.014 260);
@@ -64,7 +98,10 @@
 
 body {
   @apply bg-background text-foreground antialiased;
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
+  /* Money is no longer monospace (#818): tabular figures keep columns of
+   * amounts lined up in the proportional face. */
+  font-variant-numeric: tabular-nums;
 }
 
 /* Tailwind's default placeholder is the text color at half strength, which

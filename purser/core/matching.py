@@ -311,13 +311,13 @@ _MIN_COUNTERPARTY_LEN = 4
 def has_transfer_signal(*, text: str, counterparty_name: str) -> bool:
     """True when a transaction's text names the transfer for us: it carries a
     transfer/payment-style keyword token, or it mentions the counterparty
-    account by name ("CITICARD ONLINE" seen from checking, when the card
-    account is named "Citi Card").
+    account by name ("EXAMPLECARD ONLINE" seen from checking, when the card
+    account is named "Example Card").
 
     Counterparty matching is boundary-aware, never bare substring — an
-    account named "Chase" must not match "PURCHASE RETURN". Two forms hit:
+    account named "Ridge" must not match "BRIDGE TOLL". Two forms hit:
     the name as a whole-token phrase, or a text token that IS (or starts
-    with) the space-squashed name ("citicard" ~ "Citi Card").
+    with) the space-squashed name ("examplecard" ~ "Example Card").
 
     The amount+window pairing stays the primary gate; this signal is what
     promotes a candidate pair to a deterministic auto-link (DESIGN §5).
@@ -331,8 +331,8 @@ def has_transfer_signal(*, text: str, counterparty_name: str) -> bool:
     return mentions_counterparty(text, counterparty_name)
 
 
-# Tokens too generic to identify an account on their own ("Citi Card" is
-# identified by "citi", never by "card").
+# Tokens too generic to identify an account on their own ("Example Card" is
+# identified by "example", never by "card").
 _GENERIC_NAME_TOKENS: frozenset[str] = frozenset(
     {"card", "cards", "credit", "bank", "loan", "auto", "account", "savings", "checking", "the"}
 )
@@ -341,11 +341,11 @@ _GENERIC_NAME_TOKENS: frozenset[str] = frozenset(
 def mentions_counterparty(text: str, counterparty_name: str, *, loose: bool = False) -> bool:
     """Does the text name the counterparty account? Strict (the auto-link
     test): the whole name as a phrase, or a token that is/starts with the
-    space-squashed name ("citicard" ~ "Citi Card"). ``loose`` (the
+    space-squashed name ("examplecard" ~ "Example Card"). ``loose`` (the
     new-liability scan, #234) additionally accepts the name's first
-    identifying token as a whole token — "CITI AUTOPAY" names "Citi Card" —
-    still boundary-aware, never a bare substring, and never on a generic
-    token like "card" or "bank"."""
+    identifying token as a whole token — "EXAMPLE AUTOPAY" names
+    "Example Card" — still boundary-aware, never a bare substring, and never
+    on a generic token like "card" or "bank"."""
     normalized = ledger.normalize_payee(text)
     counterparty = ledger.normalize_payee(counterparty_name)
     if not normalized or not counterparty:

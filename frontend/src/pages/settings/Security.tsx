@@ -115,7 +115,8 @@ function RecordKeyAction() {
       <div className="mb-4 rounded-md border border-border p-3">
         <p className="mb-3 text-sm text-muted-foreground">
           Store this key in your password manager. Once you confirm, Purser never shows it
-          again: it lives only in your environment (<code>PURSER_ENCRYPTION_KEY</code>).
+          again: it lives only in your deployment (<code>PURSER_ENCRYPTION_KEY</code> or its
+          key file).
         </p>
         <RecordKeyPanel
           keyInfo={keyInfo}
@@ -185,7 +186,8 @@ function EncryptionCard({ initial }: { initial: ConfigOut }) {
       ) : (
         <p className="mb-2 text-sm text-destructive">
           Purser could not read back its test value with the current key. Check that{" "}
-          <code>PURSER_ENCRYPTION_KEY</code> is the key this database was set up with.
+          <code>PURSER_ENCRYPTION_KEY</code> (or its key file) holds the key this database was
+          set up with.
         </p>
       )}
       <p className="mb-2 text-sm text-muted-foreground">

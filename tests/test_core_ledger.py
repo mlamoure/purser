@@ -429,7 +429,7 @@ def test_status_machine() -> None:
 
 def test_path_label() -> None:
     assert core.path_label("Dining Out") == "dining_out"
-    assert core.path_label("Citi® Card") == "citi_card"
+    assert core.path_label("Example® Card") == "example_card"
     with pytest.raises(ValueError):
         core.path_label("!!!")
 

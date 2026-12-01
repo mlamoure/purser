@@ -23,21 +23,27 @@ from purser.privacy import NOTHING, Emits
         amount=("rows[].amount",),
     ),
 )
-async def review_batch(limit: int = 10, account: str | None = None) -> dict[str, Any]:
-    """The transactions that need review, newest first (at most 25), with
-    `total` and `remaining`. A row needs review for one `reason`:
+async def review_batch(
+    limit: int = 10, account: str | None = None, reason: str | None = None, offset: int = 0
+) -> dict[str, Any]:
+    """The transactions that need review, newest first (at most 25 a call),
+    with `total` and `remaining` (the rows after this page). reason keeps
+    one reason's rows; offset skips the rows of earlier pages, so paging
+    with offset reaches every row. A row needs review for one `reason`:
     uncategorized (a bank-sync row with no category: categorize it with
     update_transaction, and propose_rule when the payee will recur) or
     reconciliation_adjustment (the difference a reconcile posted: recategorize
     or split it to what it really was, or accept_reconciliation_adjustment
     when it is right as it is). Each row carries its account, payee,
-    description, amount, status, category and the financial notes linked to
-    its account or payee. A fixed row leaves the list by itself."""
+    description, amount, status and category. A fixed row leaves the list by
+    itself."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import review as review_service
 
-        return review_service.batch(session, limit=limit, account_ref=account)
+        return review_service.batch(
+            session, limit=limit, account_ref=account, reason=reason, offset=offset
+        )
 
     return await _run(op)
 
@@ -50,9 +56,11 @@ async def accept_reconciliation_adjustment(
     longer needs review: use it when the difference a reconcile posted is
     right and nothing explains it better (otherwise recategorize or split the
     row). transaction_id is the adjustment (review_batch reason
-    reconciliation_adjustment). note (200 characters or fewer) says why and
-    goes on the audit record. Idempotent: created=false when it was already
-    accepted. A row that is no reconciliation adjustment is refused."""
+    reconciliation_adjustment). note (200 characters or fewer) says why: it
+    goes on the audit record and is shown in the row's history
+    (get_transaction_history) to every caller who may read the row.
+    Idempotent: created=false when it was already accepted. A row that is no
+    reconciliation adjustment is refused."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import reconciliation
@@ -70,5 +78,48 @@ async def accept_reconciliation_adjustment(
             "accepted_at": accepted.accepted_at.isoformat(),
             "created": accepted.created,
         }
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
+async def recategorize_with_ai(transaction_ids: list[str], dry_run: bool = False) -> dict[str, Any]:
+    """Ask the AI provider the person configured to categorize the
+    transactions you choose, with or without a category (write scope; 1 to
+    100 ids a call). Use it when the person asks for the model's answer on
+    particular rows; when you know the category yourself, set it with
+    update_transaction. Each transaction is one request from Purser to that
+    provider (its payee, description and amount, and the category and
+    account names). The model is asked directly: rules and earlier choices
+    for the payee are not consulted, and the daily limit on automatic
+    categorization does not apply. An answer is applied only at or above the
+    confidence floor (at least 0.85 for a transfer, shown as [account path]):
+    a pending transaction changes in place, a posted one becomes a reversal
+    plus a replacement, and current_id is the transaction that carries the
+    category now. results has one entry per id, in order, with outcome:
+    changed (old_category, new_category, confidence), unchanged (the model
+    chose the category it has), below_confidence (suggested_category,
+    confidence, threshold; nothing written), no_answer (the reply was
+    unusable), refused (the transaction cannot take the answer; reason),
+    skipped (never sent: a split, a transfer, a securities trade, a balance
+    adjustment or starting balance, a closed account, a replaced or unknown
+    transaction; reason) or not_asked (the provider failed; provider_error
+    says how, and the transactions before it keep their outcome). counts
+    totals the outcomes and asked is how many the provider answered.
+    dry_run=true asks and answers without writing anything. Refused when no
+    AI provider is configured (Settings -> Categories -> AI categorization)."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import categorize
+
+        result = categorize.ask(
+            session,
+            transaction_ids=transaction_ids,
+            dry_run=dry_run,
+            token=_token_row(session, _principal()),
+        )
+        if dry_run:
+            session.rollback()
+        return result
 
     return await _run(op)

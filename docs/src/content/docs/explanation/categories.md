@@ -70,14 +70,15 @@ The set is **finite by design**. You may rename, re-describe, and add categories
 and delete any that are unused, but re-parenting and path renames are not
 supported in v1. The AI classifier picks from a closed list — the existing tree
 plus your own accounts in brackets (see below) — and can never invent a
-category. Agents have no category-creation tool, and creating a category is
-an admin-UI action, so the taxonomy stays curated rather than sprawling into a
-thousand near-duplicates.
+category. Agents have no tool that creates a category: a person adds one in
+the Purser UI (**Settings -> Categories**) or over REST (`POST /categories`),
+so the taxonomy stays curated rather than sprawling into a thousand
+near-duplicates.
 
 Category paths stay put — schedule templates store them — but a **real**
 account can move. `PATCH /accounts/{id}` with a new `path` moves it and every
 account beneath it, keeping their relative paths: a card created at
-`citicard` becomes `liabilities.citicard`. History and balances follow,
+`card` becomes `liabilities.card`. History and balances follow,
 because transactions point at accounts by id. A destination that another
 account already occupies is a 409. A destination under a category root such
 as `expenses` is refused, because subtree totals there would count the
@@ -96,6 +97,35 @@ memory, learned from your accepted history, runs **at import time**: when Purser
 has seen a payee before, the new row arrives already categorized, and no
 correction is ever needed. The optional [AI classifier](../../reference/configuration/)
 handles only the misses. See design section 11 for that pipeline.
+
+## Balance adjustments
+
+One category is not spending: **Reconciliation Adjustments**,
+`expenses.reconciliation_adjustments`. It holds every correction of a
+balance: the difference a [reconciliation](../../how-to/reconcile-an-account/)
+posts, and the lines an import names balance-only (a loan's first balance or
+its payoff, a reconcile plug from Quicken, see
+[Balance adjustments](../../how-to/import-qif-csv/#balance-adjustments)).
+Each one is a real transaction on its date, so every account's balance is
+right on every date, but none of them is money spent or received.
+
+So no spending total, month, payee group, category total, budget actual or
+income-against-spending figure counts it, on the Spending page, the Overview,
+budgets, the agent's tools or the Grafana spending view. Where it would have
+appeared, it is shown on its own line instead: `balance_adjustments` beside the
+spending summary, a category rollup and a budget's report, and a line under the
+Spending page's tiles and the budget table. Ask for the category itself
+(`category=expenses.reconciliation_adjustments`) to list it like any other.
+You can still give one of its transactions another category when you find
+what it really was; a budget line on it is refused. Purser never files a new
+row there on its own: payee memory does not learn it and the AI categorizer is
+not offered it, so a lender whose adjustments you imported does not send its
+next fee there.
+
+This changed in 2026.12.0: before it, reconciliation
+adjustments counted as spending. A ledger that has reconciled with a
+difference shows lower spending (or higher, for an adjustment that added
+money) in the periods those adjustments fall in.
 
 ## The bracket duality
 

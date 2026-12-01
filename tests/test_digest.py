@@ -117,7 +117,7 @@ class TestDigestShaping:
                 type_="recurring.price_changed",
                 entity_type="schedule",
                 entity_id=uuid.uuid4(),
-                payload={"payee": f"Svc {i}", "delta": "1.00", "schedule_id": str(i)},
+                payload={"payee": f"Svc {i}", "delta": "1.00", "schedule_id": f"s-{i}"},
             )
         db_session.commit()
         result = digest.whats_new(db_session, materiality=Decimal("50"))
@@ -342,7 +342,7 @@ class TestUpcoming:
             )
             for name, type_, path in [
                 ("Checking", "checking", "assets.checking"),
-                ("Citi Card", "credit_card", "liabilities.citicard"),
+                ("Example Card", "credit_card", "liabilities.card"),
                 ("Savings", "savings", "assets.savings"),
             ]
         )
@@ -382,12 +382,12 @@ class TestUpcoming:
 
         # Checking pays the card: the schedule's own (checking) leg is -500.
         payment = instance(
-            "Citi payment",
+            "Example Card payment",
             checking.id,
             card.id,
             "-500.00",
             "assets.checking",
-            "liabilities.citicard",
+            "liabilities.card",
         )
         # A sweep INTO checking from savings: checking's leg is +200, an inflow.
         instance(
@@ -399,7 +399,7 @@ class TestUpcoming:
         assert upcoming["items"] == [
             {
                 "date": due.isoformat(),
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "amount": "-500.0000",
                 "transaction_id": str(payment),
             }

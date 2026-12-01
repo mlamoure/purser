@@ -28,6 +28,8 @@ from typing import Any
 from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.orm import Session, aliased
 
+from purser import voids
+from purser.db import id_in
 from purser.models import Account, Match, Posting, Transaction
 
 # A chain is a handful of corrections long; the walks stop here even if a
@@ -56,7 +58,7 @@ def _corrections(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID
         for replaced, corrected in session.execute(
             select(replacement.id, reversal.reverses_id)
             .join(reversal, reversal.id == replacement.reverses_id)
-            .where(replacement.id.in_(list(ids)), reversal.reverses_id.is_not(None))
+            .where(id_in(replacement.id, ids), reversal.reverses_id.is_not(None))
         ).all()
         if corrected is not None
     }
@@ -108,7 +110,7 @@ def _earlier_sightings(session: Session, ids: Collection[uuid.UUID]) -> dict[uui
         return {}
     stmt, _, later = _sightings()
     found: dict[uuid.UUID, uuid.UUID] = {}
-    for earlier_id, later_id in session.execute(stmt.where(later.id.in_(list(ids)))).all():
+    for earlier_id, later_id in session.execute(stmt.where(id_in(later.id, ids))).all():
         found.setdefault(later_id, earlier_id)
     return found
 
@@ -121,7 +123,7 @@ def _later_sightings(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.
     stmt, earlier, _ = _sightings()
     return {
         earlier_id: later_id
-        for earlier_id, later_id in session.execute(stmt.where(earlier.id.in_(list(ids)))).all()
+        for earlier_id, later_id in session.execute(stmt.where(id_in(earlier.id, ids))).all()
     }
 
 
@@ -136,7 +138,7 @@ def _replacements(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUI
         for corrected, replaced in session.execute(
             select(reversal.reverses_id, replacement.id)
             .join(replacement, replacement.reverses_id == reversal.id)
-            .where(reversal.reverses_id.in_(list(ids)))
+            .where(id_in(reversal.reverses_id, ids))
         ).all()
         if corrected is not None
     }
@@ -166,6 +168,20 @@ def current_rows(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID
     return current
 
 
+def has_later_row(session: Session, row_id: uuid.UUID) -> bool:
+    """Whether :func:`current_rows` would step on from ``row_id``: a caller
+    can tell a walk that stopped at the hop cap from one that reached the
+    row carrying the bank line now."""
+    return bool(_forward(session, [row_id]))
+
+
+def has_earlier_row(session: Session, row_id: uuid.UUID) -> bool:
+    """Whether :func:`ancestry` would step back from ``row_id``: a caller can
+    tell a walk that stopped at the hop cap from one that reached the first
+    sighting."""
+    return bool(_corrections(session, [row_id]) or _earlier_sightings(session, [row_id]))
+
+
 def correction_ancestry(
     session: Session, ids: Collection[uuid.UUID]
 ) -> dict[uuid.UUID, list[uuid.UUID]]:
@@ -191,6 +207,33 @@ def correction_roots(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.
         row_id: (ancestors[-1] if ancestors else row_id)
         for row_id, ancestors in correction_ancestry(session, ids).items()
     }
+
+
+def correction_chains(
+    session: Session, ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """``{row: every row of its correction chain}`` — the chain's root (the
+    first row, :func:`correction_roots`) and every replacement a correction
+    wrote since, whichever of them ``row`` is; reversal halves are left out.
+    One bank line, however often it was corrected and from whichever of its
+    rows the question starts (#824 round 3): a match stays on the row it was
+    decided on, so "does this bank line settle a bill" reads all of them.
+    ``ids`` are not reversals."""
+    roots = correction_roots(session, ids)
+    members = {root: {root} for root in roots.values()}
+    frontier = {root: root for root in members}  # {row to step from: its root}
+    for _ in range(_MAX_HOPS):
+        step = _replacements(session, set(frontier))
+        if not step:
+            break
+        frontier = {
+            replaced: frontier[corrected]
+            for corrected, replaced in step.items()
+            if replaced not in members[frontier[corrected]]
+        }
+        for replaced, root in frontier.items():
+            members[root].add(replaced)
+    return {row_id: members[root] for row_id, root in roots.items()}
 
 
 def ancestry(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, list[uuid.UUID]]:
@@ -253,7 +296,7 @@ def open_pending_successors(
         .join(Posting, Posting.transaction_id == Transaction.id)
         .join(Account, Account.id == Posting.account_id)
         .where(
-            Transaction.id.in_(list(ids)),
+            id_in(Transaction.id, ids),
             Transaction.status == "pending",
             Transaction.origin == "import",
             Transaction.superseded_by.is_(None),
@@ -272,6 +315,7 @@ def open_pending_successors(
                 Transaction.status == "posted",
                 Transaction.origin == "import",
                 Transaction.reverses_id.is_(None),  # neither a reversal nor a replacement
+                ~voids.voided_clause(),  # a voided bank row carries nothing on (decision 174)
                 Posting.account_id == account_id,
                 Posting.amount == amount,
                 Transaction.date >= pending_date - window,

@@ -10,11 +10,46 @@ import unicodedata
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date as date_type
+from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
 QUANT = Decimal("0.0001")
+
+# The dates a ledger row can carry: what a person or an agent may enter, what
+# a file import reads (the Quicken reader, QIF and CSV) and what a bank feed's
+# row may state (Plaid's investment transactions). A date outside them is no
+# plausible ledger date, and every derived date (the day before an account's
+# earliest row, a window back from a row) stays representable from them.
+EARLIEST_DATE = date_type(1900, 1, 1)
+LATEST_DATE = date_type(2100, 12, 31)
+
+
+def date_in_range(day: date_type) -> bool:
+    """Whether ``day`` is between ``EARLIEST_DATE`` and ``LATEST_DATE``."""
+    return EARLIEST_DATE <= day <= LATEST_DATE
+
+
+def date_range_problem(day: date_type, what: str = "a transaction's date") -> str | None:
+    """Purser's words for a date outside the range (``what`` names it), or
+    None."""
+    if date_in_range(day):
+        return None
+    return (
+        f"{what} must be between {EARLIEST_DATE.isoformat()} and "
+        f"{LATEST_DATE.isoformat()} (got {day.isoformat()})"
+    )
+
+
+def days_before(day: date_type, days: int = 1) -> date_type:
+    """``day`` less ``days``, never before the first date Python represents:
+    a row stored before the range existed (or a sentinel) must never make
+    the arithmetic on it overflow."""
+    if (day - date_type.min).days <= days:
+        return date_type.min
+    return day - timedelta(days=days)
+
 
 # Account types of SYSTEM virtual accounts (#390 phase 1b, decision 103):
 # virtual like a category, but never a category anyone chooses. One today:
@@ -76,8 +111,8 @@ def expand_flat(
     """Expand the flat form into a balanced pair.
 
     Sign convention (DESIGN §3.3): the flat amount is the real account's
-    delta; the category absorbs the negation. citicard -14.00 dining →
-    postings (citicard -14.00, expenses.dining +14.00).
+    delta; the category absorbs the negation. card -14.00 dining →
+    postings (card -14.00, expenses.dining +14.00).
     """
     amt = quantize(amount)
     return [

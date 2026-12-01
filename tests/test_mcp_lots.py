@@ -382,3 +382,84 @@ def test_vest_requires_explicit_withholding(
         ],
     )
     assert "error" in missing and "withheld_quantity" in missing["error"]
+
+
+def test_record_buy_links_the_captured_lot(live_server: LiveServer, tokens: dict[str, str]) -> None:
+    """record_buy (#639, decision 167): an unlinked buy beside a captured
+    lot is refused; the purchase links it and moves the cash once; a repeat
+    is refused; the answer fits the budget."""
+    bought_on = _as_of() - timedelta(days=5)
+    row = {
+        "external_ref": "SYN-BUY1",
+        "acquired_on": bought_on.isoformat(),
+        "quantity": "4",
+        "plan": "Synthetic plan",
+        "acquisition": "plan_purchase",
+    }
+    args = _capture_args([row], positions=[{"symbol": "SYNB", "lots": [row]}])
+    [preview] = _mcp_call(live_server.url, tokens["agent"], [("upsert_lots", args)])
+    [done] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [("upsert_lots", {**args, "dry_run": False, "expect_hash": preview["plan_hash"]})],
+    )
+    assert done["applied"]
+    buy = {
+        "account": "assets.plan",
+        "symbol": "synb",
+        "quantity": "4",
+        "price": "25",
+        "fees": "1",
+        "trade_date": bought_on.isoformat(),
+        "funded_from": "cash",
+        "lot": "SYN-BUY1",
+    }
+    [denied] = _mcp_call(live_server.url, tokens["reader"], [("record_buy", buy)])
+    assert "error" in denied and "write" in denied["error"]
+    [beside, dry, real] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [
+            ("record_buy", {k: v for k, v in buy.items() if k != "lot"}),
+            ("record_buy", {**buy, "dry_run": True}),
+            ("record_buy", buy),
+        ],
+    )
+    assert "possible_duplicate" in beside["error"] and real["lot"]["lot_id"] in beside["error"]
+    assert dry["dry_run"] and dry["event_id"] is None and dry["already_recorded"] is None
+    assert dry["lot"] == real["lot"]
+    assert real["lot"]["linked"] and not real["lot"]["opened"] and real["lot"]["basis_filled"]
+    # The capture's recount already held the shares: today's count is unchanged.
+    assert real["position"]["quantity_before"] == real["position"]["quantity_after"] == "4"
+    assert real["cash"]["amount"] == "-101.00"
+    assert real["cash"]["settle_on"] == bought_on.isoformat()
+    assert len(json.dumps(real)) / 4 < 500  # guardrail 6
+    [again, page] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [
+            ("record_buy", buy),
+            ("list_lots", {"account": "assets.plan", "symbol": "SYNB"}),
+        ],
+    )
+    assert "lot_linked" in again["error"]
+    [lot] = page["lots"]
+    assert lot["linked_by"] == real["event_id"]
+    # A first purchase of another symbol opens its position, moving no cash.
+    [first] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [("record_buy", {**buy, "symbol": "SYNC", "lot": None, "funded_from": "none"})],
+    )
+    assert first["opened_position"] and first["cash"] is None and first["lot"] is None
+    assert first["position"]["quantity_after"] == "4"
+    # Lot arguments on a position that tracks no lots would start lot
+    # tracking: refused unless asked for, and said when it happens.
+    later = {**buy, "symbol": "SYNC", "lot": None, "funded_from": "none", "plan": "Plan B"}
+    [refused, started] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [("record_buy", later), ("record_buy", {**later, "start_lot_tracking": True})],
+    )
+    assert "start_lot_tracking" in refused["error"]
+    assert started["lot"]["opened"] and started["lot"]["started_tracking"]

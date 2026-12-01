@@ -246,3 +246,64 @@ describe("SplitEditor (#590)", () => {
     expect(apiMock.PUT).not.toHaveBeenCalled();
   });
 });
+
+describe("SplitEditor account line states (#627)", () => {
+  const detail = (account: Record<string, unknown>) =>
+    ok({
+      id: "tx-s",
+      amount: "2500.0000",
+      split: {
+        account_path: "assets.checking",
+        lines: [
+          { target: "income.salary", kind: "category", amount: "3100.0000", memo: null, backing_ids: [] },
+          { target: "[assets.retirement]", kind: "account", amount: "-600.0000", memo: null, ...account },
+        ],
+      },
+    });
+  const candidates = ok({ account: "assets.retirement", window_days: 7, amount: "600.00", candidates: [] });
+
+  it("says a line is waiting for its row, and links the card that offers one", async () => {
+    names();
+    mockApi({
+      "GET /transactions/{tx_id}": detail({ backing_ids: [], unbacked: true, suggestion_id: "s-sb" }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+    });
+    renderWithProviders(<SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />);
+    expect(await screen.findByText("Waiting for a row on Example 401(k).")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "A row may be its other side" })).toHaveAttribute(
+      "href",
+      "/needs-attention?type=possible_transfers&card=s-sb",
+    );
+  });
+
+  it("says a line was backed automatically, and Detach undoes it", async () => {
+    names();
+    mockApi({
+      "GET /transactions/{tx_id}": detail({
+        backing_ids: ["row-1"],
+        unbacked: false,
+        backed_automatically: { at: "2026-11-26T09:00:00Z", suggestion_id: "s-auto" },
+      }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+      "POST /suggestions/{suggestion_id}/undo": ok({}),
+    });
+    const { user } = renderWithProviders(
+      <SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />,
+    );
+    expect(await screen.findByText("Backed automatically on Nov 26, 2026.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Detach" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/undo", {
+      params: { path: { suggestion_id: "s-auto" } },
+    });
+  });
+
+  it("says a line is backed by the rows chosen for it", async () => {
+    names();
+    mockApi({
+      "GET /transactions/{tx_id}": detail({ backing_ids: ["row-1", "row-2"], unbacked: false }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+    });
+    renderWithProviders(<SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />);
+    expect(await screen.findByText("Backed by 2 bank rows on Example 401(k).")).toBeInTheDocument();
+  });
+});

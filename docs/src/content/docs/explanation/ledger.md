@@ -13,11 +13,11 @@ guarantee that source data or categorization is correct.
 Clients — human or agent — submit the flat form a person thinks in:
 
 ```json
-{ "account": "citicard", "date": "2026-07-01", "amount": "-14.00",
+{ "account": "card", "date": "2026-07-01", "amount": "-14.00",
   "payee": "Chipotle", "category": "expenses.dining" }
 ```
 
-The server expands every write into a balanced posting pair (`citicard`
+The server expands every write into a balanced posting pair (`card`
 -14.00, `expenses.dining` +14.00). Postings per transaction sum to zero per
 currency — enforced in the application layer with a database trigger as
 backstop. Reads return the flat view by default; full postings are available
@@ -49,25 +49,38 @@ lists its lines. See [Split a transaction](../../how-to/split-transactions/).
 
 Every transaction moves through `expected -> pending -> posted -> void`:
 
-- **expected** — future entries: manual bills, materialized schedule
-  instances, and the rows a [QIF or CSV file](../../how-to/import-qif-csv/) marks
-  uncleared. Estimates, consumed by the matcher and forecaster.
-- **pending** — rows the bank feed reports as not yet cleared, and manual or
-  agent entries the bank has not posted yet. Freely editable.
+- **expected** — entries the bank has not reported: manual bills, a
+  transaction you [entered by hand](../../explanation/matching/#manual-entry)
+  on an account a bank feed fills, materialized schedule instances, and the
+  rows a [QIF or CSV file](../../how-to/import-qif-csv/) marks uncleared.
+  Estimates, consumed by the matcher and forecaster.
+- **pending** — rows the bank feed reports as not yet cleared, and rows an
+  agent or an API client creates without a status (`pending` is the default
+  of `POST /transactions` and `create_transaction`). Freely editable.
 - **posted** — **immutable**. Any change, including recategorization,
   executes as an atomic reversal + replacement pair linked via
   `reverses_id`. The flat view collapses the chain; the ledger keeps the
   forensic history. The database allows exactly one mutation of a posted
   row: voiding it with a lineage link in the same statement.
 - **void** — dead rows kept for lineage: superseded expecteds, merged
-  transfer halves, vanished pendings, reversal legs.
+  transfer halves, vanished pendings, reversal legs, and pendings you voided.
+
+A posted row that should not count at all (a duplicate the bank delivered
+twice, an information-only row) is never deleted or bare-voided. Voiding it is
+a **correction to zero**: the standard reversal plus a replacement whose legs
+are both zero, so the original stays in the ledger with its bank identity and
+the pair nets to zero in every balance. The reason is kept beside the row, so
+an archive repair keeps the void, and restoring it is one more correction
+back to the original amount.
 
 Corrections to posted transactions are recorded as ledger events with an
-audit trail.
+audit trail. A transaction's history (who or what created it, and every
+change across its correction chain) is one read: see
+[A transaction's history](../../explanation/security/#a-transactions-history).
 
-In the admin app's register, changing a posted row's category is just that:
-there is no confirmation step. The corrected row shows **Corrected · Undo**,
-and Undo puts the previous category back the only way a posted row allows, as
+In the Purser UI's register, changing a posted row's category is just that:
+there is no confirmation step. The corrected row shows **Changed from** the
+previous category and **Undo**, and Undo puts the previous category back the only way a posted row allows, as
 one more reversal + replacement. Both corrections stay in the ledger and the
 audit log.
 

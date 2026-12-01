@@ -2,11 +2,12 @@
 name: weekly-review
 description: >-
   Run a weekly money check-in with Purser: what changed since the last one
-  (whats_new), then everything waiting for the user to decide (needs_attention):
-  suggestions to accept or reject, scheduled transactions the bank has not
-  shown, and transactions that need review, decided one at a time with the
-  user. Use when the user asks for a weekly review or check-in, "what needs my
-  attention?", "anything I should look at?", or to clear Purser's inbox.
+  (whats_new), then what needs the user's attention (needs_attention):
+  problems such as late bills first, then what only the user can decide,
+  decided one at a time with the user, with recommendations offered as
+  optional. Use when the user asks for a weekly review or check-in, "what
+  needs my attention?", "anything I should look at?", or to clear Purser's
+  inbox.
 license: AGPL-3.0-only
 ---
 
@@ -22,29 +23,40 @@ only, report and give the links.
 Call `whats_new(since_cursor=<the cursor from your last review>)`; a first call
 without a cursor looks back 7 days. Keep the `cursor` it returns for next
 time. Narrate in your own words, most important first: projected shortfalls,
-bank feed problems (a login to renew at the bank), budget overages, bills
+bank feed problems (a login to renew at the bank), a bank that re-sent rows
+with the opposite sign (`sign_changes`) or a balance adjustment that looks
+like rows with the wrong sign (`suspect_true_ups`), budget overages, bills
 confirmed with a difference, price changes, then the rest in a sentence. Every
 line carries its entity id, so you can drill into one without a search.
 
 ## 2. What needs a decision
 
-Call `needs_attention()` (pass `account` for one account, `kind` for one
-group, `limit` for more than the default 3 items per group, up to 10). It
-returns the Dashboard's "Needs attention" card as data: `total` (what waits
-for a decision), then `groups` in the card's order, each with its `key`,
-`title` (use it as written), exact `count`, `url` and its first `items`. Only
-groups with something in them are listed. When a group has more than it
-lists, its `more` is the ready-made call that pages the rest
-(`{tool, arguments}`: `list_suggestions` with `sort="oldest"` and an
-`offset`, `list_unmatched`, or `review_batch`); `truncated` means the
-response budget left an item out. Start with the headline it returns, then go
-group by group.
+Call `needs_attention()` (pass `account` for one account, `kind` with a type
+key for one type, `limit` for more than the default 3 items per type, up to
+10). It returns the web app's Needs attention page as data: `total`, then
+`groups`, one per type with something in it, in the page's order. Each group
+has its `key`, `title` and `help` (use them as written), `level`, exact
+`count`, `counted`, `url` and its first `items`. When a group has more than it
+lists, its `more` is the ready-made call that pages the rest (`{tool,
+arguments}`: `list_suggestions` with `sort="oldest"` and an `offset`,
+`list_unmatched`, or `review_batch`); `truncated` means the response budget
+left an item out. Start with the headline it returns, then go type by type.
+
+**What counts.** Every type has a level: `problem` (something may be wrong),
+`decide` (only the user can decide), `recommended` (optional) and `done`
+(already done, nothing to decide). `total` counts the problem and decide
+items only; it is the number the user sees on the Needs attention link.
+Recommendation and done types have their own `count` and add nothing to `total`
+(their `counted` is 0). Walk the types in the order they come: problems
+first, then decisions; then offer the recommendations as optional ("there are
+also 3 category rules you could add, if you like"), never as something
+overdue; then mention what was done automatically.
 
 **In an MCP Apps host** (one that draws Purser's widgets), `needs_attention`
 draws as the Needs attention widget, with each item's buttons. The person's
 clicks there are real decisions, made with your token. After calling it, let
 the person decide in the widget; it then tells you which items were decided
-(group, id and the button's label), so do not decide those again. Never call
+(type, id and the button's label), so do not decide those again. Never call
 `attention_details` yourself: it exists for the widget only.
 
 **Anywhere else**, render the actions as buttons yourself. For each item (in
@@ -53,7 +65,7 @@ a messaging app, one message per item):
 1. Say what it is in one line, from the item: a suggestion's `headline`, or a
    bill's or a row's payee, account, amount and date.
 2. Offer its `actions` as the choices, each action's `label` as the button
-   text. Labels are fixed words (the admin app's buttons) and never contain a
+   text. Labels are fixed words (the Purser UI's buttons) and never contain a
    payee, a description or an amount.
 3. When the user picks one, call the action's `tool` with its `arguments`
    unchanged, after adding a value for every name in `needs`: a category path
@@ -67,58 +79,130 @@ Decide only what the user chose. A suggestion is the user's decision: never
 accept, reject or snooze one on your own initiative. If they say "accept all
 of these", act on exactly the items they meant, one call each.
 
-## The groups
+## The types
 
-- **Scheduled transactions not seen** (`late_bills`): past their date with no
-  bank row yet. Check the account before acting: it may simply be late.
-  "Mark paid" (`match(expected_id, posted_id)`) needs the bank row that paid
-  it, from `search_transactions` on that account; "Skip" (`skip_instance`) is
-  "not this month" and is offered only for a schedule's occurrence.
-- **Confirm scheduled transactions**: the bank posted a row Purser thinks is a
-  scheduled one. Confirming accepts the bank's amount; rejecting means the
-  matcher never pairs those two rows again. When the same bill keeps varying
-  a little and the user says "always accept it", that is the schedule's
-  auto-confirm rule (the bills-and-card-statements skill), set only when they
-  ask.
-- **Price changes**: a fixed bill (a subscription, say) now posts at a new
-  amount. Accepting updates the schedule's amount to the new price;
-  rejecting dismisses that price, which is not raised again.
-- **Possible transfers**: two bank rows that may be one movement between the
-  user's accounts. Accepting merges them into one transfer; rejecting means
-  "not a transfer".
-- **Split like last time**: a new row from a payee the user split before. It
-  can be accepted as offered, or with changed lines (the splits-and-paychecks
-  skill).
-- **Suggested scheduled transactions**: a pattern Purser found, or a schedule
-  an agent proposed. Accepting adds it to the forecast.
-- **Transfer rules** and **Securities trade rules**: accepting creates a
-  draft rule that does nothing until a person activates it in the admin app.
-  Say so.
-- **Confirmed automatically** (`auto_confirmed`): bank rows a schedule's
-  auto-confirm rule settled in the last 7 days, with their `variance`. Nothing
-  to decide and no buttons; mention a difference that looks wrong and give its
-  `url` (sending it back to review is done in the admin app).
-- **Transactions that need review** (`review`): a bank-sync row with no
-  category, or a reconciliation adjustment nobody has explained. The group
-  counts them `by_reason`, names the `accounts` with their register links,
-  and lists rows newest first with their `reason`; `review_batch(account)`
-  lists the rest. "Set category" and "Accept" are its buttons.
-  - No category: `update_transaction(transaction_id, category=<path>)`. When
-    the payee will recur, propose a rule matching the bank's wording: check
-    it with `preview_rule(match_field="payee", match_mode="contains",
-    match_text=<the payee's wording>)`, then `propose_rule(type="categorize",
-    category=<path>, match_field="payee", match_mode="contains",
-    match_text=<the same>)`. It stays a draft unless the user asked for it to
-    run (`activate=true`).
-  - Reconciliation adjustment: recategorize or split it to what it really
-    was, or `accept_reconciliation_adjustment(transaction_id, note)` when the
-    user says it is right as it is.
-  A fixed row leaves the list by itself.
+Problems:
+
+- **Late bills** (`late_bills`): past their date with no bank row yet (a
+  purchase entered by hand after the fact is listed only 7 days past it, its
+  bank row having had time to arrive). Check the account before acting: it may
+  simply be late. "Mark paid"
+  (`match(expected_id, posted_id)`) needs the bank row that paid it, from
+  `search_transactions` on that account; "Skip" (`skip_instance`) is "not
+  this month" and is offered only for a schedule's occurrence.
+- **Reconciliation adjustments** (`reconciliation_adjustments`): the
+  difference a reconcile posted that nobody has explained. Its buttons are
+  "Set category" (recategorize it to what it really was; a split is made in
+  the Purser UI) and "Accept"
+  (`accept_reconciliation_adjustment(transaction_id, note)`), when the user
+  says it is right as it is.
+- **Bank sign changes** (`sign_changes`, kind `sign_change`): the bank sent
+  again, with the opposite sign, transactions Purser already had, so it may
+  have changed how it signs amounts on that account and new ones may be
+  landing backwards. Purser skipped the copies; nothing was lost. Tell the
+  user what the item says (its `pairs`: each date with the sign the bank used
+  before and now) and its `advice`, and give its `settings_url`. The fix is
+  theirs: check the account's new transactions and, if the bank flipped every
+  kind of row, flip the account's feed setting (`feed_invert`, an admin
+  change). Never change that setting or correct rows on your own initiative.
+  "Acknowledge" (`decide_suggestion(suggestion_id, decision="accept")`) clears
+  it once they have seen it; it comes back only for a newly re-sent row.
+
+To decide:
+
+- **Payment variations** (`payment_variations`) holds two kinds of card, in
+  this order (each item names its `kind`; `kinds` counts them):
+  - `match`: the bank posted a row Purser thinks is a scheduled one, but it
+    differs from the plan. Confirming accepts the bank's amount; rejecting
+    means the matcher never pairs those two rows again. When the same bill
+    keeps varying a little and the user says "always accept it", that is the
+    schedule's auto-confirm rule (the bills-and-card-statements skill), set
+    only when they ask.
+  - `price_change`: a fixed bill (a subscription, say) now posts at a new
+    amount. Accepting updates the schedule's amount to the new price;
+    rejecting dismisses that price, which is not raised again.
+- **Possible transfers** (`possible_transfers`): two bank rows that may be one
+  movement between the user's accounts. Accepting merges them into one
+  transfer; rejecting means "not a transfer".
+- **Uncategorized transactions** (`uncategorized`): bank-sync rows with no
+  category. `count` is all of them; `counted` is only those dated within the
+  last `days` days (the look-back window, 90 unless the user changed it under
+  Settings -> Advanced), and only those add to `total`. Say both when they
+  differ ("12 from the last 90 days, 340 in all"); older rows still need a
+  category and stay listed, they just do not count. Lead with the recent
+  ones. "Set category" is the button:
+  `update_transaction(transaction_id, category=<path>)`. When the payee will
+  recur, propose a rule matching the bank's wording: check it with
+  `preview_rule(match_field="payee", match_mode="contains",
+  match_text=<the payee's wording>)`, then `propose_rule(type="categorize",
+  category=<path>, match_field="payee", match_mode="contains",
+  match_text=<the same>)`. It stays a draft unless the user asked for it to
+  run (`activate=true`).
+- **Agent proposals** (`agent_proposals`): transactions an agent proposed,
+  pending in their account's register. No items and no buttons: give each
+  account's `url` from `accounts`, which opens those rows in its register.
+- A type whose key is a suggestion kind not listed here (a newer Purser):
+  give its headlines and `url`s; it has no buttons.
+
+The review types (`uncategorized`, `reconciliation_adjustments`) name their
+`accounts` with register links and list rows newest first with their
+`reason`. Their `more` is a `review_batch` call with the type's `reason` and
+an `offset` past the rows already listed: call it as given, add the rows it
+returns to `offset`, and call again until `remaining` is 0. A fixed row
+leaves the list by itself.
+
+Recommendations (optional; offer, never press):
+
+- **Recommended scheduled transactions** (`recommended_schedules`, kind
+  `schedule`): a pattern Purser found, or a schedule an agent proposed.
+  Accepting adds it to the forecast.
+- **Category rules** (`category_rules`) holds three kinds, in this order:
+  `split` (a new row from a payee the user split before; accept it as
+  offered, or with changed lines, the splits-and-paychecks skill), then
+  `transfer_link` and `trade_rule` (accepting creates a draft rule that does
+  nothing until a person activates it in the Purser UI; say so).
+
+Done for you:
+
+- **Confirmed automatically** (`confirmed_automatically`): bank rows a
+  schedule's auto-confirm rule settled in the last 7 days, with their
+  `variance`. Nothing to decide and no buttons; mention a difference that
+  looks wrong and give its `url` (sending it back to review is done in the
+  Purser UI).
 
 A suggestion's buttons are `decide_suggestion` calls (accept, reject,
-snooze for 30 days, or reject with `reject_scope="counterparty"` for "Never
-for this payee"). `edit_then_accept` with `edits` has no button: make it when
-the user tells you what to change.
+snooze for 30 days, or reject with `reject_scope="counterparty"` for "never
+again"). Use each action's `label` as given: the "never again" button reads
+differently by kind (for this payee, this pair or this account).
+`edit_then_accept` with `edits` has no button: make it when the user tells
+you what to change.
+
+## A row that should not count
+
+Sometimes a bank row should not be in the ledger at all: the bank delivered
+one charge twice (a second copy a day later, or with a store number added),
+or it lists a row only for information, already counted in another row (a
+loan servicer itemizing the month's interest beside a payment that includes
+it). That is a void, not a category:
+
+- **Void** when the row should not exist. Find the row it repeats with
+  `search_transactions` on that account, confirm with the user, then
+  `void_transaction(transaction_id, reason="duplicate",
+  duplicate_of=<the row it repeats>)` (same account and amount, within 7
+  days). An information-only row is `reason="information_only"`; anything
+  else is `reason="other"` with a `note` saying why. The row stays in the
+  ledger as history, counts zero, and no sync brings it back.
+- **Recategorize** when the row is real but filed wrong
+  (`update_transaction(transaction_id, category=<path>)`). A row in the
+  wrong category is never voided.
+- **Never void to hide a balance gap.** When the balance disagrees with the
+  bank and no row is wrong, the difference belongs in a reconciliation
+  (`reconcile_account`), which records it openly. Void only a row the user
+  agrees should not count.
+
+Undo is `void_transaction(transaction_id, restore=true)`. A transfer, a
+split, a trade's cash and Purser's own entries are refused with what to do
+instead (unlink, remove the split, reverse the trade); follow it.
 
 ## Privacy
 
@@ -131,5 +215,6 @@ repeating them, call `present(transaction_ids, note)` and reply with its link.
 ## 3. Wrap up
 
 Call `needs_attention()` again and finish with what was decided and what
-still waits (from its counts), and the next review's starting point (the
+still waits (from `total` and the counts; recommendations as "also
+available", not as unfinished), and the next review's starting point (the
 `whats_new` cursor you kept).

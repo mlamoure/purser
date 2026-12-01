@@ -10,6 +10,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -46,12 +47,34 @@ def wait_app(url: str) -> None:
     for _ in range(90):
         try:
             with urllib.request.urlopen(url + "/healthz", timeout=2) as r:
-                if json.load(r) == {"status": "ok", "database": "ok"}:
+                # /healthz also names the build (#951); healthy is these two.
+                body = json.load(r)
+                if isinstance(body, dict) and body.get("status") == body.get("database") == "ok":
                     return
         except (OSError, urllib.error.URLError):
             pass
         time.sleep(1)
     raise RuntimeError("Test Purser did not become healthy")
+
+
+SETUP_CODE_LINE = re.compile(r'"setup_code": *"([^"]+)"')
+
+
+def setup_code(container: str, *, env: dict[str, str] | None = None) -> str | None:
+    """The setup code `purser serve` printed in this container's log (#657),
+    read the way the setup guide reads it. ``None`` from an image that
+    predates the code: its setup takes none."""
+    logs = subprocess.run(
+        ["docker", "logs", container], capture_output=True, text=True, check=False, env=env
+    )
+    found = SETUP_CODE_LINE.findall(logs.stdout + logs.stderr)
+    return found[-1] if found else None
+
+
+def with_setup_code(body: dict[str, str], container: str) -> dict[str, str]:
+    """The body of ``POST /auth/setup`` for the instance in ``container``."""
+    code = setup_code(container)
+    return {**body, "setup_code": code} if code else body
 
 
 def snapshot(db: str) -> dict[str, str]:
@@ -229,7 +252,9 @@ def main() -> int:
             ):
                 logs = subprocess.run(["docker", "logs", provider], capture_output=True)
                 raise RuntimeError((logs.stdout + logs.stderr).decode())
-            env = {**os.environ, "PURSER_E2E_URL": url}
+            code = setup_code(app)
+            assert code, "the app printed no setup code at start (#657)"
+            env = {**os.environ, "PURSER_E2E_URL": url, "PURSER_E2E_SETUP_CODE": code}
             if args.feed_failures:
                 env["PURSER_E2E_FEED_DOUBLE"] = provider
             result = subprocess.run(

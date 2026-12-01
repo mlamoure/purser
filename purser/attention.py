@@ -1,64 +1,237 @@
-"""What needs the person's attention: the Dashboard card's picture as data
-(issue #719, DESIGN §10, decision 148).
+"""What needs the person's attention: types, levels, counts and the picture
+(issues #719 and #750, DESIGN §10, decisions 148 and 154).
 
-The Dashboard's "Needs attention" card is assembled in the browser from
-several reads: the suggestions inbox by kind (``GET /suggestions/counts``
-and one page per kind, oldest first), late bills (``GET
-/matching/unmatched`` rows past their date with no proposed match), what
-schedules' rules confirmed automatically this week, and the transactions
-that need review. ``picture`` assembles the same picture from the same
-services, in the card's order and with its titles, so an agent gets it in
-one read. Nothing here detects or generates anything.
+Everything Purser asks a person to look at is sorted into **types** (the
+heading a person reads) and **levels** (order, colour and whether the type
+counts). ``TYPES`` is the one table of them: key, title, help line, level and
+what each type holds (suggestion kinds, or one of the other sources), in
+order; ``LEVELS`` gives each level its title and help line (#770). Nothing
+else restates them: the REST summary (``summary``), the MCP
+``needs_attention`` read (``picture``), the web app and the widget all read
+them from here.
 
-Every item carries a ``url`` (an absolute link into the admin UI that opens
+- ``problem`` and ``decide`` types are **counted**: ``counted`` is the number
+  the web app shows in its navigation and the Dashboard card's header, and
+  ``needs_attention``'s ``total``. ``recommended`` and ``done`` types report
+  their own counts and never add to it.
+- Uncategorized transactions have two numbers: every flagged row (the
+  type's ``count``, as ``review.flagged_rows`` finds them) and the rows whose
+  transaction date is within the last ``attention_uncategorized_days`` days of
+  the ledger day (what the type adds to ``counted``). Nothing is hidden or
+  marked; every row stays listed (decision 141 stands).
+- A suggestion kind ``TYPES`` does not name (a kind added later) becomes its
+  own type at level ``decide``, titled from the kind and counted, so it shows
+  until someone classifies it; its items keep their headline and url and
+  carry no actions until ``SUGGESTION_ACTIONS`` names them.
+
+The counts come from count queries (``summary`` backs a number on every page
+of the web app); the picture adds the items, in the card's order: a type that
+holds several suggestion kinds lists its kinds in ``TYPES`` order, each
+oldest first.
+
+Every item carries a ``url`` (an absolute link into the Purser UI that opens
 that item, carrying ids only) and ``actions``: the decisions it accepts, each
 a ready-made call of an existing MCP tool, ``{label, tool, arguments}`` plus
 ``needs`` when the person still has to supply a value. ``actions_for`` is the
 one place that decides them, so other surfaces can reuse it. Labels are
-fixed phrases, the words the admin UI's buttons use; they never carry a
+fixed phrases, the words the Purser UI's buttons use; they never carry a
 payee, a description or an amount.
-
-A suggestion kind this module does not know (a kind added later) degrades
-safely: its group is listed after the known ones with a title made from the
-kind, its items keep their headline and url, and they carry no actions.
-Giving a new kind actions is one entry in ``SUGGESTION_ACTIONS`` (and its
-title in ``SUGGESTION_GROUPS``).
 """
 
 import uuid
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlencode
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
+from purser import hand_entries
 from purser.config import get_settings
 from purser.ledger import LedgerError
 
+# The sources a type can hold besides suggestion kinds. ``late_bills``,
+# ``review`` and ``auto_confirmed`` are also what ``actions_for`` takes for
+# those items (with a suggestion kind for a suggestion).
 LATE_BILLS = "late_bills"
 AUTO_CONFIRMED = "auto_confirmed"
 REVIEW = "review"
+AGENT_PENDING = "agent_pending"
+# Bank logins that need the person (#688): SimpleFIN and Plaid alike.
+BANK_CONNECTIONS = "bank_connections"
+REVIEW_UNCATEGORIZED = "review:uncategorized"
+REVIEW_ADJUSTMENT = "review:reconciliation_adjustment"
 
-# The Dashboard's suggestion groups, in its order, with its titles
-# (frontend/src/components/NeedsAttention.tsx `groups`).
-SUGGESTION_GROUPS: tuple[tuple[str, str], ...] = (
-    ("match", "Confirm scheduled transactions"),
-    ("price_change", "Price changes"),
-    ("transfer_pair", "Possible transfers"),
-    ("split", "Split like last time"),
-    ("schedule", "Suggested scheduled transactions"),
-    ("transfer_link", "Transfer rules"),
-    ("trade_rule", "Securities trade rules"),
+
+@dataclass(frozen=True)
+class Level:
+    key: str
+    title: str
+    # Whether its types add to ``counted``.
+    counted: bool
+    # One short line: what the level means for the person (#770).
+    help: str
+
+
+LEVELS: tuple[Level, ...] = (
+    Level("problem", "Problems", True, "Something may be wrong. Check these first."),
+    Level("decide", "To decide", True, "Waiting for your decision. These count toward the total."),
+    # The key stays ``recommended``; the title reads as a heading (#770).
+    Level(
+        "recommended",
+        "Recommendations",
+        False,
+        "Optional. Things Purser could do for you from now on.",
+    ),
+    Level(
+        "done",
+        "Done for you",
+        False,
+        "Settled for you. Nothing to decide; send one to review if it looks wrong.",
+    ),
 )
-LATE_BILLS_TITLE = "Scheduled transactions not seen"
-AUTO_CONFIRMED_TITLE = "Confirmed automatically"
-REVIEW_TITLE = "Transactions that need review"
+LEVEL_KEYS = tuple(level.key for level in LEVELS)
+# The level of a suggestion kind ``TYPES`` does not name: counted, so a kind
+# added later shows until someone classifies it.
+UNKNOWN_KIND_LEVEL = "decide"
 
-# Per group, at most this many items are read; the MCP tool's ``limit``.
+
+@dataclass(frozen=True)
+class AttentionType:
+    key: str
+    title: str
+    level: str
+    # One short line: what the type holds, in the person's words.
+    help: str
+    # The suggestion kinds it holds, in the order its items are listed...
+    kinds: tuple[str, ...] = ()
+    # ...or the one other source it holds.
+    source: str | None = None
+
+
+# THE table (#750): every type, in order (levels in LEVELS order).
+TYPES: tuple[AttentionType, ...] = (
+    AttentionType(
+        "late_bills",
+        "Late bills",
+        "problem",
+        "Past their date with no bank transaction yet "
+        f"(by hand: after {hand_entries.HAND_ENTRY_GRACE_DAYS} days). "
+        "Check the account before acting.",
+        source=LATE_BILLS,
+    ),
+    AttentionType(
+        "reconciliation_adjustments",
+        "Reconciliation adjustments",
+        "problem",
+        "A reconcile posted a difference nobody has explained or accepted.",
+        source=REVIEW_ADJUSTMENT,
+    ),
+    AttentionType(
+        "sign_changes",
+        "Bank sign changes",
+        "problem",
+        "A bank re-sent transactions with the opposite sign: new ones on that account may be "
+        "landing backwards.",
+        kinds=("sign_change",),
+    ),
+    AttentionType(
+        "bank_connections",
+        "Bank connections",
+        "problem",
+        "A bank login needs you: sign in again at SimpleFIN Bridge.",
+        source=BANK_CONNECTIONS,
+    ),
+    AttentionType(
+        "payment_variations",
+        "Payment variations",
+        "decide",
+        "A scheduled payment came in different from the plan.",
+        kinds=("match", "price_change"),
+    ),
+    AttentionType(
+        "possible_transfers",
+        "Possible transfers",
+        "decide",
+        "Bank transactions that may be one movement between your accounts, or the other side "
+        "of a split's account line.",
+        kinds=("transfer_pair", "split_backing"),
+    ),
+    AttentionType(
+        "uncategorized",
+        "Uncategorized transactions",
+        "decide",
+        "Bank transactions with no category. Only recent ones count toward the total; "
+        "every one stays listed.",
+        source=REVIEW_UNCATEGORIZED,
+    ),
+    AttentionType(
+        "agent_proposals",
+        "Agent proposals",
+        "decide",
+        "Transactions an agent proposed, pending in their account's register.",
+        source=AGENT_PENDING,
+    ),
+    AttentionType(
+        "recommended_schedules",
+        "Recommended scheduled transactions",
+        "recommended",
+        "Repeating payments Purser found, to add to your forecast.",
+        kinds=("schedule",),
+    ),
+    AttentionType(
+        "category_rules",
+        "Category rules",
+        "recommended",
+        "Ways to file incoming transactions like ones you filed before. "
+        "A new rule stays a draft until you activate it.",
+        kinds=("split", "transfer_link", "trade_rule"),
+    ),
+    AttentionType(
+        "confirmed_automatically",
+        "Confirmed automatically",
+        "done",
+        "Settled by a schedule's rule, or attached to its split line, in the last 7 days. "
+        "Nothing to decide.",
+        source=AUTO_CONFIRMED,
+    ),
+)
+
+# The keys links issued before #750 carry (``/?attention=<key>``): the
+# Dashboard groups, which are now types. A kind with no entry is its own
+# type under its own key. ``needs_attention``'s ``kind`` takes them too.
+LEGACY_KEYS: dict[str, str] = {
+    "late_bills": "late_bills",
+    "match": "payment_variations",
+    "price_change": "payment_variations",
+    "transfer_pair": "possible_transfers",
+    # Not an old link key: a kind added since (#627) resolves to its type, as
+    # every kind does for needs_attention's ``kind``.
+    "split_backing": "possible_transfers",
+    "split": "category_rules",
+    "schedule": "recommended_schedules",
+    "transfer_link": "category_rules",
+    "trade_rule": "category_rules",
+    "auto_confirmed": "confirmed_automatically",
+    # Added after #750 (#638): the kind's name reaches its type too.
+    "sign_change": "sign_changes",
+}
+# Old keys that became several types, so they name none: an old
+# ``/?attention=review`` link (no account) showed both review reasons and the
+# agent proposals together, so it opens the page unfiltered (with
+# ``account`` it still forwards to the register), and ``kind="review"`` is
+# refused with the types it became.
+SPLIT_LEGACY_KEYS: dict[str, tuple[str, ...]] = {
+    "review": ("uncategorized", "reconciliation_adjustments", "agent_proposals"),
+}
+
+# Per type, at most this many items are read; the MCP tool's ``limit``.
 MAX_ITEMS = 10
-# The review group names at most this many accounts (the Dashboard lists
-# each account with rows to review, by name).
+# A review type (and agent proposals) names at most this many accounts (the
+# Dashboard lists each account with rows to review, by name).
 REVIEW_ACCOUNTS_SHOWN = 3
 
 
@@ -91,6 +264,11 @@ SUGGESTION_ACTIONS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
         ("Snooze 30d", _SNOOZE),
         ("Not a transfer", _REJECT),
     ),
+    "split_backing": (
+        ("Attach to the split", _ACCEPT),
+        ("Snooze 30d", _SNOOZE),
+        ("Not this one", _REJECT),
+    ),
     "split": (
         ("Split like this", _ACCEPT),
         ("Snooze 30d", _SNOOZE),
@@ -115,6 +293,8 @@ SUGGESTION_ACTIONS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
         ("Reject this one", _REJECT),
         ("Never for this account", _NEVER),
     ),
+    # A sign change is a problem to acknowledge, not an offer (#638).
+    "sign_change": (("Acknowledge", _ACCEPT),),
 }
 # A late bill: the account register's buttons on an expected occurrence,
 # where the item's url leads (Mark paid needs the bank row that paid it).
@@ -135,10 +315,11 @@ LABELS: frozenset[str] = frozenset(
 def actions_for(group: str, item: Mapping[str, Any]) -> list[Action]:
     """The decisions an item accepts — the one function that decides them.
 
-    ``group`` is a suggestion kind or ``late_bills`` / ``review`` /
-    ``auto_confirmed``; ``item`` carries the ids the calls need: ``id``
+    ``group`` is where the item comes from: a suggestion kind (the item's
+    ``kind``), or ``late_bills`` / ``review`` (a row of either review type)
+    / ``auto_confirmed``; ``item`` carries the ids the calls need: ``id``
     always, ``schedule_id`` for a late bill, ``reason`` and ``category``
-    for a review row. A kind or group with no mapping gets no actions."""
+    for a review row. A kind or source with no mapping gets no actions."""
     item_id = str(item["id"])
     if group in SUGGESTION_ACTIONS:
         return [
@@ -199,11 +380,60 @@ def _base() -> str:
     return get_settings().public_url.rstrip("/")
 
 
-def dashboard_url(group: str, card: object | None = None) -> str:
-    """The Dashboard with ``group`` expanded and, given ``card``, that card
-    scrolled into view (``/?attention=<group>&card=<id>``)."""
-    query = [("attention", group)] + ([("card", str(card))] if card is not None else [])
-    return f"{_base()}/?{urlencode(query)}"
+PAGE_PATH = "/needs-attention"
+
+
+def page_url(type_key: str, card: object | None = None) -> str:
+    """The Needs attention page with ``type_key`` selected and, given
+    ``card``, that card in view: ``/needs-attention?type=<key>[&card=<id>]``.
+    A browser that loads the path directly gets the Purser UI: no REST route
+    has it, so the server answers with the app, which moves the path into its
+    hash route (frontend/src/lib/hashRoute.ts; tests/test_ui_serving.py)."""
+    query = [("type", type_key)] + ([("card", str(card))] if card is not None else [])
+    return f"{_base()}{PAGE_PATH}?{urlencode(query)}"
+
+
+def feed_settings_url(account_id: object) -> str:
+    """An account's feed settings in the Purser UI: ``/?attention=feed&account=<id>``,
+    which the Purser UI forwards to the account's page with its feed settings
+    in view (landing on ``/`` for the reason ``register_url`` gives)."""
+    return f"{_base()}/?{urlencode([('attention', 'feed'), ('account', str(account_id))])}"
+
+
+# What a sign-change item tells the person to do while Purser has no sign
+# rules (#638 phase 1): a fixed phrase, never bank text.
+SIGN_CHANGE_ADVICE = (
+    "Check the account's new transactions. Copies of transactions Purser already had were "
+    "skipped. If the bank now sends every kind of transaction with the opposite sign, flip "
+    "the account's feed setting 'the bank sends amounts with the opposite sign' "
+    "(feed_invert), then correct any new transaction that landed backwards."
+)
+# The mirrored pairs an item shows (the card shows more).
+SIGN_CHANGE_PAIRS_SHOWN = 3
+
+
+def _sign(amount: object) -> str:
+    return "negative" if str(amount).startswith("-") else "positive"
+
+
+def sign_change_item(draft: Mapping[str, Any]) -> dict[str, Any]:
+    """What a sign-change item adds to its headline: the evidence (each
+    mirrored pair's date and the sign the bank used before and now, no
+    amounts), how many there are, the account's feed settings and what to
+    do."""
+    pairs = list(draft.get("pairs") or [])
+    out: dict[str, Any] = {
+        "pairs": [
+            {"date": p.get("date"), "was": _sign(p.get("was")), "now": _sign(p.get("now"))}
+            for p in pairs[:SIGN_CHANGE_PAIRS_SHOWN]
+        ],
+        "rows": int(draft.get("count") or len(pairs)),
+        "skipped": int(draft.get("skipped") or 0),
+        "advice": SIGN_CHANGE_ADVICE,
+    }
+    if draft.get("account_id"):
+        out["settings_url"] = feed_settings_url(draft["account_id"])
+    return out
 
 
 def register_url(
@@ -212,9 +442,9 @@ def register_url(
     """An account register filtered to the rows that need review (or to an
     agent's pending rows with ``status='pending'``), with ``transaction``
     scrolled into view: ``/?attention=review&account=<id>[&transaction=<id>]``,
-    which the Dashboard forwards to the register. The link lands on ``/``
+    which the Purser UI forwards to the register. The link lands on ``/``
     because a browser that loads ``/accounts/<id>`` directly reaches the REST
-    route of that path, not the admin UI (only in-app navigation reaches the
+    route of that path, not the Purser UI (only in-app navigation reaches the
     register's own path)."""
     query = [("attention", REVIEW), ("account", str(account_id))]
     if transaction is not None:
@@ -225,36 +455,265 @@ def register_url(
 
 
 # ---------------------------------------------------------------------------
-# The picture
+# Types and counts
 # ---------------------------------------------------------------------------
 
-
-def group_keys() -> list[str]:
-    """Every group ``kind`` may name, in the card's order."""
-    from purser import suggestions
-
-    known = [kind for kind, _ in SUGGESTION_GROUPS]
-    return [
-        LATE_BILLS,
-        *known,
-        *(k for k in suggestions.KINDS if k not in known),
-        AUTO_CONFIRMED,
-        REVIEW,
-    ]
+UNKNOWN_KIND_HELP = "Suggestions of a kind this version of Purser has no heading for yet."
 
 
 def _title(kind: str) -> str:
-    """A suggestion group's Dashboard title; a kind it does not know reads
-    as its words ("price_change" -> "Price change")."""
-    for known, title in SUGGESTION_GROUPS:
-        if known == kind:
-            return title
+    """A kind ``TYPES`` does not name reads as its words
+    ("price_change" -> "Price change")."""
     words = kind.replace("_", " ").strip()
     return words[:1].upper() + words[1:]
 
 
+def all_types(kinds: Sequence[str] = ()) -> list[AttentionType]:
+    """``TYPES``, plus a type for each suggestion kind of ``kinds`` that no
+    type holds (a kind added later): titled from the kind, at
+    ``UNKNOWN_KIND_LEVEL``, after that level's named types. In order."""
+    named = {kind for t in TYPES for kind in t.kinds}
+    unknown = [
+        AttentionType(kind, _title(kind), UNKNOWN_KIND_LEVEL, UNKNOWN_KIND_HELP, kinds=(kind,))
+        for kind in dict.fromkeys(kinds)
+        if kind not in named
+    ]
+    return [t for level in LEVEL_KEYS for t in (*TYPES, *unknown) if t.level == level]
+
+
+def type_keys() -> list[str]:
+    """Every type ``kind`` may name, in order: the table's, then any
+    suggestion kind it does not hold."""
+    from purser import suggestions
+
+    return [t.key for t in all_types(suggestions.KINDS)]
+
+
+def legacy_keys_for(type_key: str) -> list[str]:
+    """The pre-#750 link keys (``/?attention=<key>``) that land on
+    ``type_key``, in ``LEGACY_KEYS`` order. An unknown kind's own type is
+    reached by its kind, which is its key."""
+    keys = [old for old, new in LEGACY_KEYS.items() if new == type_key]
+    if not keys and type_key not in {t.key for t in TYPES}:
+        keys = [type_key]
+    return keys
+
+
+def type_title(key: str) -> str:
+    """A type's title: the table's, or an unknown kind's in words."""
+    from purser import suggestions
+
+    return next((t.title for t in all_types(suggestions.KINDS) if t.key == key), _title(key))
+
+
+def type_for_legacy_key(key: str) -> str | None:
+    """The type a pre-#750 link's ``attention=<key>`` means: ``LEGACY_KEYS``,
+    none for a key that became several types (``SPLIT_LEGACY_KEYS``), else
+    the key itself (a type key, or an unknown kind's own type)."""
+    if key in SPLIT_LEGACY_KEYS:
+        return None
+    return LEGACY_KEYS.get(key, key)
+
+
+def resolve_kind(kind: str, keys: Sequence[str]) -> str:
+    """``needs_attention``'s ``kind``: a type key (``keys``), or an old group
+    key that became exactly one type (an older copy of a skill may still
+    pass one). A key that became several types, or names nothing, is
+    refused."""
+    if kind in keys:
+        return kind
+    if kind in SPLIT_LEGACY_KEYS:
+        became = ", ".join(SPLIT_LEGACY_KEYS[kind])
+        raise LedgerError(f"kind {kind} is no longer one type: it became {became}; pass one")
+    mapped = LEGACY_KEYS.get(kind)
+    if mapped is not None and mapped in keys:
+        return mapped
+    raise LedgerError(f"kind must be one of {', '.join(keys)}")
+
+
+@dataclass(frozen=True)
+class _Tally:
+    """Every count the types are made from, for all accounts or one."""
+
+    account_id: uuid.UUID | None
+    suggestions: dict[str, int]
+    late: int
+    uncategorized: int
+    uncategorized_recent: int
+    adjustments: int
+    agent_pending: int
+    confirmed: int
+    days: int
+    bank_logins: tuple[dict[str, Any], ...] = ()
+
+    def count(self, t: AttentionType) -> int:
+        if t.kinds:
+            return sum(self.suggestions.get(kind, 0) for kind in t.kinds)
+        return {
+            LATE_BILLS: self.late,
+            REVIEW_UNCATEGORIZED: self.uncategorized,
+            REVIEW_ADJUSTMENT: self.adjustments,
+            AGENT_PENDING: self.agent_pending,
+            AUTO_CONFIRMED: self.confirmed,
+            BANK_CONNECTIONS: len(self.bank_logins),
+        }[t.source or ""]
+
+    def counted(self, t: AttentionType) -> int:
+        """What ``t`` adds to ``counted``: nothing at a level that does not
+        count, the rows within the window for uncategorized, else all."""
+        if not next(level for level in LEVELS if level.key == t.level).counted:
+            return 0
+        if t.source == REVIEW_UNCATEGORIZED:
+            return self.uncategorized_recent
+        return self.count(t)
+
+
+def _tally(session: Session, account_ref: str | None) -> _Tally:
+    """Count queries only: the suggestions by kind (one), late bills (one),
+    the review reasons and the recent uncategorized rows (one), agent
+    proposals (one) and what rules confirmed this week (one), plus resolving
+    ``account_ref``."""
+    from purser import appsettings, clock, matching, review, split_backing
+    from purser import ledger as ledger_service
+    from purser import suggestions as suggestions_service
+    from purser.models import Posting, Transaction
+
+    account = ledger_service.resolve_account(session, account_ref) if account_ref else None
+    account_id = account.id if account is not None else None
+    days = int(appsettings.effective().attention_uncategorized_days)
+    # The day N days ago is inside the window (by transaction date, against
+    # the ledger day).
+    since = clock.ledger_today() - timedelta(days=days)
+
+    uncategorized = recent = adjustments = agent_pending = 0
+    # The review counts are per real account (review.summary's per-account
+    # block): a category's own filter has none.
+    if account is None or not account.is_virtual:
+        flagged = review.flagged_rows().subquery("flagged")
+        is_uncategorized = flagged.c.reason == review.REASON_UNCATEGORIZED
+        reasons = (
+            select(
+                func.count().filter(is_uncategorized),
+                func.count().filter(and_(is_uncategorized, Transaction.date >= since)),
+                func.count().filter(flagged.c.reason == review.REASON_ADJUSTMENT),
+            )
+            .select_from(flagged)
+            .join(Transaction, Transaction.id == flagged.c.id)
+        )
+        drafts = select(func.count(Transaction.id)).where(review.agent_draft_clause())
+        if account_id is not None:
+            on_account = Transaction.id.in_(
+                select(Posting.transaction_id).where(Posting.account_id == account_id)
+            )
+            reasons = reasons.where(on_account)
+            drafts = drafts.where(on_account)
+        uncategorized, recent, adjustments = session.execute(reasons).one()
+        agent_pending = int(session.scalar(drafts) or 0)
+
+    from purser.feed import health
+
+    bank_logins = health.login_problems(session)
+    if account is not None:
+        # Narrowed to one account: the logins of the connection it is fed by.
+        bank_logins = [
+            login for login in bank_logins if login["connection_id"] == account.connection_id
+        ]
+    return _Tally(
+        bank_logins=tuple(bank_logins),
+        account_id=account_id,
+        suggestions=suggestions_service.open_counts(session, account_ref=account_ref),
+        late=matching.late_expected_count(session, account_id=account_id),
+        uncategorized=int(uncategorized),
+        uncategorized_recent=int(recent),
+        adjustments=int(adjustments),
+        agent_pending=agent_pending,
+        # What schedules' rules confirmed and what the split attach step
+        # attached (decision 180): one Done for you type.
+        confirmed=matching.rule_confirmed_count(session, account_id=account_id)
+        + split_backing.attached_automatically_count(session, account_id=account_id),
+        days=days,
+    )
+
+
+def _levels(rows: Sequence[Mapping[str, Any]], *, all_levels: bool) -> list[dict[str, Any]]:
+    out = []
+    for level in LEVELS:
+        mine = [r for r in rows if r["level"] == level.key]
+        count = sum(r["count"] for r in mine)
+        if all_levels or count:
+            out.append(
+                {
+                    "key": level.key,
+                    "title": level.title,
+                    "help": level.help,
+                    "count": count,
+                    "counted": sum(r["counted"] for r in mine),
+                }
+            )
+    return out
+
+
+def summary(session: Session, *, account_ref: str | None = None) -> dict[str, Any]:
+    """Counts only, for a number on every page (``GET /attention/summary``):
+    ``counted`` (what the problem and decide types add up to), each level's
+    ``count`` and ``counted``, and every type in order (zero counts included,
+    so a client has every title and help line) with its ``count``, the
+    number it adds to ``counted``, its suggestion ``kinds`` with their counts
+    (in the type's order) and the ``legacy_keys`` of links issued before
+    #750 that land on it; ``uncategorized_days`` is the window.
+    ``account_ref`` narrows every count to one account."""
+    tally = _tally(session, account_ref)
+    rows = [
+        {
+            "key": t.key,
+            "title": t.title,
+            "help": t.help,
+            "level": t.level,
+            "count": tally.count(t),
+            "counted": tally.counted(t),
+            "kinds": [{"kind": kind, "count": tally.suggestions.get(kind, 0)} for kind in t.kinds],
+            "legacy_keys": legacy_keys_for(t.key),
+        }
+        for t in all_types(list(tally.suggestions))
+    ]
+    return {
+        "counted": sum(r["counted"] for r in rows),
+        "uncategorized_days": tally.days,
+        "levels": _levels(rows, all_levels=True),
+        "types": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The picture
+# ---------------------------------------------------------------------------
+
+
 def _money(value: Any) -> str | None:
     return str(value) if value is not None else None
+
+
+def suggestion_more(
+    kinds: Mapping[str, int], items: Sequence[Mapping[str, Any]], account: str | None
+) -> dict[str, Any] | None:
+    """The call that pages on from ``items`` in a type of suggestion
+    ``kinds`` (kind -> count, in the type's order): ``list_suggestions`` for
+    the first kind with items not listed, oldest first, from the offset
+    where the listed ones of that kind end. Every kind after it has nothing
+    listed, so it pages from offset 0. None when everything is listed."""
+    listed = Counter(str(i.get("kind")) for i in items)
+    for kind, count in kinds.items():
+        if listed[kind] < count:
+            return {
+                "tool": "list_suggestions",
+                "arguments": {
+                    "kind": kind,
+                    "sort": "oldest",
+                    "offset": listed[kind],
+                    **({"account": account} if account else {}),
+                },
+            }
+    return None
 
 
 def picture(
@@ -264,141 +723,242 @@ def picture(
     kind: str | None = None,
     limit: int = MAX_ITEMS,
 ) -> dict[str, Any]:
-    """The card's picture: ``groups`` in its order (only those with
-    something to show, as the card hides empty ones), each with its exact
-    ``count``, up to ``limit`` items in the card's order, and ``more`` (the
-    existing tool call that pages the rest) when items are left out;
-    ``total`` (items that wait for a decision: late bills, suggestions and
-    transactions that need review) and ``agent_pending`` (an agent's pending
-    rows, a separate count as on the card).
+    """The picture: ``groups``, one per type with something in it, in
+    order, each with its level, its exact ``count`` and what it adds to
+    ``counted``, up to ``limit`` items in the card's order, and ``more``
+    (the existing tool call that pages the rest; the MCP tool drops it when
+    it lists every item, and re-aims a suggestion type's at what it keeps);
+    ``total`` (what the problem and decide types add up to, the summary's
+    ``counted``) and ``levels`` (each level with something in it).
 
-    ``account_ref`` narrows every group to one account, as the card's
-    account filter does; ``kind`` keeps one group (``group_keys``)."""
-    from purser import ledger as ledger_service
+    ``account_ref`` narrows every type to one account, as the card's
+    account filter does; ``kind`` keeps one type (``type_keys``). ``total``
+    and ``levels`` always cover every type."""
     from purser import matching, review
     from purser import suggestions as suggestions_service
     from purser.models import Account
 
-    keys = group_keys()
-    if kind is not None and kind not in keys:
-        raise LedgerError(f"kind must be one of {', '.join(keys)}")
+    tally = _tally(session, account_ref)
+    types = all_types(list(tally.suggestions))
+    keys = [t.key for t in types]
+    if kind is not None:
+        kind = resolve_kind(kind, keys)
     limit = max(1, min(limit, MAX_ITEMS))
-    account = ledger_service.resolve_account(session, account_ref) if account_ref else None
-    account_id = account.id if account is not None else None
+    account_id = tally.account_id
     account_arg = {"account": str(account_id)} if account_id is not None else {}
     every_account = session.execute(select(Account.id, Account.name, Account.path)).all()
     names = {row.id: row.name for row in every_account}
     ids_by_path = {row.path: row.id for row in every_account}
+    review_summary: dict[str, Any] | None = None
 
-    def wanted(key: str) -> bool:
-        return kind is None or kind == key
-
-    groups: list[dict[str, Any]] = []
-
-    # Late bills: expected rows past their date with no proposed match,
-    # oldest first (the unmatched report's order). Counted whatever ``kind``
-    # keeps, like the suggestions and the review rows: ``total`` always
-    # covers every group.
-    bills = [
-        row
-        for row in matching.list_unmatched(session, direction="expected")
-        if row["aging_days"] > 0
-        and not row["has_proposed_match"]
-        and (account_id is None or row["account_id"] == account_id)
-    ]
-    late_count = len(bills)
-    if bills and wanted(LATE_BILLS):
-        items = []
-        for row in bills[:limit]:
-            item: dict[str, Any] = {"id": str(row["transaction_id"])}
-            if row["payee"]:
-                item["payee"] = row["payee"]
-            if row["description"]:
-                item["description"] = row["description"]
-            item.update(
-                account=row["account_name"],
-                amount=_money(row["amount"]),
-                date=row["date"].isoformat(),
-                aging_days=row["aging_days"],
-            )
-            if row["amount_estimated"] or row["date_estimated"]:
-                item["estimated"] = True
-            if row["schedule_status"] == "paused":
-                item["paused"] = True
-            item["url"] = dashboard_url(LATE_BILLS, row["transaction_id"])
-            item["actions"] = actions_for(
-                LATE_BILLS,
-                {"id": row["transaction_id"], "schedule_id": row["schedule_id"]},
-            )
-            items.append(item)
-        groups.append(
-            _group(
-                LATE_BILLS_TITLE,
-                LATE_BILLS,
-                late_count,
-                items,
-                more={"tool": "list_unmatched", "arguments": {"direction": "expected"}},
-            )
-        )
-
-    # The suggestion groups: the card's kinds in its order, then any kind
-    # it does not know yet; each page oldest first, as the card lists them.
-    counts = suggestions_service.open_counts(session, account_ref=account_ref)
-    known = [k for k, _ in SUGGESTION_GROUPS]
-    ordered = [*known, *(k for k in counts if k not in known)]
-    names_for_headlines = suggestions_service.AccountNames(session)
-    for suggestion_kind in ordered:
-        count = counts.get(suggestion_kind, 0)
-        if not count or not wanted(suggestion_kind):
-            continue
-        rows = suggestions_service.list_suggestions(
-            session,
-            kind=suggestion_kind,
-            account_ref=account_ref,
-            limit=limit,
-            sort="oldest",
-        )
-        items = []
-        for card in rows:
-            serialized = suggestions_service.serialize(session, card, names=names_for_headlines)
-            items.append(
+    def review_accounts(field: str, *, status: str | None = None) -> dict[str, Any]:
+        """A review type's (or agent proposals') accounts, as the card lists
+        them: the first few with their count and register link, and how many
+        there are when more."""
+        nonlocal review_summary
+        if review_summary is None:
+            review_summary = review.summary(session)
+        rows = [
+            a
+            for a in review_summary["accounts"]
+            if a[field] and (account_id is None or a["account_id"] == account_id)
+        ]
+        out: dict[str, Any] = {
+            "accounts": [
                 {
-                    "id": str(card.id),
-                    "headline": serialized["headline"],
-                    "url": dashboard_url(suggestion_kind, card.id),
-                    "actions": actions_for(suggestion_kind, {"id": card.id}),
+                    "id": str(a["account_id"]),
+                    "name": names.get(a["account_id"], a["name"]),
+                    "count": int(a[field]),
+                    "url": register_url(a["account_id"], status=status),
                 }
-            )
-        groups.append(
-            _group(
-                _title(suggestion_kind),
-                suggestion_kind,
-                count,
-                items,
-                more={
-                    "tool": "list_suggestions",
-                    "arguments": {
-                        "kind": suggestion_kind,
-                        "sort": "oldest",
-                        "offset": len(items),
-                        **account_arg,
-                    },
-                },
-            )
-        )
+                for a in rows[:REVIEW_ACCOUNTS_SHOWN]
+            ]
+        }
+        if len(rows) > REVIEW_ACCOUNTS_SHOWN:
+            out["account_count"] = len(rows)
+        return out
 
-    # Confirmed automatically: what schedules' rules settled this week,
-    # newest first. Nothing to decide (Send to review is a REST-only call),
-    # so these count toward nothing and carry no actions.
-    if wanted(AUTO_CONFIRMED):
-        confirmed = matching.list_rule_confirmed(session, account_id=account_id)
-        if confirmed:
-            groups.append(
-                _group(
-                    AUTO_CONFIRMED_TITLE,
-                    AUTO_CONFIRMED,
-                    len(confirmed),
-                    [
+    rows_out = []
+    groups: list[dict[str, Any]] = []
+    names_for_headlines = suggestions_service.AccountNames(session)
+    for t in types:
+        count, counted = tally.count(t), tally.counted(t)
+        rows_out.append({"level": t.level, "count": count, "counted": counted})
+        if not count or (kind is not None and kind != t.key):
+            continue
+        group: dict[str, Any] = {
+            "key": t.key,
+            "title": t.title,
+            "help": t.help,
+            "level": t.level,
+            "count": count,
+            "counted": counted,
+            "url": page_url(t.key),
+            "items": [],
+        }
+        items: list[dict[str, Any]] = group["items"]
+
+        if t.kinds:
+            # The type's kinds in its order, each oldest first, as the card
+            # lists them.
+            remaining = limit
+            for suggestion_kind in t.kinds:
+                if not tally.suggestions.get(suggestion_kind) or remaining <= 0:
+                    continue
+                for card in suggestions_service.list_suggestions(
+                    session,
+                    kind=suggestion_kind,
+                    account_ref=account_ref,
+                    limit=remaining,
+                    sort="oldest",
+                ):
+                    serialized = suggestions_service.serialize(
+                        session, card, names=names_for_headlines
+                    )
+                    items.append(
+                        {
+                            "id": str(card.id),
+                            "kind": suggestion_kind,
+                            "headline": serialized["headline"],
+                            **(
+                                sign_change_item(card.draft)
+                                if suggestion_kind == "sign_change"
+                                else {}
+                            ),
+                            "url": page_url(t.key, card.id),
+                            "actions": actions_for(suggestion_kind, {"id": card.id}),
+                        }
+                    )
+                    remaining -= 1
+            group["kinds"] = {k: tally.suggestions.get(k, 0) for k in t.kinds}
+            more = suggestion_more(group["kinds"], items, account_arg.get("account"))
+            if more is not None:
+                group["more"] = more
+
+        elif t.source == LATE_BILLS:
+            # Late expected rows (a hand entry only once past the matcher's
+            # date window, #824) with no proposed match, oldest first (the
+            # unmatched report's order).
+            bills = [
+                row
+                for row in matching.list_unmatched(session, direction="expected")
+                if row["late"]
+                and not row["has_proposed_match"]
+                and (account_id is None or row["account_id"] == account_id)
+            ]
+            for row in bills[:limit]:
+                item: dict[str, Any] = {"id": str(row["transaction_id"])}
+                if row["payee"]:
+                    item["payee"] = row["payee"]
+                if row["description"]:
+                    item["description"] = row["description"]
+                item.update(
+                    account=row["account_name"],
+                    amount=_money(row["amount"]),
+                    date=row["date"].isoformat(),
+                    aging_days=row["aging_days"],
+                )
+                if row["amount_estimated"] or row["date_estimated"]:
+                    item["estimated"] = True
+                if row["schedule_status"] == "paused":
+                    item["paused"] = True
+                item["url"] = page_url(t.key, row["transaction_id"])
+                item["actions"] = actions_for(
+                    LATE_BILLS,
+                    {"id": row["transaction_id"], "schedule_id": row["schedule_id"]},
+                )
+                items.append(item)
+            group["more"] = {"tool": "list_unmatched", "arguments": {"direction": "expected"}}
+
+        elif t.source in (REVIEW_UNCATEGORIZED, REVIEW_ADJUSTMENT):
+            # The rows themselves, newest first, from the review batch the
+            # register's filtered view shows, one reason per type.
+            reason = (
+                review.REASON_UNCATEGORIZED
+                if t.source == REVIEW_UNCATEGORIZED
+                else review.REASON_ADJUSTMENT
+            )
+            batch = review.batch(
+                session,
+                limit=limit,
+                account_ref=str(account_id) if account_id is not None else None,
+                reason=reason,
+            )
+            for row in batch["rows"]:
+                row_account = ids_by_path.get(row["account"]) if row["account"] else None
+                item = {"id": row["id"], "reason": row["reason"]}
+                if row_account is not None:
+                    item["account"] = names.get(row_account)
+                item["date"] = row["date"]
+                if row["payee"]:
+                    item["payee"] = row["payee"]
+                if row["description"]:
+                    item["description"] = row["description"]
+                item["amount"] = row["amount"]
+                item["category"] = row["category"]
+                item["url"] = (
+                    register_url(row_account, transaction=row["id"])
+                    if row_account is not None
+                    else page_url(t.key)
+                )
+                item["actions"] = actions_for(REVIEW, row)
+                items.append(item)
+            # The type's own rows, in the same order, from after the listed ones.
+            group["more"] = {
+                "tool": "review_batch",
+                "arguments": {
+                    "limit": review.BATCH_CAP,
+                    "reason": reason,
+                    "offset": len(items),
+                    **account_arg,
+                },
+            }
+            if t.source == REVIEW_UNCATEGORIZED:
+                group["days"] = tally.days
+            group.update(
+                review_accounts(
+                    "uncategorized"
+                    if t.source == REVIEW_UNCATEGORIZED
+                    else "reconciliation_adjustments"
+                )
+            )
+
+        elif t.source == BANK_CONNECTIONS:
+            # The logins themselves, in connection order. No MCP tool repairs
+            # a link or signs in at a bank: the person does it (url). The id
+            # is opaque: neither the connection's id nor the provider's login
+            # id (decision 100 withholds both from agents).
+            from purser import crypto
+
+            for login in tally.bank_logins[:limit]:
+                login_id = crypto.bank_login_ref(login["connection_id"], str(login["conn_id"]))
+                items.append(
+                    {
+                        "id": login_id,
+                        "institution": login["institution"],
+                        "provider": login["provider"],
+                        "code": login["code"],
+                        **({"action": login["action"]} if login["action"] else {}),
+                        "url": page_url(t.key, login_id),
+                        "actions": actions_for(BANK_CONNECTIONS, {"id": login_id}),
+                    }
+                )
+
+        elif t.source == AGENT_PENDING:
+            # No items: each account's register lists its pending rows.
+            group.update(review_accounts("agent_pending", status="pending"))
+
+        elif t.source == AUTO_CONFIRMED:
+            # What schedules' rules settled and what the split attach step
+            # attached this week, newest first. Nothing to decide (Send to
+            # review and Undo are REST-only calls): no actions.
+            from purser import split_backing
+
+            done: list[tuple[Any, dict[str, Any]]] = []
+            for row in matching.list_rule_confirmed(session, account_id=account_id)[:limit]:
+                done.append(
+                    (
+                        row["decided_at"],
                         {
                             "id": str(row["match_id"]),
                             "label": row["label"],
@@ -406,112 +966,41 @@ def picture(
                             "posted_date": row["posted_date"].isoformat(),
                             "posted_amount": _money(row["posted_amount"]),
                             "variance": _money(row["variance"]),
-                            "url": dashboard_url(AUTO_CONFIRMED, row["match_id"]),
+                            "url": page_url(t.key, row["match_id"]),
                             "actions": actions_for(AUTO_CONFIRMED, {"id": row["match_id"]}),
-                        }
-                        for row in confirmed[:limit]
-                    ],
-                    more=None,
+                        },
+                    )
                 )
-            )
+            for attach in split_backing.list_attached_automatically(session, account_id=account_id)[
+                :limit
+            ]:
+                done.append(
+                    (
+                        attach["decided_at"],
+                        {
+                            "id": str(attach["suggestion_id"]),
+                            "kind": "split_backing",
+                            "label": attach["label"],
+                            "account": attach["account_name"],
+                            "posted_date": attach["posted_date"].isoformat(),
+                            "posted_amount": _money(attach["posted_amount"]),
+                            "url": page_url(t.key, attach["suggestion_id"]),
+                            "actions": actions_for(AUTO_CONFIRMED, {"id": attach["suggestion_id"]}),
+                        },
+                    )
+                )
+            done.sort(key=lambda pair: pair[0], reverse=True)
+            items.extend(item for _, item in done[:limit])
 
-    # Transactions that need review: the card's counts (one account's when
-    # filtered) and its per-account list, plus the rows themselves, newest
-    # first, from the review batch the register's filtered view shows.
-    summary = review.summary(session)
-    accounts = [
-        a for a in summary["accounts"] if account_id is None or a["account_id"] == account_id
-    ]
-    block: Mapping[str, Any] | None = (
-        (accounts[0] if accounts else None) if account_id is not None else summary
-    )
-    review_total = int(block["total"]) if block else 0
-    agent_pending = int(block["agent_pending"]) if block else 0
-    if (review_total or agent_pending) and wanted(REVIEW):
-        batch = (
-            review.batch(session, limit=limit, account_ref=str(account_id))
-            if account_id is not None
-            else review.batch(session, limit=limit)
-            if review_total
-            else {"rows": []}
-        )
-        items = []
-        for row in batch["rows"]:
-            row_account = ids_by_path.get(row["account"]) if row["account"] else None
-            item = {"id": row["id"], "reason": row["reason"]}
-            if row_account is not None:
-                item["account"] = names.get(row_account)
-            item["date"] = row["date"]
-            if row["payee"]:
-                item["payee"] = row["payee"]
-            if row["description"]:
-                item["description"] = row["description"]
-            item["amount"] = row["amount"]
-            item["category"] = row["category"]
-            item["url"] = (
-                register_url(row_account, transaction=row["id"])
-                if row_account is not None
-                else dashboard_url(REVIEW)
-            )
-            item["actions"] = actions_for(REVIEW, row)
-            items.append(item)
-        group = _group(
-            REVIEW_TITLE,
-            REVIEW,
-            review_total,
-            items,
-            more={"tool": "review_batch", "arguments": {"limit": review.BATCH_CAP, **account_arg}},
-        )
-        group["by_reason"] = {
-            "uncategorized": int(block["uncategorized"]) if block else 0,
-            "reconciliation_adjustments": int(block["reconciliation_adjustments"]) if block else 0,
-        }
-        group["agent_pending"] = agent_pending
-        group["accounts"] = [_review_account(a, names) for a in accounts[:REVIEW_ACCOUNTS_SHOWN]]
-        if len(accounts) > REVIEW_ACCOUNTS_SHOWN:
-            group["account_count"] = len(accounts)
         groups.append(group)
 
-    suggestions_total = sum(counts.values())
     return {
-        "total": late_count + suggestions_total + review_total,
-        "agent_pending": agent_pending,
+        "total": sum(r["counted"] for r in rows_out),
+        "levels": _levels(rows_out, all_levels=False),
         "groups": groups,
+        # The type ``kind`` named (an old group key resolved), for the headline.
+        "kind": kind,
     }
-
-
-def _group(
-    title: str,
-    key: str,
-    count: int,
-    items: Sequence[dict[str, Any]],
-    *,
-    more: dict[str, Any] | None,
-) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "key": key,
-        "title": title,
-        "count": count,
-        "url": dashboard_url(key),
-        "items": list(items),
-    }
-    if more is not None:
-        out["more"] = more
-    return out
-
-
-def _review_account(row: Mapping[str, Any], names: Mapping[uuid.UUID, str]) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "id": str(row["account_id"]),
-        "name": names.get(row["account_id"], row["name"]),
-        "count": int(row["total"]),
-    }
-    if row["total"]:
-        out["url"] = register_url(row["account_id"])
-    if row["agent_pending"]:
-        out["agent_pending"] = int(row["agent_pending"])
-        out["proposals_url"] = register_url(row["account_id"], status="pending")
-    return out
 
 
 # The fields of an item a call can withhold (payees, descriptions, single

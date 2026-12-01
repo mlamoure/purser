@@ -21,6 +21,7 @@ from testcontainers.postgres import PostgresContainer
 import purser.clock
 import purser.config
 import purser.db
+from purser.admin.setup_code import generate as _generate_setup_code
 
 # The suite runs with the default household time zone (UTC, decision 105).
 # Pin the test process to UTC as well, so that anything host-local agrees
@@ -72,6 +73,24 @@ def pinned_clock(monkeypatch: pytest.MonkeyPatch) -> PinnedClock:
     pinned = PinnedClock(datetime.now(UTC))
     monkeypatch.setattr(purser.clock, "_utc_now", pinned)
     return pinned
+
+
+@pytest.fixture(autouse=True)
+def strict_events(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Every event a test emits is checked against its declaration in
+    ``purser.event_registry`` (#979): an undeclared payload key, or a decimal
+    under a key declared neither an amount nor a kept decimal, fails the test
+    that emitted it, even when the emitter runs inside a savepoint that never
+    fails a sync (``events.VIOLATIONS``)."""
+    import purser.events
+
+    monkeypatch.setattr(purser.events, "STRICT", True)
+    purser.events.VIOLATIONS.clear()
+    yield
+    found = list(purser.events.VIOLATIONS)
+    purser.events.VIOLATIONS.clear()
+    if found:  # a test that provokes one on purpose clears them itself
+        pytest.fail("events emitted outside their declaration: " + "; ".join(sorted(set(found))))
 
 
 def now() -> datetime:
@@ -153,6 +172,14 @@ def client(migrated_engine: Engine) -> Iterator[TestClient]:
 # need the raw credentials; everything else takes ``admin_client``.
 ADMIN_CREDENTIALS = {"email": "admin@example.com", "password": "correct-horse-battery"}
 
+# First-run setup needs the code ``purser serve`` prints at start (#657).
+# No test starts ``serve``, so ``reset_db`` leaves a pristine instance the way
+# ``serve`` would: with this code outstanding. Made by the product's own
+# generator once per test process; nothing here is a fixed secret.
+TEST_SETUP_CODE = _generate_setup_code()
+# The body of ``POST /auth/setup`` for the first-run admin.
+ADMIN_SETUP = {**ADMIN_CREDENTIALS, "setup_code": TEST_SETUP_CODE}
+
 
 # The tables reset_db truncates. CASCADE also empties every table holding a
 # foreign key into this set; tests/test_reset_db.py accounts for the rest.
@@ -200,6 +227,14 @@ def reset_db(engine: Engine) -> None:
                 "UPDATE balance_watermark SET running_dirty_from = NULL, networth_dirty_from = NULL"
             )
         )
+    # A pristine instance is waiting for its setup code (#657): replace
+    # whatever the previous test left (nothing, once its admin was created).
+    from purser.models import SetupCode
+
+    with purser.db.get_sessionmaker()() as session:
+        session.execute(text("DELETE FROM setup_code"))
+        session.add(SetupCode(id=True, code=TEST_SETUP_CODE))
+        session.commit()
     # The overrides cache is process-global with a TTL; a stale entry would
     # leak one test's config into the next.
     purser.appsettings.invalidate()
@@ -214,7 +249,7 @@ def clean_db(migrated_engine: Engine) -> None:
 @pytest.fixture
 def admin_client(clean_db: None, client: TestClient) -> TestClient:
     """A pristine instance whose first-run admin is signed in on ``client``."""
-    assert client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+    assert client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
     return client
 
 

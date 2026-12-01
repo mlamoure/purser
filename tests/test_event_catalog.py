@@ -4,6 +4,7 @@ schema the catalog declares — whole, and with every withholdable field left
 out. Adding an event type to the catalog means adding its case here
 (``test_every_catalog_type_has_a_case`` fails otherwise)."""
 
+import re
 import uuid
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -53,6 +54,10 @@ def validate_all(name: str, *, expect: int = 1) -> list[dict[str, Any]]:
             validator.validate(withheld)
             for key in event_type.amounts:
                 assert key not in withheld
+            # What withholding amounts leaves of a real payload: no decimal
+            # but those the type keeps on purpose (#627 release review M1).
+            left = {k for k, v in withheld.items() if isinstance(v, str) and DECIMAL.match(v)}
+            assert left <= set(event_type.kept), (name, left - set(event_type.kept))
             # Triage only: never a payee name or a description.
             assert not set(data) & {"payee", "description", "memo", "name", "label", "message"}
             out.append(data)
@@ -61,6 +66,30 @@ def validate_all(name: str, *, expect: int = 1) -> list[dict[str, Any]]:
 
 def test_every_catalog_type_has_a_case() -> None:
     assert set(CASES) == set(event_catalog.BY_NAME)
+
+
+DECIMAL = re.compile(event_catalog.DECIMAL_PATTERN)
+
+
+def test_every_decimal_key_is_an_amount_or_kept_on_purpose() -> None:
+    """Every payload key the catalog types as a decimal is either a single
+    amount (withheld with ``amount``) or kept on purpose (an aggregate, or
+    not money): a new type's amount cannot go out undeclared, as the split
+    backing events' ``line_amount`` did on ``GET /events`` (#627 release
+    review M1). Derived from the schemas, never from a list here."""
+    unclassified = {}
+    for event_type in event_catalog.CATALOG:
+        decimal = {
+            key
+            for key, schema in event_type.properties.items()
+            if schema.get("pattern") == event_catalog.DECIMAL_PATTERN
+        }
+        amounts, kept = set(event_type.amounts), set(event_type.kept)
+        assert not amounts & kept, event_type.name
+        assert amounts | kept <= decimal, (event_type.name, (amounts | kept) - decimal)
+        if decimal - amounts - kept:
+            unclassified[event_type.name] = sorted(decimal - amounts - kept)
+    assert not unclassified, unclassified
 
 
 def test_descriptors_are_valid_schemas() -> None:
@@ -113,12 +142,43 @@ def test_transaction_posted(ledger: TestClient) -> None:
     assert data["category"] == "expenses.utilities" and data["amount"] == "-40.0000"
 
 
+@case("transaction.voided")
+def test_transaction_voided(ledger: TestClient) -> None:
+    tx = _tx(ledger, "-40.00", today(), "posted")
+    resp = ledger.post(
+        f"/transactions/{tx}/void", json={"reason": "other", "note": "synthetic duplicate"}
+    )
+    assert resp.status_code == 200, resp.text
+    pending = _tx(ledger, "-15.00", today(), "pending")
+    assert ledger.post(f"/transactions/{pending}/void").status_code == 200
+    by_status = {d["prior_status"]: d for d in validate_all("transaction.voided", expect=2)}
+    posted, voided_pending = by_status["posted"], by_status["pending"]
+    assert posted["transaction_id"] == tx and posted["voided_id"] == resp.json()["voided_id"]
+    assert posted["reason"] == "other" and posted["prior_status"] == "posted"
+    assert posted["account"] == "assets.checking" and posted["amount"] == "-40.0000"
+    assert voided_pending["voided_id"] is None and voided_pending["reason"] is None
+
+
+@case("transaction.restored")
+def test_transaction_restored(ledger: TestClient) -> None:
+    tx = _tx(ledger, "-40.00", today(), "posted")
+    voided = ledger.post(f"/transactions/{tx}/void", json={"reason": "information_only"})
+    assert voided.status_code == 200, voided.text
+    restored = ledger.post(f"/transactions/{tx}/restore")
+    assert restored.status_code == 200, restored.text
+    (data,) = validate_all("transaction.restored")
+    assert data["transaction_id"] == restored.json()["restored_id"]
+    assert data["original_id"] == tx and data["amount"] == "-40.0000"
+
+
 @case("bill.late")
 def test_bill_late(ledger: TestClient) -> None:
-    tx = _tx(ledger, "-60.00", today() - timedelta(days=4), "expected")
+    # Entered by hand after the fact: late once past the matcher's 5-day date
+    # window plus 2 days (#824).
+    tx = _tx(ledger, "-60.00", today() - timedelta(days=8), "expected")
     ledger.post("/webhooks/deliver")
     (data,) = validate_all("bill.late")
-    assert data["transaction_id"] == tx and data["aging_days"] == 4
+    assert data["transaction_id"] == tx and data["aging_days"] == 8
     assert data["amount"] == "-60.0000" and data["account"] == "assets.checking"
 
 
@@ -301,3 +361,20 @@ def test_balance_drift(harness: FeedHarness) -> None:
     harness.sync(connection_id)
     (data,) = validate_all("balance.drift")
     assert data["account"] == "assets.checking" and data["delta"] == "1025.0000"
+
+
+@case("feed.sign_changed")
+def test_feed_sign_changed(harness: FeedHarness) -> None:
+    from tests.test_feed import _recent_epoch, payload_of
+
+    original = {"id": "t1", "posted": _recent_epoch(3), "amount": "-42.00", "description": "C"}
+    harness.use_payload(payload_of([original]))
+    connection_id = harness.connect()
+    harness.map_new(connection_id, "Demo Checking", "assets.checking")
+    harness.sync(connection_id)
+    harness.use_payload(payload_of([{**original, "id": "t2", "amount": "42.00"}]))
+    harness.sync(connection_id)
+    (data,) = validate_all("feed.sign_changed")
+    assert data["account"] == "assets.checking"
+    assert (data["count"], data["skipped"], data["imported"]) == (1, 1, 0)
+    assert data["suggestion_id"]

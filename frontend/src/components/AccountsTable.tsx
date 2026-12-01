@@ -19,8 +19,8 @@ import { AccountIcon, assetKindLabel } from "./AccountIcon";
 type AccountOut = components["schemas"]["AccountOut"];
 
 /** The ledger accounts with balances (GET /accounts), shared by the Accounts
- * page and the Dashboard's summary (#542): one query key, so both read one
- * cache. Hidden and closed accounts load only when asked for. */
+ * page, the Dashboard's summary (#542) and the sidebar's accounts list
+ * (#818): one query key, so they all read one cache. Hidden and closed accounts load only when asked for. */
 export function useAccounts({ showHidden = false, showClosed = false } = {}) {
   return useQuery({
     queryKey: ["accounts", showHidden, showClosed],
@@ -119,6 +119,22 @@ function writeCollapsed(storageKey: string, keys: Set<string>) {
   }
 }
 
+/** The groups collapsed under `storageKey` and a toggle that remembers the
+ * change: the Dashboard, the Accounts page and the sidebar (#818) each keep
+ * their own. */
+export function useCollapsedGroups(storageKey: string) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => readCollapsed(storageKey));
+  const toggle = (key: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      writeCollapsed(storageKey, next);
+      return next;
+    });
+  return [collapsed, toggle] as const;
+}
+
 /** Accounts grouped by kind with a subtotal per group (#593): Banking,
  * Credit cards, Investments, Property, Loans. A group's header toggles its
  * rows; the subtotal stays visible while collapsed, so a folded group still
@@ -138,17 +154,8 @@ export function GroupedAccountsTable({
   variant?: GroupedAccountsVariant;
 }) {
   const detailed = variant === "detailed";
-  const storageKey = COLLAPSED_GROUPS_KEYS[variant];
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => readCollapsed(storageKey));
+  const [collapsed, toggle] = useCollapsedGroups(COLLAPSED_GROUPS_KEYS[variant]);
   const groups = groupAccounts(rows);
-  const toggle = (key: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      writeCollapsed(storageKey, next);
-      return next;
-    });
 
   return (
     <Table>
@@ -179,7 +186,7 @@ export function GroupedAccountsTable({
                   <span className="font-normal normal-case tracking-normal">· {g.rows.length}</span>
                 </button>
               </Td>
-              <Td className="py-1.5 text-right font-mono text-xs font-semibold text-muted-foreground">
+              <Td className="py-1.5 text-right text-xs font-semibold text-muted-foreground">
                 {g.subtotal == null ? "Mixed currencies" : formatMoney(g.subtotal, { currency: g.currency })}
               </Td>
             </tr>
@@ -211,7 +218,7 @@ export function GroupedAccountsTable({
                       <AccountTypeBadges account={a} />
                     </Td>
                   )}
-                  <Td className="text-right font-mono">{formatMoney(a.balance, { currency: a.currency })}</Td>
+                  <Td className="text-right">{formatMoney(a.balance, { currency: a.currency })}</Td>
                 </tr>
               ))}
           </tbody>

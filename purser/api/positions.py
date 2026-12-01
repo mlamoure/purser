@@ -44,6 +44,16 @@ def _handle(exc: ledger.LedgerError) -> HTTPException:
         return HTTPException(status.HTTP_404_NOT_FOUND, str(exc))
     if isinstance(exc, service.PositionConflict):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
+    if isinstance(exc, service.BuyLinkConflict):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={
+                "code": exc.code,
+                "message": str(exc),
+                **({"lot_ids": [str(i) for i in exc.lot_ids]} if exc.lot_ids else {}),
+                **({"day": exc.day.isoformat()} if exc.day is not None else {}),
+            },
+        )
     if isinstance(exc, service.LotRuleError):
         return HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, detail={"code": exc.code, "message": str(exc)}
@@ -67,7 +77,13 @@ _CASH_CONFLICT = {
     "or the account already shows this trade's cash: `detail.code` is "
     "`cash_already_recorded` with the row's `transaction_id`, `date` and `amount`. Link it "
     "with `transaction_id` when it is this trade's cash, or pass `force_cash` when it is a "
-    "different payment of the same amount."
+    "different payment of the same amount. A buy on a position that tracks lots may also be "
+    "refused (decision 167) with `detail.code` `possible_duplicate` (an unlinked lot acquired "
+    "that day exists, `detail.lot_ids`: pass `link_lot`, or `force_new_lot`), `lot_linked` "
+    "(the lot `link_lot` names is already another buy's or a vest's), `basis_differs` (that "
+    "lot's basis is not the buy's cost) or `link_not_absorbed` (no recount by the day the lot "
+    "starts counting includes the buy's shares; `detail.day` is the first day they would "
+    "count twice)."
 }
 
 
@@ -355,11 +371,34 @@ class PositionEventCreate(BaseModel):
     lot: LotOpenIn | None = Field(
         default=None,
         description="`buy`/`vest`: the lot it opens. A vest always opens one; a buy opens "
-        "one when this is given or the position already tracks lots.",
+        "one when this is given or the position already tracks lots. On a position that "
+        "tracks no lots this starts lot tracking (the answer's `lot_tracking_started`): its "
+        "earlier shares then sit outside every lot, its basis becomes unknown, and later "
+        "sales name lots.",
     )
     unallocated: bool | None = Field(
         default=None,
         description="`buy` only: keep its shares outside every lot on a position that tracks lots.",
+    )
+    link_lot: str | None = Field(
+        default=None,
+        max_length=200,
+        description="`buy` only: this purchase IS a lot the position already holds, adopted "
+        "from a capture: its lot id or the broker's lot reference. No second lot opens; the cash "
+        "moves as for any buy. The lot must be live, acquired on `occurred_on` (or "
+        "`lot.acquired_on`, the only `lot` field allowed with it), hold the bought shares "
+        "(fewer when some were sold before the capture) and be linked by no other buy and no "
+        "vest; a known basis must agree with the buy's cost per share (409 `basis_differs`), "
+        "an unknown one takes it. The shares count from `occurred_on`, and the capture's "
+        "recount must already include them: a buy no recount on or before the lot's first day "
+        "absorbs is refused (409 `link_not_absorbed`). On the capture's own day the buy is "
+        "ordered before the capture's recount.",
+    )
+    force_new_lot: bool | None = Field(
+        default=None,
+        description="`buy` only: open a new lot even though the position holds an unlinked "
+        "lot acquired that day (otherwise 409 `possible_duplicate`): a genuinely different "
+        "purchase of the same day.",
     )
 
 
@@ -389,6 +428,7 @@ class PositionEventOut(BaseModel):
     split_numerator: int | None = None  # split only
     split_denominator: int | None = None  # split only
     in_lieu_of: uuid.UUID | None = None  # a sell that is a split's cash in lieu
+    links_lot_id: uuid.UUID | None = None  # a buy that is a captured lot's purchase
     created_at: datetime
 
     @classmethod
@@ -419,8 +459,21 @@ class PositionEventOut(BaseModel):
             split_numerator=e.split_numerator,
             split_denominator=e.split_denominator,
             in_lieu_of=e.in_lieu_of,
+            links_lot_id=e.links_lot_id,
             created_at=e.created_at,
         )
+
+
+class UnallocatedDisposalOut(BaseModel):
+    """A sell or transfer out dated between a linked buy and its lot's
+    capture day whose shares (some of them) came from no lot (decision 167):
+    the lot now counts from the buy's date, but this disposal was recorded
+    before the link and is not re-allocated by itself. Reverse it and record
+    it again to draw on the lot."""
+
+    event_id: uuid.UUID
+    occurred_on: date_type
+    unallocated_quantity: Decimal
 
 
 class PositionEventResult(BaseModel):
@@ -428,6 +481,12 @@ class PositionEventResult(BaseModel):
 
     event: PositionEventOut
     position: PositionOut
+    # The buy opened the position's first lot: lot tracking started, so its
+    # earlier shares sit outside every lot and later sales name lots (#639).
+    lot_tracking_started: bool = False
+    # A linked buy: disposals between it and the capture day that drew on no
+    # lot (decision 167).
+    unallocated_before_capture: list[UnallocatedDisposalOut] = []
     # A split's cash-in-lieu sale, recorded (or reversed) with it (#624).
     cash_in_lieu: PositionEventOut | None = None
 
@@ -668,7 +727,10 @@ def record_position_event(
 
     On a position that tracks lots, a `sell` or `transfer_out` names the
     lots it draws on (`lot_method` or `lots`; 422 `allocation_required`
-    otherwise), a `buy` opens a lot unless `unallocated`, and every write is
+    otherwise), a `buy` opens a lot unless `unallocated` or it links the lot
+    a capture already holds (`link_lot`; 409 `possible_duplicate` when it
+    would open one beside an unlinked lot of that day, unless
+    `force_new_lot`), and every write is
     refused (422 with `detail.code`) that would leave a lot below zero or
     the lots holding more than the position on any day. The whole history is checked
     after it: an event that would leave the position below zero on ANY date
@@ -702,7 +764,7 @@ def record_position_event(
             )
         if body.quantity is None:
             raise ledger.LedgerError(f"a {body.kind} needs a quantity")
-        event = service.record_event(
+        written = service._record_event(
             session,
             position_id=position_id,
             kind=body.kind,
@@ -725,11 +787,18 @@ def record_position_event(
             unallocated=bool(body.unallocated),
             gross_quantity=body.gross_quantity,
             withheld_quantity=body.withheld_quantity,
+            link_lot=body.link_lot,
+            force_new_lot=bool(body.force_new_lot),
         )
         position = service.get_position(session, position_id)
         out = PositionEventResult(
-            event=PositionEventOut.from_model(event),
+            event=PositionEventOut.from_model(written.event),
             position=PositionOut.from_state(_state(session, position)),
+            lot_tracking_started=written.started_lots,
+            unallocated_before_capture=[
+                UnallocatedDisposalOut(event_id=e, occurred_on=on, unallocated_quantity=q)
+                for e, on, q in written.unallocated_before_capture
+            ],
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -758,6 +827,8 @@ def _record_split(
         "unallocated": body.unallocated,
         "gross_quantity": body.gross_quantity,
         "withheld_quantity": body.withheld_quantity,
+        "link_lot": body.link_lot,
+        "force_new_lot": body.force_new_lot,
     }
     given = sorted(k for k, v in others.items() if v is not None and v is not False)
     if given:

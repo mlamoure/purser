@@ -76,7 +76,7 @@ STARTUP_CHECK_DELAY = timedelta(seconds=60)
 # How far back a sync slot is looked for: the longest preset is daily.
 _SLOT_LOOKBACK = timedelta(hours=25)
 # Jobs that run again within the hour anyway: a dropped run needs no catch-up.
-FREQUENT_JOBS = frozenset({"webhooks.delivery", "sessions.cleanup"})
+FREQUENT_JOBS = frozenset({"webhooks.delivery", "sessions.cleanup", "plaid.link_poll"})
 # What a sync missed while Purser was down is followed by: the pass that
 # matches what it imported. The rest of the morning train runs on its own
 # schedule, and nothing stored says whether it ran.
@@ -153,6 +153,13 @@ def _register_builtin_jobs() -> None:
     # Late-bill aging + webhook fan-out/delivery with retries.
     register_job("webhooks.delivery", {"minute": "*/2"}, delivery_job)
 
+    from purser.feed.plaid_link import advance_open
+
+    # Plaid Hosted Link sessions that are waiting (#688): asked every minute,
+    # so a finished link is exchanged inside the public token's 30 minutes
+    # even with the admin page closed. Nothing to ask: no Plaid call.
+    register_job("plaid.link_poll", {"minute": "*"}, advance_open)
+
     from purser.admin.service import cleanup_sessions_job
 
     # Hourly session hygiene: hard-delete dead login sessions nothing
@@ -164,6 +171,13 @@ def _register_builtin_jobs() -> None:
     # Retention: prune audit rows past audit_retention_days (issue #122).
     # 08:15 stays clear of the 06:30-07:30 job train.
     register_job("audit.prune_daily", {"hour": 8, "minute": 15}, audit.prune_job)
+
+    from purser import event_subscriptions
+
+    # Retention of the delivery log (#735): finished webhook deliveries and
+    # ended event subscriptions past delivery_retention_days. After the audit
+    # prune; never a delivery still waiting.
+    register_job("webhooks.prune_daily", {"hour": 8, "minute": 30}, event_subscriptions.prune_job)
 
 
 def _sync_trigger() -> tuple[dict[str, str | int], str]:

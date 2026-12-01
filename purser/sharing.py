@@ -21,7 +21,15 @@ MAX_FIELDS = 128
 MAX_NODES = 100_000
 _SAFE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_SECRET_KEYS = {"token", "password", "secret", "authorization", "access_url", "encryption_key"}
+_SECRET_KEYS = {
+    "token",
+    "password",
+    "secret",
+    "authorization",
+    "access_url",
+    "encryption_key",
+    "reset_code",
+}
 _LIST_KEYS = (
     "items",
     "results",
@@ -261,6 +269,27 @@ def summarize(value: Any, *, requested: dict[str, Any] | None = None) -> dict[st
         "empty": count == 0 and not partial and types <= {"Accounts", "Dates", "Currencies"},
         "captured_at": datetime.now(UTC).isoformat(),
     }
+
+
+_NOTED_TYPES = {
+    "payee": "Merchant names",
+    "description": "Descriptions",
+    "amount": "Individual amounts",
+}
+
+
+def note_observed(summary: dict[str, Any], fields: set[str]) -> dict[str, Any]:
+    """Add to a summary the identifiable fields an answer carried inside its
+    own rendered text (``privacy.CallNotes``, #981), which the key walk
+    cannot see: their data types and ``sensitive_fields``."""
+    known = {f for f in fields if f in _NOTED_TYPES}
+    if not known:
+        return summary
+    summary["data_types"] = sorted(
+        set(summary.get("data_types") or []) | {_NOTED_TYPES[f] for f in known}
+    )
+    summary["sensitive_fields"] = sorted(set(summary.get("sensitive_fields") or []) | known)
+    return summary
 
 
 def account_ids(session: Session, summary: dict[str, Any]) -> list[uuid.UUID]:

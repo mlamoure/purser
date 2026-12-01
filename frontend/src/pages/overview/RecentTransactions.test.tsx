@@ -1,0 +1,91 @@
+import { screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { apiMock, fail } from "../../test/api";
+import { accountOut } from "../../test/fixtures";
+import { renderWithProviders } from "../../test/render";
+import { routeOverview, txRow } from "../../test/overview";
+import { RecentTransactions } from "./RecentTransactions";
+
+const accounts = [
+  accountOut({ id: "a-chk", name: "Checking", path: "assets.checking", type: "checking" }),
+  accountOut({ id: "a-cc", name: "Example Card", path: "liabilities.card", type: "credit_card" }),
+];
+const categories = [accountOut({ id: "c-g", name: "Groceries", path: "expenses.groceries", type: "category_expense" })];
+
+describe("RecentTransactions", () => {
+  it("lists the newest rows with names, each linking to its register at that row", async () => {
+    routeOverview({
+      accounts,
+      categories,
+      recent: [
+        txRow({ id: "t3", date: "2026-11-17", payee: "Balance reconciliation", category_path: null, needs_review: true, amount: "-4.1700" }),
+        txRow({ id: "t2", date: "2026-11-16", account_path: "liabilities.card", status: "pending" }),
+        txRow({ id: "t1", date: "2026-11-15", payee: "Northwind Payroll", category_path: null, amount: "2400.0000" }),
+      ],
+    });
+    renderWithProviders(<RecentTransactions />);
+
+    const card = await screen.findByRole("region", { name: "Recent transactions" });
+    expect((await within(card).findAllByRole("columnheader")).map((h) => h.textContent)).toEqual([
+      "Date", "Payee", "Category", "Account", "Amount",
+    ]);
+    const review = (await within(card).findByRole("link", { name: "Balance reconciliation" })).closest("tr")!;
+    expect(within(review).getByRole("link")).toHaveAttribute("href", "/accounts/a-chk?transaction=t3");
+    expect(within(review).getByText("Needs review")).toBeInTheDocument();
+    expect(within(review).getByText("-$4.17")).toBeInTheDocument();
+
+    const grocer = within(card).getByRole("link", { name: "Corner Grocer" }).closest("tr")!;
+    expect(within(grocer).getByRole("link")).toHaveAttribute("href", "/accounts/a-cc?transaction=t2");
+    expect(await within(grocer).findByText("Groceries")).toBeInTheDocument();
+    expect(within(grocer).getByText("Example Card")).toBeInTheDocument();
+    expect(within(grocer).getByText("Pending")).toBeInTheDocument();
+    expect(within(grocer).queryByText("Needs review")).not.toBeInTheDocument();
+
+    const pay = within(card).getByRole("link", { name: "Northwind Payroll" }).closest("tr")!;
+    expect(within(pay).getByText("+$2,400.00")).toHaveClass("text-success");
+
+    expect(within(card).getByRole("link", { name: "All transactions" })).toHaveAttribute("href", "/transactions");
+    expect(apiMock.GET).toHaveBeenCalledWith("/transactions", {
+      params: { query: { status: ["pending", "posted"], limit: 8 } },
+    });
+  });
+
+  it("lists a transfer between two accounts under its outgoing account, as money out", async () => {
+    routeOverview({
+      accounts: [...accounts, accountOut({ id: "a-sav", name: "Savings", path: "assets.savings", type: "savings" })],
+      categories,
+      // Read without an account: the outgoing account's row, the size positive.
+      recent: [
+        txRow({ id: "t2", payee: "Online payment", category_path: null, is_transfer: true, account_path: "assets.checking", transfer_account_path: "liabilities.card", amount: "350.0000" }),
+        txRow({ id: "t1", payee: null, description: "TRANSFER", category_path: null, is_transfer: true, account_path: "assets.checking", transfer_account_path: "assets.savings", amount: "200.0000" }),
+      ],
+    });
+    renderWithProviders(<RecentTransactions />);
+
+    const card = await screen.findByRole("region", { name: "Recent transactions" });
+    const payment = (await within(card).findByRole("link", { name: "Online payment" })).closest("tr")!;
+    expect(await within(payment).findByText("Transfer to Example Card")).toBeInTheDocument();
+    expect(within(payment).getByText("Checking")).toBeInTheDocument();
+    expect(within(payment).getByText("-$350.00")).not.toHaveClass("text-success");
+
+    const saving = within(card).getByRole("link", { name: "TRANSFER" }).closest("tr")!;
+    expect(within(saving).getByRole("link")).toHaveAttribute("href", "/accounts/a-chk?transaction=t1");
+    expect(within(saving).getByText("Transfer to Savings")).toBeInTheDocument();
+    expect(within(saving).getByText("Checking")).toBeInTheDocument();
+    expect(within(saving).getByText("-$200.00")).not.toHaveClass("text-success");
+    expect(within(card).queryByText(/Transfer from/)).not.toBeInTheDocument();
+  });
+
+  it("says there are no transactions yet on an empty instance", async () => {
+    routeOverview();
+    renderWithProviders(<RecentTransactions />);
+    expect(await screen.findByText(/No transactions yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("shows a failed read as an error", async () => {
+    routeOverview({ over: { "GET /transactions": fail(500, "database unavailable") } });
+    renderWithProviders(<RecentTransactions />);
+    expect(await screen.findByText("Could not load recent transactions: database unavailable")).toBeInTheDocument();
+  });
+});

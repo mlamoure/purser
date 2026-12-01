@@ -73,11 +73,11 @@ export function AssetPanel({ account }: { account: AccountOut }) {
           {account.asset?.money_put_in != null && account.asset?.gain != null && (
             <p className="text-muted-foreground">
               Money put in{" "}
-              <span className="font-mono">
+              <span>
                 {formatMoney(account.asset.money_put_in, { currency: account.currency })}
               </span>{" "}
               · {moneySign(account.asset.gain) < 0 ? "Loss" : "Gain"}{" "}
-              <span className="font-mono">
+              <span>
                 {formatMoney(account.asset.gain, { currency: account.currency, signDisplay: "always" })}
               </span>
             </p>
@@ -85,7 +85,7 @@ export function AssetPanel({ account }: { account: AccountOut }) {
           {account.secured_loan_ids.length > 0 && (
             <p>
               Equity{" "}
-              <span className="font-mono font-semibold">
+              <span className="font-semibold">
                 {formatMoney(account.equity, { currency: account.currency })}
               </span>{" "}
               <span className="text-muted-foreground">
@@ -195,7 +195,7 @@ function RecordValueForm({
         <span className="block text-muted-foreground">Worth</span>
         <Input
           aria-label="Value"
-          className="w-36 font-mono"
+          className="w-36"
           inputMode="decimal"
           placeholder="612500.00"
           value={value}
@@ -282,7 +282,7 @@ function ChangeValueForm({
         <span className="block text-muted-foreground">Change</span>
         <Input
           aria-label="Change amount"
-          className="w-36 font-mono"
+          className="w-36"
           inputMode="decimal"
           placeholder="25000.00 or -4000.00"
           value={amount}
@@ -412,7 +412,7 @@ function DetailsForm({
         <span className="block text-muted-foreground">Remind after (days)</span>
         <Input
           aria-label="Remind after days"
-          className="w-24 font-mono"
+          className="w-24"
           inputMode="numeric"
           placeholder="35"
           value={reminder}
@@ -470,7 +470,7 @@ function SecuredLoans({
           <li key={l.id} className="flex flex-wrap items-center gap-2">
             <AccountIcon type="loan" />
             <span>{l.name}</span>
-            <span className="font-mono text-muted-foreground">
+            <span className="text-muted-foreground">
               {formatMoney(l.balance, { currency: l.currency })}
             </span>
             {!account.closed_at && (
@@ -590,18 +590,18 @@ function DisposeForm({
         <div className="space-y-1 rounded-md border border-border p-2" role="status">
           <p>
             Left on the asset on {formatDate(preview.as_of)}:{" "}
-            <span className="font-mono">
+            <span>
               {formatMoney(preview.value_before, { currency: account.currency })}
             </span>
             , posted as a change in value of{" "}
-            <span className="font-mono">
+            <span>
               {formatMoney(preview.closing_change, { currency: account.currency, signDisplay: "always" })}
             </span>
             .
           </p>
           <p>
             Total {moneySign(preview.gain) < 0 ? "loss" : "gain"}:{" "}
-            <span className="font-mono">
+            <span>
               {formatMoney(preview.gain, { currency: account.currency, signDisplay: "always" })}
             </span>
           </p>

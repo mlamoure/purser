@@ -35,7 +35,7 @@ from typing import Any
 from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import audit, clock, crypto, events, occurrences
+from purser import audit, clock, crypto, events, occurrences, voids
 from purser import cycles as cycles_service
 from purser import ledger as ledger_service
 from purser import networth as networth_service
@@ -46,6 +46,7 @@ from purser.core import ledger as core
 from purser.core import matching as core_matching
 from purser.core import recurrence as core_recurrence
 from purser.ledger import LedgerError, NotFoundError
+from purser.ledger.errors import refuse_out_of_range
 from purser.models import (
     Account,
     ApiToken,
@@ -398,6 +399,7 @@ def create_schedule(
             raise LedgerError(f"{category.path} is not a category (virtual account)")
         ledger_service.refuse_system_account(category)
         category_path = category.path
+    refuse_out_of_range(dtstart, "dtstart")
     anchor = dtstart or clock.ledger_today()
     upcoming = _validate_rule(rrule, anchor)
 
@@ -685,6 +687,7 @@ def update_schedule(
     schedule = get_schedule(session, schedule_id)
     if schedule.status == "ended":
         raise LedgerError("an ended schedule is terminal; create a new one")
+    refuse_out_of_range(dtstart, "dtstart")
     before = _schedule_audit_shape(schedule)
     old_name = schedule.name
     old_payee_name = _rule_payee_name(session, schedule)
@@ -1881,6 +1884,7 @@ def record_statement_balance(
         if minimum_due < 0 or minimum_due > figure:
             raise LedgerError("minimum_due is between 0 and the statement balance")
         minimum = core.quantize(minimum_due)
+    refuse_out_of_range(statement_date, "statement_date")
     if statement_date is not None and statement_date > clock.ledger_today():
         raise LedgerError(f"statement_date {statement_date.isoformat()} is in the future")
 
@@ -2188,7 +2192,8 @@ def _history_rows(session: Session, since: date_type) -> list[Transaction]:
 
     A securities trade's cash is not a bill (decision 103): neither the
     trade's own row nor any row of the chain a trade linked as its cash may
-    make a recurrence. Corrected originals are left out for every row (#420)."""
+    make a recurrence. Corrected originals are left out for every row (#420),
+    and so is a void's zero head (decision 174)."""
     reversed_ids = select(Transaction.reverses_id).where(Transaction.reverses_id.is_not(None))
     trade_cash = ledger_service.trade_cash_lineage_ids().subquery("trade_cash")
     return list(
@@ -2205,6 +2210,8 @@ def _history_rows(session: Session, since: date_type) -> list[Transaction]:
                 Transaction.id.not_in(reversed_ids),
                 Transaction.date >= since,
                 ~exists().where(trade_cash.c.id == Transaction.id),
+                # A void's zero head teaches no estimate (decision 174).
+                ~voids.voided_clause(),
             )
         ).scalars()
     )

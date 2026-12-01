@@ -96,13 +96,25 @@ _ENTITY_SEGMENTS = {
     "prices": "price",
     "schedules": "schedule",
     "tokens": "api_token",
-    "memories": "memory",
     "rules": "rule",
     "transactions": "transaction",
     "users": "user",
     "valuations": "valuation",
     "webhooks": "webhook",
 }
+
+
+def latest_first() -> tuple[Any, Any]:
+    """ORDER BY terms for audit rows, newest first: ``at`` (the writing
+    transaction's start) and then ``seq``, the order rows were written in,
+    so two rows one transaction wrote still have a latest (#824 round 3).
+    Rows from before ``seq`` existed (NULL) sort as the older of a tie."""
+    return AuditLog.at.desc(), AuditLog.seq.desc().nulls_last()
+
+
+def oldest_first() -> tuple[Any, Any]:
+    """``latest_first`` reversed: oldest first, so the last row read wins."""
+    return AuditLog.at.asc(), AuditLog.seq.asc().nulls_first()
 
 
 def record(
@@ -181,6 +193,67 @@ def entity_for_path(path_template: str) -> str:
     return _ENTITY_SEGMENTS.get(segment, segment or "system")
 
 
+def capture_failed() -> None:
+    """Count a call row that could not be written (shown as capture health)."""
+    _capture_failed()
+
+
+def add_call(
+    session: Session,
+    *,
+    actor_token_id: uuid.UUID,
+    kind: str,
+    action: str,
+    entity_type: str,
+    entity_id: uuid.UUID | None,
+    request_id: uuid.UUID,
+    detail: dict[str, Any],
+    disclosed: list[str] | None = None,
+    channel: str | None = None,
+    outcome: str | None = None,
+    row_id: uuid.UUID | None = None,
+    receipt: str | None = None,
+) -> uuid.UUID:
+    """Add one call row to ``session`` (the caller commits) and return its id.
+    ``record_call`` is this in a transaction of its own; a caller that must
+    write the row together with its own change (a webhook delivery marked
+    delivered, #735) uses this directly. ``receipt`` also adds the row's
+    completion record in the same transaction."""
+    from purser.sharing import account_ids, identity
+
+    row_id = row_id or uuid.uuid4()
+    token = session.get(ApiToken, actor_token_id)
+    who = detail.get("identity") or (identity(session, token) if token else {})
+    summary = detail.get("sharing") or {}
+    record = detail.get("privacy")
+    session.add(
+        AuditLog(
+            id=row_id,
+            actor_token_id=actor_token_id,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            before_after=None,
+            kind=kind,
+            request_id=request_id,
+            detail={**detail, "identity": who},
+            disclosed=disclosed or None,
+            channel=channel,
+            outcome=outcome,
+            actor_kind=who.get("kind"),
+            integration_id=uuid.UUID(who["integration_id"]) if who.get("integration_id") else None,
+            data_types=summary.get("data_types"),
+            account_ids=account_ids(session, summary),
+            privacy_requested=record.get("requested") if record else None,
+            identifiable=record.get("identifiable") if record else None,
+        )
+    )
+    if receipt is not None:
+        session.flush()
+        session.add(AuditReceipt(event_id=row_id, state=receipt))
+    return row_id
+
+
 def record_call(
     *,
     actor_token_id: uuid.UUID,
@@ -197,7 +270,6 @@ def record_call(
 ) -> uuid.UUID | None:
     """Persist with bounded, idempotent retries; strict callers withhold on failure."""
     from purser.db import get_sessionmaker
-    from purser.sharing import account_ids, identity
 
     row_id = uuid.uuid4()
     for attempt in range(3):
@@ -205,33 +277,19 @@ def record_call(
             with get_sessionmaker()() as session:
                 if session.get(AuditLog, row_id) is not None:
                     return row_id  # a commit acknowledgment was lost
-                token = session.get(ApiToken, actor_token_id)
-                who = detail.get("identity") or (identity(session, token) if token else {})
-                summary = detail.get("sharing") or {}
-                record = detail.get("privacy")
-                session.add(
-                    AuditLog(
-                        id=row_id,
-                        actor_token_id=actor_token_id,
-                        action=action,
-                        entity_type=entity_type,
-                        entity_id=entity_id,
-                        before_after=None,
-                        kind=kind,
-                        request_id=request_id,
-                        detail={**detail, "identity": who},
-                        disclosed=disclosed or None,
-                        channel=channel,
-                        outcome=outcome,
-                        actor_kind=who.get("kind"),
-                        integration_id=uuid.UUID(who["integration_id"])
-                        if who.get("integration_id")
-                        else None,
-                        data_types=summary.get("data_types"),
-                        account_ids=account_ids(session, summary),
-                        privacy_requested=record.get("requested") if record else None,
-                        identifiable=record.get("identifiable") if record else None,
-                    )
+                add_call(
+                    session,
+                    actor_token_id=actor_token_id,
+                    kind=kind,
+                    action=action,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    request_id=request_id,
+                    detail=detail,
+                    disclosed=disclosed,
+                    channel=channel,
+                    outcome=outcome,
+                    row_id=row_id,
                 )
                 session.commit()
             return row_id

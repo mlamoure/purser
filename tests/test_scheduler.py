@@ -20,8 +20,10 @@ EXPECTED_JOB_IDS = {
     "budgets.threshold_check",
     "networth.materialize_daily",
     "webhooks.delivery",
+    "plaid.link_poll",
     "sessions.cleanup",
     "audit.prune_daily",
+    "webhooks.prune_daily",
 }
 
 

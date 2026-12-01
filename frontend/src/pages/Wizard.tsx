@@ -38,7 +38,7 @@ export default function Wizard() {
 
   return (
     <div className="mx-auto max-w-2xl p-10">
-      <h1 className="mb-2 text-2xl font-bold text-primary">Welcome to Purser</h1>
+      <h1 className="mb-2 text-2xl font-semibold tracking-tight">Welcome to Purser</h1>
       <p className="mb-6 text-sm text-muted-foreground">
         The finance backend for your personal agent stack. Six quick steps.
       </p>

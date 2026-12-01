@@ -15,7 +15,9 @@ keys, but not the master key that unwraps them. **A backup is useless without
 the key.** Record the key separately — a password manager, not the same bucket
 as your dumps — or your archived bank history is unrecoverable. This is the same
 key the setup wizard reveals at install (or **Settings -> Security**, if setup was
-interrupted), until you acknowledge that you have recorded it.
+interrupted), until you acknowledge that you have recorded it. If Purser reads
+the key from a file (`PURSER_ENCRYPTION_KEY_FILE`), that file is not a record
+of the key either: keep it out of any backup that holds your dumps.
 
 ## Back up
 
@@ -33,7 +35,7 @@ records of *where* the dumps live — never inside them.
 
 ## What is and is not encrypted
 
-A dump holds ciphertext for the archived bank data, SimpleFIN access URLs,
+A dump holds ciphertext for the archived bank data, bank-feed credentials (SimpleFIN access URLs),
 secrets and descriptive text (payees, descriptions, memos, notes, audit
 detail), and plaintext for amounts, dates, statuses, account names, category
 paths and ids. Encrypting the database files and the disks that hold your
@@ -45,15 +47,51 @@ list and what a dump reveals.
 
 Rotate with the guarded CLI. Run with **both** keys configured — the new one
 first — so ciphertext re-wraps under the new key without ever exposing
-plaintext, and blind indexes and content hashes stay byte-identical:
+plaintext, and blind indexes and content hashes stay byte-identical.
 
-```bash
-export PURSER_ENCRYPTION_KEY="<new-key>,<old-key>"
-purser admin rotate-key
-```
+1. Set `PURSER_ENCRYPTION_KEY="<new-key>,<old-key>"` and **restart every
+   Purser process** (`serve`, and `worker` if you run one) so each holds both
+   keys. Stopping Purser for the rotation works as well. Restart them close
+   together: a process already restarted writes under the new key, and one
+   not yet restarted cannot read that, so its webhook and event deliveries
+   wait. They wait for up to 24 hours and then give up the events they could
+   not read, so finish this step within the day.
+2. Run the rotation with the same value:
 
-Then drop the old key from the variable. See
-[`purser admin rotate-key`](../../reference/cli/#purser-admin-rotate-key) for detail.
+   ```bash
+   export PURSER_ENCRYPTION_KEY="<new-key>,<old-key>"
+   purser admin rotate-key
+   ```
+
+3. Check that Purser works, then set `PURSER_ENCRYPTION_KEY="<new-key>"` and
+   restart every process again.
+
+Do not skip step 1. The rotation commits in one step, and a process still
+running with only the old key can read nothing afterwards: its scheduled
+jobs (sync, matching, webhook and event delivery) fail until you restart it
+with the new key. Nothing is lost if that happens. Agents' event
+subscriptions are held, not ended, and deliveries resume after the restart;
+see [events that cannot be read](../../reference/events-webhooks/#events-that-cannot-be-read).
+See [`purser admin rotate-key`](../../reference/cli/#purser-admin-rotate-key) for detail.
+
+With the key in a file (`PURSER_ENCRYPTION_KEY_FILE`), the file takes the
+place of the variable. With Docker Compose:
+
+1. Write both keys into the file, on one line, new key first:
+   `<new-key>,<old-key>` (use `sudo` to edit it if it is owned by UID 999).
+2. Stop Purser (and the `worker`, if you run `docker-compose.split.yml`) and
+   run the command in a one-off container, which gets the same file:
+
+   ```bash
+   docker compose stop purser
+   docker compose run --rm purser admin rotate-key
+   ```
+
+3. Write the new key alone into the file, then start Purser with
+   `docker compose up -d`.
+
+Purser reads the file only when a process starts, so a running Purser does not
+see an edit until it restarts.
 
 ## Restore drill
 
@@ -66,12 +104,13 @@ Practice this before you need it:
    preserve it. Restore any separately managed reporting login configuration
    from your secure operational records; do not enable a new login by default.
 3. `pg_restore --exit-on-error --dbname=... purser-2026-07-17.dump`.
-4. Start Purser with the **same** `PURSER_ENCRYPTION_KEY` set on the process
-   (`PURSER_DATABASE_URL` pointing at the restored database).
+4. Start Purser with the **same** key, in `PURSER_ENCRYPTION_KEY` or in the
+   file `PURSER_ENCRYPTION_KEY_FILE` names (`PURSER_DATABASE_URL` pointing at
+   the restored database).
 
 At startup Purser checks an `encryption_canary` row that binds the key to the
 database: a wrong or missing key **fails closed** before serving anything, naming
-both fingerprints. A clean `GET /healthz` (`{"status":"ok","database":"ok"}`)
+both fingerprints. A clean `GET /healthz` (`"status": "ok"`, `"database": "ok"`)
 confirms startup and database connectivity, not the completeness of a restore.
 Compare account balances and historical totals with the original instance,
 open encrypted descriptions, check record counts and raw archives, and verify

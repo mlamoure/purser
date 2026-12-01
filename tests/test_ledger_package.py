@@ -28,6 +28,7 @@ PUBLIC = {
     "SYSTEM_TYPES",
     "account_balances",
     "account_by_path",
+    "category_labels",
     "category_rollup",
     "check_category_currency",
     "check_path",
@@ -50,6 +51,8 @@ PUBLIC = {
     "is_trade_cash_lineage",
     "lock_transaction",
     "ltree_input_refusal",
+    "CONCURRENT_CONFLICT_MESSAGE",
+    "concurrent_conflict",
     "move_account",
     "lock_rows",
     "recategorize_posted",
@@ -64,12 +67,17 @@ PUBLIC = {
     "resolve_account",
     "resolve_payee",
     "ASSET_ENTRY_PATHS",
+    # The one balance-adjustments category (#983, decision 182).
+    "BALANCE_ADJUSTMENTS_PATH",
     "CAPITAL_PATH",
     "capital_account",
     "is_capital",
-    # The starting balance from the bank (#585, decision 123).
+    # The starting balance from the bank (#585, decision 123), and a
+    # brokerage account's opening cash (#688 slice 2).
+    "OPENING_CASH_REFUSAL",
     "OPENING_PATH",
     "opening_balances_account",
+    "is_opening_cash",
     "is_starting_balance",
     "REVALUATION_PATH",
     "is_securities_trade",

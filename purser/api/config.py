@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from purser import ai_providers, appsettings, clock, network, scheduler
 from purser.admin.auth import AdminToken, ReadToken
+from purser.api.middleware import PEER_TRUSTED
 from purser.appsettings import SyncSchedule
 from purser.config import Settings, get_settings
 from purser.db import get_session
@@ -46,12 +47,18 @@ AskBefore = Literal["never", "when_supported", "always"]
 # enough that one stuck call cannot hold a sync's categorize pass for an hour.
 AI_TIMEOUT_MIN_SECONDS = 5
 AI_TIMEOUT_MAX_SECONDS = 600
+# The automatic categorization pass's provider requests per ledger day (#776).
+AI_DAILY_LIMIT_MIN = 0
+AI_DAILY_LIMIT_MAX = 10000
 
 
 class ConfigValues(BaseModel):
     # ai_api_key / oidc_client_secret are deliberately absent (write-only secrets).
     sync_schedule: SyncSchedule
     transfer_auto_link: bool
+    # Attach an exact, unique row to a split's account line without asking
+    # (#627, decision 180); off = every case is a split_backing card.
+    split_backing_auto_attach: bool
     ai_provider: str
     ai_model: str | None
     ai_base_url: str
@@ -59,8 +66,14 @@ class ConfigValues(BaseModel):
     # The AI category floor (#694, decision 141): a guess below it is not
     # applied. An `[account]` answer needs at least 0.85 as well.
     ai_min_confidence: float
+    # The most transactions the automatic pass sends to the AI provider in
+    # one ledger day (#776, decision 161); 0 sends none.
+    ai_daily_limit: int
     # Bank-sync rows with no category need review (#694, decision 141).
     review_uncategorized: bool
+    # Needs attention counts uncategorized rows dated today or in this many
+    # days before it toward its total (#750); every row stays listed.
+    attention_uncategorized_days: int
     grafana_url: str | None
     session_ttl_days: int
     session_idle_hours: int
@@ -125,6 +138,8 @@ class ConfigOut(BaseModel):
     price_api_key_set: bool
     price_fallback_api_key_set: bool = False
     sync_reschedule_live: bool  # False -> schedule changes apply at worker restart
+    # PURSER_PLAID_ENABLED (#1030): the UI shows Plaid only when it is on.
+    plaid_enabled: bool
     encryption: EncryptionStatus
 
 
@@ -136,6 +151,12 @@ class ConfigUpdate(BaseModel):
 
     sync_schedule: SyncSchedule | None = None
     transfer_auto_link: bool | None = None
+    split_backing_auto_attach: bool | None = Field(
+        None,
+        description="Attach a bank row to the split's account line it is the other side of "
+        "at import, without asking, when it is certain (an exact, unique, posted row; "
+        "decision 180). Off by default: every case is a split_backing suggestion.",
+    )
     ai_provider: AiProvider | None = Field(
         None,
         description="none (off) · local: a model you run behind an OpenAI-compatible "
@@ -160,10 +181,28 @@ class ConfigUpdate(BaseModel):
         description="An AI category guess below this confidence (0 to 1) is not applied: the "
         "row stays uncategorized. An [account] answer needs at least 0.85 as well.",
     )
+    ai_daily_limit: int | None = Field(
+        None,
+        ge=AI_DAILY_LIMIT_MIN,
+        le=AI_DAILY_LIMIT_MAX,
+        description="The most transactions the automatic categorization pass (after a sync, "
+        "POST /categorize/run) sends to the AI provider in one ledger day, newest first; the "
+        "rest wait for a later day. 0 sends none. Rules and payee memory are not limited, "
+        "and neither is POST /categorize/ask.",
+    )
     review_uncategorized: bool | None = Field(
         None,
         description="Bank-sync transactions with no category need review. Reconciliation "
         "adjustments need review whatever this says.",
+    )
+    attention_uncategorized_days: int | None = Field(
+        None,
+        ge=1,
+        le=3650,
+        description="Needs attention counts an uncategorized transaction toward its total "
+        "only when its transaction date is today or one of this many days before it "
+        "(in the household time zone): 90 counts today and the 90 days before. Every "
+        "one stays listed and counted in full under Uncategorized transactions.",
     )
     grafana_url: str | None = None
     session_ttl_days: int | None = Field(None, ge=1, le=365)
@@ -299,12 +338,15 @@ def _config_out(session: Session) -> ConfigOut:
         values=ConfigValues(
             sync_schedule=appsettings.sync_schedule(),
             transfer_auto_link=eff.transfer_auto_link,
+            split_backing_auto_attach=eff.split_backing_auto_attach,
             ai_provider=eff.ai_provider,
             ai_model=eff.ai_model,
             ai_base_url=eff.ai_base_url,
             ai_timeout_seconds=eff.ai_timeout_seconds,
             ai_min_confidence=eff.ai_min_confidence,
+            ai_daily_limit=eff.ai_daily_limit,
             review_uncategorized=eff.review_uncategorized,
+            attention_uncategorized_days=eff.attention_uncategorized_days,
             grafana_url=eff.grafana_url,
             session_ttl_days=eff.session_ttl_days,
             session_idle_hours=eff.session_idle_hours,
@@ -325,7 +367,11 @@ def _config_out(session: Session) -> ConfigOut:
             ask_before=appsettings.ask_before(),
             event_callback_origins=list(eff.event_callback_origins),
         ),
-        overridden=sorted(k for k in persisted if k not in appsettings.PRICE_KEY_BINDINGS.values()),
+        overridden=sorted(
+            k
+            for k in persisted
+            if k not in appsettings.PRICE_KEY_BINDINGS.values() and k not in appsettings.PLAID_KEYS
+        ),
         ai_api_key_set=bool(eff.ai_api_key),
         ai_disclosure=[
             AiDisclosureOut(
@@ -340,6 +386,7 @@ def _config_out(session: Session) -> ConfigOut:
             appsettings.price_key_for(eff.price_fallback_provider) is not None
         ),
         sync_reschedule_live=scheduler.is_live(),
+        plaid_enabled=get_settings().plaid_enabled,
         encryption=_encryption_status(session),
     )
 
@@ -352,7 +399,9 @@ def get_config(_: AdminToken, session: DbSession) -> ConfigOut:
 class NetworkOut(BaseModel):
     """How this Purser is reached (#632, decision 117). Instance identity,
     read from the environment at startup: nothing here is editable at
-    runtime, and switching is done on the host (the setup guide)."""
+    runtime, and switching is done on the host (the setup guide). The proxy
+    fields describe this one request (#771): what a person opening the page
+    through a reverse proxy needs to finish or check its setup."""
 
     reach: network.Reach = Field(
         description=(
@@ -385,16 +434,67 @@ class NetworkOut(BaseModel):
     guide_url: str = Field(
         description="The setup guide's section on reaching Purser from another machine."
     )
+    port_reach: network.PortReach = Field(
+        description=(
+            "Where Purser's own port is published, whatever the public URL says: "
+            "this_machine (loopback), home_network (another address) or unknown (the "
+            "deployment does not report it). With reach reverse_proxy, home_network means "
+            "the plain-HTTP port is also open beside the proxy."
+        )
+    )
+    via_proxy: bool = Field(
+        description=(
+            "This request carried a proxy's forwarded headers (X-Forwarded-For, "
+            "X-Forwarded-Proto or Forwarded)."
+        )
+    )
+    forwarded_trusted: bool | None = Field(
+        description=(
+            "Whether the server applied the proxy's forwarded headers. It does only for an "
+            "address listed in FORWARDED_ALLOW_IPS, and for no address while that is unset "
+            "(#784), a proxy on the same machine included. null when the request did not "
+            "come through a proxy, or carried no X-Forwarded-For to compare."
+        )
+    )
+    forwarded_allow_ips: str | None = Field(
+        description=(
+            "FORWARDED_ALLOW_IPS as Purser's environment sets it: the proxies whose "
+            "forwarded headers are applied. null when unset, which trusts no proxy."
+        )
+    )
+    forwarded_trusts_everyone: bool = Field(
+        description=(
+            "FORWARDED_ALLOW_IPS believes every address (*, 0.0.0.0/0 or ::/0): any client "
+            "can then choose the address that sign-in throttling counts and the audit log "
+            "records."
+        )
+    )
+    proxy_address: str | None = Field(
+        description=(
+            "When forwarded_trusted is false: the address the proxy connected from, which "
+            "is the value FORWARDED_ALLOW_IPS needs. Otherwise null."
+        )
+    )
+    proxy_guide_url: str = Field(description="The reverse proxy how-to on the docs site.")
 
 
 @router.get("/network")
 def get_network(_: AdminToken, request: Request) -> NetworkOut:
-    """How Purser is reached, the address agents connect to, and whether the
-    address this request used is one agents can use (#632). Admin scope:
-    instance configuration, like the rest of /config."""
+    """How Purser is reached, the address agents connect to, whether the
+    address this request used is one agents can use (#632), and what this
+    request shows of a reverse proxy in front (#771). Admin scope: instance
+    configuration, like the rest of /config."""
     settings = get_settings()
     public = settings.public_url.rstrip("/")
     host = request.headers.get("host", "")
+    proxy = network.proxy_report(
+        request.headers.get("x-forwarded-for"),
+        request.headers.get("x-forwarded-proto"),
+        request.headers.get("forwarded"),
+        request.client.host if request.client else None,
+        request.scope.get(PEER_TRUSTED),
+    )
+    trusted_proxies = network.trusted_proxies()
     return NetworkOut(
         reach=network.reach_mode(public, settings.bind_address),
         public_url=public,
@@ -405,6 +505,13 @@ def get_network(_: AdminToken, request: Request) -> NetworkOut:
         request_host=host,
         request_host_accepted=network.accepts(host, public, settings.allowed_hosts),
         guide_url=network.guide_url(settings.docs_url),
+        port_reach=network.port_reach(settings.bind_address),
+        via_proxy=proxy.forwarded,
+        forwarded_trusted=proxy.trusted,
+        forwarded_allow_ips=trusted_proxies,
+        forwarded_trusts_everyone=network.trusts_everyone(trusted_proxies),
+        proxy_address=proxy.address,
+        proxy_guide_url=network.proxy_guide_url(settings.docs_url),
     )
 
 
@@ -534,7 +641,13 @@ def update_config(body: ConfigUpdate, admin: AdminToken, session: DbSession) -> 
 
 @router.delete("/{key}")
 def reset_config(key: str, admin: AdminToken, session: DbSession) -> ConfigOut:
-    if key not in appsettings.ALL_KEYS or key in appsettings.PRICE_KEY_BINDINGS.values():
+    # The Plaid keys are not config keys here: they change only through
+    # /plaid/keys, from an administrator's own browser sign-in (#688).
+    if (
+        key not in appsettings.ALL_KEYS
+        or key in appsettings.PRICE_KEY_BINDINGS.values()
+        or key in appsettings.PLAID_KEYS
+    ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"unknown config key: {key}")
     if key in ("ai_provider", "ai_base_url"):
         eff, env = appsettings.effective(), get_settings()

@@ -22,7 +22,7 @@ from purser.admin import oidc as oidc_module
 from purser.admin.auth import SESSION_COOKIE
 from purser.admin.oidc import STATE_COOKIE, LoginAttempt, OidcClient
 from tests import mock_oidc
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_SETUP
 
 
 @pytest.fixture(scope="module")
@@ -163,9 +163,7 @@ class TestProvisioningGate:
         self, oidc_client_no_provision: TestClient, migrated_engine: Engine
     ) -> None:
         # The admin pre-creates the user; the verified email links on first login.
-        oidc_client_no_provision.post(
-            "/auth/setup", json={"email": mock_oidc.EMAIL, "password": "correct-horse-battery"}
-        )
+        oidc_client_no_provision.post("/auth/setup", json={**ADMIN_SETUP, "email": mock_oidc.EMAIL})
         oidc_client_no_provision.cookies.clear()
         resp = _callback(oidc_client_no_provision)
         assert resp.status_code == 303, resp.text
@@ -185,9 +183,7 @@ class TestEmailVerification:
     def test_unverified_email_does_not_link(
         self, oidc_client: TestClient, op: mock_oidc.MockOP
     ) -> None:
-        oidc_client.post(
-            "/auth/setup", json={"email": mock_oidc.EMAIL, "password": "correct-horse-battery"}
-        )
+        oidc_client.post("/auth/setup", json={**ADMIN_SETUP, "email": mock_oidc.EMAIL})
         oidc_client.cookies.clear()
         op.extra_claims = {"email_verified": False}
         resp = _callback(oidc_client)
@@ -218,7 +214,7 @@ def test_oidc_round_trip_configured_via_config_api(
     is built per request, so the change applies live, no restart."""
     from purser import appsettings
 
-    assert client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+    assert client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
     assert client.get("/auth/oidc/login", follow_redirects=False).status_code == 404
 
     resp = client.put(
@@ -256,7 +252,11 @@ def test_auth_methods_public_default(clean_db: None, client: TestClient) -> None
     OIDC is configured. No session required."""
     resp = client.get("/auth/methods")
     assert resp.status_code == 200
-    assert resp.json() == {"password": True, "oidc": False}
+    assert resp.json() == {
+        "password": True,
+        "oidc": False,
+        "forgot_password_url": "https://mlamoure.github.io/purser/how-to/forgot-password/",
+    }
 
 
 def test_auth_methods_reflects_runtime_config(
@@ -277,7 +277,7 @@ def test_auth_methods_reflects_runtime_config(
     assert resp.status_code == 200, resp.text
 
     fresh = TestClient(admin_client.app)  # no session cookie — the probe is public
-    assert fresh.get("/auth/methods").json() == {"password": True, "oidc": True}
+    assert fresh.get("/auth/methods").json()["oidc"] is True
 
     appsettings.invalidate()  # don't leak this module's overrides cache
 
@@ -1091,7 +1091,7 @@ class TestRelinking:
     def test_unlinked_account_links_by_verified_email(
         self, oidc_client_no_provision: TestClient, op: mock_oidc.MockOP, migrated_engine: Engine
     ) -> None:
-        setup = {**ADMIN_CREDENTIALS, "email": mock_oidc.EMAIL}
+        setup = {**ADMIN_SETUP, "email": mock_oidc.EMAIL}
         assert oidc_client_no_provision.post("/auth/setup", json=setup).status_code == 201
         oidc_client_no_provision.cookies.clear()
         assert _callback(oidc_client_no_provision).status_code == 303
@@ -1156,7 +1156,7 @@ class TestRelinking:
     def test_after_an_admin_unlink_the_new_subject_links(
         self, oidc_client: TestClient, op: mock_oidc.MockOP, migrated_engine: Engine
     ) -> None:
-        assert oidc_client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+        assert oidc_client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
         admin_cookie = oidc_client.cookies.get(SESSION_COOKIE)
         assert admin_cookie is not None
         oidc_client.cookies.clear()
@@ -1324,7 +1324,7 @@ class TestEmailCase:
     def test_sso_links_an_account_whose_email_differs_in_case(
         self, oidc_client_no_provision: TestClient, migrated_engine: Engine
     ) -> None:
-        setup = {**ADMIN_CREDENTIALS, "email": "OIDC-User@example.com"}
+        setup = {**ADMIN_SETUP, "email": "OIDC-User@example.com"}
         assert oidc_client_no_provision.post("/auth/setup", json=setup).status_code == 201
         oidc_client_no_provision.cookies.clear()
         assert _callback(oidc_client_no_provision).status_code == 303
@@ -1336,7 +1336,7 @@ class TestEmailCase:
     def test_auto_provisioning_does_not_duplicate_a_case_variant(
         self, oidc_client: TestClient, op: mock_oidc.MockOP, migrated_engine: Engine
     ) -> None:
-        setup = {**ADMIN_CREDENTIALS, "email": "Oidc-User@example.com"}
+        setup = {**ADMIN_SETUP, "email": "Oidc-User@example.com"}
         assert oidc_client.post("/auth/setup", json=setup).status_code == 201
         oidc_client.cookies.clear()
         op.extra_claims = {"email_verified": True, "email": "OIDC-USER@example.com"}

@@ -211,7 +211,7 @@ class TestSchedulesApi:
                 "amount_type": "fixed",
                 "amount": "-1500.00",
                 "category": "expenses.housing",
-                "payee": "Wells Fargo Mortgage",
+                "payee": "Example Mortgage",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -745,7 +745,7 @@ class TestSlotInvariants:
 def with_card(seeded: None, client: TestClient) -> None:
     resp = client.post(
         "/accounts",
-        json={"name": "Citi Card", "type": "credit_card", "path": "liabilities.citicard"},
+        json={"name": "Example Card", "type": "credit_card", "path": "liabilities.card"},
     )
     assert resp.status_code == 201, resp.text
 
@@ -824,9 +824,9 @@ class TestTransferSchedules:
 
     def _payment(self, client: TestClient, **overrides: object) -> dict[str, object]:
         body: dict[str, object] = {
-            "name": "Citi payment",
+            "name": "Example Card payment",
             "account": "assets.checking",
-            "counterparty_account": "liabilities.citicard",
+            "counterparty_account": "liabilities.card",
             "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
             "amount_type": "fixed",
             "amount": "-500.00",
@@ -847,7 +847,7 @@ class TestTransferSchedules:
         legs = {p["account_path"]: Decimal(p["amount"]) for p in detail["postings"]}
         assert legs == {
             "assets.checking": Decimal("-500.00"),
-            "liabilities.citicard": Decimal("500.00"),
+            "liabilities.card": Decimal("500.00"),
         }
         assert detail["status"] == "expected"
         # The late-bills report sees the payer's leg, not null.
@@ -863,7 +863,7 @@ class TestTransferSchedules:
             json={
                 "name": "Both",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "category": "expenses.housing",
                 "rrule": "FREQ=MONTHLY;BYMONTHDAY=1",
                 "amount": "-1.00",
@@ -915,12 +915,12 @@ class TestTransferSchedules:
             account_path="assets.checking",
             amount="-500.00",
             on=due,
-            payee="CITI AUTOPAY",
-            description="CITI AUTOPAY PAYMENT",
+            payee="EXAMPLE AUTOPAY",
+            description="EXAMPLE AUTOPAY PAYMENT",
         )
         in_id = _import_row(
             migrated_engine,
-            account_path="liabilities.citicard",
+            account_path="liabilities.card",
             amount="500.00",
             on=due,
             payee="PAYMENT THANK YOU",
@@ -965,7 +965,7 @@ class TestTransferSchedules:
         assert clone["status"] == "expected"
         assert {p["account_path"] for p in clone["postings"]} == {
             "assets.checking",
-            "liabilities.citicard",
+            "liabilities.card",
         }
         restored = client.get(f"/schedules/{schedule['id']}").json()["instances"]
         assert [i["occurrence_date"] for i in restored].count(first["occurrence_date"]) == 1
@@ -982,7 +982,7 @@ class TestTransferSchedules:
             client.post(
                 "/transactions",
                 json={
-                    "account": "liabilities.citicard",
+                    "account": "liabilities.card",
                     "category": "expenses.dining",
                     "amount": amount,
                     "date": today().isoformat(),
@@ -1000,7 +1000,7 @@ class TestTransferSchedules:
         client.post(
             "/transactions",
             json={
-                "account": "liabilities.citicard",
+                "account": "liabilities.card",
                 "category": "expenses.dining",
                 "amount": "-60.00",
                 "date": today().isoformat(),
@@ -1026,7 +1026,7 @@ class TestTransferSchedules:
         ).json()
         before = client.get(f"/schedules/{flat['id']}").json()["instances"]
         reshaped = client.patch(
-            f"/schedules/{flat['id']}", json={"counterparty_account": "liabilities.citicard"}
+            f"/schedules/{flat['id']}", json={"counterparty_account": "liabilities.card"}
         )
         assert reshaped.status_code == 200, reshaped.text
         assert reshaped.json()["counterparty_account_id"] is not None
@@ -1034,10 +1034,10 @@ class TestTransferSchedules:
         assert [i["occurrence_date"] for i in after] == [i["occurrence_date"] for i in before]
         assert not {i["transaction_id"] for i in after} & {i["transaction_id"] for i in before}
         legs = client.get(f"/transactions/{after[0]['transaction_id']}").json()["postings"]
-        assert {p["account_path"] for p in legs} == {"assets.checking", "liabilities.citicard"}
+        assert {p["account_path"] for p in legs} == {"assets.checking", "liabilities.card"}
 
 
-def _card_purchase(client: TestClient, amount: str, card: str = "liabilities.citicard") -> None:
+def _card_purchase(client: TestClient, amount: str, card: str = "liabilities.card") -> None:
     resp = client.post(
         "/transactions",
         json={
@@ -1056,12 +1056,12 @@ def _legs(client: TestClient, tx_id: object) -> dict[str, Decimal]:
     return {p["account_path"]: Decimal(p["amount"]) for p in detail["postings"]}
 
 
-def _pay_the_card(client: TestClient, card: str = "liabilities.citicard") -> str:
+def _pay_the_card(client: TestClient, card: str = "liabilities.card") -> str:
     """A card-payment schedule sized from the card's balance (decision 56)."""
     resp = client.post(
         "/schedules",
         json={
-            "name": "Citi payment",
+            "name": "Example Card payment",
             "account": "assets.checking",
             "counterparty_account": card,
             "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
@@ -1087,7 +1087,7 @@ def _transfer_create(
         tx = ledger_service.create_transfer(
             session,
             from_account_ref="assets.checking",
-            to_account_ref="liabilities.citicard",
+            to_account_ref="liabilities.card",
             amount=Decimal(amount),
             date=today(),
             description="Manual transfer",
@@ -1111,12 +1111,12 @@ class TestTransferInstanceOverride:
         first, second = client.get(f"/schedules/{sid}").json()["instances"][:2]
         resp = client.patch(
             f"/transactions/{first['transaction_id']}",
-            json={"amount": "8347.00", "account": "liabilities.citicard"},
+            json={"amount": "8347.00", "account": "liabilities.card"},
         )
         assert resp.status_code == 200, resp.text
         assert _legs(client, first["transaction_id"]) == {
             "assets.checking": Decimal("-8347.00"),
-            "liabilities.citicard": Decimal("8347.00"),
+            "liabilities.card": Decimal("8347.00"),
         }
         audit = client.get("/audit", params={"action": "transaction.update"}).json()["items"]
         (row,) = [a for a in audit if a["entity_id"] == first["transaction_id"]]
@@ -1159,10 +1159,10 @@ class TestTransferInstanceOverride:
         assert "assets.checking leg is -340.0000" in resp.json()["detail"]
         resp = client.patch(
             f"/transactions/{first['transaction_id']}",
-            json={"amount": "-8347.00", "account": "liabilities.citicard"},
+            json={"amount": "-8347.00", "account": "liabilities.card"},
         )
         assert resp.status_code == 422
-        assert "liabilities.citicard leg is 340.0000" in resp.json()["detail"]
+        assert "liabilities.card leg is 340.0000" in resp.json()["detail"]
         assert _legs(client, first["transaction_id"]) == before
         assert client.get(f"/schedules/{sid}").json()["instances"][0]["pinned"] is False
 
@@ -1190,7 +1190,7 @@ class TestTransferInstanceOverride:
         assert resp.status_code == 200, resp.text
         assert _legs(client, tx_id) == {
             "assets.checking": Decimal("-120.00"),
-            "liabilities.citicard": Decimal("120.00"),
+            "liabilities.card": Decimal("120.00"),
         }
 
     def test_pending_manual_transfer_moves_both_balances(
@@ -1200,7 +1200,7 @@ class TestTransferInstanceOverride:
             "/transactions/transfer",
             json={
                 "from_account": "assets.checking",
-                "to_account": "liabilities.citicard",
+                "to_account": "liabilities.card",
                 "amount": "100.00",
                 "date": today().isoformat(),
                 "status": "pending",
@@ -1212,15 +1212,15 @@ class TestTransferInstanceOverride:
             rows = client.get("/accounts", params={"include_balances": True}).json()
             return {a["path"]: Decimal(a["balance"]) for a in rows}
 
-        assert balances()["liabilities.citicard"] == Decimal("100.00")
+        assert balances()["liabilities.card"] == Decimal("100.00")
         resp = client.patch(
             f"/transactions/{created.json()['id']}",
-            json={"amount": "250.00", "account": "liabilities.citicard"},
+            json={"amount": "250.00", "account": "liabilities.card"},
         )
         assert resp.status_code == 200, resp.text
         after = balances()
         assert after["assets.checking"] == Decimal("-250.00")
-        assert after["liabilities.citicard"] == Decimal("250.00")
+        assert after["liabilities.card"] == Decimal("250.00")
 
     def test_bank_backed_split_and_posted_transfers_are_refused(
         self, with_card: None, client: TestClient, migrated_engine: Engine
@@ -1233,13 +1233,13 @@ class TestTransferInstanceOverride:
                 account_path="assets.checking",
                 amount=out_amount,
                 on=on,
-                payee="CITI AUTOPAY",
-                description="CITI AUTOPAY PAYMENT",
+                payee="EXAMPLE AUTOPAY",
+                description="EXAMPLE AUTOPAY PAYMENT",
                 status=status,
             )
             in_id = _import_row(
                 migrated_engine,
-                account_path="liabilities.citicard",
+                account_path="liabilities.card",
                 amount=in_amount,
                 on=on,
                 payee="PAYMENT THANK YOU",
@@ -1260,13 +1260,13 @@ class TestTransferInstanceOverride:
             "/transactions/transfer",
             json={
                 "from_account": "assets.checking",
-                "to_account": "liabilities.citicard",
+                "to_account": "liabilities.card",
                 "amount": "40.00",
                 "date": on.isoformat(),
                 "status": "posted",
             },
         ).json()["id"]
-        card = "liabilities.citicard"
+        card = "liabilities.card"
         for tx_id, body, message in (
             (bank_pending, {"amount": "450.00", "account": card}, "unlink it first"),
             (split, {"amount": "500.00", "account": card}, "split loan payment"),
@@ -1453,18 +1453,18 @@ class TestInstanceLabels:
         resp = client.post(
             "/schedules",
             json={
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
                 "amount": "-500.00",
             },
         )
         sid = resp.json()["id"]
-        client.patch(f"/schedules/{sid}", json={"name": "Citi card payment"})
+        client.patch(f"/schedules/{sid}", json={"name": "Example Card autopay"})
         for tid in _live(client, sid):
             tx = _tx(client, tid)
-            assert (tx["description"], tx["payee"]) == ("Citi card payment", None)
+            assert (tx["description"], tx["payee"]) == ("Example Card autopay", None)
 
     def test_overrides_and_custom_labels(self, seeded: None, client: TestClient) -> None:
         sid = _bill(client)["id"]
@@ -1586,14 +1586,14 @@ class TestResetInstance:
         sid = _pay_the_card(client)
         first = next(iter(_live(client, sid)))
         client.patch(
-            f"/transactions/{first}", json={"amount": "8347.00", "account": "liabilities.citicard"}
+            f"/transactions/{first}", json={"amount": "8347.00", "account": "liabilities.card"}
         )
         _card_purchase(client, "-60.00")
         resp = client.post(f"/transactions/{first}/reset-instance")
         assert resp.status_code == 200, resp.text
         assert _legs(client, first) == {
             "assets.checking": Decimal("-400.00"),
-            "liabilities.citicard": Decimal("400.00"),
+            "liabilities.card": Decimal("400.00"),
         }
         assert _live(client, sid)[first]["pinned"] is False
 
@@ -1604,7 +1604,7 @@ class TestResetInstance:
         first = next(iter(_live(client, sid).values()))
         tid = str(first["transaction_id"])
         client.patch(f"/transactions/{tid}", json={"amount": "-99.00"})
-        client.patch(f"/schedules/{sid}", json={"counterparty_account": "liabilities.citicard"})
+        client.patch(f"/schedules/{sid}", json={"counterparty_account": "liabilities.card"})
         assert _live(client, sid)[tid]["pinned"] is True  # flat legs under a transfer rule
 
         resp = client.post(f"/transactions/{tid}/reset-instance")
@@ -1617,7 +1617,7 @@ class TestResetInstance:
         )
         assert set(_legs(client, fresh["transaction_id"])) == {
             "assets.checking",
-            "liabilities.citicard",
+            "liabilities.card",
         }
 
     def test_scope_and_targets(self, seeded: None, client: TestClient) -> None:
@@ -1691,7 +1691,7 @@ class TestLabelPinStateMachine:
                     "amount": str(self.amount),
                 }
                 if transfer:
-                    body["counterparty_account"] = "liabilities.citicard"
+                    body["counterparty_account"] = "liabilities.card"
                 else:
                     body["category"] = "expenses.housing"
                 resp = client.post("/schedules", json=body)
@@ -1897,14 +1897,14 @@ class TestForecastProjection:
         client.post(
             "/schedules",
             json={
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
                 "amount": "-500.00",
             },
         )
-        card = self._forecast(client, "liabilities.citicard", 120)
+        card = self._forecast(client, "liabilities.card", 120)
         events = [e for d in card["days"] for e in d["events"]]  # type: ignore[index]
         assert events and all(Decimal(str(e["amount"])) == Decimal("500.00") for e in events)
         assert any(e["projected"] for e in events) and any(not e["projected"] for e in events)
@@ -2005,9 +2005,9 @@ class TestMatchedActuals:
         schedule = client.post(
             "/schedules",
             json={
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
                 "amount_type": "estimated",
                 "amount": "-300.00",
@@ -2021,12 +2021,12 @@ class TestMatchedActuals:
             account_path="assets.checking",
             amount="-320.00",
             on=due,
-            payee="CITI AUTOPAY",
-            description="CITI AUTOPAY PAYMENT",
+            payee="EXAMPLE AUTOPAY",
+            description="EXAMPLE AUTOPAY PAYMENT",
         )
         in_id = _import_row(
             migrated_engine,
-            account_path="liabilities.citicard",
+            account_path="liabilities.card",
             amount="320.00",
             on=due,
             payee="PAYMENT THANK YOU",
@@ -2224,9 +2224,9 @@ class TestProposedMatchSettlement:
         schedule = client.post(
             "/schedules",
             json={
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
                 "amount": "-500.00",
             },
@@ -2234,7 +2234,7 @@ class TestProposedMatchSettlement:
         first = client.get(f"/schedules/{schedule['id']}").json()["instances"][0]
         card_row = _import_row(
             migrated_engine,
-            account_path="liabilities.citicard",
+            account_path="liabilities.card",
             amount="500.00",
             on=date.fromisoformat(first["date"]),
             payee="PAYMENT THANK YOU",
@@ -2242,7 +2242,7 @@ class TestProposedMatchSettlement:
         )
         _propose(migrated_engine, first["transaction_id"], card_row)
 
-        card = self._forecast(client, "liabilities.citicard", days=10)
+        card = self._forecast(client, "liabilities.card", days=10)
         assert first["transaction_id"] not in {e["transaction_id"] for e in self._events(card)}
         assert card["coverage"]["matches_pending"] == 1  # type: ignore[index]
         assert Decimal(str(card["coverage"]["matches_pending_net"])) == Decimal("500.00")  # type: ignore[index]
@@ -2511,12 +2511,16 @@ class TestPayeeAndMemo:
         assert same["memo"] is None
 
     def test_a_transfer_needs_no_payee(self, with_card: None, client: TestClient) -> None:
-        bare = self._create(client, category=None, counterparty_account="liabilities.citicard")
-        assert (bare["name"], bare["payee"], bare["memo"]) == ("Citi Card", None, None)
+        bare = self._create(client, category=None, counterparty_account="liabilities.card")
+        assert (bare["name"], bare["payee"], bare["memo"]) == ("Example Card", None, None)
         named = self._create(
-            client, category=None, counterparty_account="liabilities.citicard", name="Pay Citi"
+            client, category=None, counterparty_account="liabilities.card", name="Pay Example Card"
         )
-        assert (named["name"], named["payee"], named["memo"]) == ("Pay Citi", None, "Pay Citi")
+        assert (named["name"], named["payee"], named["memo"]) == (
+            "Pay Example Card",
+            None,
+            "Pay Example Card",
+        )
 
     def test_a_flat_schedule_needs_a_payee_or_memo(self, seeded: None, client: TestClient) -> None:
         resp = client.post(

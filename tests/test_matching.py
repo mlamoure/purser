@@ -6,14 +6,14 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from hypothesis import given
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import Engine, text
 
 from purser import crypto
 from purser.core import ledger as core
 from purser.core import matching as core_matching
-from tests.conftest import today
+from tests.conftest import ADMIN_SETUP, reset_db, today
 
 TODAY = date(2026, 7, 15)
 
@@ -74,20 +74,22 @@ class TestCoreScoring:
 
     def test_mentions_counterparty_strict_and_loose(self) -> None:
         # Strict is the auto-link test: phrase or squashed-name token.
-        assert core_matching.mentions_counterparty("CITICARD ONLINE PMT", "Citi Card")
-        assert not core_matching.mentions_counterparty("CITI AUTOPAY", "Citi Card")
-        assert not core_matching.mentions_counterparty("PURCHASE RETURN", "Chase")
+        assert core_matching.mentions_counterparty("EXAMPLECARD ONLINE PMT", "Example Card")
+        assert not core_matching.mentions_counterparty("EXAMPLE AUTOPAY", "Example Card")
+        assert not core_matching.mentions_counterparty("BRIDGE TOLL", "Ridge")
         # Loose (the new-liability scan, #234) takes the identifying token
         # as a whole token, never a generic one and never a substring.
-        assert core_matching.mentions_counterparty("CITI AUTOPAY", "Citi Card", loose=True)
+        assert core_matching.mentions_counterparty("EXAMPLE AUTOPAY", "Example Card", loose=True)
         assert core_matching.mentions_counterparty(
-            "CHASE CREDIT CRD AUTOPAY", "Chase Amazon", loose=True
+            "RIDGE CREDIT CRD AUTOPAY", "Ridge Rewards", loose=True
         )
-        assert not core_matching.mentions_counterparty("PURCHASE RETURN", "Chase", loose=True)
+        assert not core_matching.mentions_counterparty("BRIDGE TOLL", "Ridge", loose=True)
         assert not core_matching.mentions_counterparty(
             "GIFT CARD SHOP", "Card Services", loose=True
         )
-        assert not core_matching.mentions_counterparty("MORTGAGE PAYMENT", "Citi Card", loose=True)
+        assert not core_matching.mentions_counterparty(
+            "MORTGAGE PAYMENT", "Example Card", loose=True
+        )
 
     def test_transfer_pair_detection(self) -> None:
         out = core_matching.MatchInput(
@@ -672,6 +674,374 @@ class TestTransfers:
             "/matching/confirm-transfer", json={"outgoing_id": out_id, "incoming_id": in_id}
         )
         assert resp.status_code == 422
+
+
+class TestACorrectedBankRowSettlesOneBill:
+    """A correction leaves a match on the corrected original, the matcher's
+    bank row (§5); its replacement carries the same bank line, so it is no
+    candidate for another expected and a manual match of it is refused. Found
+    in #824 round 2: before, a person's recategorization of a matched posted
+    row let the next pass settle a second bill against its replacement."""
+
+    def _plain_expected(self, client: TestClient, migrated_engine: Engine, on: date) -> str:
+        """An open expected that is no hand entry (the copy an undone match
+        leaves of a row a schedule or an import made is origin system)."""
+        tx_id = _expected(client, "-180.00", on)
+        with migrated_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE transactions SET origin = 'system' WHERE id = :i"), {"i": tx_id}
+            )
+        return tx_id
+
+    def test_a_person_s_correction_of_a_matched_row_settles_nothing_else(
+        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+    ) -> None:
+        first = self._plain_expected(client, migrated_engine, TODAY)
+        posted = _imported(client, migrated_engine, "assets.checking", "-180.00", TODAY)
+        resp = client.post("/matching/match", json={"expected_id": first, "posted_id": posted})
+        assert resp.status_code == 200, resp.text
+        resp = client.patch(f"/transactions/{posted}", json={"category": "expenses.utilities"})
+        assert resp.status_code == 200, resp.text
+        replacement = resp.json()["id"]
+        assert replacement != posted
+
+        second = self._plain_expected(client, migrated_engine, TODAY + timedelta(days=2))
+        stats = client.post("/matching/run").json()
+        assert stats["auto_matched"] == 0 and stats["proposed"] == 0, stats
+        assert client.get(f"/transactions/{second}").json()["status"] == "expected"
+        resp = client.post(
+            "/matching/match", json={"expected_id": second, "posted_id": replacement}
+        )
+        assert resp.status_code == 422, resp.text
+        assert first in resp.json()["detail"]
+        with migrated_engine.begin() as conn:
+            live = (
+                conn.execute(
+                    text("SELECT expected_id::text FROM matches WHERE state = 'confirmed'")
+                )
+                .scalars()
+                .all()
+            )
+        assert live == [first]
+
+
+def _propose(expected_id: str, posted_id: str) -> str:
+    """A proposal on one row of a chain: ``propose_pair`` holds the row and
+    opens its card. Since #824 round 4 it refuses a line a confirmed match
+    already settles (``BankLineHeld``); a state an earlier matcher could
+    leave is written with SQL instead."""
+    from purser import db, matching
+    from purser.models import Transaction
+
+    with db.get_sessionmaker()() as session:
+        expected = session.get(Transaction, uuid.UUID(expected_id))
+        posted = session.get(Transaction, uuid.UUID(posted_id))
+        assert expected is not None and posted is not None
+        match = matching.propose_pair(
+            session,
+            expected=expected,
+            posted=posted,
+            reason="estimate",
+            actor_token_id=None,
+            via="test",
+        )
+        session.commit()
+        return str(match.id)
+
+
+def _held_proposal(expected_id: str, posted_id: str) -> str:
+    """A proposal on a line a confirmed match already settles, with its
+    card: the state an earlier matcher could leave (the base bug of #824
+    round 2), which ``propose_pair`` refuses since round 4."""
+    from purser import db
+    from purser import suggestions as suggestions_service
+    from purser.models import Match
+
+    with db.get_sessionmaker()() as session:
+        match = Match(
+            expected_id=uuid.UUID(expected_id),
+            posted_id=uuid.UUID(posted_id),
+            score=0.7,
+            variance=Decimal(0),
+            state="proposed",
+            review_reason="estimate",
+        )
+        session.add(match)
+        session.flush()
+        suggestions_service.upsert_match_suggestion(session, match)
+        session.commit()
+        return str(match.id)
+
+
+def _match_states(engine: Engine) -> dict[str, str]:
+    with engine.connect() as conn:
+        return {
+            str(row.id): row.state
+            for row in conn.execute(text("SELECT id, state FROM matches")).all()
+        }
+
+
+def _confirmed_per_line(engine: Engine) -> dict[str, int]:
+    """Confirmed matches per bank line, the line named by its correction
+    chain's root (``lineage.correction_roots``)."""
+    from purser import db, lineage
+
+    with engine.connect() as conn:
+        posted = [
+            row[0]
+            for row in conn.execute(
+                text("SELECT posted_id FROM matches WHERE state = 'confirmed'")
+            ).all()
+        ]
+    with db.get_sessionmaker()() as session:
+        roots = lineage.correction_roots(session, set(posted))
+    counts: dict[str, int] = {}
+    for row_id in posted:
+        counts[str(roots[row_id])] = counts.get(str(roots[row_id]), 0) + 1
+    return counts
+
+
+class TestOneBankLineAcrossTheChain:
+    """#824 round 3 item 2: every row of a correction chain carries the same
+    bank line, so a confirmed match anywhere on the chain refuses another, in
+    either order, and a proposal elsewhere on the chain is withdrawn when one
+    is confirmed (DESIGN §5, decision 177). Before, only a confirmed match on
+    an ancestor was refused: a proposal on the original passed, and the
+    original's proposal could be confirmed after its replacement settled a
+    second bill."""
+
+    def _line(self, client: TestClient, engine: Engine) -> tuple[str, str, str, str, str]:
+        """E1 proposed against bank row X, X then recategorized by a person
+        (replacement X'), and a second open bill E2: (E1, E2, X, X', the
+        proposal)."""
+        plain = TestACorrectedBankRowSettlesOneBill()._plain_expected
+        first = plain(client, engine, today())
+        second = plain(client, engine, today() + timedelta(days=1))
+        bank = _imported(client, engine, "assets.checking", "-180.00", today())
+        proposal = _propose(first, bank)
+        resp = client.patch(f"/transactions/{bank}", json={"category": "expenses.utilities"})
+        assert resp.status_code == 200, resp.text
+        replacement = resp.json()["id"]
+        assert replacement != bank
+        return first, second, bank, replacement, proposal
+
+    def test_replacement_matched_first_withdraws_the_original_s_proposal(
+        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+    ) -> None:
+        first, second, _, replacement, proposal = self._line(client, migrated_engine)
+        resp = client.post(
+            "/matching/match", json={"expected_id": second, "posted_id": replacement}
+        )
+        assert resp.status_code == 200, resp.text
+        assert _match_states(migrated_engine)[proposal] == "rejected"
+        assert client.get("/suggestions", params={"kind": "match"}).json() == []
+        resp = client.post(f"/matching/{proposal}/confirm")
+        assert resp.status_code == 422, resp.text
+        assert client.get(f"/transactions/{first}").json()["status"] == "expected"
+        assert set(_confirmed_per_line(migrated_engine).values()) == {1}
+
+    def test_original_s_proposal_confirmed_first_refuses_the_replacement(
+        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+    ) -> None:
+        first, second, _, replacement, proposal = self._line(client, migrated_engine)
+        resp = client.post(f"/matching/{proposal}/confirm")
+        assert resp.status_code == 200, resp.text
+        resp = client.post(
+            "/matching/match", json={"expected_id": second, "posted_id": replacement}
+        )
+        assert resp.status_code == 422, resp.text
+        assert first in resp.json()["detail"]
+        assert set(_confirmed_per_line(migrated_engine).values()) == {1}
+
+    def test_a_confirmed_replacement_refuses_the_original_s_card(
+        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """The proposal on the original confirmed from its card after the
+        replacement settled another bill by a path that left the card open
+        (the base bug's state): refused, not a second settlement."""
+        _, second, _, replacement, proposal = self._line(client, migrated_engine)
+        with migrated_engine.begin() as conn:
+            # The state an earlier version could leave: the replacement
+            # confirmed for E2 while the original's proposal stayed open.
+            conn.execute(
+                text(
+                    "INSERT INTO matches (expected_id, posted_id, score, variance, state)"
+                    " VALUES (:e, :p, 1.0, 0, 'confirmed')"
+                ),
+                {"e": second, "p": replacement},
+            )
+            conn.execute(
+                text("UPDATE transactions SET status = 'void', superseded_by = :p WHERE id = :e"),
+                {"e": second, "p": replacement},
+            )
+        (card,) = client.get("/suggestions", params={"kind": "match"}).json()
+        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert resp.status_code in (409, 422), resp.text
+        assert _match_states(migrated_engine)[proposal] == "proposed"
+        assert set(_confirmed_per_line(migrated_engine).values()) == {1}
+        # The pass withdraws the card that can never be confirmed.
+        assert client.post("/matching/run").status_code == 200
+        assert _match_states(migrated_engine)[proposal] == "rejected"
+        assert client.get("/suggestions", params={"kind": "match"}).json() == []
+
+
+CHAIN_STEPS = st.lists(
+    st.tuples(
+        st.sampled_from(["correct", "propose", "propose", "match", "unmatch", "run"]),
+        st.integers(0, 2),  # which open bill
+        st.integers(0, 3),  # which row of the chain (clamped to its length)
+    ),
+    min_size=2,
+    max_size=8,
+)
+
+
+@settings(
+    max_examples=40,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(steps=CHAIN_STEPS, confirm_order=st.permutations([0, 1, 2]))
+def test_a_bank_line_settles_at_most_one_bill_whatever_the_order(
+    migrated_engine: Engine,
+    client: TestClient,
+    steps: list[tuple[str, int, int]],
+    confirm_order: list[int],
+) -> None:
+    """#824 round 3 item 2, property-style: a chain of corrections with
+    proposals and matches attached at arbitrary rows, undos and matching
+    passes in between, then every proposal still open confirmed in an
+    arbitrary order — at most one confirmed match per bank line ever exists,
+    and no step fails with a server error."""
+    from purser import matching
+    from purser.ledger import LedgerError
+
+    reset_db(migrated_engine)
+    assert client.post("/auth/setup", json=ADMIN_SETUP).status_code in (200, 201)
+    resp = client.post(
+        "/accounts", json={"name": "Checking", "type": "checking", "path": "assets.checking"}
+    )
+    assert resp.status_code == 201, resp.text
+    categories = ["expenses.utilities", "expenses.dining"]
+    for path in categories:
+        resp = client.post(
+            "/categories",
+            json={"name": path.split(".")[1], "type": "category_expense", "path": path},
+        )
+        assert resp.status_code == 201, resp.text
+    plain = TestACorrectedBankRowSettlesOneBill()._plain_expected
+    for days in range(3):
+        plain(client, migrated_engine, today() + timedelta(days=days))
+    chain = [_imported(client, migrated_engine, "assets.checking", "-180.00", today())]
+
+    def rows(sql: str) -> list[str]:
+        with migrated_engine.connect() as conn:
+            return [str(v) for v in conn.execute(text(sql)).scalars().all()]
+
+    def open_bills() -> list[str]:
+        return rows(
+            "SELECT id FROM transactions WHERE status = 'expected'"
+            " AND superseded_by IS NULL ORDER BY date, created_at, id"
+        )
+
+    def check() -> None:
+        assert all(n <= 1 for n in _confirmed_per_line(migrated_engine).values()), steps
+
+    for action, bill_index, row_index in steps:
+        row = chain[min(row_index, len(chain) - 1)]
+        bills = open_bills()
+        bill = bills[bill_index % len(bills)] if bills else None
+        if action == "correct":
+            resp = client.patch(
+                f"/transactions/{chain[-1]}", json={"category": categories[len(chain) % 2]}
+            )
+            assert resp.status_code == 200, resp.text
+            if resp.json()["id"] != chain[-1]:
+                chain.append(resp.json()["id"])
+        elif action == "propose" and bill is not None:
+            # The service refuses a row or a bill that has a live match
+            # already, and (round 4) a line a confirmed match settles; that
+            # held proposal, which an earlier version could leave, is written
+            # directly so the confirms below still meet it.
+            try:
+                _propose(bill, row)
+            except matching.BankLineHeld:
+                # propose_pair already refused a row or bill with a live match.
+                _held_proposal(bill, row)
+            except LedgerError:
+                pass
+        elif action == "match" and bill is not None:
+            resp = client.post("/matching/match", json={"expected_id": bill, "posted_id": row})
+            assert resp.status_code < 500, resp.text
+        elif action == "unmatch":
+            for match_id in rows("SELECT id FROM matches WHERE state = 'confirmed'")[:1]:
+                resp = client.post(f"/matching/{match_id}/unmatch")
+                assert resp.status_code < 500, resp.text
+        elif action == "run":
+            resp = client.post("/matching/run")
+            assert resp.status_code == 200, resp.text
+        check()
+    proposals = rows("SELECT id FROM matches WHERE state = 'proposed' ORDER BY created_at, id")
+    for index in confirm_order:
+        if index < len(proposals):
+            resp = client.post(f"/matching/{proposals[index]}/confirm")
+            assert resp.status_code < 500, resp.text
+            check()
+
+
+class TestAHeldProposalNeverStopsThePass:
+    """#824 round 3 item 1: a proposal whose bank row is the correction of a
+    row that already settles a bill must not abort the matching pass. Before,
+    a schedule's auto-confirm rule sent it to ``_execute_match``, whose
+    lineage refusal (a plain ``LedgerError``) rolled the whole pass back every
+    day until a person rejected the card."""
+
+    def test_the_pass_completes_settles_the_rest_and_withdraws_the_card(
+        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+    ) -> None:
+        on = today()
+        resp = client.post(
+            "/schedules",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.utilities",
+                "rrule": "FREQ=MONTHLY",
+                "dtstart": on.isoformat(),
+                "amount_type": "estimated",
+                "estimate_basis": "last",
+                "amount": "-180.00",
+                "payee": "City Utilities",
+                "auto_confirm": "any",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        instance = client.get(f"/schedules/{resp.json()['id']}").json()["instances"][0][
+            "transaction_id"
+        ]
+
+        settled = TestACorrectedBankRowSettlesOneBill()._plain_expected(client, migrated_engine, on)
+        bank = _imported(client, migrated_engine, "assets.checking", "-180.00", on)
+        resp = client.post("/matching/match", json={"expected_id": settled, "posted_id": bank})
+        assert resp.status_code == 200, resp.text
+        resp = client.patch(f"/transactions/{bank}", json={"category": "expenses.utilities"})
+        assert resp.status_code == 200, resp.text
+        replacement = resp.json()["id"]
+        assert replacement != bank
+        stale = _held_proposal(instance, replacement)
+        assert [c["id"] for c in client.get("/suggestions", params={"kind": "match"}).json()]
+
+        # Another pair the same pass must still settle.
+        water = _expected(client, "-55.00", on, payee="Water Co")
+        _imported(client, migrated_engine, "assets.checking", "-55.00", on, payee="WATER CO")
+
+        resp = client.post("/matching/run")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["auto_matched"] == 1, resp.json()
+        assert client.get(f"/transactions/{water}").json()["status"] == "void"
+        assert client.get(f"/transactions/{instance}").json()["status"] == "expected"
+        assert _match_states(migrated_engine)[stale] == "rejected"
+        assert client.get("/suggestions", params={"kind": "match"}).json() == []
+        assert set(_confirmed_per_line(migrated_engine).values()) == {1}
 
 
 class TestFeedVoidedMatch:

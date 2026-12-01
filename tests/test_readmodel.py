@@ -2,6 +2,7 @@
 read-only role, and dashboard queries actually executing."""
 
 import json
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
-from tests.conftest import today
+from tests.conftest import PinnedClock, today
 
 DASHBOARDS = sorted((Path(__file__).parent.parent / "grafana" / "dashboards").glob("*.json"))
 
@@ -75,6 +76,35 @@ def demo(clean_db: None, migrated_engine: Engine) -> None:
         session.commit()
 
 
+# seed-demo also fills the current month up to the ledger day (#733), so
+# what the views hold depends on the day of the month. The views that read
+# only the ledger are checked on the run's own day and on the 1st, the 15th
+# and the last day of a month; the forecast view starts at the database's
+# own ledger day, so its tests stay on the run's day (``demo``).
+@pytest.fixture(
+    params=[None, date(2026, 3, 1), date(2026, 3, 15), date(2026, 3, 31)],
+    ids=["today", "first", "mid", "last"],
+)
+def demo_day(
+    request: pytest.FixtureRequest,
+    clean_db: None,
+    migrated_engine: Engine,
+    pinned_clock: PinnedClock,
+) -> date:
+    """seed-demo run on the parametrized ledger day; returns that day."""
+    from purser.db import get_sessionmaker
+    from purser.seed import seed_demo
+
+    if request.param is not None:
+        day: date = request.param
+        pinned_clock.set(datetime(day.year, day.month, day.day, 12, 0, tzinfo=UTC))
+    session: Session
+    with get_sessionmaker()() as session:
+        seed_demo(session)
+        session.commit()
+    return today()
+
+
 class TestContract:
     def test_view_columns_are_pinned(self, migrated_engine: Engine) -> None:
         with migrated_engine.connect() as conn:
@@ -100,7 +130,11 @@ class TestContract:
 
 
 class TestAgainstSeedDemo:
-    def test_flat_view_matches_ledger_semantics(self, demo: None, migrated_engine: Engine) -> None:
+    def test_flat_view_matches_ledger_semantics(
+        self, demo_day: date, migrated_engine: Engine
+    ) -> None:
+        from purser.seed import DEMO_TRANSFER_DAY
+
         with migrated_engine.connect() as conn:
             statuses = set(
                 conn.execute(
@@ -111,9 +145,14 @@ class TestAgainstSeedDemo:
             transfers = conn.execute(
                 text("SELECT COUNT(*) FROM readmodel.v2_transactions_flat WHERE is_transfer")
             ).scalar_one()
-            assert transfers == 2  # one per seeded month
+            # One per complete month, and this month's once its day has come.
+            assert transfers == 2 + (demo_day.day >= DEMO_TRANSFER_DAY)
 
-    def test_spending_by_month_sums_are_right(self, demo: None, migrated_engine: Engine) -> None:
+    def test_spending_by_month_sums_are_right(
+        self, demo_day: date, migrated_engine: Engine
+    ) -> None:
+        from purser.seed import DEMO_SPEND
+
         with migrated_engine.connect() as conn:
             rows = conn.execute(
                 text(
@@ -121,10 +160,17 @@ class TestAgainstSeedDemo:
                     "GROUP BY month ORDER BY month"
                 )
             ).all()
-        assert len(rows) == 2  # two seeded months
-        # Each month's expense legs: 84.12+23.40+118.55+56.80+102.33+6.25+1850+64.90
-        for _, total in rows:
-            assert Decimal(total) == Decimal("2306.35")
+        # Each complete month's expense legs:
+        # 84.12+23.40+118.55+56.80+102.33+6.25+1850+64.90
+        totals = [Decimal(total) for _, total in rows]
+        assert totals[:2] == [Decimal("2306.35"), Decimal("2306.35")]
+        # The current month holds the same purchases up to the ledger day,
+        # and no row at all before the first of them.
+        to_date = sum(
+            (-Decimal(amount) for day, _, _, amount, _ in DEMO_SPEND if day <= demo_day.day),
+            Decimal("0"),
+        )
+        assert totals[2:] == ([to_date] if to_date else [])
 
     def test_net_worth_daily_materialized(self, demo: None, migrated_engine: Engine) -> None:
         with migrated_engine.connect() as conn:

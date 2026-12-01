@@ -15,6 +15,19 @@ There are three kinds:
 - **rename** — map a raw bank descriptor to a friendly payee.
 - **transfer_link** — declare that two accounts transfer to each other.
 
+Each kind takes its own action, and a rule that carries another kind's is
+refused with a message that says where the field belongs (422 over REST):
+
+| kind | its action | what selects its rows |
+| --- | --- | --- |
+| `categorize` | `category_id`, or `securities_trade` | a predicate |
+| `rename` | `payee_name`, the friendly name to show | a predicate |
+| `transfer_link` | `pair_account_a` and `pair_account_b`, two different accounts | the pair itself: no text match, account, direction or amount range |
+
+`payee_name` is what a rename shows; it selects nothing. To act on one
+payee's rows, match on the payee: `match_field: payee`, with `match_mode` and
+`match_text`. Those three fields always travel together.
+
 ## A rule never runs until you activate it
 
 A rule is created as a **draft** unless the call that creates it sets
@@ -52,7 +65,7 @@ of a predicate (see [Declaring a transfer pair](#declaring-a-transfer-pair)).
 ## Matching is token-aware, not substring
 
 Text matching normalizes both sides and respects token boundaries, so a rule
-for an account named `Chase` does **not** fire on `PURCHASE RETURN`. Three
+for an account named `Ridge` does **not** fire on `BRIDGE TOLL`. Three
 modes:
 
 | mode | matches |
@@ -325,7 +338,10 @@ order, `preview_rule` dry-runs a predicate, and `propose_rule` creates one: a dr
 or an active rule with `activate=true` when you asked the agent for it. There
 is no MCP tool to activate a draft later; that happens on the Rules page or
 over REST. `propose_rule(securities_trade=true, account=...)` writes a rule
-that marks rows as a securities trade.
+that marks rows as a securities trade. The tool's arguments follow the table
+at the top of this page under their own names (`category`, `payee_name`,
+`pair_accounts`), and an argument that belongs to another kind is refused the
+same way.
 
 For a pair, pass `pair_accounts` (two account paths) to `preview_rule` and
 `propose_rule`, with an optional `window_days`. The preview's `links` is the

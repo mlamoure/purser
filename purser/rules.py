@@ -19,7 +19,7 @@ than conventional:
 """
 
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from datetime import date as date_type
@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import Select, func, or_, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
-from purser import audit, crypto
+from purser import audit, crypto, voids
 from purser.core import ledger as core_ledger
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
@@ -44,6 +44,7 @@ log = get_logger(__name__)
 TYPE_CATEGORIZE = "categorize"
 TYPE_RENAME = "rename"
 TYPE_TRANSFER_LINK = "transfer_link"
+TYPES = (TYPE_CATEGORIZE, TYPE_RENAME, TYPE_TRANSFER_LINK)
 
 STATE_DRAFT = "draft"
 STATE_ACTIVE = "active"
@@ -506,6 +507,122 @@ _PAIR_SCOPE = (
 )
 
 
+# One action per type, and what picks a rule's rows. The DB CHECKs
+# (rules_action_shape, rules_match_shape, rules_amount_shape and the column
+# CHECKs on type, match_field, match_mode and direction) say the same and stay
+# the backstop; a wrong combination is refused here first, in words (#728),
+# because the database's refusal quotes the INSERT and its parameters.
+_ACTION: dict[str, tuple[str, ...]] = {
+    TYPE_CATEGORIZE: ("category_id",),
+    TYPE_RENAME: ("payee_name",),
+    TYPE_TRANSFER_LINK: ("pair_account_a", "pair_account_b"),
+}
+_TEXT_MATCH = ("match_field", "match_mode", "match_text")
+# A transfer_link rule carries none of these: its account pair is its scope.
+_ROW_SCOPE = ("account_ids", *_TEXT_MATCH, "direction", "amount_min", "amount_max")
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "match_field": tuple(core_rules.MatchField),
+    "match_mode": tuple(core_rules.MatchMode),
+    "direction": tuple(core_rules.Direction),
+}
+
+
+def _one_of(values: Iterable[str]) -> str:
+    listed = list(values)
+    return listed[0] if len(listed) == 1 else f"{', '.join(listed[:-1])} or {listed[-1]}"
+
+
+def _label(fields: Iterable[str], names: Mapping[str, str]) -> str:
+    """The caller's words for these fields: MCP says ``category`` and
+    ``pair_accounts`` where the service and REST say ``category_id`` and
+    ``pair_account_a`` / ``pair_account_b``."""
+    return " and ".join(dict.fromkeys(names.get(field, field) for field in fields))
+
+
+def _action_words(rule_type: str, names: Mapping[str, str]) -> str:
+    words = _label(_ACTION[rule_type], names)
+    if rule_type == TYPE_CATEGORIZE:
+        return f"{words} (or securities_trade)"
+    if rule_type == TYPE_TRANSFER_LINK:
+        return f"{words} (two different accounts)"
+    return words
+
+
+def takes(rule_type: str, names: Mapping[str, str] | None = None) -> str:
+    """One sentence on the arguments a rule of ``rule_type`` takes, in the
+    caller's words (``names``): what a refusal ends with."""
+    action = _action_words(rule_type, names or {})
+    if rule_type == TYPE_TRANSFER_LINK:
+        return (
+            f"a transfer_link rule takes {action}, and only amount_exact, effective_from "
+            "and window_days narrow or widen it"
+        )
+    return (
+        f"a {rule_type} rule takes {action} and picks its rows with match_field, match_mode "
+        "and match_text (match_field='payee' matches on the payee)"
+    )
+
+
+def check_fields_for_type(
+    rule_type: object, present: Collection[str], *, names: Mapping[str, str] | None = None
+) -> None:
+    """Refuse a rule whose fields do not fit its type, before any SQL (#728).
+
+    ``present`` is the set of fields the rule would carry (non-null). Each
+    type takes exactly one action, a transfer_link rule takes no row
+    predicate, the three text-match fields go together, and an exact amount
+    excludes a range. ``names`` maps a field to the caller's word for it, so
+    an MCP answer names the tool's arguments and a REST one the body's."""
+    names = names or {}
+    if not isinstance(rule_type, str) or rule_type not in TYPES:
+        raise RuleError(f"type must be {_one_of(TYPES)}")
+    foreign = [
+        field
+        for owner in TYPES
+        if owner != rule_type
+        for field in _ACTION[owner]
+        if field in present
+    ]
+    if foreign:
+        owner = next(t for t in TYPES if foreign[0] in _ACTION[t])
+        raise RuleError(
+            f"{_label(foreign[:1], names)} is for type='{owner}': {takes(rule_type, names)}"
+        )
+    if rule_type == TYPE_TRANSFER_LINK:
+        scoped = [field for field in _ROW_SCOPE if field in present]
+        if scoped:
+            raise RuleError(
+                f"{_label(scoped[:1], names)} is for categorize and rename rules: "
+                f"{takes(rule_type, names)}"
+            )
+    if any(field not in present for field in _ACTION[rule_type]):
+        raise RuleError(f"a {rule_type} rule needs {_action_words(rule_type, names)}")
+    matched = [field for field in _TEXT_MATCH if field in present]
+    if matched and len(matched) != len(_TEXT_MATCH):
+        raise RuleError(
+            "match_field, match_mode and match_text go together: send all three or none "
+            f"(got only {_label(matched, names)})"
+        )
+    if "amount_exact" in present and ("amount_min" in present or "amount_max" in present):
+        raise RuleError("amount_exact cannot be combined with amount_min or amount_max")
+
+
+def validate_shape(values: Mapping[str, object]) -> None:
+    """``check_fields_for_type`` over a rule's field values (a None value is
+    an unset field), plus the values the database would otherwise refuse:
+    the closed vocabularies and a pair of two different accounts."""
+    present = {field for field, value in values.items() if value is not None}
+    check_fields_for_type(values.get("type"), present)
+    for field, choices in _CHOICES.items():
+        if field in present and values[field] not in choices:
+            raise RuleError(f"{field} must be {_one_of(choices)}")
+    if (
+        values.get("type") == TYPE_TRANSFER_LINK
+        and values["pair_account_a"] == values["pair_account_b"]
+    ):
+        raise RuleError("a transfer_link pair needs two different accounts")
+
+
 def validate_payee_scope(
     session: Session, payee_scope_id: object, *, rule_type: str | None
 ) -> None:
@@ -610,6 +727,7 @@ def create(
             "a transfer_link rule is created as a draft: activate it with its projected "
             "link count confirmed (POST /rules/{id}/state with confirm_links)"
         )
+    validate_shape(fields)
     _check_category_target(session, fields.get("category_id"), fields.get("account_ids"))
     validate_window_days(fields.get("window_days"), rule_type=str(fields.get("type")))
     validate_payee_scope(session, fields.get("payee_scope_id"), rule_type=str(fields.get("type")))
@@ -636,6 +754,9 @@ def update(
     if rule.state == STATE_ARCHIVED:
         raise RuleError("archived rules are immutable; create a new one")
     new_type = str(changes.get("type", rule.type))
+    # The rule as it would read after the edit: an edit is held to the same
+    # shape as a create (#728).
+    validate_shape({field: changes.get(field, getattr(rule, field)) for field in _EDITABLE})
     if rule.state == STATE_ACTIVE and TYPE_TRANSFER_LINK in (rule.type, new_type):
 
         def scope(key: str, value: object) -> object:
@@ -750,6 +871,8 @@ def _live_conditions() -> tuple[Any, ...]:
         Transaction.status.in_(["pending", "posted"]),
         Transaction.superseded_by.is_(None),
         Transaction.id.not_in(reversed_ids),
+        # A void's zero head is no row a rule applies to (decision 174).
+        ~voids.voided_clause(),
     )
 
 
@@ -1026,25 +1149,36 @@ def _automation_categorized(session: Session, tx_ids: list[uuid.UUID]) -> set[uu
     memory, the AI classifier, or a rule) set it — a human PATCH audits as an
     update instead. That is the whole distinction apply-history needs:
     automation correcting automation is fine; automation overriding a human is
-    opt-in (decision 46, Q3).
+    opt-in (decision 46, Q3). The one exception is a category a settled hand
+    entry gave its bank row (source ``hand_entry``, decision 177): the person
+    named it when they entered the row, so it is theirs — and so is the one
+    a person chose on the pending row it posted from (source ``person``).
     """
     if not tx_ids:
         return set()
+    from purser import audit
+    from purser.hand_entries import PERSON_SOURCES
     from purser.models import AuditLog
 
     rows = session.execute(
-        select(AuditLog.entity_id, AuditLog.replacement_id).where(
+        select(AuditLog.entity_id, AuditLog.replacement_id, AuditLog.before_after)
+        .where(
             AuditLog.action == "transaction.categorize",
             or_(AuditLog.entity_id.in_(tx_ids), AuditLog.replacement_id.in_(tx_ids)),
         )
+        .order_by(*audit.oldest_first())
     ).all()
     wanted = set(tx_ids)
-    touched: set[uuid.UUID] = set()
-    for entity_id, replacement_id in rows:
+    # The latest categorization of a row decides: a pending row a rule
+    # categorized at import keeps that audit row after a hand entry's, and
+    # two written in one transaction (one ``at``) are told apart by ``seq``.
+    latest: dict[uuid.UUID, bool] = {}
+    for entity_id, replacement_id, change in rows:
+        by_hand = ((change or {}).get("after") or {}).get("source") in PERSON_SOURCES
         for candidate in (entity_id, replacement_id):
             if candidate in wanted:
-                touched.add(candidate)
-    return touched
+                latest[candidate] = by_hand
+    return {row_id for row_id, by_hand in latest.items() if not by_hand}
 
 
 def apply_history(

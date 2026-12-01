@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-/* Widget money formatting (#550): the same cases as the admin SPA's
+/* Widget money formatting (#550): the same cases as the Purser UI's
  * formatMoney (src/lib/money.test.ts), in the widgets' compact style — a
  * typographic minus, and cents only under 1,000 when the rounded amount is
  * not whole (or when asked). Every input is a decimal string: no test value

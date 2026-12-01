@@ -65,6 +65,16 @@ COPY --from=frontend /build/dist-widgets /app/widgets
 # (/app/static/third-party-licenses.txt) and inside each widget.
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/purser/
 
+# Which build this is (#951): GET /healthz and `purser --version` report the
+# commit the image was built from and when. The deploy and release workflows
+# pass both; a plain `docker build` reports "unknown". Declared last, so a new
+# commit rebuilds only these metadata layers.
+ARG PURSER_BUILD_COMMIT=unknown
+ARG PURSER_BUILD_TIME=unknown
+LABEL org.opencontainers.image.revision=$PURSER_BUILD_COMMIT
+ENV PURSER_BUILD_COMMIT=$PURSER_BUILD_COMMIT \
+    PURSER_BUILD_TIME=$PURSER_BUILD_TIME
+
 ENV PATH="/app/.venv/bin:$PATH"
 USER purser
 EXPOSE 8000

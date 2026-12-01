@@ -44,6 +44,7 @@ describe("App session (#220)", () => {
       "GET /auth/setup/status": ok({ setup_needed: false }),
       "GET /auth/me": ok(admin),
       "GET /users": ok([]),
+      "GET /accounts": ok([]),
       "GET /auth/methods": ok({ password: true, oidc: false }),
     });
     renderWithProviders(<App />, { route: "/users" });

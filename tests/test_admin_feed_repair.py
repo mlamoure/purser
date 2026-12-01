@@ -2,7 +2,7 @@
 decision 45).
 
 The round-trip test below IS the production repair rehearsal for the
-Fidelity sign inversion (#170): import a sign-wrong payload, set
+feed sign inversion (#170): import a sign-wrong payload, set
 feed_invert, purge, replay from the archive — amounts flip, content hashes
 are preserved (hash-on-raw, decision 43), the masked re-delivery stays
 deduplicated (#171), and a second replay is a no-op.
@@ -16,6 +16,8 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import select
 
 from purser import crypto, qif_import
@@ -23,7 +25,7 @@ from purser.admin import feed_repair
 from purser.admin.feed_repair import RepairRefused
 from purser.db import get_sessionmaker
 from purser.feed import importer
-from purser.models import Account, RawFetch, Transaction, Valuation
+from purser.models import Account, Posting, RawFetch, Transaction, Valuation
 from tests.conftest import now, today
 
 from .test_feed import (
@@ -400,7 +402,7 @@ class TestReplay:
                     "description": "EFT FUNDS RECEIVED ER13529574 (Cash)",
                 },
             ],
-            account_id="Fidelity College",
+            account_id="Example College Savings",
         )
         # Later fetch: same row re-delivered masked + a second real deposit.
         second = multi_payload_of(
@@ -420,13 +422,13 @@ class TestReplay:
                             "description": "EFT FUNDS RECEIVED ER99887766 (Cash)",
                         },
                     ],
-                    account_id="Fidelity College",
+                    account_id="Example College Savings",
                 )
             ]
         )
         harness.use_payload(first)
         cid = harness.connect()
-        harness.map_new(cid, "Fidelity College", "assets.fidelity_college")
+        harness.map_new(cid, "Example College Savings", "assets.college_savings")
         assert harness.sync(cid)["imported"] == 1
 
         harness.use_payload(second)
@@ -436,23 +438,23 @@ class TestReplay:
         assert sync2["skipped_masked_duplicate"] == 1
 
         # Wrong signs are in the ledger (the bug this repairs).
-        amounts = sorted(t["amount"] for t in _tx_rows(harness.client, "assets.fidelity_college"))
+        amounts = sorted(t["amount"] for t in _tx_rows(harness.client, "assets.college_savings"))
         assert amounts == ["-750.0000", "-750.0000"]
-        hashes_before = _content_hashes("assets.fidelity_college")
+        hashes_before = _content_hashes("assets.college_savings")
         assert len(hashes_before) == 2
 
         # Repair: set feed_invert -> purge -> replay from the archive.
         _set_feed_invert(
             harness.client,
-            _account_id_by_path(harness.client, "assets.fidelity_college"),
+            _account_id_by_path(harness.client, "assets.college_savings"),
             True,
         )
         with get_sessionmaker()() as session:
-            account = feed_repair.resolve_purge_account(session, "assets.fidelity_college")
+            account = feed_repair.resolve_purge_account(session, "assets.college_savings")
             summary = feed_repair.execute_purge(session, account, since=None, actor_token_id=None)
             session.commit()
         assert summary["transactions_deleted"] == 2
-        assert _tx_rows(harness.client, "assets.fidelity_college") == []
+        assert _tx_rows(harness.client, "assets.college_savings") == []
 
         with get_sessionmaker()() as session:
             _connection, fetch_ids = feed_repair.replay_plan(session, cid, None)
@@ -461,18 +463,18 @@ class TestReplay:
         assert totals["imported"] == 2
         assert totals["skipped_masked_duplicate"] == 1  # the masked re-delivery again
 
-        rows = _tx_rows(harness.client, "assets.fidelity_college")
+        rows = _tx_rows(harness.client, "assets.college_savings")
         assert sorted(t["amount"] for t in rows) == ["750.0000", "750.0000"]
         # Identities preserved: hash-on-raw means the replayed rows carry the
         # SAME content hashes, so future live syncs dedup forever.
-        assert _content_hashes("assets.fidelity_college") == hashes_before
+        assert _content_hashes("assets.college_savings") == hashes_before
 
         # Replay is idempotent: a second run re-lands nothing.
         with get_sessionmaker()() as session:
             _connection, fetch_ids = feed_repair.replay_plan(session, cid, None)
             totals2 = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
         assert totals2["imported"] == 0
-        assert len(_tx_rows(harness.client, "assets.fidelity_college")) == 2
+        assert len(_tx_rows(harness.client, "assets.college_savings")) == 2
 
     def test_replay_records_no_valuations_the_live_imports_already_did(
         self, harness: FeedHarness
@@ -535,3 +537,405 @@ class TestReplay:
         assert len(after_sync) == 3
         assert after_sync[:2] == live
         assert after_sync[2][1:] == (Decimal("-49000.0000"), "api")
+
+
+def _card_rows(prefix: str, days: list[int], amount: str) -> list[dict]:
+    return [
+        {
+            "id": f"{prefix}{n}",
+            "posted": _recent_epoch(d),
+            "amount": amount,
+            "description": f"{prefix.upper()} CHARGE {n}",
+        }
+        for n, d in enumerate(days)
+    ]
+
+
+def _ledger(path: str) -> list[tuple[str | None, date, Decimal, str]]:
+    """The account's live rows: identity, date, amount and status."""
+    with get_sessionmaker()() as session:
+        account = session.execute(select(Account).where(Account.path == path)).scalar_one()
+        rows = session.execute(
+            select(Transaction.content_hash, Transaction.date, Posting.amount, Transaction.status)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .where(
+                Posting.account_id == account.id,
+                Transaction.status.in_(["pending", "posted"]),
+            )
+        ).all()
+    return sorted(
+        ((h, d, Decimal(a), s) for h, d, a, s in rows), key=lambda r: (r[1], r[2], r[0] or "")
+    )
+
+
+def _purge_then_replay(
+    harness: FeedHarness, path: str, connections: list[str], **purge: object
+) -> dict:
+    """The documented repair pair, run the way the CLI runs it."""
+    with get_sessionmaker()() as session:
+        account = feed_repair.resolve_purge_account(session, path)
+        summary = feed_repair.execute_purge(
+            session, account, since=purge.pop("since", None), actor_token_id=None, **purge
+        )
+        session.commit()
+    for cid in connections:
+        with get_sessionmaker()() as session:
+            _c, fetch_ids = feed_repair.replay_plan(session, cid, None)
+            feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
+    return summary
+
+
+class TestPurgeAfterFeedReplaced:
+    """#786: an account whose feed was replaced (decision 134) holds rows the
+    earlier bank account delivered. The replay re-imports under the CURRENT
+    mapping only, so a purge must not delete what it cannot rebuild."""
+
+    @staticmethod
+    def _replaced(harness: FeedHarness, *, two_logins: bool = False) -> dict[str, str]:
+        """assets.card takes bank account OLD (3 rows), then an admin moves
+        its feed to bank account NEW (2 rows, one of them a later sync)."""
+        old = account_of(_card_rows("old", [20, 18, 15], "-12.00"), account_id="OLD")
+        new_first = account_of(_card_rows("new", [6], "-30.00"), account_id="NEW")
+        new_later = account_of(_card_rows("new", [6, 2], "-30.00"), account_id="NEW")
+        harness.use_payload(multi_payload_of([old] if two_logins else [old, new_first]))
+        c_old = harness.connect()
+        harness.map_new(c_old, "OLD", "assets.card")
+        assert harness.sync(c_old)["imported"] == 3
+        c_new = c_old
+        if two_logins:
+            harness.use_payload(multi_payload_of([new_first]))
+            c_new = harness.connect()
+            harness.sync(c_new)
+        card = _account_id_by_path(harness.client, "assets.card")
+        resp = harness.client.post(
+            f"/connections/{c_new}/map", json={"external_id": "NEW", "account_id": card}
+        )
+        assert resp.status_code == 200, resp.text
+        harness.use_payload(multi_payload_of([new_later] if two_logins else [old, new_later]))
+        harness.sync(c_new)
+        amounts = sorted(r["amount"] for r in _tx_rows(harness.client, "assets.card"))
+        assert amounts == ["-12.0000"] * 3 + ["-30.0000"] * 2
+        return {"c_old": c_old, "c_new": c_new, "card": card}
+
+    @staticmethod
+    def _plan(path: str, since: date | None = None, **choice: str) -> dict:
+        with get_sessionmaker()() as session:
+            account = feed_repair.resolve_purge_account(session, path)
+            return feed_repair.purge_preflight(session, account, since, **choice)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _refused(path: str, since: date | None = None) -> str:
+        with get_sessionmaker()() as session:
+            account = feed_repair.resolve_purge_account(session, path)
+            with pytest.raises(RepairRefused, match="--keep-earlier-feeds") as refused:
+                feed_repair.execute_purge(session, account, since=since, actor_token_id=None)
+            session.rollback()
+        return str(refused.value)
+
+    @pytest.mark.parametrize("then", ["unmapped", "ignored"])
+    def test_a_default_purge_refuses_rows_the_replay_cannot_rebuild(
+        self, harness: FeedHarness, then: str
+    ) -> None:
+        """The repro: before #786 the purge deleted OLD's three rows with
+        NEW's two and the replay re-landed only NEW's, so OLD's history left
+        the ledger (still in the archive). Now the dry run counts them and the
+        purge refuses, naming them; --keep-earlier-feeds purges what the
+        replay rebuilds, and the ledger comes back whole; --include-earlier-
+        feeds deletes them knowingly, which is the old outcome."""
+        ids = self._replaced(harness)
+        if then == "ignored":  # the earlier bank account is ignored, not just waiting
+            resp = harness.client.post(
+                f"/connections/{ids['c_old']}/ignore", json={"external_id": "OLD", "ignored": True}
+            )
+            assert resp.status_code == 200, resp.text
+        before = _ledger("assets.card")
+
+        plan = self._plan("assets.card")
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (5, 3)
+        assert plan["earlier_feed_dates"] == [
+            (today() - timedelta(days=20)).isoformat(),
+            (today() - timedelta(days=15)).isoformat(),
+        ]
+        message = self._refused("assets.card")
+        assert "3 feed row(s)" in message and "--include-earlier-feeds" in message
+        assert all(sample in message for sample in plan["earlier_feed_sample"])
+        assert _ledger("assets.card") == before  # nothing deleted
+
+        kept = self._plan("assets.card", earlier_feeds="keep")
+        assert (kept["doomed_count"], kept["earlier_feed_rows"]) == (2, 3)
+        summary = _purge_then_replay(harness, "assets.card", [ids["c_new"]], earlier_feeds="keep")
+        assert summary["transactions_deleted"] == 2 and summary["earlier_feed_rows"] == 3
+        assert _ledger("assets.card") == before  # the replay re-landed NEW's two
+
+        summary = _purge_then_replay(
+            harness, "assets.card", [ids["c_new"]], earlier_feeds="include"
+        )
+        assert summary["transactions_deleted"] == 5
+        amounts = sorted(r["amount"] for r in _tx_rows(harness.client, "assets.card"))
+        assert amounts == ["-30.0000"] * 2  # OLD's rows are gone, as the operator chose
+
+    def test_a_feed_on_another_login_is_refused_and_its_replay_rebuilds_nothing(
+        self, harness: FeedHarness
+    ) -> None:
+        """NEW arrives through a second connection. The replay takes one
+        connection: replaying the new one re-lands NEW's rows, replaying the
+        old one re-lands nothing, because OLD feeds no account now."""
+        ids = self._replaced(harness, two_logins=True)
+        before = _ledger("assets.card")
+        assert self._plan("assets.card")["earlier_feed_rows"] == 3
+        self._refused("assets.card")
+        _purge_then_replay(
+            harness, "assets.card", [ids["c_new"], ids["c_old"]], earlier_feeds="keep"
+        )
+        assert _ledger("assets.card") == before
+        _purge_then_replay(
+            harness, "assets.card", [ids["c_new"], ids["c_old"]], earlier_feeds="include"
+        )
+        amounts = sorted(r["amount"] for r in _tx_rows(harness.client, "assets.card"))
+        assert amounts == ["-30.0000"] * 2
+
+    def test_since_decides_which_rows_are_at_stake(self, harness: FeedHarness) -> None:
+        """A --since after the earlier feed's last row purges NEW's rows only,
+        with no choice to make; one inside the earlier feed's dates is refused
+        for the earlier rows it reaches."""
+        ids = self._replaced(harness)
+        before = _ledger("assets.card")
+        inside = today() - timedelta(days=19)
+        assert self._plan("assets.card", inside)["earlier_feed_rows"] == 2
+        assert "2 feed row(s)" in self._refused("assets.card", inside)
+        after = today() - timedelta(days=10)
+        plan = self._plan("assets.card", after)
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (2, 0)
+        summary = _purge_then_replay(harness, "assets.card", [ids["c_new"]], since=after)
+        assert summary["transactions_deleted"] == 2
+        assert _ledger("assets.card") == before
+
+    def test_an_account_that_lost_its_feed_keeps_all_its_rows_by_default(
+        self, harness: FeedHarness
+    ) -> None:
+        """Mapping OLD onto another account leaves assets.card with no feed:
+        a replay rebuilds none of its rows, so every one is an earlier feed's."""
+        harness.use_payload(
+            multi_payload_of([account_of(_card_rows("old", [9, 4], "-12.00"), account_id="OLD")])
+        )
+        cid = harness.connect()
+        harness.map_new(cid, "OLD", "assets.card")
+        harness.sync(cid)
+        harness.map_new(cid, "OLD", "assets.other")  # takes OLD from assets.card
+        plan = self._plan("assets.card")
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (2, 2)
+        assert "takes no feed now" in self._refused("assets.card")
+        assert self._plan("assets.card", earlier_feeds="keep")["doomed_count"] == 0
+
+    def test_identity_moved_rows_follow_their_successor(self, harness: FeedHarness) -> None:
+        """A pending the bank then posted unchanged is voided with its
+        identity moved to the posted row (#282), so it carries no hash: it is
+        judged by the row that does, the current feed's or an earlier one's."""
+        pending = {**_card_rows("old", [3], "-12.00")[0], "pending": True}
+        posted = {k: v for k, v in pending.items() if k != "pending"}
+        harness.use_payload(multi_payload_of([account_of([pending], account_id="OLD")]))
+        cid = harness.connect()
+        harness.map_new(cid, "OLD", "assets.card")
+        assert harness.sync(cid)["imported"] == 1
+        harness.use_payload(multi_payload_of([account_of([posted], account_id="OLD")]))
+        harness.sync(cid)
+        with get_sessionmaker()() as session:
+            statuses = sorted(
+                (t.status, t.content_hash is None)
+                for t in session.execute(
+                    select(Transaction).where(Transaction.origin == "import")
+                ).scalars()
+            )
+        assert statuses == [("posted", False), ("void", True)]
+        plan = self._plan("assets.card")
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (2, 0)
+
+        harness.use_payload(
+            multi_payload_of(
+                [
+                    account_of([posted], account_id="OLD"),
+                    account_of(_card_rows("new", [1], "-30.00"), account_id="NEW"),
+                ]
+            )
+        )
+        harness.sync(cid)
+        card = _account_id_by_path(harness.client, "assets.card")
+        resp = harness.client.post(
+            f"/connections/{cid}/map", json={"external_id": "NEW", "account_id": card}
+        )
+        assert resp.status_code == 200, resp.text
+        plan = self._plan("assets.card")
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (3, 2)
+
+    def test_an_unchanged_feed_is_proven_without_opening_the_archive(
+        self, harness: FeedHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The rows' own facts prove the current bank account delivered them,
+        so a purge of an account that never changed feeds decrypts no payload;
+        only a row they cannot prove (the second of two identical charges,
+        occurrence 2, decision 68) costs one decryption of its fetch."""
+        twice = _card_rows("new", [5], "-4.50") * 2
+        harness.use_payload(
+            multi_payload_of([account_of(_card_rows("new", [9, 7], "-30.00") + twice)])
+        )
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", "assets.checking")
+        assert harness.sync(cid)["imported"] == 4
+        opened: list[bytes] = []
+        real = crypto.decrypt_json
+
+        def counting(token: bytes) -> dict:
+            opened.append(token)
+            return real(token)
+
+        monkeypatch.setattr(crypto, "decrypt_json", counting)
+        plan = self._plan("assets.checking")
+        assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (4, 0)
+        assert len(opened) == 1  # the occurrence-2 row's fetch, once
+
+    def test_the_cli_reports_refuses_and_takes_one_choice(self, harness: FeedHarness) -> None:
+        from typer.testing import CliRunner
+
+        from purser.cli import app
+
+        self._replaced(harness)
+        runner = CliRunner()
+        dry = runner.invoke(app, ["admin", "purge-feed-rows", "assets.card"])
+        assert dry.exit_code == 0, dry.output
+        assert "earlier feed delivered" in dry.output and ": 3, dated" in dry.output
+        assert "refused without --keep-earlier-feeds" in dry.output
+        refused = runner.invoke(app, ["admin", "purge-feed-rows", "assets.card", "--yes"])
+        assert refused.exit_code == 1 and "--include-earlier-feeds" in refused.output
+        both = runner.invoke(
+            app,
+            [
+                "admin",
+                "purge-feed-rows",
+                "assets.card",
+                "--keep-earlier-feeds",
+                "--include-earlier-feeds",
+            ],
+        )
+        assert both.exit_code == 2 and "exclude each other" in both.output
+        kept = runner.invoke(
+            app, ["admin", "purge-feed-rows", "assets.card", "--keep-earlier-feeds", "--yes"]
+        )
+        assert kept.exit_code == 0, kept.output
+        assert "Purged assets.card: 2 transactions" in kept.output
+        assert "3 rows an earlier feed delivered: kept." in kept.output
+
+
+# A bank row: days ago, cents charged, merchant. Charges only, so no two rows
+# ever pair as a transfer; a repeated row is a second occurrence (decision 68).
+_CENTS = st.integers(min_value=1, max_value=99_999)
+_MERCHANT = st.sampled_from(["COFFEE BAR", "GROCER", "FUEL STOP"])
+_CHARGE = st.tuples(st.integers(min_value=1, max_value=40), _CENTS, _MERCHANT)
+# Inside the resync overlap: rows the later sync delivers for the first time.
+_RECENT_CHARGE = st.tuples(st.integers(min_value=0, max_value=5), _CENTS, _MERCHANT)
+
+
+class TestPurgeReplayProperty:
+    @settings(
+        max_examples=12,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @given(
+        old=st.lists(_CHARGE, max_size=5),
+        new_early=st.lists(_CHARGE, max_size=4),
+        new_late=st.lists(_RECENT_CHARGE, max_size=3),
+        replaced=st.booleans(),
+    )
+    def test_a_default_purge_deletes_nothing_a_replay_cannot_rebuild(
+        self,
+        harness: FeedHarness,
+        old: list[tuple[int, int, str]],
+        new_early: list[tuple[int, int, str]],
+        new_late: list[tuple[int, int, str]],
+        replaced: bool,
+    ) -> None:
+        """For an account that never changed feeds, purge + replay reproduces
+        its ledger exactly, as before #786. For one whose feed was replaced, a
+        default purge either refuses with nothing deleted (an earlier feed's
+        rows are at stake) or deletes only what the replay re-lands; and a
+        purge that keeps the earlier feed's rows, then the replay, reproduces
+        the ledger exactly."""
+        tag = uuid.uuid4().hex[:8]  # examples share the database
+        old_id, new_id, path = f"OLD {tag}", f"NEW {tag}", f"assets.p{tag}"
+
+        def rows(charges: list[tuple[int, int, str]], prefix: str) -> list[dict]:
+            return [
+                {
+                    "id": f"{prefix}-{uuid.uuid4()}",  # unstable, as SimpleFIN's are
+                    "posted": _recent_epoch(days),
+                    "amount": f"-{Decimal(cents) / 100:.2f}",
+                    "description": merchant,
+                }
+                for days, cents, merchant in charges
+            ]
+
+        old_rows, early = rows(old, "o"), rows(new_early, "n")
+        harness.use_payload(
+            multi_payload_of(
+                [account_of(old_rows, account_id=old_id), account_of(early, account_id=new_id)]
+            )
+        )
+        cid = harness.connect()
+        account_id = harness.map_new(cid, old_id, path)["account_id"]
+        harness.sync(cid)
+        if replaced:
+            resp = harness.client.post(
+                f"/connections/{cid}/map", json={"external_id": new_id, "account_id": account_id}
+            )
+            assert resp.status_code == 200, resp.text
+        harness.use_payload(
+            multi_payload_of(
+                [
+                    account_of(old_rows, account_id=old_id),
+                    account_of(early + rows(new_late, "l"), account_id=new_id),
+                ]
+            )
+        )
+        harness.sync(cid)
+        before = _ledger(path)
+
+        earlier = TestPurgeAfterFeedReplaced._plan(path)["earlier_feed_rows"]
+        assert earlier == (len(old) if replaced else 0)  # every OLD row, nothing else
+        if earlier:
+            with get_sessionmaker()() as session:
+                account = feed_repair.resolve_purge_account(session, path)
+                with pytest.raises(RepairRefused, match="--keep-earlier-feeds"):
+                    feed_repair.execute_purge(session, account, since=None, actor_token_id=None)
+                session.rollback()
+            assert _ledger(path) == before
+        else:
+            _purge_then_replay(harness, path, [cid])
+            assert _ledger(path) == before
+        _purge_then_replay(harness, path, [cid], earlier_feeds="keep")
+        assert _ledger(path) == before
+
+
+class TestOverTheParameterLimit:
+    def test_a_long_feed_history_is_purged_in_one_transaction(self, harness: FeedHarness) -> None:
+        """#924: 16,500 feed rows (they failed at 16,383 on the driver's
+        parameter limit, in the dry run and in the guarded delete)."""
+        from tests.test_admin_delete_account import OVER_THE_LIMIT, bulk_rows
+
+        harness.use_payload(payload_of([]))
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", "assets.checking")
+        harness.sync(cid)
+        with get_sessionmaker()() as session:
+            fetch_id = session.execute(
+                select(RawFetch.id).where(RawFetch.connection_id == cid).limit(1)
+            ).scalar_one()
+        bulk_rows("assets.checking", source_fetch_id=fetch_id)
+        with get_sessionmaker()() as session:
+            account = feed_repair.resolve_purge_account(session, "assets.checking")
+            plan = feed_repair.purge_preflight(session, account, None, "include")
+            assert plan["doomed_count"] == OVER_THE_LIMIT
+            summary = feed_repair.execute_purge(
+                session, account, since=None, actor_token_id=None, earlier_feeds="include"
+            )
+            session.commit()
+        assert summary["transactions_deleted"] == OVER_THE_LIMIT

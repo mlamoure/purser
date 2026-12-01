@@ -5,6 +5,7 @@ import { QueryState } from "../../components/QueryState";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { Saved, selectClass, useSaveConfig, type ConfigOut } from "./saveConfig";
 import { PRICE_CHANGE_LABELS } from "../../lib/labels";
+import Reachability from "./Reachability";
 
 /** IANA zones the browser knows, for the time zone suggestions. UTC first:
  * some engines leave it out of supportedValuesOf. */
@@ -34,7 +35,7 @@ function TimeZoneCard({ initial }: { initial: ConfigOut }) {
       <p className="mb-4 text-sm text-muted-foreground">
         The household's time zone decides what "today" is: when a bill is due or late, the
         week of upcoming bills, net worth for today, and when a price or a bank feed is stale.
-        This admin app also shows times (sign-ins, fetches, the audit log) in it. Scheduled
+        The Purser UI also shows times (sign-ins, fetches, the audit log) in it. Scheduled
         jobs keep running at their UTC times, and timestamps are stored in UTC.
       </p>
       <div className="flex flex-wrap items-end gap-2">
@@ -117,6 +118,55 @@ function TransfersCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
+/** Whether a bank row that is certainly the other side of a split's account
+ * line is attached on its own (#627, decision 180). Off by default: a wrong
+ * attach leaves every balance right, so nothing would flag it; every case is
+ * then a card in Needs attention, one click to attach. */
+function SplitLinesCard({ initial }: { initial: ConfigOut }) {
+  const [auto, setAuto] = useState(initial.values.split_backing_auto_attach);
+  const [error, setError] = useState<string | null>(null);
+  const save = useSaveConfig(setError);
+  const autoId = useId();
+
+  return (
+    <Card>
+      <CardTitle>Split lines</CardTitle>
+      <p className="mb-4 text-sm text-muted-foreground">
+        When the bank row for a split&apos;s account line arrives (a 401(k) contribution days after
+        the paycheck you split), Purser can ask you to attach it, or attach it on its own when it
+        is certain: one posted row of exactly the line&apos;s amount near the split, fitting no
+        other line, no transfer and no nearer paycheck. A wrong attach leaves every balance right,
+        so nothing would flag it; Done for you lists each one with Undo.
+      </p>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="space-y-1">
+          <Label htmlFor={autoId}>When a split line&apos;s row arrives</Label>
+          <select
+            id={autoId}
+            className={selectClass}
+            value={auto ? "on" : "off"}
+            onChange={(e) => setAuto(e.target.value === "on")}
+          >
+            <option value="off">Ask me to attach (recommended)</option>
+            <option value="on">Attach on its own when certain</option>
+          </select>
+        </div>
+        <Button
+          disabled={save.isPending}
+          onClick={() => {
+            setError(null);
+            save.mutate({ split_backing_auto_attach: auto });
+          }}
+        >
+          Save
+        </Button>
+      </div>
+      <Saved visible={save.isSuccess} />
+      <ErrorText>{error}</ErrorText>
+    </Card>
+  );
+}
+
 function LinksCard({ initial }: { initial: ConfigOut }) {
   const [grafanaUrl, setGrafanaUrl] = useState(initial.values.grafana_url ?? "");
   const [error, setError] = useState<string | null>(null);
@@ -156,8 +206,6 @@ function LinksCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
-/** Settings -> General (#542): how the household's ledger behaves and how
- * it is shown. Admin-only, like every GET/PUT /config section. */
 /** Price changes on fixed-amount bills (#715, decision 146): what counts as a
  * new price, how many charges must agree, and what new schedules do. */
 function PriceChangesCard({ initial }: { initial: ConfigOut }) {
@@ -249,16 +297,26 @@ function PriceChangesCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
+/** Settings -> General (#542): how Purser is reached (first: it decides who
+ * can open Purser at all, #771), then how the household's ledger behaves and
+ * how it is shown. Admin-only, like every GET/PUT /config section. */
 export default function General() {
   const config = useQuery(configQuery);
-  if (!config.data) return <QueryState query={config} what="settings" />;
 
   return (
     <div className="space-y-6">
-      <TimeZoneCard initial={config.data} />
-      <TransfersCard initial={config.data} />
-      <PriceChangesCard initial={config.data} />
-      <LinksCard initial={config.data} />
+      <Reachability />
+      {config.data ? (
+        <>
+          <TimeZoneCard initial={config.data} />
+          <TransfersCard initial={config.data} />
+          <SplitLinesCard initial={config.data} />
+          <PriceChangesCard initial={config.data} />
+          <LinksCard initial={config.data} />
+        </>
+      ) : (
+        <QueryState query={config} what="settings" />
+      )}
     </div>
   );
 }

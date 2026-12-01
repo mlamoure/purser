@@ -40,8 +40,10 @@ re-exported with the redundant-alias form; no other private name is.
 
 from purser.ledger.accounts import (
     ASSET_ENTRY_PATHS,
+    BALANCE_ADJUSTMENTS_PATH,
     CAPITAL_PATH,
     CATEGORY_TYPES,
+    OPENING_CASH_REFUSAL,
     OPENING_PATH,
     REAL_TYPES,
     REVALUATION_PATH,
@@ -59,6 +61,7 @@ from purser.ledger.accounts import (
     in_system_subtree,
     is_capital,
     is_category,
+    is_opening_cash,
     is_securities_trade,
     is_starting_balance,
     is_system_account,
@@ -82,12 +85,14 @@ from purser.ledger.accounts import (
     update_category,
 )
 from purser.ledger.errors import (
+    CONCURRENT_CONFLICT_MESSAGE,
     LedgerError,
     NotFoundError,
     PathConflictError,
     RowBusy,
     RowChanged,
     check_path,
+    concurrent_conflict,
     ltree_input_refusal,
 )
 from purser.ledger.lifecycle import close_account, reopen_account
@@ -95,6 +100,7 @@ from purser.ledger.payees import resolve_payee
 from purser.ledger.reporting import (
     SPENDING_BASELINES,
     account_balances,
+    category_labels,
     category_rollup,
     spending_baseline,
     spending_summary,
@@ -123,8 +129,11 @@ from purser.ledger.tx_update import (
 
 __all__ = [
     "ASSET_ENTRY_PATHS",
+    "BALANCE_ADJUSTMENTS_PATH",
     "CAPITAL_PATH",
     "CATEGORY_TYPES",
+    "CONCURRENT_CONFLICT_MESSAGE",
+    "OPENING_CASH_REFUSAL",
     "OPENING_PATH",
     "REAL_TYPES",
     "REVALUATION_PATH",
@@ -141,10 +150,12 @@ __all__ = [
     "account_balances",
     "account_by_path",
     "capital_account",
+    "category_labels",
     "category_rollup",
     "check_category_currency",
     "check_path",
     "close_account",
+    "concurrent_conflict",
     "create_account",
     "create_flat_transaction",
     "create_split_transaction",
@@ -160,6 +171,7 @@ __all__ = [
     "in_system_subtree",
     "is_capital",
     "is_category",
+    "is_opening_cash",
     "is_securities_trade",
     "is_starting_balance",
     "is_system_account",

@@ -39,7 +39,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'Purser',
           description:
-            'Privately hosted finance back-end for your personal AI agent. Mostly headless, with an administrative UI, MCP and REST interfaces, and controls for sharing financial data.',
+            'Privately hosted finance back-end for your personal AI agent. Mostly headless, with the Purser UI, MCP and REST interfaces, and controls for sharing financial data.',
         }),
         starlightMdTxt({ format: '.md.txt' }),
         starlightLinksValidator({ errorOnRelativeLinks: false }),

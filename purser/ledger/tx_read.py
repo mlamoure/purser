@@ -8,6 +8,7 @@ from sqlalchemy import (
     LargeBinary,
     Select,
     String,
+    and_,
     any_,
     bindparam,
     cast,
@@ -23,7 +24,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import balances, crypto
+from purser import balances, crypto, hand_entries
 from purser.core import ledger as core
 from purser.core import search_query
 from purser.ledger.accounts import CATEGORY_TYPES, resolve_account
@@ -69,10 +70,13 @@ def search_transactions(
     statuses: list[str] | None = None,
     include_collapsed: bool = False,
     needs_review: bool | None = None,
+    include_voided: bool = False,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[Transaction], int]:
-    """Flat view by default: reversal chains collapsed, void hidden.
+    """Flat view by default: reversal chains collapsed, void hidden, and the
+    zero head of a live void hidden too (it moves nothing, decision 174)
+    unless ``include_voided`` (``include_collapsed`` shows every row).
 
     ``q`` is the search grammar (``core.search_query``, decision 135): its
     structured clauses AND with the explicit parameters in SQL, and its text
@@ -98,15 +102,25 @@ def search_transactions(
                 return [], 0
             needs_review = query.needs_review
 
-    stmt: Select[Transaction] = select(Transaction).where(
-        Transaction.status.in_(statuses or ["pending", "posted"])
-    )
+    live: Any = _status_clause(statuses)
+    if include_voided:
+        # A pending a person voided is a void row: listed with the voided
+        # rows, so it can be seen and restored (decision 174).
+        from purser.voids import voided_clause
+
+        live = or_(live, and_(Transaction.status == "void", voided_clause()))
+    stmt: Select[Transaction] = select(Transaction).where(live)
 
     if not include_collapsed:
         # Corrections form a chain original <- reversal <- replacement via
         # reverses_id; only the chain head (nothing points at it) is current.
         reversed_ids = select(Transaction.reverses_id).where(Transaction.reverses_id.is_not(None))
         stmt = stmt.where(Transaction.id.not_in(reversed_ids))
+        if not include_voided:
+            from purser.voids import voided_clause
+
+            # A voided pending is a void row, which status already decides.
+            stmt = stmt.where(or_(Transaction.status == "void", ~voided_clause()))
 
     perspective: Account | None = None
     if account_ref is not None:
@@ -183,6 +197,27 @@ def search_transactions(
     ).scalar_one()
     rows = session.execute(ordered.options(*_EAGER).limit(limit).offset(offset)).scalars().all()
     return list(rows), total
+
+
+# A status filter value that is not a stored status: the expected rows no
+# schedule made, entered by a person or an agent and waiting for the bank's
+# row to settle them (§5, ``purser.hand_entries``). The register's "Entered by
+# hand" filter. A manual import's uncleared rows are expected rows too, but
+# nobody entered them by hand; the copy an undone match leaves of a hand entry
+# keeps its origin, author and creation time, so it is one again (the copy of
+# any other row is origin system, and is not).
+HAND_ENTERED = "hand_entered"
+
+
+def _status_clause(statuses: list[str] | None) -> Any:
+    """``statuses`` as a WHERE clause: stored statuses, plus ``hand_entered``
+    for the hand entries (pending and posted by default). ``expected``
+    already includes them."""
+    wanted = set(statuses or ["pending", "posted"])
+    stored = Transaction.status.in_(sorted(wanted - {HAND_ENTERED}))
+    if HAND_ENTERED not in wanted or "expected" in wanted:
+        return stored
+    return or_(stored, hand_entries.hand_entry_clause())
 
 
 def _later(a: date_type | None, b: date_type | None) -> date_type | None:

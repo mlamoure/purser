@@ -19,6 +19,7 @@ import {
 import { useIsAdmin } from "../../lib/useIsAdmin";
 import { ClientInstructions } from "../wizard/ClientInstructions";
 import { CopyButton } from "../wizard/CopyButton";
+import ChangePassword from "./ChangePassword";
 
 const SCOPES = [
   ["read", "Read everything (accounts, transactions, reports)"],
@@ -62,7 +63,22 @@ function revokePrompt(t: Token, fmtWhen: (iso: string) => string): string {
   return `Revoke the token "${t.name}"? Anything using it loses access immediately. This cannot be undone.`;
 }
 
-export default function Tokens() {
+/** GET /tokens (read scope): the live tokens, or with `showExpired` the
+ * dead ones too. Shared with the Settings overview. */
+export const tokensQuery = (showExpired: boolean) => ({
+  queryKey: ["tokens", showExpired],
+  queryFn: async () => {
+    const { data, error: err } = await api.GET("/tokens", {
+      params: { query: { include_expired: showExpired } },
+    });
+    if (err) throw new Error(errorDetail(err));
+    return data ?? [];
+  },
+});
+
+/** The API tokens (with the form that creates one) or the browser sign-ins:
+ * each is a tab of Settings -> Agents & API (#771). Both read GET /tokens. */
+export default function Tokens({ part }: { part: "api" | "sessions" }) {
   const qc = useQueryClient();
   const isAdmin = useIsAdmin();
   const nameId = useId();
@@ -82,16 +98,7 @@ export default function Tokens() {
 
   const formatTimestamp = useFormatTimestamp();
   const fmtWhen = (iso: string | null | undefined) => (iso ? formatTimestamp(iso) : "never");
-  const tokens = useQuery({
-    queryKey: ["tokens", showExpired],
-    queryFn: async () => {
-      const { data, error: err } = await api.GET("/tokens", {
-        params: { query: { include_expired: showExpired } },
-      });
-      if (err) throw new Error(errorDetail(err));
-      return data ?? [];
-    },
-  });
+  const tokens = useQuery(tokensQuery(showExpired));
   const create = useMutation({
     mutationFn: async () => {
       const expires_at =
@@ -153,6 +160,91 @@ export default function Tokens() {
       ? "Choose at least one scope."
       : null;
 
+  const sessionsCard = () => (
+    <Card>
+      <CardTitle>Login sessions</CardTitle>
+      <p className="mb-4 text-sm text-muted-foreground">
+        Each browser sign-in creates a session that expires automatically
+        after a period of inactivity. Dead sessions are removed by a
+        background job; revoking one signs that browser out.
+        {isAdmin && (
+          <>
+            {" "}
+            How long a sign-in lasts is set under{" "}
+            <Link to="/settings/security" className="underline">
+              Security
+            </Link>
+            .
+          </>
+        )}
+      </p>
+      <Table>
+        <thead>
+          <tr>
+            <Th>Signed in via</Th>
+            <Th>Created</Th>
+            <Th>Last used</Th>
+            <Th>Expires</Th>
+            <Th />
+          </tr>
+        </thead>
+        <tbody>
+          {sessions.map((t) => (
+            <tr key={t.id}>
+              <Td className="space-x-2">
+                <span>{signInMethod(t)}</span>
+                {t.is_current && <Badge variant="green">current</Badge>}
+                {isExpired(t) && <Badge variant="red">expired</Badge>}
+              </Td>
+              <Td>{fmtWhen(t.created_at)}</Td>
+              <Td>{fmtWhen(t.last_used_at)}</Td>
+              <Td>
+                {t.expires_at ? formatTimestamp(t.expires_at) : "—"}
+              </Td>
+              <Td>
+                <Button
+                  size="sm"
+                  variant={t.is_current ? "outline" : "destructive"}
+                  onClick={() => revoke(t)}
+                >
+                  {t.is_current ? "Sign out" : "Revoke"}
+                </Button>
+              </Td>
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+      <QueryState
+        query={tokens}
+        what="login sessions"
+        empty="No active sessions."
+        isEmpty={() => sessions.length === 0}
+      />
+      <ErrorText>{revokeError?.kind === "session" ? revokeError.message : null}</ErrorText>
+    </Card>
+  );
+
+  const expiredToggle = (
+    <label className="flex items-center gap-2 text-sm text-muted-foreground">
+      <input
+        type="checkbox"
+        checked={showExpired}
+        onChange={(e) => setShowExpired(e.target.checked)}
+      />
+      Show expired and revoked
+    </label>
+  );
+
+  if (part === "sessions") {
+    return (
+      <div className="space-y-6">
+        <ChangePassword />
+        {sessionsCard()}
+        {expiredToggle}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {isAdmin ? (
@@ -162,7 +254,7 @@ export default function Tokens() {
             For agents, the recommended scopes are <b>read + write</b>: your agent
             acts for you. Every write it makes is attributed to its token in the
             audit log and can be reversed, and when it acts on its own idea it
-            proposes instead, so you decide. Only this admin page mints tokens —
+            proposes instead, so you decide. Only the Purser UI mints tokens —
             an agent can never create or escalate its own access.
           </p>
           <p className="mb-4 text-sm text-muted-foreground">
@@ -305,7 +397,11 @@ export default function Tokens() {
           <p className="text-sm text-muted-foreground">
             Only an admin can create API tokens. MCP clients connect to{" "}
             <code className="break-all rounded bg-muted px-1">{mcpUrl}</code>{" "}
-            with one. Below you can sign out your other browser sessions.
+            with one. You can sign out your other browser sessions under{" "}
+            <Link to="/settings/agents/sign-ins" className="underline">
+              Sign-ins
+            </Link>
+            .
           </p>
         </Card>
       )}
@@ -365,76 +461,7 @@ export default function Tokens() {
         <ErrorText>{revokeError?.kind === "api" ? revokeError.message : null}</ErrorText>
       </Card>
 
-      <Card>
-        <CardTitle>Login sessions</CardTitle>
-        <p className="mb-4 text-sm text-muted-foreground">
-          Each browser sign-in creates a session that expires automatically
-          after a period of inactivity. Dead sessions are removed by a
-          background job; revoking one signs that browser out.
-          {isAdmin && (
-            <>
-              {" "}
-              How long a sign-in lasts is set under{" "}
-              <Link to="/settings/security" className="underline">
-                Security
-              </Link>
-              .
-            </>
-          )}
-        </p>
-        <Table>
-          <thead>
-            <tr>
-              <Th>Signed in via</Th>
-              <Th>Created</Th>
-              <Th>Last used</Th>
-              <Th>Expires</Th>
-              <Th />
-            </tr>
-          </thead>
-          <tbody>
-            {sessions.map((t) => (
-              <tr key={t.id}>
-                <Td className="space-x-2">
-                  <span>{signInMethod(t)}</span>
-                  {t.is_current && <Badge variant="green">current</Badge>}
-                  {isExpired(t) && <Badge variant="red">expired</Badge>}
-                </Td>
-                <Td>{fmtWhen(t.created_at)}</Td>
-                <Td>{fmtWhen(t.last_used_at)}</Td>
-                <Td>
-                  {t.expires_at ? formatTimestamp(t.expires_at) : "—"}
-                </Td>
-                <Td>
-                  <Button
-                    size="sm"
-                    variant={t.is_current ? "outline" : "destructive"}
-                    onClick={() => revoke(t)}
-                  >
-                    {t.is_current ? "Sign out" : "Revoke"}
-                  </Button>
-                </Td>
-              </tr>
-            ))}
-          </tbody>
-        </Table>
-        <QueryState
-          query={tokens}
-          what="login sessions"
-          empty="No active sessions."
-          isEmpty={() => sessions.length === 0}
-        />
-        <ErrorText>{revokeError?.kind === "session" ? revokeError.message : null}</ErrorText>
-      </Card>
-
-      <label className="flex items-center gap-2 text-sm text-muted-foreground">
-        <input
-          type="checkbox"
-          checked={showExpired}
-          onChange={(e) => setShowExpired(e.target.checked)}
-        />
-        Show expired and revoked
-      </label>
+      {expiredToggle}
     </div>
   );
 }

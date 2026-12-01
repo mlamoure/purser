@@ -93,6 +93,17 @@ class CashAlreadyRecorded(LedgerError):
                 "(transaction_id names the posted row), or pass force_cash=true if it is a "
                 "different payment, or proceeds_to='none' to record the trade without cash"
             )
+        elif ledger.is_securities_trade(tx.postings):
+            # Marked as a securities trade while the account's holdings came
+            # from the feed (decision 119, #606): a link takes a row with a
+            # category, so the mark goes first.
+            ways = (
+                "that row was marked as a securities trade while the account's holdings came "
+                "from SimpleFIN: if it is this trade's cash, change it back to a category "
+                f"(update_transaction with category) and pass transaction_id={tx.id} to link "
+                "it; if it is a different payment of the same amount, pass force_cash=true to "
+                "post the trade's cash as well"
+            )
         else:
             ways = (
                 f"if that row is this trade's cash, pass transaction_id={tx.id} to link it; if "
@@ -106,6 +117,12 @@ class CashAlreadyRecorded(LedgerError):
                 f"{match_remedy(match)} before linking it"
             )
         super().__init__(f"{found}; {ways}")
+        # Without the row's description, which is the user's narrative: an
+        # agent answer cannot withhold it by value (the MCP tools say this).
+        self.plain = (
+            f"the account already shows this cash: transaction {tx.id} on "
+            f"{tx.date.isoformat()} for {core.quantize(amount)}; {ways}"
+        )
         self.transaction_id = tx.id
         self.date = tx.date
         self.amount = core.quantize(amount)
@@ -287,18 +304,25 @@ def probe(
     posted) chain head with exactly two legs, ``amount`` (same sign, to the
     cent) on ``account`` and a category on the other side, dated in [start,
     end]. A pending copy counts: the bank posts it later, and cash posted
-    beside it would count the sale twice. Nothing else is a copy: not a
-    transfer, a split, a corrected original (its replacement is the live
-    row), a trade's cash (its other leg is a system account) or a
-    reconciliation adjustment. The oldest one wins.
+    beside it would count the sale twice. So does a row marked as a
+    securities trade while the account's holdings came from the feed
+    (decision 119; its other leg is ``equity.securities``, but no recorded
+    trade holds it): after a switch to holdings entered in Purser it is still
+    the broker's row for that cash (#606, #637). Nothing else is a copy: not
+    a transfer, a split, a corrected original (its replacement is the live
+    row), a voided row (decision 174), a recorded trade's cash, a balance
+    true-up or a reconciliation adjustment. The oldest one wins.
 
     Correlated NOT EXISTS for the chain-head test: the probe touches only the
     account's rows of that amount, never every correction ever made."""
+    from purser import voids
+    from purser.feed import trueup
+
     later = aliased(Transaction)
     leg = aliased(Posting)
     category_leg = aliased(Posting)
     category = aliased(Account)
-    return session.execute(
+    rows = session.execute(
         select(Transaction)
         .join(Posting, Posting.transaction_id == Transaction.id)
         .where(
@@ -315,13 +339,25 @@ def probe(
                 category_leg.transaction_id == Transaction.id,
                 category_leg.account_id == category.id,
                 category.is_virtual.is_(True),
-                category.type.in_(ledger.CATEGORY_TYPES),
+                or_(
+                    category.type.in_(ledger.CATEGORY_TYPES),
+                    category.path == ledger.SECURITIES_PATH,
+                ),
             ),
             ~exists().where(AccountReconciliation.adjustment_tx_id == Transaction.id),
+            ~voids.voided_clause(),
         )
         .order_by(Transaction.date, Transaction.created_at, Transaction.id)
-        .limit(1)
-    ).scalar_one_or_none()
+    ).scalars()
+    # A row on equity.securities is a copy only when it was marked: never a
+    # recorded trade's cash (Purser's own row, or a row a trade linked) nor a
+    # true-up. Such rows are few, so the per-row trade walk is cheap.
+    for row in rows:
+        if not ledger.is_securities_trade(row.postings):
+            return row
+        if not ledger.held_by_trade(session, row) and not trueup.true_up_ids(session, [row.id]):
+            return row
+    return None
 
 
 @dataclass(frozen=True)

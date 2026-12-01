@@ -19,7 +19,7 @@ is **active**; the others are **scenarios**. Amounts are decimal strings.
 | `budget_status(budget, period, start, end, category)` | read | Report budget against actual for a month (`YYYY-MM`, default this month), a year (`YYYY`) or a prorated range (`start`, `end`) |
 | `list_budgets(include_archived=false)` | read | List budgets with `monthly_equivalent {income, expense, net}` to compare scenarios at headline level |
 
-There is no delete tool. Deleting is for the person, in the admin app or over
+There is no delete tool. Deleting is for the person, in the Purser UI or over
 REST.
 
 ## Build a budget with the user

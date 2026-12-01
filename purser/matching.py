@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import audit, balances, clock, events, occurrences
+from purser import audit, balances, clock, events, hand_entries, occurrences, voids
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import suggestions as suggestions_service
@@ -43,6 +43,82 @@ CANDIDATE_LOOKBACK_MAX_DAYS = 36500
 # A match that holds its rows: at most one per expected and per posted row
 # (matches_expected_live_uniq / matches_posted_live_uniq).
 LIVE_MATCH_STATES = ["proposed", "confirmed"]
+
+
+class BankLineHeld(LedgerError):
+    """A match refused because its bank line already settles another
+    expected (a confirmed match on a row of its correction chain, #824 round
+    3). A person's match gets it as a 422; every automatic path skips the
+    pair, as it skips a ``RowBusy`` row, so one refused pair never stops a
+    matching pass."""
+
+
+class MatchDecided(LedgerError):
+    """A request about a match that another request decided since this one
+    read it: a proposal confirmed or rejected meanwhile, a confirmed match
+    undone meanwhile (#824 round 5). Read under the match row's lock, so the
+    second of two decisions is refused (422) instead of overwriting the
+    first."""
+
+
+# What an automatic pass skips rather than fails on.
+# A ``RowChanged`` there is a bank line a void took out after the pass read
+# its candidates (decision 174, ``_refuse_voided_line``).
+_SKIPPED = (ledger_service.RowBusy, BankLineHeld, ledger_service.RowChanged)
+
+# LOCK ORDER (#824 rounds 4 and 5; DESIGN §5 says the same). Every function
+# that confirms, proposes, rejects, withdraws, unmatches, carries or voids
+# takes its locks in this order and reads what it decides on only after the
+# lock that protects it:
+#
+#   1. the expected row (``ledger.lock_transaction``);
+#   2. the bank line: every row of the bank row's correction chain, its root
+#      first, then the others by id (``lock_bank_line``) — for a pending and
+#      its posted successor, the pending's line first;
+#   3. match rows, by id, ``FOR UPDATE`` and read afresh (``_lock_matches``);
+#   4. the balance watermark, last: the first write that moves a balance
+#      takes it (``balances.mark_dirty``), a hand entry's category on the
+#      bank row among them.
+#
+# A path may leave a level out, never take an earlier level after a later one
+# while waiting. A writer that may already hold a later level takes an earlier
+# one only without waiting (``skip_locked``, ``RowBusy``: the row is skipped
+# for the next pass): the matching pass, the import's settle path, the
+# categorize pass and the auto-link pass, which hold the watermark after
+# their first write. The one exception is the feed voiding a pending
+# (``reconcile.void_pending``, from the reconcile step and from the import's
+# identity move): it must void the row, so while it may hold the watermark it
+# waits for the pending's line and row and then for the match rows on it
+# (``settle_voided_pending``; a carry to a busy successor still never waits).
+# A person's decision on that line whose category write needs the watermark,
+# or any writer holding one of those match rows that needs the watermark
+# next, can deadlock with it. Postgres then aborts one of the two: nothing is
+# half-written; a person's request answers 409 "try again" (``api.app``), an
+# import rolls back and runs again at the next sync. A person's void
+# (``transition_status``) is no exception: it marks the watermark only after
+# its settlement (#824 round 6).
+#
+# A Plaid account's opening cash landing (#688 slice 2,
+# ``feed.opening_cash.decide``) runs inside an import that may already hold
+# the balance watermark, and reverses the account's standing true-ups: it
+# takes those rows only without waiting (``lock_rows(skip_locked=True)``),
+# before any cash row is imported, and a busy one makes the cash rows wait for
+# the next sync (``busy``), which lands them all from the archive. A person
+# recategorizing a true-up (row, then watermark) therefore never waits on it.
+#
+# A void or a restore (``voids.void``, ``voids.restore``, decision 174) locks
+# the account rows of the row's real legs before all of this (decision 88:
+# accounts before the watermark), which no match decision takes, and then
+# keeps the order: level 2, the whole bank line (``lock_bank_line``, #918),
+# then the correction it writes (the watermark last). It locks no expected
+# and no match row, because a live match anywhere on the bank line's chain
+# refuses the void. Whichever of a void and a match decision takes the
+# chain's root first holds the line; the other waits for it and then reads
+# what it committed (the match, or the void that refuses the match in
+# ``_refuse_voided_line``), whichever row of the line each names. A restore
+# also locks its void record (after the accounts, before the line), which no
+# match decision touches. A pending's void goes through ``transition_status``
+# as above.
 
 
 def _estimate_probe(session: Session, expected: Transaction) -> tuple[Schedule, Decimal] | None:
@@ -237,7 +313,7 @@ def _candidates_for(
     # is not a bank head; the bank row a trade linked as its cash, and the
     # correction chain between them, are: ``claimed``, the lineage read once
     # per pass, filters them below.
-    return [
+    rows = [
         tx
         for tx in session.execute(
             select(Transaction)
@@ -253,6 +329,9 @@ def _candidates_for(
                 Transaction.superseded_by.is_(None),
                 Transaction.schedule_id.is_(None),
                 Transaction.id.not_in(already_matched),
+                # A void's zero head (and the original behind it) settles
+                # nothing (decision 174): THE predicate, voids.voided_clause.
+                ~voids.voided_clause(),
                 Posting.account_id == account_id,
                 Transaction.date >= around - window,
                 Transaction.date <= around + window,
@@ -261,6 +340,11 @@ def _candidates_for(
         ).scalars()
         if tx.id not in claimed
     ]
+    # A correction leaves a match on the corrected original, the matcher's
+    # bank row (§5): its replacement carries on a bank line that already
+    # settles a bill (or is proposed for one), so it settles nothing else.
+    held = _live_matches_on_lineage(session, rows)
+    return [tx for tx in rows if tx.id not in held]
 
 
 def _best_for_expected(
@@ -282,7 +366,16 @@ def _best_for_expected(
 
     ``proposed_row`` is the bank row the expected's open proposal holds: the
     pool leaves out rows a live match holds, so a schedule rule set after the
-    proposal (decision 142) scores it here beside the rest."""
+    proposal (decision 142) scores it here beside the rest — unless another
+    live match holds its bank line."""
+    # The proposal's own row joins the pool only while no other live match
+    # holds its bank line (#824 round 3): a proposal an earlier matcher left
+    # on a replacement whose original settles a bill is no candidate, or a
+    # rule would try to confirm it and the refusal would stop the pass.
+    proposal_free = proposed_row is not None and not any(
+        m.expected_id != expected.id
+        for m in _live_matches_on_lineage(session, [proposed_row]).get(proposed_row.id, [])
+    )
     rejected = suggestions_service.rejected_bank_rows(session, expected)
     if rejected:
         rejected |= {
@@ -305,7 +398,7 @@ def _best_for_expected(
                 date_estimated=detail["date_estimated"],
             )
         pool = _candidates_for(session, leg.account_id, expected.date, claimed)
-        if proposed_row is not None:
+        if proposed_row is not None and proposal_free:
             pool.append(proposed_row)
         for candidate in pool:
             ci = _match_input(candidate, leg.account_id)
@@ -440,16 +533,53 @@ def _match_expected(
         return "unmatched"
     rule = None if best.tier is core_matching.Tier.AUTO else slot_rule
     same = next((m for m in live if m.posted_id == best.candidate_id), None)
+    # A fixed schedule set to ask about a new price (decision 146) has a
+    # differing bank row proposed, however sure the match is.
+    price_ask = best.tier is core_matching.Tier.AUTO and _asks_about_price(session, expected, best)
+    # The exits that decide nothing come before any lock (#824 round 6): the
+    # pass holds what it locks until the whole job commits, so a lock taken
+    # here and then left unused would make a person's Accept, Mark paid or
+    # undone rejection on this expected wait for the job. Leaving on what was
+    # read without a lock is safe: nothing is written, and the next pass
+    # decides again.
+    if same is not None and (
+        # The pair is already live. A schedule rule set since the proposal
+        # may settle it (decision 142); a pair a person sent back to review,
+        # or one already confirmed, stays as it is.
+        same.state != "proposed"
+        or same.review_reason == "returned"
+        or not core_matching.rule_confirms(rule, best)
+    ):
+        return None
+    if same is None and live and not (best.tier is core_matching.Tier.AUTO and not price_ask):
+        # An open proposal already exists for this expected; never stack a
+        # competing one (matches_expected_live_uniq). Review resolves it.
+        return None
+    seen = {(m.id, m.state) for m in live}
+    # Before acting on any tier that writes, the expected row (level 1 of the
+    # lock order), without waiting, and then everything read above that a
+    # concurrent decision could have changed (#824 round 5): a person
+    # matching this expected now holds its row, and a proposal inserted
+    # beside their match would wait on the one-live-match index and then
+    # abort the whole pass (or the import that re-decides it). A busy or
+    # since-decided expected is left for the next pass.
+    try:
+        expected = ledger_service.lock_transaction(session, expected.id, skip_locked=True)
+    except ledger_service.RowBusy:
+        return None
+    if expected.status != "expected" or expected.superseded_by is not None:
+        return None
+    relive = list(
+        session.execute(
+            select(Match)
+            .where(Match.expected_id == expected.id, Match.state.in_(LIVE_MATCH_STATES))
+            .execution_options(populate_existing=True)
+        ).scalars()
+    )
+    if {(m.id, m.state) for m in relive} != seen:
+        return None
     if same is not None:
-        # The pair is already live. A schedule rule set since the proposal may
-        # settle it (decision 142); a pair a person sent back to review, or one
-        # already confirmed, stays as it is.
-        if (
-            same.state != "proposed"
-            or same.review_reason == "returned"
-            or not core_matching.rule_confirms(rule, best)
-        ):
-            return None
+        # The rule settles the live proposal (the exits above left only this).
         assert rule is not None
         try:
             _execute_match(
@@ -464,12 +594,9 @@ def _match_expected(
                 claimed=claimed,
                 auto_rule=rule.mode,
             )
-        except ledger_service.RowBusy:
+        except _SKIPPED:
             return None
         return "rule_confirmed"
-    # A fixed schedule set to ask about a new price (decision 146) has a
-    # differing bank row proposed, however sure the match is.
-    price_ask = best.tier is core_matching.Tier.AUTO and _asks_about_price(session, expected, best)
     if best.tier is core_matching.Tier.AUTO and not price_ask:
         try:
             _execute_match(
@@ -482,15 +609,15 @@ def _match_expected(
                 auto=True,
                 claimed=claimed,
             )
-        except ledger_service.RowBusy:
+        except _SKIPPED:
             # Another writer holds the bank row (a sale linking it, a
-            # merge): the next pass decides it on what that writer commits.
+            # merge), its bank line settles another bill, or a void took
+            # the line out since the candidates were read (decision 174):
+            # the next pass decides it on what that writer commits.
             return None
         return "auto_matched"
-    if live:
-        # An open proposal already exists for this expected; never stack a
-        # competing one (matches_expected_live_uniq). Review resolves it.
-        return None
+    # No live match here: the exits before the lock left none, and the
+    # re-read under it found the same.
     if core_matching.rule_confirms(rule, best):
         assert rule is not None
         try:
@@ -505,14 +632,21 @@ def _match_expected(
                 claimed=claimed,
                 auto_rule=rule.mode,
             )
-        except ledger_service.RowBusy:
+        except _SKIPPED:
             return None
         return "rule_confirmed"
     try:
-        # A proposal holds the bank row too: same lock and re-check as an
-        # auto-match, so it never lands on a row a sale is linking.
+        # A proposal holds the bank row too: same locks and re-check as an
+        # auto-match, so it never lands on a row a sale is linking, nor on a
+        # line a concurrent decision settled or a void took out (decision
+        # 174) since the candidates were read.
+        line = lock_bank_line(session, best.candidate_id, skip_locked=True)
         ledger_service.lock_transaction(session, best.candidate_id, skip_locked=True)
     except ledger_service.RowBusy:
+        return None
+    if voids.voided_ids(session, line) or _live_matches_on_lineage(
+        session, [_load_tx(session, best.candidate_id)]
+    ):
         return None
     reason = "price_changed" if price_ask else core_matching.review_reason(best)
     match = Match(
@@ -606,6 +740,12 @@ def run_matching(session: Session, *, actor_token_id: uuid.UUID | None = None) -
     # trade's cash, so the set stays true while the pass runs (a concurrent
     # link is caught by the row lock in _execute_match).
     claimed = ledger_service.trade_cash_lineage_set(session)
+    # A card whose bank line already settles a bill goes first, so its
+    # expected is scored afresh in this pass (#824 round 3).
+    withdraw_held_proposals(session, actor_token_id=actor_token_id)
+    # A person's match the feed could not carry to a busy successor is
+    # settled again before the tiers score its bill (#824 round 5).
+    stats["carried"] = _settle_busy_carries(session, claimed)
     for expected in _expected_transactions(session):
         outcome = _match_expected(session, expected, claimed=claimed)
         if outcome is not None:
@@ -626,6 +766,152 @@ def run_matching(session: Session, *, actor_token_id: uuid.UUID | None = None) -
         after=dict(stats),
     )
     return stats
+
+
+def _refuse_voided_line(session: Session, posted: Transaction, line: Collection[uuid.UUID]) -> None:
+    """Refuse to settle a bill with any row of a voided bank line: ``line``
+    is the correction chain ``lock_bank_line`` locked, and a void's record
+    names its first row, so a row in the middle of the chain is caught too.
+    ``RowChanged``: a void that landed after an automatic pass read its
+    candidates skips the row rather than abort the pass."""
+    if voids.voided_ids(session, line):
+        raise ledger_service.RowChanged(
+            f"transaction {posted.id} is voided and settles nothing; restore it first if it "
+            "is this bill's payment"
+        )
+
+
+def withdraw_held_proposals(session: Session, *, actor_token_id: uuid.UUID | None) -> int:
+    """Withdraw every open proposal whose bank line a confirmed match already
+    settles (on another row of its correction chain): it can never be
+    confirmed, and its card would wait for a person to reject it. An earlier
+    matcher could leave one (#824 round 3). Also every open proposal whose
+    bank row is void (#824 round 6): a void row settles nothing, and the
+    writer that voided it withdraws the proposal under its row lock, except
+    when an automatic pass met that row held (``_carry_settlements`` with
+    ``skip_busy``) and its holder then rolled back — the expected would get
+    no new proposal and drop out of the late count. Returns how many it
+    withdrew."""
+    proposals = list(
+        session.execute(
+            select(Match).where(Match.state == "proposed").order_by(Match.created_at, Match.id)
+        ).scalars()
+    )
+    if not proposals:
+        return 0
+    rows = {
+        tx.id: tx
+        for tx in session.execute(
+            select(Transaction).where(Transaction.id.in_({m.posted_id for m in proposals}))
+        ).scalars()
+    }
+    on_line = _live_matches_on_lineage(session, list(rows.values()))
+    withdrawn = 0
+    for proposal in proposals:
+        bank_row = rows.get(proposal.posted_id)
+        if bank_row is not None and bank_row.status == "void":
+            reason = "bank_row_void"
+        elif _other_confirmed(on_line.get(proposal.posted_id, []), proposal) is not None:
+            reason = "line_settled"
+        else:
+            continue
+        if _rescind(
+            session, proposal, reason=reason, actor_token_id=actor_token_id, skip_locked=True
+        ):
+            withdrawn += 1
+    return withdrawn
+
+
+def lock_bank_line(
+    session: Session, row_id: uuid.UUID, *, skip_locked: bool = False
+) -> set[uuid.UUID]:
+    """Lock every row of ``row_id``'s correction chain (``FOR NO KEY
+    UPDATE``) before a match decision reads the chain's matches, and return
+    the chain as it stands once locked (#824 round 4).
+
+    One bank line settles one bill (§5), and the chain's rows are what the
+    line is: two requests matching two rows of one chain must not both read
+    "no confirmed match here" under READ COMMITTED. Every match decision
+    (``_execute_match``, a proposal, a carry to a posted successor) takes
+    this lock first, so they serialize per bank line.
+
+    The order is fixed: the chain's root first, then the other rows by id.
+    The root is the one row every view of the chain contains (a correction
+    adds replacements, it never changes the root), so two deciders whose
+    reads of the chain differ — one read it before a correction committed —
+    still meet on the root before either holds anything else of it: no
+    lock-order cycle between them. Corrections, merges and conversions lock
+    only the rows they change (``ledger.lock_rows``), a row of some chain:
+    one of them and a match decision on that row serialize, one waiting for
+    the other, and a correction then takes the balance watermark — so a
+    cycle can close only through the watermark, when a writer holding it
+    waits for a row (the LOCK ORDER at the head of this module says who may
+    and what happens then). The chain is re-read after the root is held: a
+    correction of the head needs the head's lock, so once every row is held
+    the chain cannot grow, and a replacement written between the two reads
+    is locked with the rest.
+
+    ``skip_locked`` is the automatic passes' mode: they never wait (they may
+    hold the balance watermark) and raise ``RowBusy`` when another writer
+    holds any row of the chain."""
+    root = bank_lineage.correction_roots(session, [row_id])[row_id]
+    _lock_rows_in_order(session, [root], skip_locked=skip_locked)
+    chain = bank_lineage.correction_chains(session, [row_id])[row_id]
+    _lock_rows_in_order(session, sorted(chain - {root}), skip_locked=skip_locked)
+    return chain
+
+
+def _lock_rows_in_order(session: Session, ids: list[uuid.UUID], *, skip_locked: bool) -> None:
+    """``FOR NO KEY UPDATE`` on ``ids`` in the given order, one row at a time
+    so the order holds (a single ``IN`` query locks in scan order)."""
+    for row_id in ids:
+        locked = session.execute(
+            select(Transaction.id)
+            .where(Transaction.id == row_id)
+            .with_for_update(key_share=True, skip_locked=skip_locked)
+        ).scalar_one_or_none()
+        if locked is None and skip_locked:
+            raise ledger_service.RowBusy(f"transaction {row_id} is held by another writer")
+
+
+def _lock_matches(
+    session: Session,
+    match_ids: Collection[uuid.UUID],
+    *,
+    state: str,
+    skip_locked: bool = False,
+) -> list[Match]:
+    """Lock these match rows (``FOR UPDATE``, by id: level 3 of the lock
+    order) and return those still in ``state``, read afresh (#824 rounds 4
+    and 5). A match another session decided since it was read is left as
+    that session left it: deciding it again on the stale read would
+    overwrite the first decision. Waiting, the lock re-reads the row once
+    the other session commits. ``skip_locked`` (the automatic passes)
+    raises ``RowBusy`` instead of waiting."""
+    ids = sorted(set(match_ids))
+    if not ids:
+        return []
+    rows = list(
+        session.execute(
+            select(Match)
+            .where(Match.id.in_(ids))
+            .order_by(Match.id)
+            .with_for_update(skip_locked=skip_locked)
+            .execution_options(populate_existing=True)
+        ).scalars()
+    )
+    if skip_locked and len(rows) < len(ids):
+        raise ledger_service.RowBusy("a match row is held by another writer")
+    return [m for m in rows if m.state == state]
+
+
+def _lock_proposals(
+    session: Session, match_ids: Collection[uuid.UUID], *, skip_locked: bool = False
+) -> list[Match]:
+    """``_lock_matches`` for proposals: withdrawing a proposal another
+    session confirmed meanwhile would overwrite a confirmed match with
+    ``rejected``, leaving its bill void and settled by nothing."""
+    return _lock_matches(session, match_ids, state="proposed", skip_locked=skip_locked)
 
 
 def _execute_match(
@@ -655,14 +941,23 @@ def _execute_match(
     if expected.status != "expected":
         raise LedgerError(f"expected transaction is {expected.status}; match is stale")
     # The bank row is locked before the checks, so a sale linking it as its
-    # cash and this match exclude each other. The matcher's own auto-match
-    # (``auto``) never waits: it skips a row another writer holds (RowBusy).
+    # cash and this match exclude each other — and with it every row of its
+    # correction chain, so two matches on one bank line serialize (#824
+    # round 4; lock order: the expected, then the chain, then match rows).
+    # The matcher's own auto-match (``auto``) never waits: it skips a row
+    # another writer holds (RowBusy).
+    # A void of the line takes the same lock (``voids.void``), so the two
+    # exclude each other whichever row of the line each names.
+    line = lock_bank_line(session, posted_id, skip_locked=auto)
     posted = ledger_service.lock_transaction(session, posted_id, skip_locked=auto)
     if posted.status not in MATCHABLE_STATUSES:
         raise LedgerError(f"posted transaction is {posted.status}; match is stale")
     # Sale cash never settles a bill (decision 103): not Purser's own trade
     # row, not the bank row a trade linked, whichever path decided the match.
     ledger_service.refuse_trade_cash_lineage(session, posted, what="settle a bill", claimed=claimed)
+    # A voided bank line settles nothing (decision 174), whichever path
+    # decided it and whichever row of the line it names.
+    _refuse_voided_line(session, posted, line)
     shared = {p.account_id for p in _real_legs(expected)} & {
         p.account_id for p in _real_legs(posted)
     }
@@ -685,24 +980,48 @@ def _execute_match(
         raise LedgerError(
             "match requires the same account, currency, direction and compatible counterparty"
         )
-    existing = session.scalar(
-        select(Match).where(Match.posted_id == posted.id, Match.state == "confirmed")
-    )
-    if existing is not None and (match is None or existing.id != match.id):
-        raise LedgerError("posted transaction already has a live match")
+    # The proposal being confirmed is still one: another session may have
+    # withdrawn or decided it since the caller read it.
+    if match is not None and not _lock_proposals(session, [match.id], skip_locked=auto):
+        raise LedgerError(f"match is {match.state}, not proposed; it was decided since")
+    # One bank line settles one bill (§5, #824 round 3): a correction leaves a
+    # match on the row it was decided on, so every row of the correction
+    # chain — the original and each replacement — carries the same line. Read
+    # with the chain locked, so it sees every match a concurrent decision on
+    # the line committed.
+    on_line = _live_matches_on_lineage(session, [posted]).get(posted.id, [])
+    held = _other_confirmed(on_line, match)
+    if held is not None and held.posted_id == posted.id:
+        raise BankLineHeld("posted transaction already has a live match")
+    if held is not None:
+        raise BankLineHeld(
+            "this bank transaction was corrected, and another version of it already "
+            f"settles expected {held.expected_id}"
+        )
     if expected.schedule_id is not None:
         occurrences.ensure(session, expected)
     estimate_probe = _estimate_probe(session, expected)
 
     # Rescind competing proposals on either side before this match goes live —
     # the partial unique indexes allow one live match per expected/posted row.
+    # A proposal on another row of the bank line's chain is a sibling too.
+    line_proposals = [m.id for m in on_line if m.state == "proposed"]
     sibling_conditions = [
         Match.state == "proposed",
-        or_(Match.expected_id == expected.id, Match.posted_id == posted_id),
+        or_(
+            Match.expected_id == expected.id,
+            Match.posted_id == posted_id,
+            Match.id.in_(line_proposals),
+        ),
     ]
     if match is not None:
         sibling_conditions.append(Match.id != match.id)
-    siblings = list(session.execute(select(Match).where(*sibling_conditions)).scalars())
+    # Withdrawn only while still proposed, under the row lock (#824 round 4).
+    siblings = _lock_proposals(
+        session,
+        list(session.execute(select(Match.id).where(*sibling_conditions)).scalars()),
+        skip_locked=auto,
+    )
     now = clock.ledger_now()
     if siblings:
         for sibling in siblings:
@@ -800,6 +1119,10 @@ def _execute_match(
             **({"rule": auto_rule} if auto_rule is not None else {}),
         },
     )
+    # A flat hand entry names this transaction's category: the bank row takes
+    # it unless a person chose its category already (decision 177). The match
+    # stays on this row, a correction's original when it is posted.
+    hand_entries.take_entry_category(session, entry=expected, bank_row=posted, match=match)
     expected_input = _match_input(expected)  # payer's view for a two-leg expected
     if expected_input is not None and core_matching.exceeds_variance_threshold(
         expected_input.amount, variance
@@ -882,6 +1205,11 @@ def reject_match(
     match = get_match(session, match_id)
     if match.state != "proposed":
         raise LedgerError(f"match is {match.state}, not proposed")
+    # Under the match row's lock (#824 round 5): a confirm that is running
+    # now holds it, and its match must not be overwritten with ``rejected``
+    # — its bill would be void and settled by nothing.
+    if not _lock_proposals(session, [match.id]):
+        raise MatchDecided(f"match is {match.state}, not proposed: it was decided since")
     match.state = "rejected"
     match.decided_by = token.id if token else None
     match.decided_at = clock.ledger_now()
@@ -1000,7 +1328,14 @@ def release_settlement(
     ``keep_pin`` carries the instance's pin onto the clone: the feed taking a
     pending back (decision 69) re-opens the instance exactly as the user left
     it, so an override survives the next estimate refresh — and so does a
-    recorded card statement (decision 80), copied onto the clone."""
+    recorded card statement (decision 80), copied onto the clone.
+
+    The match row is locked first and read afresh (#824 round 5): of two
+    requests undoing one match (a double-click, an unmatch beside a send
+    back to review) the second waits and is refused with ``MatchDecided``,
+    so the bill is opened once."""
+    if not _lock_matches(session, [match.id], state="confirmed"):
+        raise MatchDecided(f"match is {match.state}, not confirmed: it was undone since")
     old_expected = _load_tx(session, match.expected_id)
     if not _real_legs(old_expected):
         raise LedgerError("original expected has no real leg")
@@ -1013,18 +1348,27 @@ def release_settlement(
     match.decided_by = actor_token_id
     match.decided_at = clock.ledger_now()
 
+    # A hand entry's copy keeps the entry's origin and author, so it is still
+    # a hand entry (#824): tagged, listed, waited for and settled as one.
+    by_hand = hand_entries.entered_by_hand(old_expected)
     clone = Transaction(
         date=old_expected.date,
         payee_id=old_expected.payee_id,
         description=old_expected.description,
         status="expected",
-        origin="system",
+        origin=old_expected.origin if by_hand else "system",
         schedule_id=old_expected.schedule_id,
         # The clone re-fills the same rule slot (#231): materialization must
         # not create a second instance for it.
         occurrence_date=old_expected.occurrence_date,
         schedule_pinned_at=old_expected.schedule_pinned_at if keep_pin else None,
-        created_by=actor_token_id,
+        created_by=old_expected.created_by if by_hand else actor_token_id,
+        # ... and the day it was first entered, which the late rule reads
+        # (#824 rounds 3 and 4): an entry recorded ahead stays late, and one
+        # entered after the fact waits from when it was entered, not from the
+        # unmatch. Its own created_at stays its real creation time: the
+        # search text cache finds new rows by it (decision 135).
+        entered_on=hand_entries.entered_on(old_expected) if by_hand else None,
     )
     session.add(clone)
     session.flush()
@@ -1066,6 +1410,10 @@ def release_settlement(
         before={"expected_id": str(old_expected.id), "posted_id": str(match.posted_id)},
         after={
             "recreated_expected_id": str(clone.id),
+            # The copy carries the expected on: lifted into the row's plain
+            # ``replacement_id``, it lets a history walk from the copy back
+            # to the entry it re-opens (#981).
+            "replacement_id": str(clone.id),
             **({"reason": reason} if reason is not None else {}),
         },
     )
@@ -1087,6 +1435,10 @@ def apply_auto_confirm(session: Session, schedule: Schedule) -> int:
     rule rather than at the next pass. Returns how many it confirmed."""
     if auto_confirm_rule(schedule) is None:
         return 0
+    # As a matching pass does (#824 rounds 3 and 4): a proposal whose bank
+    # line a confirmed match already settles goes first, so its expected is
+    # scored afresh instead of waiting on a card that can never be accepted.
+    withdraw_held_proposals(session, actor_token_id=None)
     proposed = select(Match.expected_id).where(Match.state == "proposed")
     expecteds = list(
         session.execute(
@@ -1159,6 +1511,16 @@ def propose_pair(
     proposal's ``review_reason``; ``via`` is what asked for it, audited."""
     if reason not in core_matching.REVIEW_REASONS:
         raise ValueError(f"unknown review reason {reason}")
+    # A proposal holds both rows like any match decision (#824 rounds 4 and
+    # 5): the expected, then the bank line, are locked first and everything
+    # below is read after them — so a card never reopens on a line another
+    # version of this bank row already settles (its accept could only be
+    # refused), and two requests putting one pair back (two undone
+    # rejections) meet on the locks: the second is refused here (422)
+    # instead of failing on the one-live-match index (a 500).
+    expected = ledger_service.lock_transaction(session, expected.id)
+    line = lock_bank_line(session, posted.id)
+    posted = ledger_service.lock_transaction(session, posted.id)
     if expected.status != "expected" or expected.superseded_by is not None:
         raise LedgerError("the scheduled transaction is no longer open")
     if posted.status not in MATCHABLE_STATUSES or posted.superseded_by is not None:
@@ -1176,7 +1538,15 @@ def propose_pair(
             "the scheduled or the bank transaction has another match since; decide that one first"
         )
     e_input, p_input = _shared_perspective(expected, posted)
-    ledger_service.lock_transaction(session, posted.id)
+    # A proposal settles its expected in the forecast (decision 76), so a
+    # voided line is never proposed (decision 174).
+    _refuse_voided_line(session, posted, line)
+    held = _other_confirmed(_live_matches_on_lineage(session, [posted]).get(posted.id, []))
+    if held is not None:
+        raise BankLineHeld(
+            "this bank transaction was corrected, and another version of it already "
+            f"settles expected {held.expected_id}"
+        )
     scored = core_matching.score(e_input, p_input)
     match = Match(
         expected_id=expected.id,
@@ -1231,7 +1601,12 @@ def return_to_review(session: Session, *, match_id: uuid.UUID, token: ApiToken) 
     match = get_match(session, match_id)
     if match.state != "confirmed":
         raise LedgerError(f"match is {match.state}, not confirmed")
-    posted = _load_tx(session, match.posted_id)
+    # The bank line before the match row (the lock order): the proposal
+    # below needs the line, and taking it after the match row would close a
+    # cycle with the feed voiding this bank row, which holds the line and
+    # waits for the match row (#824 round 5). The bank row is read under it.
+    lock_bank_line(session, match.posted_id)
+    posted = ledger_service.lock_transaction(session, match.posted_id)
     if posted.status not in MATCHABLE_STATUSES or posted.superseded_by is not None:
         raise LedgerError(
             "the bank transaction has moved on since; unmatch it in the register instead"
@@ -1308,6 +1683,53 @@ def list_rule_confirmed(
     return items
 
 
+def rule_confirmed_count(
+    session: Session, *, days: int = RULE_CONFIRMED_DAYS, account_id: uuid.UUID | None = None
+) -> int:
+    """How many rows ``list_rule_confirmed`` lists, in one count query (#750):
+    the same matches (confirmed by a rule in the last ``days`` days, whose
+    expected row's schedule still exists and whose expected and bank rows
+    both post to the schedule's account), on ``account_id`` when given. The
+    needs-attention summary backs a number on every page, so it counts here
+    instead of loading each match's rows; tests pin the two to agree."""
+    since = clock.ledger_now() - timedelta(days=days)
+    expected, posted = aliased(Transaction), aliased(Transaction)
+
+    def leg_on(tx: Any, account: Any) -> ColumnElement[bool]:
+        return (
+            select(Posting.id)
+            .where(Posting.transaction_id == tx.id, Posting.account_id == account)
+            .exists()
+        )
+
+    stmt = (
+        select(func.count(Match.id))
+        .join(expected, expected.id == Match.expected_id)
+        .join(posted, posted.id == Match.posted_id)
+        .join(Schedule, Schedule.id == expected.schedule_id)
+        .where(
+            Match.state == "confirmed",
+            Match.auto_rule.is_not(None),
+            Match.decided_at >= since,
+            leg_on(expected, Schedule.account_id),
+            leg_on(posted, Schedule.account_id),
+        )
+    )
+    if account_id is not None:
+        real_leg = (
+            select(Posting.id)
+            .join(Account, Account.id == Posting.account_id)
+            .where(
+                Posting.transaction_id == expected.id,
+                Posting.account_id == account_id,
+                Account.is_virtual.is_(False),
+            )
+            .exists()
+        )
+        stmt = stmt.where(real_leg)
+    return int(session.scalar(stmt) or 0)
+
+
 # ---------------------------------------------------------------------------
 # Feed lifecycle: a live match whose pending bank row the feed voids (#273)
 # ---------------------------------------------------------------------------
@@ -1371,12 +1793,16 @@ def settle_voided_pending(
     Returns the outcome (carried | rescinded | released)."""
     match = live.match
     if match.state == "proposed":
-        _rescind(
+        # Withdrawn only while still proposed: a person who rejected it
+        # meanwhile (under the match row's lock) already closed it.
+        withdrawn = _rescind(
             session,
             match,
             reason=reason or ("pending_posted" if successor else "pending_vanished"),
             actor_token_id=actor_token_id,
         )
+        if not withdrawn:
+            return "undone"
         if successor is not None:
             _match_expected(session, _load_tx(session, match.expected_id))
         return "rescinded"
@@ -1384,21 +1810,33 @@ def settle_voided_pending(
     # trade holds as its cash (or its corrected original) takes no carry, and
     # the bill is released, pin kept, to be settled by what really pays it.
     trade_cash = successor is not None and ledger_service.is_trade_cash_lineage(session, successor)
-    if successor is not None and not trade_cash and _carry_to_successor(session, match, successor):
-        _emit_price_change(session, live.probe, match=match)
-        return "carried"
+    not_carried = None
+    if successor is not None and not trade_cash:
+        not_carried = _carry_to_successor(session, match, successor)
+        if not_carried is None:
+            _emit_price_change(session, live.probe, match=match)
+            return "carried"
+        if not_carried == "undone":
+            return "undone"
     if reason is None:
         if successor is None:
             reason = "pending_vanished"
+        elif trade_cash:
+            reason = "successor_trade_cash"
         else:
-            reason = "successor_trade_cash" if trade_cash else "successor_matched"
-    release_settlement(
-        session,
-        match=match,
-        actor_token_id=actor_token_id,
-        reason=reason,
-        keep_pin=True,
-    )
+            reason = not_carried
+    try:
+        release_settlement(
+            session,
+            match=match,
+            actor_token_id=actor_token_id,
+            reason=reason,
+            keep_pin=True,
+        )
+    except MatchDecided:
+        # A person undid it meanwhile (under the match row's lock): the bill
+        # is open again already, and nothing is left on the void row.
+        return "undone"
     return "released"
 
 
@@ -1463,21 +1901,36 @@ def emit_estimate_changes(session: Session, probes: list[LiveMatch]) -> None:
         _emit_price_change(session, live.probe, match=live.match)
 
 
-def _carry_to_successor(session: Session, match: Match, successor: Transaction) -> bool:
+def _carry_to_successor(session: Session, match: Match, successor: Transaction) -> str | None:
     """Move a confirmed ``match`` from its voided pending to the pending's
     posted ``successor``, unless a confirmed match already holds that row
     (it settles another expected; this one is released instead). Variance is
     kept: a successor carries the pending's exact amount on the same account
-    (the reconciler pairs on amount), so the perspective leg is unchanged."""
-    holder = session.execute(
-        select(Match).where(Match.posted_id == successor.id, Match.state.in_(LIVE_MATCH_STATES))
-    ).scalar_one_or_none()
-    if holder is not None and holder.state == "confirmed":
-        return False
-    displaced = None
-    if holder is not None:  # a proposal yields to a decided match
-        _rescind(session, holder, reason="successor_claimed")
-        displaced = _load_tx(session, holder.expected_id)
+    (the reconciler pairs on amount), so the perspective leg is unchanged.
+
+    Returns None when it carried, else why not: ``successor_busy`` (another
+    writer holds the successor's line; the feed never waits for it, so the
+    match is released and the next pass settles the bill against the
+    successor, ``_settle_busy_carries``), ``successor_matched`` (another
+    confirmed match holds the line) or ``undone`` (a person undid the match
+    meanwhile: nothing to carry)."""
+    # The successor's whole correction chain, as every match decision reads
+    # it (#824 round 3): the categorize pass may have corrected it already.
+    # Locked first, as every match decision locks it (#824 round 4), then the
+    # match row (the lock order), read afresh (#824 round 5).
+    try:
+        lock_bank_line(session, successor.id, skip_locked=True)
+    except ledger_service.RowBusy:
+        return "successor_busy"
+    if not _lock_matches(session, [match.id], state="confirmed"):
+        return "undone"
+    on_line = _live_matches_on_lineage(session, [successor]).get(successor.id, [])
+    if _other_confirmed(on_line, match) is not None:
+        return "successor_matched"
+    displaced = []
+    for holder in on_line:  # a proposal yields to a decided match
+        if holder.state == "proposed" and _rescind(session, holder, reason="successor_claimed"):
+            displaced.append(_load_tx(session, holder.expected_id))
     expected = _load_tx(session, match.expected_id)
     before = str(match.posted_id)
     match.posted_id = successor.id
@@ -1496,16 +1949,112 @@ def _carry_to_successor(session: Session, match: Match, successor: Transaction) 
             "reason": "pending_posted",
         },
     )
-    if displaced is not None:
-        _match_expected(session, displaced)
-    return True
+    # The settlement follows the bank line, and so does a hand entry's
+    # category (decision 177): the bank posts a pending row as a new row,
+    # which arrives without the category the pending took.
+    hand_entries.take_entry_category(session, entry=expected, bank_row=successor, match=match)
+    for expected_row in displaced:
+        _match_expected(session, expected_row)
+    return None
+
+
+def _settle_busy_carries(session: Session, claimed: set[uuid.UUID]) -> int:
+    """Settle again what a carry left because the successor was busy (#824
+    round 5). The feed voiding a matched pending never waits for the posted
+    successor's line, so when another writer held it the confirmed match was
+    released (``match.unmatch``, reason ``successor_busy``) and its bill
+    opened again as a clone. That match was a decision, not a question: the
+    next pass settles the clone against the successor as the carry would
+    have, whatever the pair scores, unless something was decided about
+    either since (the clone has a match of its own, or is no longer open; the
+    successor's line settles another bill: ``BankLineHeld``). A pair that
+    cannot be settled is left to the ordinary tiers.
+
+    Found from the matches table — a rejected match on a void pending that
+    has a successor, whose expected still points at that pending — and the
+    release's audit entry, which names the reason and the clone (the audit
+    is already read this way for a hand entry's category, decision 177)."""
+    from purser.models import AuditLog
+
+    pending = aliased(Transaction)
+    old = aliased(Transaction)
+    released: dict[uuid.UUID, uuid.UUID] = {
+        match_id: successor_id
+        for match_id, successor_id in session.execute(
+            select(Match.id, pending.superseded_by)
+            .join(pending, pending.id == Match.posted_id)
+            .join(old, old.id == Match.expected_id)
+            .where(
+                Match.state == "rejected",
+                pending.status == "void",
+                pending.superseded_by.is_not(None),
+                old.superseded_by == Match.posted_id,
+            )
+        ).all()
+        if successor_id is not None
+    }
+    if not released:
+        return 0
+    owed: list[tuple[uuid.UUID, uuid.UUID]] = []
+    for entry in session.execute(
+        select(AuditLog)
+        .where(AuditLog.action == "match.unmatch", AuditLog.entity_id.in_(released))
+        .order_by(*audit.latest_first())
+    ).scalars():
+        after = (entry.before_after or {}).get("after") or {}
+        clone_id = after.get("recreated_expected_id")
+        if after.get("reason") == "successor_busy" and clone_id and entry.entity_id:
+            owed.append((uuid.UUID(str(clone_id)), released[entry.entity_id]))
+    settled = 0
+    for clone_id, successor_id in owed:
+        clone = session.get(Transaction, clone_id)
+        if (
+            clone is None
+            or clone.status != "expected"
+            or clone.superseded_by is not None
+            or session.scalar(select(Match.id).where(Match.expected_id == clone_id).limit(1))
+        ):
+            continue
+        successor = _load_tx(session, successor_id)
+        try:
+            e_input, p_input = _shared_perspective(clone, successor)
+            _execute_match(
+                session,
+                expected=clone,
+                posted_id=successor_id,
+                score=core_matching.score(e_input, p_input).score,
+                variance=p_input.amount - e_input.amount,
+                token=None,
+                auto=True,
+                claimed=claimed,
+            )
+        except LedgerError:
+            # Busy again, held by another bill, moved on (merged, sold):
+            # the ordinary tiers decide it.
+            continue
+        settled += 1
+    return settled
 
 
 def _rescind(
-    session: Session, match: Match, *, reason: str, actor_token_id: uuid.UUID | None = None
-) -> None:
+    session: Session,
+    match: Match,
+    *,
+    reason: str,
+    actor_token_id: uuid.UUID | None = None,
+    skip_locked: bool = False,
+) -> bool:
     """Withdraw a proposal whose bank row moved on — the system actor, or the
-    token that voided the row by hand (#343)."""
+    token that voided the row by hand (#343). Only while it is still
+    proposed (#824 round 4): a match another session confirmed or withdrew
+    since ``match`` was read keeps its state, and nothing is recorded.
+    ``skip_locked`` (an automatic sweep) leaves a row another writer holds
+    for a later pass. Returns whether it withdrew the proposal."""
+    try:
+        if not _lock_proposals(session, [match.id], skip_locked=skip_locked):
+            return False
+    except ledger_service.RowBusy:
+        return False
     match.state = "rejected"
     match.decided_by = actor_token_id
     session.flush()
@@ -1529,6 +2078,7 @@ def _rescind(
         actor_token_id=actor_token_id,
         reason=reason,
     )
+    return True
 
 
 def rescind_expected_proposals(
@@ -1596,6 +2146,10 @@ def list_unmatched(
                     "payee": tx.payee.name if tx.payee else None,
                     "description": tx.description,
                     "aging_days": max(0, (today - tx.date).days),
+                    # Late by the one rule (#824): a hand entry entered after
+                    # the fact waits the date window plus the feed's lag
+                    # (HAND_ENTRY_GRACE_DAYS) for its bank row first.
+                    "late": hand_entries.is_late(tx, today),
                     "has_proposed_match": tx.id in proposed,
                     "proposed_posted_id": proposed[tx.id][0] if tx.id in proposed else None,
                     "proposal_id": proposed[tx.id][1] if tx.id in proposed else None,
@@ -1616,6 +2170,8 @@ def list_unmatched(
                     Transaction.origin == "import",
                     Transaction.superseded_by.is_(None),
                     Transaction.id.not_in(matched),
+                    # A voided bank row is not new spending to triage (decision 174).
+                    ~voids.voided_clause(),
                 )
             ).scalars()
         )
@@ -1635,6 +2191,7 @@ def list_unmatched(
                     "payee": tx.payee.name if tx.payee else None,
                     "description": tx.description,
                     "aging_days": max(0, (today - tx.date).days),
+                    "late": False,
                     "has_proposed_match": False,
                     "proposed_posted_id": None,
                     "proposal_id": None,
@@ -1642,6 +2199,47 @@ def list_unmatched(
             )
         return sorted(out, key=lambda r: -r["aging_days"])
     raise LedgerError("direction must be expected | posted")
+
+
+def late_expected_count(
+    session: Session, *, account_id: uuid.UUID | None = None, as_of: date_type | None = None
+) -> int:
+    """How many rows of ``list_unmatched(direction="expected")`` are late, in
+    one count query (#750): ``late`` (``hand_entries.late_clause``: past their
+    date, a hand entry entered after the fact only once past the matcher's
+    date window plus 2 days, #824) with
+    no proposed match, on ``account_id`` when given. The account is the one the
+    report names for the row: the schedule's account leg, else the real leg
+    with the lowest amount. The needs-attention summary backs a number on
+    every page, so it counts here instead of describing every expected row;
+    tests pin the two to agree."""
+    today = as_of or clock.ledger_today()
+    proposed = (
+        select(Match.id)
+        .where(Match.state == "proposed", Match.expected_id == Transaction.id)
+        .exists()
+    )
+    stmt = select(func.count(Transaction.id)).where(
+        Transaction.status == "expected",
+        Transaction.superseded_by.is_(None),
+        hand_entries.late_clause(today),
+        ~proposed,
+    )
+    if account_id is not None:
+        real_legs = (
+            select(Posting.account_id)
+            .join(Account, Account.id == Posting.account_id)
+            .where(Posting.transaction_id == Transaction.id, Account.is_virtual.is_(False))
+        )
+        schedule_leg = (
+            real_legs.join(Schedule, Schedule.id == Transaction.schedule_id)
+            .where(Posting.account_id == Schedule.account_id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        lowest_leg = real_legs.order_by(Posting.amount, Posting.id).limit(1).scalar_subquery()
+        stmt = stmt.where(func.coalesce(schedule_leg, lowest_leg) == account_id)
+    return int(session.scalar(stmt) or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -1700,6 +2298,8 @@ def bank_line_head_clause() -> ColumnElement[bool]:
     return and_(
         bank_lineage.chain_head_clause(),
         ~trade_cash_clause(),
+        # A void's zero head never pairs (decision 174).
+        ~voids.voided_clause(),
         or_(
             Transaction.origin == "import",
             and_(
@@ -1799,29 +2399,71 @@ def bank_line_ids(session: Session, rows: Collection[Transaction]) -> set[uuid.U
     }
 
 
+def holds_a_match(session: Session, tx: Transaction) -> bool:
+    """Whether a live match (proposed or confirmed) names ``tx`` or another
+    row of its correction chain: a correction leaves the match on the
+    corrected original, so the replacement carries a bank line that already
+    settles a bill (or is proposed for one)."""
+    return tx.id in _live_matches_on_lineage(session, [tx])
+
+
+def rows_holding_a_match(session: Session, rows: Collection[Transaction]) -> set[uuid.UUID]:
+    """``holds_a_match`` for many rows in one lineage walk: the ids of the
+    ``rows`` whose correction chain holds a live match."""
+    return set(_live_matches_on_lineage(session, rows))
+
+
 def _live_matches_on_lineage(
     session: Session, rows: Collection[Transaction]
 ) -> dict[uuid.UUID, list[Match]]:
-    """``{row: the live matches on it or on a row its correction chain
-    replaced}``. A correction leaves a match on the corrected original — the
-    matcher's bank row — so the bank line is matched (or held) however
-    often it was corrected since."""
-    ancestry = bank_lineage.correction_ancestry(
-        session, [tx.id for tx in rows if tx.reverses_id is not None]
-    )
-    owner = {tx.id: tx.id for tx in rows}
-    for row_id, ancestors in ancestry.items():
-        owner.update({ancestor: row_id for ancestor in ancestors})
+    """``{row: the live matches on any row of its correction chain}`` (only
+    the rows that have one): the chain's root and every replacement since
+    (``lineage.correction_chains``), whichever of them ``row`` is. A
+    correction leaves a match on the row it was decided on — the matcher's
+    bank row — so the bank line is matched (or held) however often it was
+    corrected, before the match or after (#824 round 3). The one reading of
+    "one bank line, one bill": the candidate pool, every match decision
+    (``_execute_match``), the stale-proposal sweep, the transfer pool and
+    the split backing all ask it."""
+    corrected = [tx.id for tx in rows if tx.reverses_id is not None]
+    chains: dict[uuid.UUID, set[uuid.UUID]] = {tx.id: {tx.id} for tx in rows}
+    if rows:
+        # A row no correction wrote may still have been corrected since; only
+        # an original with no reversal pointing at it is a chain of one.
+        reversal = aliased(Transaction)
+        originals_corrected = {
+            row_id
+            for row_id in session.execute(
+                select(reversal.reverses_id).where(
+                    reversal.reverses_id.in_([tx.id for tx in rows if tx.reverses_id is None])
+                )
+            ).scalars()
+            if row_id is not None
+        }
+        chains.update(bank_lineage.correction_chains(session, [*corrected, *originals_corrected]))
+    owners: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for row_id, members in chains.items():
+        for member in members:
+            owners.setdefault(member, []).append(row_id)
     found: dict[uuid.UUID, list[Match]] = {}
-    if not owner:
+    if not owners:
         return found
     for match in session.execute(
         select(Match)
-        .where(Match.posted_id.in_(list(owner)), Match.state.in_(LIVE_MATCH_STATES))
+        .where(Match.posted_id.in_(list(owners)), Match.state.in_(LIVE_MATCH_STATES))
         .order_by(Match.created_at, Match.id)
     ).scalars():
-        found.setdefault(owner[match.posted_id], []).append(match)
+        for row_id in owners[match.posted_id]:
+            found.setdefault(row_id, []).append(match)
     return found
+
+
+def _other_confirmed(matches: Iterable[Match], match: Match | None = None) -> Match | None:
+    """The first confirmed match among ``matches`` that is not ``match``."""
+    return next(
+        (m for m in matches if m.state == "confirmed" and (match is None or m.id != match.id)),
+        None,
+    )
 
 
 def _one_sided_import_rows(
@@ -2401,7 +3043,11 @@ def _merge_transfer_pair(
         dedup_key=_pair_key(outgoing.id, incoming.id),
     )
     _carry_settlements(
-        session, held=held, merged=merged, actor_token_id=token.id if token else None
+        session,
+        held=held,
+        merged=merged,
+        actor_token_id=token.id if token else None,
+        skip_busy=skip_busy,
     )
     suggestions_service.on_transfer_pair_merged(
         session,
@@ -2422,6 +3068,7 @@ def _carry_settlements(
     held: list[Match],
     merged: Transaction,
     actor_token_id: uuid.UUID | None,
+    skip_busy: bool = False,
 ) -> None:
     """A live match on a merged original follows its bank line into the
     merge (decision 65), so an expected is settled exactly once and never by
@@ -2435,6 +3082,12 @@ def _carry_settlements(
     - **proposed**: rescinded (it names a row that no longer exists) and the
       expected is matched again at once through the ordinary matcher, which
       for an instance the merge covers is an auto match on the merge.
+
+    Each match is changed only under its row's lock, in the state it was
+    read in (#824 round 5): a match a person undid or rejected meanwhile is
+    left as they left it. ``skip_busy`` (the auto-link pass, which may hold
+    the balance watermark) never waits for the row: whoever holds it is
+    deciding that match, and it stays where it was decided.
     """
     if not held:
         return
@@ -2445,6 +3098,12 @@ def _carry_settlements(
     carried = False
     for match in held:
         expected = _load_tx(session, match.expected_id)
+        try:
+            still = _lock_matches(session, [match.id], state=match.state, skip_locked=skip_busy)
+        except ledger_service.RowBusy:
+            still = []
+        if not still:
+            continue
         if match.state == "proposed":
             match.state = "rejected"
             match.decided_by = actor_token_id
@@ -2617,7 +3276,14 @@ def run_matching_job() -> None:
     log = get_logger(__name__)
     with get_sessionmaker()() as session:
         try:
+            # A row that is exactly and only the other side of a split's
+            # unbacked line is attached first (decision 180), so a
+            # contribution is never offered to a bill before its split line.
+            from purser import split_backing
+
+            attached = split_backing.attach_arrivals(session)
             stats = run_matching(session, actor_token_id=None)
+            stats["split_backing_attached"] = attached
             # Sweep for transfers whose counterpart arrived through another
             # source (manual entry, other connection) since the last import.
             from purser import transfers
@@ -2629,6 +3295,7 @@ def run_matching_job() -> None:
             from purser import splits
 
             stats.update(splits.sync_split_suggestions(session))
+            stats.update(split_backing.sync_cards(session))
             session.commit()
             log.info("scheduled matching complete", **stats)
         except Exception:

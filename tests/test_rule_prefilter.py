@@ -31,7 +31,7 @@ _DESCRIPTIONS = [
     "WHOLE FOODS MARKET 7",
     "CHECKCARD CAFE ROSA",
     "7-ELEVEN 1234",
-    "Purchase return",
+    "Bridge toll",
     "東京Cafe order",
     "ACH DEBIT ROSA",
 ]
@@ -45,8 +45,8 @@ _TEXTS = st.sampled_from(
         "rosa",
         "7 eleven",
         "7-Eleven",
-        "chase",  # never inside "purchase": word boundaries
-        "purchase",
+        "ridge",  # never inside "bridge": word boundaries
+        "bridge",
         "東京",
         "",
         "#",
@@ -105,7 +105,7 @@ class TestParity:
     )
     @example(
         rows=[
-            ("Blue Cup Coffee", "Purchase return", False, 0),
+            ("Blue Cup Coffee", "Bridge toll", False, 0),
             (None, "POS PURCHASE BLUE CUP #12", True, 1),
             ("東京 Ramen", "東京Cafe order", False, 2),
         ],

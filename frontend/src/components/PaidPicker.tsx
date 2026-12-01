@@ -62,7 +62,7 @@ export default function PaidPicker({
               >
                 <span className="w-28 whitespace-nowrap">{formatDate(c.date)}</span>
                 <span className="grow truncate">{c.payee ?? c.description ?? "—"}</span>
-                <span className="font-mono">{formatMoney(c.amount, { currency })}</span>
+                <span>{formatMoney(c.amount, { currency })}</span>
               </button>
             ))}
           </div>

@@ -218,6 +218,28 @@ def _post(client: TestClient, engine: Engine, pending_id: str) -> str:
     return successor_id
 
 
+def _bill_without_category(client: TestClient, amount: str, on: date) -> str:
+    """A bill entered by hand with no category of its own: settling it moves
+    no category onto its bank row (decision 177), so undoing the match leaves
+    that row as automation left it, back in the transfer pool. A bill that
+    names a category gives it to the row, which then carries a person's
+    category and stays out of the pool."""
+    resp = client.post(
+        "/transactions",
+        json={
+            "account": CHECKING,
+            "category": "expenses.uncategorized",
+            "amount": amount,
+            "date": on.isoformat(),
+            "payee": "City Utilities",
+            "status": "expected",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    tx_id: str = resp.json()["id"]
+    return tx_id
+
+
 class TestTheCard:
     def test_a_recent_candidate_becomes_a_card_with_one_event(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -432,7 +454,7 @@ class TestTheCard:
         _pass()
         card = _only_card(client)
         # Marking a bill paid with the outgoing row takes it out of the pool.
-        bill_id = _expected(client, "-250.00", _ago(3), payee="City Utilities")
+        bill_id = _bill_without_category(client, "-250.00", _ago(3))
         matched = client.post("/matching/match", json={"expected_id": bill_id, "posted_id": out_id})
         assert matched.status_code == 200, matched.text
 
@@ -465,7 +487,7 @@ class TestTheCard:
         snoozed = _decide(client, card["id"], decision="snooze")
         assert snoozed.status_code == 200, snoozed.text
         until = snoozed.json()["suggestion"]["snooze_until"]
-        bill_id = _expected(client, "-250.00", _ago(3), payee="City Utilities")
+        bill_id = _bill_without_category(client, "-250.00", _ago(3))
         matched = client.post("/matching/match", json={"expected_id": bill_id, "posted_id": out_id})
         assert matched.status_code == 200, matched.text
         assert _pass()["transfer_pair_cards_withdrawn"] == 1
@@ -2100,33 +2122,45 @@ class TestARowLockSerializesItsWriters:
         _rebuild()
         assert _stored_balance(client, seeded[CARD]) == Decimal("250.00")
 
-    def test_the_categorize_pass_waits_for_a_merge_and_skips_the_row(
+    def test_the_categorize_pass_skips_a_row_a_merge_holds(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
+        """The pass holds the balance watermark after its first write, so it
+        never waits for a row (#824 round 5, the lock order in ``matching``):
+        while a merge holds the in-row, the pass skips it, and once the merge
+        commits the row is merged, never corrected beside it."""
         from purser import categorize, matching
 
         out_id, in_id = _pair(client, migrated_engine, "250.00", 3, 2)
         _categorize_rule(client, "remittance")
+        result: dict[str, Any] = {}
 
-        def merge(session: Session) -> None:
+        def categorize_pass() -> None:
+            try:
+                with purser.db.get_sessionmaker()() as session:
+                    result["stats"] = categorize.run(session, token=None)
+                    session.commit()
+            except BaseException as exc:  # re-raised in the main thread
+                result["error"] = exc
+
+        with purser.db.get_sessionmaker()() as session:
             matching._merge_transfer_pair(
                 session,
                 outgoing=matching._load_tx(session, uuid.UUID(out_id)),
                 incoming=matching._load_tx(session, uuid.UUID(in_id)),
                 token=None,
             )
-
-        def categorize_pass() -> dict[str, int]:
-            with purser.db.get_sessionmaker()() as session:
-                stats = categorize.run(session, token=None)
-                session.commit()
-                return stats
-
-        stats = _while_held(migrated_engine, merge, categorize_pass)
-
+            session.flush()
+            thread = threading.Thread(target=categorize_pass, daemon=True)
+            thread.start()
+            thread.join(timeout=30)
+            assert not thread.is_alive(), "the categorize pass waited on the merge"
+            session.commit()
+        if "error" in result:
+            raise result["error"]
         # Both rows were loaded uncategorized; the out-row has no answer, and
-        # the in-row's rule answer finds it merged under the lock.
-        assert (stats["rule"], stats["unresolved"]) == (0, 2)
+        # the in-row's rule answer meets the merge's lock and is skipped.
+        assert (result["stats"]["rule"], result["stats"]["unresolved"]) == (0, 2)
         merged = _merged_into(migrated_engine, in_id)
         assert merged is not None
         assert _head(in_id) == in_id  # never corrected after the merge
@@ -2317,15 +2351,14 @@ class TestInboxTotals:
         ]
 
         assert counts.status_code == 200, counts.text
+        # Every kind the inbox knows, from its one list, so a kind added
+        # later is expected at 0 here instead of breaking this test.
+        from purser import suggestions
+
         assert counts.json() == {
             "total": 4,
-            "schedule": 0,
-            "transfer_link": 0,
-            "match": 0,
+            **dict.fromkeys(suggestions.KINDS, 0),
             "transfer_pair": 4,  # the snoozed card waits for its date
-            "split": 0,
-            "trade_rule": 0,
-            "price_change": 0,
         }
         assert [page.status_code for page in pages] == [200, 200, 200]
         listed = [row["id"] for page in pages for row in page.json()]
@@ -2565,11 +2598,14 @@ class TestAnExplicitCounterpartReadsTheLineage:
     ) -> None:
         out_id = _imported(client, migrated_engine, CHECKING, "-500.00", _ago(3), payee=OUT_TEXT)
         in_id = _imported(client, migrated_engine, SAVINGS, "500.00", _ago(2), payee=IN_TEXT)
+        # No category of its own: a hand entry naming one would give it to
+        # the bank row it settles (decision 177), leaving the categorize pass
+        # nothing to correct.
         refund = client.post(
             "/transactions",
             json={
                 "account": SAVINGS,
-                "category": "expenses.utilities",
+                "category": "expenses.uncategorized",
                 "amount": "500.00",
                 "date": _ago(2).isoformat(),
                 "payee": "City Utilities",

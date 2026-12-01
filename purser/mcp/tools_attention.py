@@ -1,10 +1,12 @@
-"""The needs-attention read (issue #719, DESIGN §10, decision 148).
+"""The needs-attention read (issues #719 and #750, DESIGN §10, decisions 148
+and 154).
 
-``needs_attention`` answers with the Dashboard card's picture in one call:
-the groups in the card's order with its titles and exact counts, and every
-item with a link into the admin UI and the decisions it accepts as
-ready-made tool calls (``purser.attention``). Registered on import by
-``purser.mcp.server``, like the other tool groups.
+``needs_attention`` answers with everything that waits for the person in one
+call: the types in order, each with its level, title, help line and exact
+counts, and every item with a link into the Purser UI and the decisions it
+accepts as ready-made tool calls (``purser.attention``, which owns the types
+and levels). Registered on import by ``purser.mcp.server``, like the other
+tool groups.
 """
 
 import json
@@ -13,6 +15,7 @@ from typing import Annotated, Any, NotRequired, TypedDict
 from mcp.types import CallToolResult
 from sqlalchemy.orm import Session
 
+from purser import attention
 from purser.attention import Action
 from purser.mcp import presentation
 from purser.mcp._registry import _run, audited_tool
@@ -22,18 +25,28 @@ from purser.privacy import Emits
 # the wire). Larger than the summary tools' 1,900 because every item carries
 # its link and its ready-made calls, and one read stands in for
 # list_suggestions per kind, list_unmatched and review_batch plus the calls
-# an agent would otherwise compose. A typical answer (a few groups with an
-# item or two) stays far below it; the ceiling binds when every group is
-# busy, and then each group still gets its first item before any gets a
-# second (decision 148).
-BUDGET_CHARS = 6000
+# an agent would otherwise compose. A typical answer (a few types with an
+# item or two) stays far below it; the ceiling binds when every type is
+# busy, and then each type still gets its first item before any gets a
+# second (decision 148). Sized for that (#750, decision 154): with all nine
+# types busy, the fixed part (each type's title, help, level, counts, link,
+# paging call, and three review account lists) is about 4,750 characters
+# and the first items of the eight types that list items about 5,200 (a
+# suggestion with four actions is about 900; agent proposals list none), so
+# 12,000 lets every type show its first item with room for
+# longer public URLs, payees and headlines; tests pin it on that world.
+# With eleven types busy (sign changes, #638, and bank connections, #688,
+# decision 179) the first round is about 12,200 characters even with the
+# bank items carrying no message (measured on the busiest test world), so
+# the budget is 13,000.
+BUDGET_CHARS = 13000
 DEFAULT_LIMIT = 3
 
 _ITEM = "groups[].items[]"
 
 
 class AttentionMore(TypedDict):
-    """The existing tool call that pages the rest of a group."""
+    """The existing tool call that pages the rest of a type."""
 
     tool: str
     arguments: dict[str, Any]
@@ -43,7 +56,8 @@ class AttentionItem(TypedDict):
     id: str
     url: str
     actions: list[Action]
-    # A suggestion: its one-line headline (accounts by name).
+    # A suggestion: its kind and its one-line headline (accounts by name).
+    kind: NotRequired[str]
     headline: NotRequired[str]
     # A late bill or a transaction that needs review.
     payee: NotRequired[str]
@@ -61,39 +75,62 @@ class AttentionItem(TypedDict):
     posted_date: NotRequired[str]
     posted_amount: NotRequired[str | None]
     variance: NotRequired[str | None]
+    # A sign change (#638): the mirrored pairs' dates and signs (before, now;
+    # no amounts), how many rows came back and how many were skipped, what
+    # to do, and the account's feed settings.
+    pairs: NotRequired[list[dict[str, str]]]
+    rows: NotRequired[int]
+    skipped: NotRequired[int]
+    advice: NotRequired[str]
+    settings_url: NotRequired[str]
+    # A bank login that needs the person (#688): its institution, provider
+    # (simplefin or plaid), issue code, and what the person does
+    # (action: simplefin_bridge, repair, link_again, wait or check_history).
+    # Its id is an
+    # opaque reference, never a connection's or the provider's own id.
+    institution: NotRequired[str | None]
+    provider: NotRequired[str]
+    code: NotRequired[str | None]
+    action: NotRequired[str]
 
 
-class AttentionReviewAccount(TypedDict):
+class AttentionAccount(TypedDict):
     id: str
     name: str
     count: int
-    url: NotRequired[str]
-    agent_pending: NotRequired[int]
-    proposals_url: NotRequired[str]
+    url: str
 
 
-class AttentionReasons(TypedDict):
-    uncategorized: int
-    reconciliation_adjustments: int
+class AttentionLevel(TypedDict):
+    key: str
+    title: str
+    help: str
+    count: int
+    counted: int
 
 
 class AttentionGroup(TypedDict):
     key: str
     title: str
+    help: str
+    level: str
     count: int
+    counted: int
     url: str
     items: list[AttentionItem]
     more: NotRequired[AttentionMore]
-    # The review group only.
-    by_reason: NotRequired[AttentionReasons]
-    agent_pending: NotRequired[int]
-    accounts: NotRequired[list[AttentionReviewAccount]]
+    # A type of suggestions: its kinds, in order, with each one's count.
+    kinds: NotRequired[dict[str, int]]
+    # Uncategorized transactions: the window, in days, of what it counts.
+    days: NotRequired[int]
+    # The review types and agent proposals: accounts with their register links.
+    accounts: NotRequired[list[AttentionAccount]]
     account_count: NotRequired[int]
 
 
 class NeedsAttentionResult(TypedDict):
     total: int
-    agent_pending: int
+    levels: list[AttentionLevel]
     groups: list[AttentionGroup]
     # An item `limit` would have listed was left out by the response budget.
     truncated: bool
@@ -115,14 +152,37 @@ def fit_groups(
     first does not fit is the last: its other groups still try theirs, and
     then the fit stops, so no group lists two more items than another that
     has more to show. Within a group the listed items are always its first
-    ones; counts stay exact. ``truncated`` when any was left out."""
+    ones; counts stay exact, and ``more`` pages on from the last listed
+    item. ``truncated`` when any was left out."""
+    from purser.attention import suggestion_more
+
     pools = [g["items"] for g in groups]
     kept: list[list[dict[str, Any]]] = [[] for _ in groups]
+
+    def fitted_group(i: int) -> dict[str, Any]:
+        """Group ``i`` with its kept items and the ``more`` that pages on
+        from them (none when every item is listed), so what is measured is
+        exactly what is sent."""
+        group = {**groups[i], "items": kept[i]}
+        more = group.get("more")
+        if len(kept[i]) >= group["count"]:
+            group.pop("more", None)
+        elif "kinds" in group:
+            account = (more or {}).get("arguments", {}).get("account")
+            paged = suggestion_more(group["kinds"], kept[i], account)
+            if paged is None:
+                group.pop("more", None)
+            else:
+                group["more"] = paged
+        elif more is not None and "offset" in more["arguments"]:
+            # A review type pages on from its last kept row.
+            group["more"] = {**more, "arguments": {**more["arguments"], "offset": len(kept[i])}}
+        return group
 
     def build() -> dict[str, Any]:
         return {
             **base,
-            "groups": [{**g, "items": kept[i]} for i, g in enumerate(groups)],
+            "groups": [fitted_group(i) for i in range(len(groups))],
             "truncated": True,  # measured at its longest
         }
 
@@ -139,35 +199,98 @@ def fit_groups(
             break
     fitted = build()
     fitted["truncated"] = any(len(kept[i]) < len(pool) for i, pool in enumerate(pools))
-    for i, group in enumerate(fitted["groups"]):
-        listed = len(kept[i])
-        more = group.get("more")
-        if listed >= group["count"]:
-            group.pop("more", None)
-        elif more is not None and "offset" in more["arguments"]:
-            group["more"] = {**more, "arguments": {**more["arguments"], "offset": listed}}
     return fitted
 
 
-def headline(picture: dict[str, Any]) -> str:
-    """One sentence of counts and fixed titles (never a payee or amount)."""
-    waiting = [g for g in picture["groups"] if g["key"] != "auto_confirmed"]
-    parts = [f"{g['title']} {g['count']}" for g in waiting if g["count"]]
+def _part(group: dict[str, Any]) -> str:
+    """One type in the headline: its title and count; uncategorized says
+    how many are recent when not all are."""
+    if group["key"] == "uncategorized" and group["counted"] != group["count"]:
+        return (
+            f"{group['title']} {group['counted']} in the last {group['days']} days "
+            f"({group['count']} in all)"
+        )
+    return f"{group['title']} {group['count']}"
+
+
+def _total(picture: dict[str, Any]) -> str:
+    """The whole picture's count: "8 items need attention (3 problems, 5 to
+    decide)", or nothing when nothing counts."""
     total = picture["total"]
+    if not total:
+        return ""
+    levels = {level["key"]: level["counted"] for level in picture["levels"]}
+    split = []
+    if levels.get("problem"):
+        n = levels["problem"]
+        split.append(f"{n} problem{'' if n == 1 else 's'}")
+    if levels.get("decide"):
+        split.append(f"{levels['decide']} to decide")
+    text = f"{total} item{'' if total == 1 else 's'} need{'s' if total == 1 else ''} attention"
+    return text + (f" ({', '.join(split)})" if split else "")
+
+
+def _level_words(key: str) -> str:
+    """How a narrowed headline names a type's level: its title in lower
+    case ("to decide"), and "not counted" for a level that never counts."""
+    level = next((lv for lv in attention.LEVELS if lv.key == key), None)
+    if level is None:
+        return key
+    return level.title.lower() + ("" if level.counted else ", not counted")
+
+
+def _narrowed(picture: dict[str, Any], kind: str, title: str) -> str:
+    """The headline of a call that kept one type: that type first, with its
+    level and counts, then the whole picture as context, said as such."""
+    group = next((g for g in picture["groups"] if g["key"] == kind), None)
+    if group is None:
+        lead = f"{title}: none."
+    else:
+        count = group["count"]
+        if group["key"] == "uncategorized" and group["counted"] != count:
+            numbers = f"{count}, {group['counted']} of them in the last {group['days']} days"
+        elif group["key"] == "confirmed_automatically":
+            numbers = f"{count} in the last 7 days"
+        else:
+            numbers = str(count)
+        lead = f"{group['title']} ({_level_words(group['level'])}): {numbers}."
+    total = _total(picture)
+    return f"{lead} Everything together: {total or 'nothing needs a decision'}."
+
+
+def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | None = None) -> str:
+    """One sentence of counts and fixed titles (never a payee or amount):
+    what counts toward ``total`` first, then recommendations and what was
+    done automatically, which never count. When the call kept one type
+    (``kind``, titled ``title``), that type leads and the whole picture
+    follows as "Everything together: ...", since ``total`` and ``levels``
+    always cover every type."""
+    if kind is not None:
+        return _narrowed(picture, kind, title or kind)
+    groups = picture["groups"]
+    waiting = [g for g in groups if g["level"] in ("problem", "decide")]
+    parts = "; ".join(_part(g) for g in waiting)
+    total = _total(picture)
     if total:
-        text = f"{total} item{'' if total == 1 else 's'} need{'s' if total == 1 else ''} attention"
-        text += f": {'; '.join(parts)}." if parts else "."
+        text = f"{total}: {parts}." if parts else f"{total}."
+    elif parts:
+        text = f"Nothing counted needs a decision: {parts}."
     else:
         text = "All clear: nothing needs a decision."
-    if picture["agent_pending"]:
-        n = picture["agent_pending"]
-        text += f" {n} agent proposal{'' if n == 1 else 's'} pending."
-    confirmed = next((g for g in picture["groups"] if g["key"] == "auto_confirmed"), None)
-    if confirmed:
-        text += f" {confirmed['count']} confirmed automatically in the last 7 days."
+    recommended = [g for g in groups if g["level"] == "recommended"]
+    if recommended:
+        level_title = next(lv.title for lv in attention.LEVELS if lv.key == "recommended")
+        text += f" {level_title}: {'; '.join(_part(g) for g in recommended)}."
+    for group in (g for g in groups if g["level"] == "done"):
+        if group["key"] == "confirmed_automatically":
+            text += f" {group['count']} confirmed automatically in the last 7 days."
+        else:
+            text += f" {_part(group)}."
     return text
 
 
+# Plaid ships switched off (#1030): bank_connections below names no Plaid
+# action; restore the Plaid wording (git history) when Plaid is released.
 @audited_tool(
     kind="read",
     entity="suggestion",
@@ -183,56 +306,103 @@ def headline(picture: dict[str, Any]) -> str:
         # named like a label or an argument ("Skip", "match") cannot rewrite
         # them, and the calls stay executable under any withhold.
         skip=(
+            "levels",
             "groups[].key",
             "groups[].title",
+            "groups[].help",
+            "groups[].level",
+            "groups[].kinds",
             "groups[].more",
             f"{_ITEM}.actions",
             f"{_ITEM}.reason",
+            f"{_ITEM}.kind",
+            f"{_ITEM}.advice",
+            f"{_ITEM}.pairs",
+            f"{_ITEM}.provider",
+            f"{_ITEM}.code",
+            f"{_ITEM}.action",
         ),
     ),
 )
 async def needs_attention(
     account: str | None = None, kind: str | None = None, limit: int = DEFAULT_LIMIT
 ) -> Annotated[CallToolResult, NeedsAttentionResult]:
-    """Everything that waits for the person's decision, in one read: the
-    Dashboard's "Needs attention" card as data, with a link and the allowed
-    actions on every item. Use it to show someone what to decide (in a
-    messaging app, one message per item with its actions as buttons).
+    """Everything that waits for the person, in one read: the web app's
+    Needs attention page as data, with a link and the allowed actions on
+    every item. Use it to show someone what to decide (in a messaging app,
+    one message per item with its actions as buttons).
 
-    groups, in the card's order and with its titles (only those with
-    something in them): late_bills ("Scheduled transactions not seen":
-    expected rows past their date with no bank row yet; check the account
-    before acting), then the suggestions inbox by kind (match, price_change,
-    transfer_pair, split, schedule, transfer_link, trade_rule; a kind added
-    later follows, with no actions), auto_confirmed (what schedules' rules
-    confirmed in the last 7 days: nothing to decide), review ("Transactions
-    that need review": by_reason, agent_pending, the accounts with their
-    register links, and the rows newest first). Each group has its exact count, its first items (at
-    most limit, 1 to 10, default 3, fitted to the response budget; truncated
-    when the budget left one out) and more: the existing call that lists the
-    rest (list_suggestions with sort=oldest and offset; list_unmatched,
-    keeping rows with aging_days > 0 and no has_proposed_match; review_batch).
-    total counts what waits for a decision (late bills, suggestions, review).
+    groups: one per type with something in it, in this order, each with
+    level, title and help. Problems (level problem): late_bills (expected
+    rows past their date with no bank row yet, a purchase entered by hand
+    after the fact only 7 days past it; check the account before acting),
+    reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
+    rows with the opposite sign, so it may have changed how it signs
+    amounts; the item carries pairs, advice and the account's settings_url;
+    tell the person, never change a setting yourself; Acknowledge once they
+    have seen it), bank_connections (a bank login that needs the person: its
+    institution, provider, code and action: simplefin_bridge, sign
+    in again at SimpleFIN Bridge; wait, the provider or the institution has
+    been unavailable long enough for the accounts to go stale, nothing to do
+    in Purser yet; another action, as a provider reports it; no
+    actions: tell the person, never ask for a bank password). To decide
+    (decide):
+    payment_variations (suggestion kinds match, then price_change),
+    possible_transfers (transfer_pair, then split_backing: a row that may be
+    the other side of a split's account line), uncategorized (bank rows with no
+    category), agent_proposals (an agent's pending rows: no items, its
+    accounts link to each register's pending rows), then any suggestion kind
+    added later (its own type, no actions). Recommendations (recommended,
+    optional): recommended_schedules (schedule), category_rules (split, then
+    transfer_link, then trade_rule). Done for you (done):
+    confirmed_automatically (what schedules' rules confirmed and the rows the
+    import attached to a split's account line in the last 7 days; nothing to
+    decide — a split_backing item is detached with split_transaction).
 
-    Every item has url (opens the admin UI on that item; ids only) and
+    total counts the problem and decide types: what the web app shows on
+    its Needs attention link. Uncategorized adds only its rows dated within
+    its window (days, the attention_uncategorized_days setting): its count
+    is every row, counted the recent ones. Every group has count and counted
+    (what it adds to total; 0 for recommended and done); levels sums them
+    per level, each with its title and help line. The review types and
+    agent_proposals carry accounts (with their register links).
+
+    Each group lists its first items (at most limit, 1 to 10, default 3,
+    fitted to the response budget; truncated when the budget left one out):
+    a type of several suggestion kinds lists its kinds in order (kinds:
+    each kind's count), each oldest first, and every suggestion item names
+    its kind. more is the existing call that lists the rest: list_suggestions
+    with sort=oldest and offset for the first kind with items left (page on
+    with offset; then call it for each later kind in kinds with offset 0),
+    list_unmatched (keep rows with late and no has_proposed_match),
+    review_batch with the type's reason and offset (page on with offset, 25
+    a call).
+
+    Every item has url (opens Purser on that item; ids only) and
     actions: [{label, tool, arguments, needs?}]. Each action is a complete
     call of the named tool: call it with arguments as given, adding a value
     for every name in needs (a category path for update_transaction, the bank
-    row's id as posted_id for match). Labels are fixed words (the admin UI's
+    row's id as posted_id for match). Labels are fixed words (the Purser UI's
     buttons) and never carry a payee, description or amount, so use them as
     button text. A decision missing from actions (editing a draft first,
     activating a draft rule, undo) is made through url.
 
-    account (id or path) narrows every group to one account; kind keeps one
-    group (late_bills, review, auto_confirmed or a suggestion kind)."""
+    account (id or path) narrows every type to one account; kind keeps one
+    type (a type key above; an old group key such as match is read as the
+    type it became, and review, which became three, is refused). total and
+    levels always cover every type (of the account, when given), whatever
+    kind keeps; with kind the headline
+    leads with that type and its counts, then says the whole picture as
+    "Everything together: ..."."""
 
     def op(session: Session) -> CallToolResult:
-        from purser import attention
-
         picture = attention.picture(session, account_ref=account, kind=kind, limit=limit)
-        base = {"total": picture["total"], "agent_pending": picture["agent_pending"]}
+        base = {"total": picture["total"], "levels": picture["levels"]}
         payload = fit_groups(picture["groups"], base)
-        return presentation.three_tier(headline(picture), payload, widget="attention")
+        kept = picture["kind"]  # kind as given, an old group key resolved
+        title = attention.type_title(kept) if kept is not None else None
+        text = headline(picture, kind=kept, title=title)
+        return presentation.three_tier(text, payload, widget="attention")
 
     return await _run(op)
 

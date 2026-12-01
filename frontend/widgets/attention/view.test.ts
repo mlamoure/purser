@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NeedsAttentionResult } from "../lib/contracts";
 import type { ToolOutcome, WidgetHost } from "../lib/host";
 import { DEMO } from "./demo";
-import { categoryLabel, render, resetState } from "./view";
+import { categoryLabel, render, resetState, summaryLine } from "./view";
 
 const ID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 // Everything the fixture carries that withhold could leave out.
@@ -62,11 +62,14 @@ afterEach(() => {
 });
 
 describe("attention widget", () => {
-  it("renders every group with its title, count and cards", () => {
+  it("renders every type with its title, count and cards", () => {
     render(DEMO, fakeHost().host);
     const titles = [...root.querySelectorAll("h3")].map((e) => e.textContent);
-    expect(titles).toEqual(DEMO.groups.map((g) => g.title));
-    expect(getByText(root, "7 items wait for a decision")).toBeTruthy();
+    // A problem's title is read after its level's title (never colour alone).
+    expect(titles).toEqual(
+      DEMO.groups.map((g) => (g.level === "problem" ? `Problems: ${g.title}` : g.title)),
+    );
+    expect(getByText(root, "7 items need attention: 2 problems, 5 to decide")).toBeTruthy();
     expect(getByText(item(1), "Example Water Co")).toBeTruthy();
     expect(item(1).textContent).toContain("expected Nov 24");
     expect(item(1).textContent).toContain("4 days ago");
@@ -86,6 +89,51 @@ describe("attention widget", () => {
     expect(getByText(root, "1 more in Purser")).toBeTruthy();
   });
 
+  it("follows the tool's types and levels: order, warning colour, quieter recommendations", () => {
+    render(DEMO, fakeHost().host);
+    const groups = [...root.querySelectorAll<HTMLElement>(".attention-group")];
+    expect(groups.map((g) => g.dataset.group)).toEqual(DEMO.groups.map((g) => g.key));
+    const badge = (key: string) => root.querySelector(`[data-group="${key}"] .badge`)!;
+    expect(badge("late_bills").className).toContain("badge-warning");
+    expect(badge("payment_variations").className).not.toContain("badge-warning");
+    // Help lines are the tool's words.
+    expect(getByText(root, DEMO.groups[2].help)).toBeTruthy();
+    // Recommendations come after their level's title, drawn quieter.
+    const level = root.querySelector(".attention-level")!;
+    expect(level.textContent).toBe("Recommendations");
+    expect(level.nextElementSibling?.getAttribute("data-group")).toBe("recommended_schedules");
+    expect((level.nextElementSibling as HTMLElement).style.borderStyle).toBe("dashed");
+  });
+
+  it("gives uncategorized both numbers and opens each account's rows", () => {
+    const { host } = fakeHost();
+    render(DEMO, host);
+    const uncategorized = root.querySelector('[data-group="uncategorized"]') as HTMLElement;
+    expect(uncategorized.querySelector(".attention-window")!.textContent).toBe("1 in the last 90 days · 4 in all");
+    expect(getByText(uncategorized, "3 more in Purser")).toBeTruthy();
+    fireEvent.click(getByRole(uncategorized, "button", { name: "Card: 4 to review" }));
+    expect(host.openLink).toHaveBeenCalledWith(DEMO.groups[3].accounts![0].url);
+    // Agent proposals arrive with accounts and no items: still a way to all of them.
+    const proposals = root.querySelector('[data-group="agent_proposals"]') as HTMLElement;
+    expect([...proposals.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Savings: 2 proposals",
+      "2 more in Purser",
+    ]);
+    fireEvent.click(getByRole(proposals, "button", { name: "2 more in Purser" }));
+    expect(host.openLink).toHaveBeenLastCalledWith(DEMO.groups[4].url);
+    fireEvent.click(getByRole(proposals, "button", { name: "Savings: 2 proposals" }));
+    expect(host.openLink).toHaveBeenLastCalledWith(expect.stringContaining("&status=pending"));
+  });
+
+  it("sums up from the counted levels, all clear when nothing counts", () => {
+    expect(summaryLine({ total: 1, levels: [{ key: "decide", title: "To decide", help: "", count: 3, counted: 1 }], groups: [], truncated: false })).toBe(
+      "1 item needs attention: 1 to decide",
+    );
+    expect(summaryLine({ total: 0, levels: [{ key: "recommended", title: "Recommendations", help: "", count: 2, counted: 0 }], groups: [], truncated: false })).toBe(
+      "All clear: nothing needs a decision.",
+    );
+  });
+
   it("draws a kind it does not know with its headline and Open in Purser only", () => {
     const { host } = fakeHost();
     render(DEMO, host);
@@ -93,7 +141,7 @@ describe("attention widget", () => {
     expect(getByText(unknown, /A kind this widget does not know/)).toBeTruthy();
     expect([...unknown.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Open in Purser"]);
     fireEvent.click(getByRole(unknown, "button", { name: "Open in Purser" }));
-    expect(host.openLink).toHaveBeenCalledWith(DEMO.groups[3].items[0].url);
+    expect(host.openLink).toHaveBeenCalledWith(DEMO.groups.find((g) => g.key === "loyalty_offer")!.items[0].url);
   });
 
   it("a click issues exactly the item's action and leaves the card decided", async () => {
@@ -161,7 +209,7 @@ describe("attention widget", () => {
     await waitFor(() => expect(host.tellModel).toHaveBeenCalledTimes(2));
     const text = vi.mocked(host.tellModel).mock.calls[1][0];
     expect(text).toBe(
-      `Decided in the Needs attention widget: late_bills ${ID(1)}: Skip; review ${ID(6)}: Accept.`,
+      `Decided in the Needs attention widget: late_bills ${ID(1)}: Skip; reconciliation_adjustments ${ID(6)}: Accept.`,
     );
     for (const secret of PRIVATE) expect(text).not.toContain(secret);
   });

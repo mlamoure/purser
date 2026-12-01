@@ -35,3 +35,15 @@ dependency update is welcome).
 
 The security model is described at
 https://mlamoure.github.io/purser/explanation/security/.
+
+## Release security checks
+
+Release qualification audits the locked Python runtime dependencies and scans
+native amd64 and arm64 container images. The publication job scans the exact
+digest again before creating the release tag. High and critical findings block
+publication unless an unfixed finding has a reviewed, package-version-specific
+exception in `.trivyignore.yaml`; exceptions expire and never hide an available
+fix. Full scan reports remain available as workflow artifacts.
+
+To reproduce locally on Linux, run `bash scripts/audit_python.sh` and
+`bash scripts/scan_image.sh <image>`. Both write to `security-reports/`.

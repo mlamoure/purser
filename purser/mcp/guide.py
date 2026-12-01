@@ -10,15 +10,20 @@ CONVENTIONS = """\
 - Amounts are decimal strings; negative = money out of the account.
 - Transaction lifecycle: expected -> pending -> posted -> void. Posted rows
   are immutable; corrections become linked reversal+replacement pairs.
+- A bank row that should not count at all (the bank delivered one charge
+  twice, or lists a row only for information) is voided:
+  void_transaction(transaction_id, reason="duplicate", duplicate_of=<the row
+  it repeats>), reason="information_only", or reason="other" with a note. A
+  posted row is corrected to zero and no sync brings it back; restore=true
+  undoes it. A real row in the wrong category is recategorized instead, and
+  a balance gap with no wrong row is a reconciliation, never a void.
 - Writes take the write scope, and you act with the user's authority:
   write directly when carrying out the user's request. When acting on your
   own initiative (a pattern you noticed, a rule you think would help),
   propose instead: leave activate false on propose_rule (a draft rule never
   runs), pass propose=true to create_schedule (a suggestion card), or leave
-  it to the suggestions inbox. propose_memory stays a draft unless the user
-  explicitly asked you to remember something: an active financial note is context
-  for every future session, and bank text is written by merchants. Every
-  write is attributed to your token in the audit log and is reversible.
+  it to the suggestions inbox. Every write is attributed to your token in
+  the audit log and is reversible.
 - The person may have chosen, in Settings ("Ask me before"), to be asked
   before dispose_asset, a reconcile_account that posts an adjustment,
   set_starting_balance, or a save_budget that replaces the active budget, and
@@ -86,7 +91,12 @@ CONVENTIONS = """\
   without writing. reverse_position_event(event_id) undoes a wrong sale (its
   shares and cash; reopen_position(position_id) first when its position is
   closed); a trade's cash row (a securities trade a recorded trade holds)
-  is corrected only that way. record_split(account, symbol, ratio,
+  is corrected only that way. record_buy(account, symbol, quantity, price,
+  trade_date) records a purchase, with funded_from='cash' when its cost left
+  the account's cash; on a position whose lots were captured, pass lot (the
+  captured lot's id or reference) so the purchase links that lot instead of
+  opening a second one (a possible_duplicate refusal names the lots).
+  record_split(account, symbol, ratio,
   effective_date) records a stock split ('2:1' forward, '1:10' reverse):
   every share becomes that many, each lot keeping its basis and term;
   cash_in_lieu is what the broker paid for the fractional share. Reversing
@@ -117,6 +127,14 @@ CONVENTIONS = """\
   accept_reconciliation_adjustment when it is right as it is). describe
   counts them; review_batch lists them with their reason. Rows you or the
   user enter, QIF/CSV imports and Purser's own entries never need review.
+- When the person has set up an AI provider (Settings -> Categories -> AI
+  categorization), Purser's own pass sends it uncategorized rows that no
+  rule or earlier choice covers: at most a daily limit of rows, newest
+  first, each row once per model. recategorize_with_ai(transaction_ids)
+  asks that model about rows the person chooses, categorized or not, and
+  the limit does not apply; dry_run=true shows its answers and writes
+  nothing. Use it when the person wants the model's answer. When you know
+  the category, update_transaction sets it directly.
 - forecast_balance carries `coverage`: schedules_active == 0 means the line
   is flat by construction, not a quiet month.
 - A purser:// URI a tool hands out (daily_uri, series_uri, status_uri,
@@ -148,6 +166,10 @@ CONVENTIONS = """\
   that account's own bank rows in so nothing counts twice. A split is never
   a transfer; unsplit_transaction restores everything. A kind='split'
   suggestion offers the payee's last split for a new row; never automatic.
+  When an unbacked [account] line's row arrives, a kind='split_backing'
+  suggestion asks (a sync attaches a certain row by itself only when the
+  household turned that on; whats_new splits_backed). The same lines with
+  changed backing_ids attach or detach with no correction pair.
 - Budgets are tracking targets on existing categories (never envelopes:
   nothing is assigned or moved). Build one with the user from
   suggest_budget (facts per category from complete months, and Purser's
@@ -182,7 +204,7 @@ async def build_llms_txt() -> str:
         "# Purser — the privately hosted finance back-end for your personal AI agent",
         "",
         "Purser stores financial records and performs calculations for your agent.",
-        "Day-to-day work uses MCP or REST; the web UI is for administration.",
+        "Day-to-day work uses MCP or REST; the Purser UI covers setup, access and records.",
         "Connect to /mcp",
         "with a Bearer API token (recommended agent scopes: read + write).",
         "",

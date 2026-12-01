@@ -258,7 +258,7 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
 }
 
 /** GET /prices/status (read scope), shared by the summary and the status card. */
-const priceStatusQuery = {
+export const priceStatusQuery = {
   queryKey: ["price-status"],
   queryFn: async () => {
     const { data, error: err } = await api.GET("/prices/status");
@@ -342,7 +342,7 @@ type SymbolPrice = components["schemas"]["SymbolPriceOut"];
 
 /** The symbols Purser prices, in one line (#684): how many, and which are
  * stale or have no price. Each holding, with its price and where it came
- * from, is on the Holdings page. */
+ * from, is on the Investments page. */
 function SymbolSummary({ symbols }: { symbols: SymbolPrice[] }) {
   if (symbols.length === 0) {
     return <p className="mt-2 text-sm text-muted-foreground">Purser prices no symbol today.</p>;
@@ -357,7 +357,7 @@ function SymbolSummary({ symbols }: { symbols: SymbolPrice[] }) {
       {noPrice.length > 0 && <> No price: <span className="font-mono">{noPrice.join(", ")}</span>.</>}{" "}
       Each holding and where its price comes from is on the{" "}
       <Link to="/holdings" className="underline">
-        Holdings
+        Investments
       </Link>{" "}
       page.
     </p>

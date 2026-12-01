@@ -116,6 +116,82 @@ async def update_transaction(
     return await _run(op)
 
 
+@audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
+async def void_transaction(
+    transaction_id: str,
+    reason: Literal["duplicate", "information_only", "other"] | None = None,
+    duplicate_of: str | None = None,
+    note: str | None = None,
+    restore: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Void a row that should not count, or restore one (write scope).
+
+    For a posted bank row the bank delivered twice (reason=duplicate,
+    duplicate_of = the live row on the same account, same amount, within 7
+    days), or one it lists only for information and is already counted in
+    another row (reason=information_only, e.g. interest itemized beside a
+    loan payment that includes it), or another reason (reason=other with a
+    note). The row is corrected to zero: it stays in the ledger as history
+    and a sync never brings it back. A pending row may be voided with no
+    reason; an expected row is skipped (prefer skip_instance).
+
+    Void only a row that should not exist at all. A row in the wrong category
+    is recategorized (update_transaction); never void a row to hide a balance
+    gap — reconcile_account records that. Refused, with what to do instead,
+    on transfers, splits, trade cash, Purser's own entries, corrected rows
+    and rows a match settles. restore=true undoes a void (pass the void's zero
+    row or the row it took out). dry_run=true checks and answers without
+    writing."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import voids
+
+        principal = _principal()
+        token = _token_row(session, principal)
+        target = uuid.UUID(transaction_id)
+        if restore:
+            if reason is not None or duplicate_of is not None or note is not None:
+                raise ValueError("restore takes only transaction_id (and dry_run)")
+            restored = voids.restore(session, tx_id=target, token=token, dry_run=dry_run)
+            return {
+                "result": "would restore" if dry_run else "restored",
+                "transaction_id": transaction_id,
+                "restored_id": str(restored.restored_id) if restored.restored_id else None,
+                "void_id": str(restored.void_id),
+            }
+        outcome = voids.void(
+            session,
+            tx_id=target,
+            token=token,
+            reason=reason,
+            duplicate_of=uuid.UUID(duplicate_of) if duplicate_of else None,
+            note=note,
+            dry_run=dry_run,
+        )
+        if outcome.prior_status == "expected":
+            result = "would skip" if dry_run else "skipped"
+        else:
+            result = "would void" if dry_run else "voided"
+        out: dict[str, Any] = {
+            "result": result,
+            "transaction_id": str(outcome.original_id),
+            "voided_id": str(outcome.voided_id) if outcome.voided_id else None,
+            "void_id": str(outcome.void_id) if outcome.void_id else None,
+        }
+        if outcome.reconciliation_affected:
+            out["reconciliation_affected"] = True
+            out["note"] = (
+                "dated inside a reconciled period: that reconciliation now reads stale; "
+                "reconcile_account again to re-check it"
+            )
+        return out
+
+    # A dry run writes nothing (voids.void and voids.restore return before
+    # any write), so the commit _run makes is empty.
+    return await _run(op)
+
+
 _SPLIT_EMITS = Emits(
     description=("lines[].memo",),
     amount=("amount", "lines[].amount", "lines[].candidates[].amount"),
@@ -237,14 +313,19 @@ async def split_transaction(
     account line's backing_ids name that account's own bank rows (summing
     exactly to the line's leg, i.e. its amount negated; at most 50 across
     the lines): they are merged into the split so the money is not counted
-    twice; unbacked, the leg is Purser's own. The result lists, for each
-    unbacked account line, exact-amount candidates to back it. The row
-    keeps the bank's amount; a posted row becomes a reversal + replacement
-    (transaction_id in the result is the new row), a pending one you
-    entered changes in place, and the bank's pending row is refused until
-    it posts. dry_run=true validates and writes nothing. A split is never a
-    transfer; unsplit_transaction removes it and restores every backing
-    row."""
+    twice; unbacked, the leg is Purser's own until that account's row
+    arrives, which becomes a split_backing suggestion (or, only when the
+    household turned automatic attach on and the row is certain, is
+    attached at import; whats_new splits_backed). The result lists, for each unbacked account
+    line, exact-amount candidates to back it. The row keeps the bank's
+    amount; a posted row becomes a reversal + replacement (transaction_id in
+    the result is the new row), a pending one you entered changes in place,
+    and the bank's pending row is refused until it posts. The same lines
+    with only backing_ids changed attach or detach those rows with no
+    correction pair (the split keeps its id; a detached row is never
+    attached again automatically). dry_run=true validates and writes
+    nothing. A split is never a transfer; unsplit_transaction removes it and
+    restores every backing row."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import splits
@@ -370,7 +451,8 @@ async def create_schedule(
     amount; any = confirmed whatever the amount (utilities, interest, card
     payments). The payee must agree, no other bank row may be as likely, and
     the dates must be within auto_confirm_days (0-5, default 3). Set it only
-    when the user asks; a proposal always starts at ask.
+    when the user asks; a proposal always starts at ask. autopost_policy is
+    stored and has no effect: auto_confirm is what decides.
 
     on_price_change (alert | ask | ignore; default the household setting,
     usually alert) says what happens when a FIXED amount posts at a new
@@ -588,7 +670,7 @@ async def skip_instance(transaction_id: str) -> dict[str, Any]:
 async def override_instance(
     transaction_id: str, amount: str | None = None, date: str | None = None
 ) -> dict[str, Any]:
-    """Override one occurrence of a schedule: a different amount ("this Citi
+    """Override one occurrence of a schedule: a different amount ("this card
     payment is 8,067.37") and/or date ("it lands on the 3rd this month").
     The instance becomes pinned — the rule's estimate refresh and edits never
     touch it again. date is YYYY-MM-DD. amount is the schedule account's leg,
@@ -684,7 +766,7 @@ async def record_statement_balance(
 ) -> dict[str, Any]:
     """Record a credit card's statement balance against the payment it is
     due on (write scope). Use it for a card statement email or notice
-    ("your Amex Platinum statement balance is $8,347.00, payment due Oct
+    ("your Example Card statement balance is $8,347.00, payment due Oct
     19"): account is the card (path or id), statement_balance the figure as
     printed (the amount owed, positive), due_date the payment due date
     (YYYY-MM-DD), statement_date the closing date if the statement gives one.
@@ -1108,14 +1190,33 @@ def _starting_balance_question(session: Session, kwargs: dict[str, Any]) -> str 
     if kwargs.get("remove", False):
         row = service.get(session, account.id)
         outcome = service.remove(
-            session, account_id=account.id, actor_token_id=_principal().token_id, dry_run=True
+            session,
+            account_id=account.id,
+            actor_token_id=_principal().token_id,
+            dry_run=True,
+            force=kwargs.get("force", False),
         )
         if outcome.status != "removed" or row is None:
             return None
         amount = asking.money(Decimal(row.amount), account.currency)
+        stale = (
+            " The account is reconciled: the balance that reconciliation recorded moves, so "
+            "it will read stale."
+            if outcome.reconciliation_affected
+            else ""
+        )
         return (
             f"Remove the starting balance of {name}? Purser reverses its entry of {amount} "
-            "and stops keeping it in step with the bank."
+            f"and stops keeping it in step with the bank.{stale}"
+        )
+    if kwargs.get("reset", False) and service.get(session, account.id) is not None:
+        outcome = service.reset_from_bank(
+            session, account_id=account.id, actor_token_id=_principal().token_id, dry_run=True
+        )
+        amount = asking.money(outcome.amount, account.currency)
+        return (
+            f"Set the starting balance of {name} again from the bank? Purser counts the ledger "
+            f"as it is now; the starting balance will be {amount}."
         )
     outcome = service.set_from_bank(
         session, account_id=account.id, actor_token_id=_principal().token_id, dry_run=True
@@ -1145,6 +1246,8 @@ async def set_starting_balance(
     account: str,
     remove: bool = False,
     dry_run: bool = False,
+    reset: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Start a bank-fed checking, savings, cash or credit-card account from
     the balance its bank reported in the latest sync (write scope). Use it
@@ -1165,8 +1268,14 @@ async def set_starting_balance(
     used (no balance, stale, another currency, not this account type) or when
     the account is reconciled to a statement and differs from the bank:
     reconcile a later statement with reconcile_account then.
-    remove=true takes the starting balance out again. dry_run=true answers
-    the same without writing."""
+    remove=true takes the starting balance out again (refused on a reconciled
+    account; with force=true it is removed anyway and the answer says
+    reconciliation_affected: that reconciliation now reads stale).
+    reset=true sets an existing one again in place, counting the ledger as
+    it is now: what a void_transaction refusal ("cannot tell what
+    the starting balance counted") asks for; refused, changing nothing, on a
+    reconciled account when the figure would move. dry_run=true answers the
+    same without writing."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -1174,10 +1283,26 @@ async def set_starting_balance(
 
         principal = _principal()
         account_id = ledger_service.resolve_account(session, account).id
-        call = service.remove if remove else service.set_from_bank
-        outcome = call(
-            session, account_id=account_id, actor_token_id=principal.token_id, dry_run=dry_run
-        )
+        if remove and reset:
+            raise ValueError("pass remove or reset, not both")
+        if force and not remove:
+            raise ValueError("force applies to remove=true only")
+        if remove:
+            outcome = service.remove(
+                session,
+                account_id=account_id,
+                actor_token_id=principal.token_id,
+                dry_run=dry_run,
+                force=force,
+            )
+        else:
+            call = service.reset_from_bank if reset else service.set_from_bank
+            outcome = call(
+                session,
+                account_id=account_id,
+                actor_token_id=principal.token_id,
+                dry_run=dry_run,
+            )
         return {
             "account_id": str(outcome.account.id),
             "account": outcome.account.path,
@@ -1191,6 +1316,7 @@ async def set_starting_balance(
             ),
             "transaction_id": str(outcome.transaction_id) if outcome.transaction_id else None,
             "dry_run": outcome.dry_run,
+            "reconciliation_affected": outcome.reconciliation_affected,
         }
 
     return await _run(op)
@@ -1249,20 +1375,22 @@ async def record_valuation(
     return await _run(op)
 
 
+# Plaid ships switched off (#1030): no provider named below; restore the
+# Plaid wording (git history) when Plaid is released.
 @audited_tool(kind="write", entity="connection", scope="write", emits=NOTHING)
 async def map_feed_accounts(
     accounts: list[dict[str, Any]] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Map the bank accounts SimpleFIN delivers onto ledger accounts (write
-    scope). A delivered account is not in Purser, and nothing from it is
+    """Map the bank accounts the bank feed delivers onto
+    ledger accounts (write scope). A delivered account is not in Purser, and nothing from it is
     imported, until it is mapped; feed_status lists the ones waiting as
     not_connected.
     Call it with no arguments first: it answers the plan and writes nothing.
     Each line is one waiting account with Purser's proposal: name, type, path
-    and whether to start from the bank's balance. SimpleFIN states no account
-    type, so type_basis says what the type rests on: name (the bank's own
-    words), holdings (the name says nothing and the feed lists holdings),
+    and whether to start from the bank's balance. type_basis says what the
+    type rests on: provider (the feed stated it), name (the bank's own words),
+    holdings (the name says nothing and the feed lists holdings),
     balance (a debt, with or without credit left) or default (nothing says;
     offered as checking). A line with confident=false needs the person's
     answer; its note says so when the bank names a cash product but also

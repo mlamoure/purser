@@ -16,8 +16,8 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, func, select
+from sqlalchemy.orm import Session, aliased
 
 from purser import audit, balances, clock, events
 from purser import ledger as ledger_service
@@ -51,6 +51,29 @@ class LotRuleError(LedgerError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class BuyLinkConflict(LedgerError):
+    """A buy that would count a purchase twice, or that cannot be the
+    purchase of the lot it links (REST 409, ``detail.code``; decision 167):
+    ``possible_duplicate`` (``lot_ids``: the unlinked lots acquired that day),
+    ``lot_linked`` (the lot is already another purchase or a vest),
+    ``basis_differs`` (the lot's known basis is not the buy's cost) and
+    ``link_not_absorbed`` (``day``: the first day the share count would
+    differ because no recount absorbs the buy's shares)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        lot_ids: tuple[uuid.UUID, ...] = (),
+        day: date | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.lot_ids = lot_ids
+        self.day = day
 
 
 @dataclass(frozen=True)
@@ -410,8 +433,9 @@ def _check_timeline(
         book = core_lots.with_disposals(book, adding.id, adding.occurred_on, allocations_adding)
     try:
         if book.lots or book.disposals:
-            return core_lots.check(facts, book)
-        return core.Timeline(core.quantity_timeline(facts))
+            timeline = core_lots.check(facts, book)
+        else:
+            timeline = core.Timeline(core.quantity_timeline(facts))
     except core_lots.LotError as exc:
         raise LotRuleError(exc.code, f"{position.symbol}: {exc}") from exc
     except core.NegativeQuantity as exc:
@@ -421,6 +445,22 @@ def _check_timeline(
         ) from exc
     except core.OutOfRange as exc:
         raise LedgerError(f"{position.symbol}: {exc}") from exc
+    stray = core.unabsorbed(facts)
+    if stray is not None:
+        event, day = stray
+        raise BuyLinkConflict(
+            "link_not_absorbed",
+            f"{position.symbol}: the buy of {event.quantity} on {event.occurred_on.isoformat()} "
+            f"is the purchase of a lot the capture counted as of {event.absorbed_by}, but no "
+            f"count of the position dated from {event.occurred_on.isoformat()} to "
+            f"{event.absorbed_by} and ordered after this buy includes its shares, so they would "
+            f"count twice from {day.isoformat()}. Record the count the broker showed for a day "
+            "in that range (record_position; one already recorded on the buy's own date counts "
+            "only if it was recorded after the buy, so record it again after the buy), or "
+            "record the buy without linking the lot",
+            day=day,
+        )
+    return timeline
 
 
 @dataclass(frozen=True)
@@ -432,6 +472,12 @@ class _Written:
     cash_probe_overridden: Transaction | None
     lot: Lot | None = None
     dispositions: tuple[LotDisposition, ...] = ()
+    linked: Lot | None = None  # the captured lot a buy linked (decision 167)
+    basis_filled: bool = False  # the linked lot took the buy's cost as its basis
+    # A sell or transfer out dated between a linked buy and its lot's capture
+    # day that drew (in part) on no lot: (event, date, shares outside lots).
+    unallocated_before_capture: tuple[tuple[uuid.UUID, date, Decimal], ...] = ()
+    started_lots: bool = False  # the event opened the position's first lot
 
 
 def _record(
@@ -463,6 +509,8 @@ def _record(
     defer_projection: bool = False,
     split: tuple[int, int] | None = None,
     in_lieu_of: uuid.UUID | None = None,
+    link_lot: str | None = None,
+    force_new_lot: bool = False,
 ) -> _Written:
     """Record one event; the caller holds the account lock. A buy or sell
     that moves cash posts (or links) its cash first (``holdings.cash``):
@@ -473,7 +521,15 @@ def _record(
     Lots (decision 107): a sell or transfer_out on a day the position's
     lots can be drawn on needs an ``allocation``; a vest always opens a lot,
     and a buy opens one when ``lot`` is given or the position tracks lots
-    (``unallocated`` keeps a buy's shares outside every lot)."""
+    (``unallocated`` keeps a buy's shares outside every lot).
+
+    A buy may instead LINK a lot the position already holds, adopted from a
+    capture (``link_lot``: its id or broker reference; decision 167): no lot
+    opens, the cash moves as for any buy, the shares are added on the buy's
+    date and must be absorbed by a recount by the day the lot starts
+    counting, and the lot takes the buy's cost as its basis when it has
+    none. A buy that would open a lot while an unlinked one acquired that
+    day exists is refused (``possible_duplicate``) unless ``force_new_lot``."""
     if position.closed_at is not None:
         raise _closed(position)
     if replaces is not None:
@@ -494,6 +550,25 @@ def _record(
     gross_quantity, withheld_quantity = _vest_counts(
         kind, quantity, gross_quantity, withheld_quantity
     )
+    if force_new_lot and kind != core.BUY:
+        raise LedgerError("force_new_lot applies to a buy")
+    link = (
+        _buy_link(
+            session,
+            position,
+            link_lot,
+            kind=kind,
+            occurred_on=occurred_on,
+            quantity=quantity,
+            price=price,
+            fees=fees,
+            lot=lot,
+            unallocated=unallocated,
+            force_new_lot=force_new_lot,
+        )
+        if link_lot is not None
+        else None
+    )
     trial = core.Event(
         id=uuid.uuid4(),
         occurred_on=occurred_on,
@@ -504,6 +579,8 @@ def _record(
         fees=fees,
         cost_basis=cost_basis,
         split=split,
+        links_lot=link.lot.id if link is not None else None,
+        absorbed_by=link.lot.effective_on if link is not None else None,
     )
     _facts, book = _facts_and_book(session, position, trial)
     allocations = _allocations(
@@ -517,29 +594,50 @@ def _record(
         allocation=allocation,
         symbol=position.symbol,
     )
-    opening = _opening_lot(
-        session,
-        position,
-        book,
-        kind=kind,
-        occurred_on=occurred_on,
-        quantity=quantity,
-        price=price,
-        fees=fees,
-        lot=lot,
-        unallocated=unallocated,
-        event_id=trial.id,
+    opening = (
+        _opening_lot(
+            session,
+            position,
+            book,
+            kind=kind,
+            occurred_on=occurred_on,
+            quantity=quantity,
+            price=price,
+            fees=fees,
+            lot=lot,
+            unallocated=unallocated,
+            event_id=trial.id,
+        )
+        if link is None
+        else None
     )
+    if opening is not None and kind == core.BUY and not force_new_lot:
+        _refuse_buy_duplicate(session, position, opening.fact.acquired_on)
     # The shares first: the event as it will be ordered, after every event
     # recorded so far (its created_at is the insert's clock_timestamp()),
     # with the lot it opens and the dispositions it makes.
-    _check_timeline(
-        session,
-        position,
-        adding=trial,
-        lots_adding=(opening.fact,) if opening is not None else (),
-        allocations_adding=tuple(allocations),
-    )
+    try:
+        _check_timeline(
+            session,
+            position,
+            adding=trial,
+            lots_adding=(opening.fact,) if opening is not None else (),
+            allocations_adding=tuple(allocations),
+        )
+    except LotRuleError as exc:
+        if link is None or not link.unallocated:
+            raise
+        # The linked lot counts from the buy's date: a sale between it and the
+        # capture day recorded before the link drew on no lot (decision 167).
+        named = ", ".join(f"{e} ({on.isoformat()})" for e, on, _q in link.unallocated)
+        raise LotRuleError(
+            exc.code,
+            f"{exc} — the linked lot counts from {occurred_on.isoformat()}, and the "
+            f"disposal(s) {named} between the buy and the capture day were recorded before "
+            "it and drew on no lot: reverse them, link the buy, then record them again "
+            "naming this lot (if a bank row took over a sale's cash, the re-recorded sale is "
+            "refused with cash_already_recorded naming that row: pass its transaction_id)",
+        ) from exc
     plan = trade_cash.plan(
         kind,
         occurred_on=occurred_on,
@@ -589,6 +687,7 @@ def _record(
         split_numerator=split[0] if split is not None else None,
         split_denominator=split[1] if split is not None else None,
         in_lieu_of=in_lieu_of,
+        links_lot_id=link.lot.id if link is not None else None,
     )
     session.add(event)
     opened_before = position.opened_on
@@ -596,6 +695,8 @@ def _record(
         position.opened_on = occurred_on  # the earliest event date
     session.flush()
     lot_row = _write_opening_lot(session, position, event, opening, token)
+    if link is not None and link.fill is not None:
+        _fill_linked_basis(session, link, event, token)
     disposal_rows = _write_dispositions(session, position, event, allocations, allocation)
     timeline = _check_timeline(session, position)
     _check_no_overlap(session, account, position, today=today)
@@ -629,6 +730,28 @@ def _record(
                 else {}
             ),
             **({"lot_id": str(lot_row.id)} if lot_row is not None else {}),
+            **(
+                {
+                    "links_lot_id": str(link.lot.id),
+                    "basis_filled": link.fill is not None,
+                    # The day the lot starts counting: a recount on or before
+                    # it absorbs the buy's shares (decision 167).
+                    "absorbed_through": link.lot.effective_on.isoformat(),
+                    **(
+                        {
+                            "unallocated_before_capture": [
+                                str(event_id) for event_id, _on, _q in link.unallocated
+                            ]
+                        }
+                        if link.unallocated
+                        else {}
+                    ),
+                }
+                if link is not None
+                else {}
+            ),
+            **({"force_new_lot": True} if force_new_lot and opening is not None else {}),
+            **({"started_lot_tracking": True} if opening is not None and not book.lots else {}),
             **(
                 {
                     "lot_method": _method_of(allocation),
@@ -690,14 +813,270 @@ def _record(
             occurred_on=occurred_on.isoformat(),
             quantity_held=str(held),
             **({"cash_transaction_id": str(cash_tx.id)} if cash_tx is not None else {}),
+            **({"linked_lot_id": str(link.lot.id)} if link is not None else {}),
         ),
     )
     # A bulk capture owns the same account lock and projects once after all
     # symbols and lots are applied, in this transaction. Individual writes
     # must still leave the projection current before returning.
     if not defer_projection:
-        projection.project_account(session, account, from_date=occurred_on, today=today)
-    return _Written(event, settled.overridden, lot_row, tuple(disposal_rows))
+        projection.project_account(
+            session, account, from_date=_project_from(occurred_on, allocations), today=today
+        )
+    return _Written(
+        event,
+        settled.overridden,
+        lot_row,
+        tuple(disposal_rows),
+        linked=link.lot if link is not None else None,
+        basis_filled=link is not None and link.fill is not None,
+        unallocated_before_capture=link.unallocated if link is not None else (),
+        started_lots=opening is not None and not book.lots,
+    )
+
+
+def _project_from(occurred_on: date, allocations: list[core_lots.Allocation]) -> date:
+    """Where a write re-projects from: its date, or earlier when it draws on
+    a linked lot before that lot's capture day — the lot then counts more
+    shares from its buy's date (decision 167)."""
+    start = occurred_on
+    for a in allocations:
+        lot = a.lot
+        if lot is not None and lot.purchase is not None and occurred_on <= lot.purchase.captured_on:
+            start = min(start, lot.effective_on)
+    return start
+
+
+@dataclass(frozen=True)
+class _Link:
+    """The captured lot a buy links (decision 167), the basis it fills when
+    the lot has none, and the sales between the buy and the capture day that
+    drew on no lot (``unallocated_before_capture``)."""
+
+    lot: Lot
+    fill: core_lots.LotBasisInput | None
+    unallocated: tuple[tuple[uuid.UUID, date, Decimal], ...] = ()
+
+
+def _buy_cost(quantity: Decimal, price: Decimal | None, fees: Decimal | None) -> Decimal | None:
+    """A priced buy's cost with fees, as its opened lot would carry it."""
+    if price is None:
+        return None
+    return core.money(quantity * price + (fees or Decimal(0)))
+
+
+def live_buy_link(session: Session, lot_id: uuid.UUID) -> PositionEvent | None:
+    """The standing buy that links ``lot_id``, if any: a link lives while
+    its buy is not reversed (decision 167)."""
+    reversal = aliased(PositionEvent)
+    return session.execute(
+        select(PositionEvent)
+        .where(
+            PositionEvent.links_lot_id == lot_id,
+            ~exists().where(reversal.reverses_id == PositionEvent.id),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def _buy_link(
+    session: Session,
+    position: Position,
+    ref: str,
+    *,
+    kind: str,
+    occurred_on: date,
+    quantity: Decimal,
+    price: Decimal | None,
+    fees: Decimal | None,
+    lot: LotSpec | None,
+    unallocated: bool,
+    force_new_lot: bool,
+) -> _Link:
+    """Check that the buy can be the purchase of the lot ``ref`` names
+    (decision 167): a live lot of this position adopted from a capture,
+    linked by no standing buy and no vest, acquired on the buy's date (or
+    the ``acquired_on`` given), holding the buy's shares (fewer when some
+    left before the capture), with a known basis that agrees with the buy's
+    cost; an unknown one is filled from it unless a disposal drew on it."""
+    from purser.holdings import lots as lot_service
+
+    if kind != core.BUY:
+        raise LedgerError(
+            "link_lot links the lot a buy is; a vest links its lot through record_vest"
+        )
+    if unallocated or force_new_lot:
+        raise LedgerError(
+            "link_lot links an existing lot; unallocated and force_new_lot are for a buy that "
+            "links none"
+        )
+    if lot is not None and any(
+        v is not None
+        for v in (lot.acquisition, lot.external_ref, lot.plan, lot.basis_per_share, lot.cost_basis)
+    ):
+        raise LedgerError(
+            "link_lot links an existing lot, whose identity and basis come from the capture; "
+            "of lot, only acquired_on applies"
+        )
+    row = session.get(Lot, lot_service.resolve_lot(session, position, ref))
+    assert row is not None
+    if row.voided_at is not None:
+        raise LedgerError(f"lot {row.id} is voided")
+    _facts, book = _facts_and_book(session, position)
+    if book.lot(row.id) is None:
+        raise LedgerError(f"lot {row.id} is not live (its opening event was reversed)")
+    if row.capture_id is None:
+        raise LedgerError(
+            f"lot {row.id} was opened by event {row.opened_by_event_id}; it is that event's "
+            "purchase, and a buy links only a lot adopted from a capture"
+        )
+    standing = live_buy_link(session, row.id)
+    if standing is not None:
+        raise BuyLinkConflict(
+            "lot_linked",
+            f"lot {row.id} is already the purchase recorded by buy {standing.id}; reverse that "
+            "buy first if this one replaces it",
+            lot_ids=(row.id,),
+        )
+    vest = session.execute(select(AwardVest.id).where(AwardVest.lot_id == row.id)).first()
+    if vest is not None:
+        raise BuyLinkConflict(
+            "lot_linked",
+            f"lot {row.id} is linked to award vest {vest[0]}: it is that vest's lot",
+            lot_ids=(row.id,),
+        )
+    acquired = (lot.acquired_on if lot is not None else None) or occurred_on
+    if acquired > occurred_on:
+        raise LedgerError("a lot's acquired_on cannot be after the buy")
+    if row.acquired_on != acquired:
+        raise LedgerError(
+            f"lot {row.id} was acquired {row.acquired_on.isoformat()}, not "
+            f"{acquired.isoformat()}; give the buy's acquired_on when the broker dates the lot "
+            "earlier than the trade"
+        )
+    held = Decimal(row.quantity)
+    if held > quantity:
+        between = [sp for sp in book.splits if occurred_on < sp.on <= row.effective_on]
+        if between:
+            sp = between[0]
+            raise LedgerError(
+                f"lot {row.id} holds {held} shares as of {row.effective_on.isoformat()}, after "
+                f"the {sp.numerator}:{sp.denominator} split effective {sp.on.isoformat()}; this "
+                f"buy bought {quantity} before it, and a buy cannot link a lot captured across "
+                "a split. Void the captured lot (void_lot), record the buy without linking "
+                "(it opens its own lot, which the split carries over), then capture again: the "
+                "capture matches that lot by its date and its shares after the split"
+            )
+        raise LedgerError(
+            f"lot {row.id} holds {held} shares, more than the {quantity} this buy bought"
+        )
+    cost = _buy_cost(quantity, price, fees)
+    fill: core_lots.LotBasisInput | None = None
+    if cost is not None:
+        per_share = (cost / quantity).quantize(core.PRICE_QUANT)
+        if row.basis_per_share is not None:
+            diff = abs(Decimal(row.basis_per_share) - per_share) * held
+            if diff > core_lots.basis_tolerance(held):
+                raise BuyLinkConflict(
+                    "basis_differs",
+                    f"lot {row.id}'s basis per share ({row.basis_per_share}) is not this buy's "
+                    f"cost per share ({per_share}, fees included; basis source "
+                    f"{row.basis_source}); check the price and fees, or correct the lot's basis "
+                    "(correct_lot_basis) if it is the lot's that is wrong",
+                    lot_ids=(row.id,),
+                )
+        else:
+            if book.of(row.id):
+                raise LotRuleError(
+                    "basis_locked",
+                    f"lot {row.id} has no basis and disposals drew on it, so its basis is "
+                    "fixed; reverse them, link the buy, and record them again",
+                )
+            total = cost if held == quantity else core.money(cost * held / quantity)
+            fill = core_lots.LotBasisInput(per_share, total, "event")
+    return _Link(row, fill, _unallocated_between(_facts, book, occurred_on, row.effective_on))
+
+
+def _unallocated_between(
+    facts: list[core.Event], book: core_lots.Book, start: date, end: date
+) -> tuple[tuple[uuid.UUID, date, Decimal], ...]:
+    """Sells and transfers out dated from ``start`` to ``end`` whose shares
+    (some of them) came from no lot: the lot a buy links counts from the
+    buy's date, but a disposal recorded before the link was never allocated
+    to it, and is not re-allocated by itself (decision 167)."""
+    out: list[tuple[uuid.UUID, date, Decimal]] = []
+    for event in core.effective_events(facts):
+        if event.kind not in core.REMOVES or not start <= event.occurred_on <= end:
+            continue
+        in_lots = sum(
+            (d.quantity for d in book.disposals if d.event_id == event.id and d.lot_id),
+            Decimal(0),
+        )
+        if in_lots < event.quantity:
+            out.append((event.id, event.occurred_on, event.quantity - in_lots))
+    return tuple(out)
+
+
+def _fill_linked_basis(
+    session: Session, link: _Link, event: PositionEvent, token: ApiToken | None
+) -> None:
+    """The linked lot had no basis: it takes the buy's cost (the price paid,
+    fees included), audited like any basis change."""
+    assert link.fill is not None
+    lot = link.lot
+    audit.record(
+        session,
+        actor_token_id=token.id if token else None,
+        action="lot.basis",
+        entity_type="lot",
+        entity_id=lot.id,
+        before={"basis_per_share": None, "cost_basis": None},
+        after={
+            "basis_per_share": str(link.fill.basis_per_share),
+            "cost_basis": str(link.fill.cost_basis),
+            "event_id": str(event.id),
+            "change": "buy_link",
+        },
+    )
+    lot.basis_per_share = link.fill.basis_per_share
+    lot.cost_basis = link.fill.cost_basis
+    lot.basis_source = link.fill.source
+    session.flush()
+
+
+def _refuse_buy_duplicate(session: Session, position: Position, acquired: date) -> None:
+    """A buy that would open a lot while the position holds a live lot
+    acquired that day is refused (decision 167): a captured lot no purchase
+    links yet (link it), or a lot a purchase or a vest already is — another
+    standing event opened it, or a standing buy links it — so an agent's
+    retry is caught whichever was recorded first. ``force_new_lot`` opens a
+    lot for a genuinely different purchase of that day."""
+    reversal = aliased(PositionEvent)
+    found = list(
+        session.execute(
+            select(Lot.id)
+            .where(
+                Lot.position_id == position.id,
+                Lot.acquired_on == acquired,
+                Lot.voided_at.is_(None),
+                # A lot whose opening event was reversed is dead (and voided
+                # by the reversal): never a duplicate.
+                ~exists().where(reversal.reverses_id == Lot.opened_by_event_id),
+            )
+            .order_by(Lot.ordinal, Lot.id)
+        ).scalars()
+    )
+    if found:
+        raise BuyLinkConflict(
+            "possible_duplicate",
+            f"{position.symbol} already holds {len(found)} lot(s) acquired "
+            f"{acquired.isoformat()} ({', '.join(str(i) for i in found)}); if this purchase is "
+            "already recorded, do not record it again; if it is a captured lot no buy links "
+            "yet, pass link_lot (MCP: lot) to record this buy as its purchase (its shares are "
+            "then absorbed by the capture's count, not added twice); force_new_lot if this is "
+            "a different purchase",
+            lot_ids=tuple(found),
+        )
 
 
 def _vest_counts(
@@ -1024,6 +1403,8 @@ def record_event(
     unallocated: bool = False,
     gross_quantity: Decimal | None = None,
     withheld_quantity: Decimal | None = None,
+    link_lot: str | None = None,
+    force_new_lot: bool = False,
 ) -> PositionEvent:
     """Record a ``set_quantity``, ``buy``, ``sell``, ``vest`` or
     ``transfer_out`` on a position (lots: ``_record``). A sale's
@@ -1032,7 +1413,9 @@ def record_event(
     ``force_cash`` posts that cash over the double-count probe's refusal.
     ``replaces`` names a reversed event of this position and date that this
     one corrects: it takes that event's place in the day's order instead of
-    going after the day's other events (#401)."""
+    going after the day's other events (#401). ``link_lot`` records a buy as
+    the purchase of a lot a capture adopted, and ``force_new_lot`` opens a
+    new lot beside an unlinked one of that day (decision 167)."""
     return _record_event(
         session,
         position_id=position_id,
@@ -1057,6 +1440,8 @@ def record_event(
         unallocated=unallocated,
         gross_quantity=gross_quantity,
         withheld_quantity=withheld_quantity,
+        link_lot=link_lot,
+        force_new_lot=force_new_lot,
     ).event
 
 
@@ -1085,6 +1470,8 @@ def _record_event(
     unallocated: bool = False,
     gross_quantity: Decimal | None = None,
     withheld_quantity: Decimal | None = None,
+    link_lot: str | None = None,
+    force_new_lot: bool = False,
 ) -> _Written:
     account, position = lock_position(session, position_id)
     return _record(
@@ -1112,6 +1499,8 @@ def _record_event(
         unallocated=unallocated,
         gross_quantity=gross_quantity,
         withheld_quantity=withheld_quantity,
+        link_lot=link_lot,
+        force_new_lot=force_new_lot,
     )
 
 
@@ -1277,6 +1666,197 @@ def record_sale(
         finally:
             # Whatever the sale wrote (event, cash row or link, audit, events,
             # snapshot rows) goes; values were read above.
+            savepoint.rollback()
+
+
+@dataclass(frozen=True)
+class Purchase:
+    """What a buy did, or on a dry run would do (decisions 103 and 167)."""
+
+    account: Account
+    position_id: uuid.UUID
+    symbol: str
+    opened_position: bool  # no open position in the symbol: the buy opened one
+    quantity_before: Decimal  # held today before the buy
+    quantity_after: Decimal  # held today after it
+    cash_amount: Decimal | None  # the account side (negative); None without cash
+    settle_on: date | None
+    cash_transaction_id: uuid.UUID | None  # None on a dry run
+    linked: bool  # the cash is a row the account already showed
+    event_id: uuid.UUID | None  # None on a dry run
+    already_recorded: trade_cash.CashAlreadyRecorded | None  # a dry run's probe hit
+    dry_run: bool
+    lot_id: uuid.UUID | None  # the lot linked, or opened (None on a dry run)
+    lot_linked: bool  # the buy is the purchase of a captured lot
+    lot_opened: bool  # the buy opened a lot
+    basis_filled: bool  # the linked lot took the buy's cost as its basis
+    cash_probe_overridden: Transaction | None = None
+    started_lot_tracking: bool = False  # the buy opened the position's first lot
+    # Sales between the buy and its lot's capture day that drew on no lot.
+    unallocated_before_capture: tuple[tuple[uuid.UUID, date, Decimal], ...] = ()
+
+
+def record_buy(
+    session: Session,
+    *,
+    account_ref: str,
+    symbol: str,
+    quantity: Decimal,
+    price: Decimal,
+    trade_date: date,
+    fees: Decimal | None = None,
+    funded_from: str = trade_cash.NONE,
+    transaction_id: uuid.UUID | None = None,
+    settle_on: date | None = None,
+    link_lot: str | None = None,
+    lot: LotSpec | None = None,
+    unallocated: bool = False,
+    force_new_lot: bool = False,
+    force_cash: bool = False,
+    note: str | None = None,
+    token: ApiToken | None,
+    dry_run: bool = False,
+    today: date | None = None,
+    start_lot_tracking: bool = False,
+) -> Purchase:
+    """A ``buy`` on the account's open position in ``symbol`` (opened on
+    ``trade_date`` when there is none), made through the REST path's
+    ``_record`` — its validation, lot link or lot, duplicate refusal,
+    double-count probe (``CashAlreadyRecorded``), ``transaction_id`` link and
+    audit row (decision 167).
+
+    A dry run makes the same call inside a savepoint and rolls it back: when
+    the probe finds the cash it reports that row (``already_recorded``) with
+    the buy's shares-only effect instead of refusing; the real call is
+    refused.
+
+    A lot described (``lot``) on a position that tracks no lots would start
+    lot tracking: its earlier shares then sit outside every lot, its basis
+    becomes unknown and every later sale names lots. That is refused unless
+    ``start_lot_tracking`` says it is meant (#639 review)."""
+    today = today or clock.ledger_today()
+    resolved = ledger_service.resolve_account(session, account_ref)
+    require_manual(resolved)
+    account = projection.lock_account(session, resolved.id)
+    require_manual(account)
+    normalized = symbol_of(symbol)
+    existing = open_position(session, account.id, normalized)
+    before = quantity_on(session, existing, today) if existing is not None else Decimal(0)
+    tracked = existing is not None and bool(_facts_and_book(session, existing)[1].lots)
+    if lot is not None and link_lot is None and not unallocated and not tracked:
+        if not start_lot_tracking:
+            raise LedgerError(
+                f"{normalized} tracks no lots on {account.path}, so lot_ref, plan, acquisition "
+                "and acquired_on would start lot tracking with this buy: its earlier shares "
+                "would sit outside every lot, its basis would become unknown and every later "
+                "sale would name lots. Leave them out, or pass start_lot_tracking=true if "
+                "that is meant"
+            )
+    elif start_lot_tracking and (tracked or link_lot is not None or unallocated):
+        raise LedgerError(
+            "start_lot_tracking opens a position's first lot; this position already tracks "
+            "lots, or the buy links or opens none"
+        )
+    if start_lot_tracking and lot is None:
+        lot = LotSpec()
+
+    def buy(
+        mode: str, settle: date | None, link: uuid.UUID | None, forced: bool
+    ) -> tuple[Position, _Written]:
+        position = open_position(session, account.id, normalized)
+        if position is None:
+            if trade_date > today:
+                raise LedgerError("trade_date is in the future; record a buy once it has happened")
+            position = _new_position(
+                session, account, symbol=normalized, name=None, opened_on=trade_date, token=token
+            )
+        written = _record(
+            session,
+            account,
+            position,
+            kind=core.BUY,
+            occurred_on=trade_date,
+            quantity=quantity,
+            price=price,
+            fees=fees,
+            note=note,
+            token=token,
+            today=today,
+            # A linked row is the buy's cash: funded_from defaults to it.
+            funded_from=None if link is not None and mode == trade_cash.NONE else mode,
+            settle_on=settle,
+            transaction_id=link,
+            force_cash=forced,
+            lot=lot,
+            unallocated=unallocated,
+            link_lot=link_lot,
+            force_new_lot=force_new_lot,
+        )
+        return position, written
+
+    def outcome(
+        position: Position, written: _Written, found: trade_cash.CashAlreadyRecorded | None
+    ) -> Purchase:
+        event = written.event
+        amount: Decimal | None = None
+        settle = event.settle_on
+        if event.transaction_id is not None:
+            cash_tx = ledger_service.get_transaction(session, event.transaction_id)
+            real = next(p for p in cash_tx.postings if p.account_id == account.id)
+            amount = Decimal(real.amount)
+        elif found is not None:
+            planned = trade_cash.plan(
+                core.BUY,
+                occurred_on=trade_date,
+                quantity=quantity,
+                price=price,
+                fees=fees,
+                proceeds_to=None,
+                funded_from=funded_from,
+                settle_on=settle_on,
+                transaction_id=None,
+            )
+            amount, settle = planned.amount, planned.settle_on
+        opened = written.lot
+        return Purchase(
+            account=account,
+            position_id=position.id,
+            symbol=position.symbol,
+            opened_position=existing is None,
+            quantity_before=before,
+            quantity_after=quantity_on(session, position, today),
+            cash_amount=amount,
+            settle_on=settle if amount is not None else None,
+            cash_transaction_id=None if dry_run else event.transaction_id,
+            linked=transaction_id is not None and event.transaction_id is not None,
+            event_id=None if dry_run else event.id,
+            already_recorded=found,
+            dry_run=dry_run,
+            lot_id=(
+                written.linked.id
+                if written.linked is not None
+                else (opened.id if opened is not None and not dry_run else None)
+            ),
+            lot_linked=written.linked is not None,
+            lot_opened=opened is not None,
+            basis_filled=written.basis_filled,
+            cash_probe_overridden=written.cash_probe_overridden,
+            started_lot_tracking=written.started_lots,
+            unallocated_before_capture=written.unallocated_before_capture,
+        )
+
+    if not dry_run:
+        return outcome(*buy(funded_from, settle_on, transaction_id, force_cash), None)
+    with balances.suspend_marks(session):
+        savepoint = session.begin_nested()
+        try:
+            try:
+                return outcome(*buy(funded_from, settle_on, transaction_id, force_cash), None)
+            except trade_cash.CashAlreadyRecorded as found:
+                savepoint.rollback()
+                savepoint = session.begin_nested()
+                return outcome(*buy(trade_cash.NONE, None, None, False), found)
+        finally:
             savepoint.rollback()
 
 
@@ -1537,12 +2117,24 @@ def reverse_event(
             f"position event {original.id} is the cash in lieu of split {original.in_lieu_of}; "
             "reverse the split, which reverses its cash in lieu with it"
         )
-    if original.kind == core.SPLIT and original.reverses_id is None:
-        in_lieu = _standing_in_lieu(session, original)
-        if in_lieu is not None:
-            _reverse(session, account, position, in_lieu, note=note, token=token, today=today)
+    # A disposal that drew on a linked lot before its capture day changes the
+    # lot's count from the buy's date (decision 167): re-project from there.
+    in_lieu = (
+        _standing_in_lieu(session, original)
+        if original.kind == core.SPLIT and original.reverses_id is None
+        else None
+    )
+    undone = {original.id} | ({in_lieu.id} if in_lieu is not None else set())
+    _facts, book = _facts_and_book(session, position)
+    start = original.occurred_on
+    for d in book.disposals:
+        fact = book.lot(d.lot_id) if d.event_id in undone and d.lot_id else None
+        if fact is not None and fact.purchase is not None and d.on <= fact.purchase.captured_on:
+            start = min(start, fact.effective_on)
+    if in_lieu is not None:
+        _reverse(session, account, position, in_lieu, note=note, token=token, today=today)
     reversal = _reverse(session, account, position, original, note=note, token=token, today=today)
-    projection.project_account(session, account, from_date=original.occurred_on, today=today)
+    projection.project_account(session, account, from_date=start, today=today)
     return reversal
 
 
@@ -1593,6 +2185,7 @@ def _reverse(
     ).first()
     if already is not None:
         raise LedgerError(f"position event {original.id} is already reversed")
+    unfill = _linked_basis_to_release(session, position, original)
     # The cash goes with the shares (decision 103): undone before the reversal
     # row is written, which names the row that undid it.
     undone = trade_cash.undo(session, account, position, original, token=token)
@@ -1619,6 +2212,8 @@ def _reverse(
     )
     session.add(reversal)
     session.flush()
+    if unfill is not None:
+        _release_linked_basis(session, unfill, original, token)
     # A lot it opened goes with it (a lot is live while its opening event
     # is), refused while a disposal still draws on that lot; its
     # dispositions stay and count for nothing (decision 107).
@@ -1650,6 +2245,13 @@ def _reverse(
             ),
             **({"award_vest_id": str(unvested)} if unvested is not None else {}),
             **({"lots_retired": [str(i) for i in retired]} if retired else {}),
+            # A linked buy's lot stays (it was adopted): the link is released.
+            **(
+                {"link_released": str(original.links_lot_id)}
+                if original.links_lot_id is not None
+                else {}
+            ),
+            **({"basis_released": str(unfill.id)} if unfill is not None else {}),
         },
     )
     events.emit(
@@ -1667,6 +2269,57 @@ def _reverse(
         ),
     )
     return reversal
+
+
+def _linked_basis_to_release(
+    session: Session, position: Position, original: PositionEvent
+) -> Lot | None:
+    """The captured lot whose basis a linked buy filled (``basis_source``
+    ``event`` on an adopted lot comes only from that fill), which reversing
+    the buy sets back to unknown, so the corrected buy fills it again
+    (decision 167). Refused while a disposal draws on the lot: its basis came
+    from the buy, as reversing a buy that opened its lot is refused then."""
+    if original.links_lot_id is None:
+        return None
+    lot = session.get(Lot, original.links_lot_id)
+    if lot is None or lot.voided_at is not None or lot.basis_source != "event":
+        return None
+    _facts, book = _facts_and_book(session, position)
+    drawing = sorted({d.event_id for d in book.of(lot.id)})
+    if drawing:
+        raise LotRuleError(
+            "basis_locked",
+            f"lot {lot.id} took this buy's price as its basis and {len(drawing)} disposal(s) "
+            f"drew on it ({', '.join(str(e) for e in drawing)}); reverse them first, then "
+            "reverse the buy and record it again",
+        )
+    return lot
+
+
+def _release_linked_basis(
+    session: Session, lot: Lot, original: PositionEvent, token: ApiToken | None
+) -> None:
+    audit.record(
+        session,
+        actor_token_id=token.id if token else None,
+        action="lot.basis",
+        entity_type="lot",
+        entity_id=lot.id,
+        before={
+            "basis_per_share": str(lot.basis_per_share),
+            "cost_basis": str(lot.cost_basis),
+        },
+        after={
+            "basis_per_share": None,
+            "cost_basis": None,
+            "reverses_event_id": str(original.id),
+            "change": "buy_link_reversed",
+        },
+    )
+    lot.basis_per_share = None
+    lot.cost_basis = None
+    lot.basis_source = None
+    session.flush()
 
 
 def _retire_opened_lots(

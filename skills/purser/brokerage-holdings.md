@@ -2,9 +2,9 @@
 
 # Purser: brokerage holdings
 
-A brokerage account's holdings come **from SimpleFIN** (the default) or are
-**entered in Purser** (`holdings_source` `manual`, which an admin sets on the
-account). Amounts and quantities are decimal strings. Every write below needs
+A brokerage account's holdings come **from the bank feed** (SimpleFIN) or
+are **entered in Purser** (`holdings_source` `manual`, which an admin sets on
+the account). Amounts and quantities are decimal strings. Every write below needs
 the `write` scope; without it, tell the human the figures instead.
 
 ## Reading holdings
@@ -63,7 +63,11 @@ After each sync Purser may post a "Balance adjustment" on such an account
 balance less its holdings, for example when the broker sent a deposit but
 never its buy row. Leave it as it is; never offset it with a manual entry. The
 human can switch it off per account (`update_account(account,
-balance_true_up=false)`); past adjustments stay.
+balance_true_up=false)`); past adjustments stay. When `whats_new` lists one
+under `suspect_true_ups`, the adjustment equals what the rows it names would
+leave if they were imported with the wrong sign: tell the human, who checks
+those rows (the broker may have changed how it signs amounts); never correct
+them yourself.
 
 ## Holdings entered in Purser
 
@@ -82,6 +86,39 @@ or, with `value_out_of_range`, a share count to check. A conflict error means
 the position would hold shares on a day a closed position in that symbol held
 them or sold out: positions never overlap, so record the new one after the day
 the closed one sold out.
+
+## Purchases
+
+`record_buy(account, symbol, quantity, price, trade_date, fees=...)` records a
+purchase (the first one of a symbol opens its position).
+
+- Cash: `funded_from="cash"` when the cost left this account's cash (a buy
+  from the account's balance); the default `"none"` is for money from outside
+  it, such as a payroll plan deduction. `cash_already_recorded`,
+  `transaction_id` and `force_cash` work exactly as for a sale.
+- On a position that tracks lots, a purchase is ONE lot. When the broker's lot
+  list was already captured, the purchase is one of those lots: pass
+  `lot=<its reference or lot_id>` to link it (no second lot; the cash moves
+  as usual; an unknown lot basis takes the price paid). A `possible_duplicate`
+  refusal names the lots of that day: link the captured one that is this
+  purchase, never record a purchase already recorded again, and pass
+  `force_new_lot=true` only when it is a different purchase.
+  `link_not_absorbed` means no count from the broker dated between the
+  purchase and the lot's capture day includes the shares: record the
+  broker's count for such a day with `record_position`, then link; never
+  record the buy unlinked to get past it.
+- Otherwise the buy opens its lot: pass `lot_ref`, `plan` and `acquisition`
+  (`plan_purchase`, say) when the broker shows them. If not, a later
+  `upsert_lots` that lists the purchase gives its lot the reference and plan.
+  On a position that tracks no lots these are refused, because the first lot
+  starts lot tracking (earlier shares outside every lot, later sales naming
+  lots): ask the human before passing `start_lot_tracking=true`.
+- A linked buy's answer may list `unallocated_before_capture`: sales between
+  the purchase and the capture day recorded before the link, drawing on no
+  lot. Tell the human; reversing and recording them again (naming the lot)
+  is how they draw on it.
+- Run it with `dry_run=true` first when unsure, and tell the human the shares
+  before and after, the lot and the cash.
 
 ## Sales
 
@@ -151,6 +188,11 @@ basis_per_share | cost_basis, plan, acquisition}]}])`:
   trade_date, lots=[{lot: <reference or lot_id>, quantity}])`, or
   `record_transfer_out` when there was no sale), then capture again; never
   invent a price. Re-sending an applied capture is a no-op.
+- A purchase recorded before the capture without the broker's reference or
+  plan is matched by its date and shares (`assign_ref`, `assign_plan` in the
+  plan): no second lot. A `missing_from_capture` on a lot a buy opened, or a
+  `possible_duplicate` in a partial capture, means the buy's details differ
+  from the broker's (another date or quantity): check them with the human.
 
 On a position that tracks lots every `record_sale` names its lots (the
 broker's own lot choice when shown; else ask the human or use `lot_method`).
@@ -183,8 +225,8 @@ date. References are withheld from your answers unless you pass
 
 - A wrong vest: reverse it (`reverse_position_event`) and record it again with
   `record_vest`; the same lot reference may be reused.
-- A wrong buy is reversed the same way, but no MCP tool records one: recording
-  it again needs the REST API (`POST /positions/{id}/events`, `kind: "buy"`)
-  or the person.
+- A wrong buy: reverse it the same way (its cash goes with it) and record it
+  again with `record_buy`. A buy that opened its lot takes that lot with it;
+  one that linked a captured lot releases it, so link it again.
 - A wrongly adopted lot: `void_lot` (after reversing any sale that drew on
   it). A wrong basis: `correct_lot_basis`.

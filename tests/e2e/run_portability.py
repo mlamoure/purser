@@ -39,6 +39,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from run_docker import setup_code
+
 LABEL = "purser.hardening.disposable=true"
 ADMIN = {"email": "portability@example.com", "password": "synthetic-portability-password"}
 NARRATIVE = "Synthetic portability narrative"
@@ -112,7 +114,9 @@ def wait_app(url: str) -> None:
     for _ in range(120):
         try:
             with urllib.request.urlopen(url + "/healthz", timeout=3) as r:
-                if json.load(r) == {"status": "ok", "database": "ok"}:
+                # /healthz also names the build (#951); healthy is these two.
+                body = json.load(r)
+                if isinstance(body, dict) and body.get("status") == body.get("database") == "ok":
                     return
         except (OSError, urllib.error.URLError, ValueError):
             pass
@@ -161,8 +165,10 @@ def synthetic_qif(name: str, rows: int, seed: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def seed(client: Client, per_account: int) -> dict[str, Any]:
-    client.ok("POST", "/auth/setup", ADMIN)
+def seed(client: Client, per_account: int, setup_code: str | None) -> dict[str, Any]:
+    """``setup_code`` is what the source app printed at start (#657); a source
+    image that predates the code takes none."""
+    client.ok("POST", "/auth/setup", {**ADMIN, "setup_code": setup_code} if setup_code else ADMIN)
     account_map = {}
     for i, (name, type_, path) in enumerate(ACCOUNTS):
         client.ok("POST", "/accounts", {"name": name, "type": type_, "path": path})
@@ -295,7 +301,11 @@ def main() -> int:
         try:
             start(source, "src", args.source_image)
             began = time.monotonic()
-            before_facts = seed(Client(source.url), args.per_account)
+            before_facts = seed(
+                Client(source.url),
+                args.per_account,
+                setup_code(f"{prefix}-src-app", env=source.env),
+            )
             report["seed_seconds"] = round(time.monotonic() - began, 1)
             source_db = f"{prefix}-src-db"
             # The app writes as it runs (token use, sessions): stop it first.

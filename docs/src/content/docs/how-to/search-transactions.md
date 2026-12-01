@@ -1,13 +1,20 @@
 ---
-title: Search transactions
-description: One search syntax for the register's search box, the REST q parameter and the agent's search_transactions tool — words, phrases, field scopes, amounts, dates and statuses.
+title: Transactions and search
+description: The Transactions page lists every account's transactions; one search syntax serves its search box, the register's, the REST q parameter and the agent's search_transactions tool — words, phrases, field scopes, amounts, dates and statuses.
 ---
 
-The search box above every register, the **Search** page (every account at
-once, with the search in the address so you can bookmark it), the `q` parameter
-of `GET /transactions` and the `q` argument of the MCP tool
-`search_transactions` all read the same syntax. Every part of a search must match; there is no `OR`
+The **Transactions** page lists every account's transactions, newest first,
+with its filters and search in the address so you can bookmark a view (a
+link to the old `/search` page opens it; so does the sidebar's **Search every
+account** box, with your search). Its search box, the one above every register, the `q` parameter of `GET /transactions` and the `q` argument of the
+MCP tool `search_transactions` all read the same syntax. Every part of a search must match; there is no `OR`
 (run two searches instead).
+
+**Add transaction** on the page enters a row in an account you choose,
+before the bank reports it. On an account a bank feed fills, it is tagged
+**Manual entry** and stays out of the balance until the bank's row
+matches it; the status filter **Manual entry, not matched yet** finds
+those rows. How it settles: [Manual entry](../../explanation/matching/#manual-entry).
 
 ## Words and phrases
 
@@ -78,8 +85,9 @@ transfer searched across all accounts counts as both money out and money in.
 Amounts may be written with a currency sign and thousands separators
 (`amount:$1,200`).
 
-Without a `status:` the register shows pending and posted rows; `status:` and
-the register's status menu both apply. A search's date range also combines
+Without a `status:` the register and the Transactions page show pending and
+posted rows, with your entries still waiting for their bank row; `status:` and
+the status menu both apply. A search's date range also combines
 with the date fields beside the box.
 
 ## Examples

@@ -29,7 +29,7 @@ from purser.core import matching as core_matching
 from tests.test_transfers import Harness, _epoch, _event_count, two_account_payload
 
 # Opaque feed descriptors: no transfer keyword, no account name — only the
-# schedule can say these two rows are one transfer (decision 46's Fidelity case).
+# schedule can say these two rows are one transfer (decision 46's case).
 OUT_ROW = {
     "id": "sched-out",
     "posted": _epoch(20),
@@ -401,7 +401,12 @@ class TestScheduleSignal:
         assert _matches(migrated_engine, bill_id) == [(match_id, "confirmed", paid_by)]
         assert _row(migrated_engine, paid_by).status == "posted"
         (row,) = client.get("/transactions", params={"account": "assets.checking"}).json()["items"]
-        assert row["id"] == paid_by
+        # The bill was entered by hand, so the bank row took its category
+        # through a correction (decision 177): the register lists the
+        # replacement, whose reversal names the matched row.
+        head = client.get(f"/transactions/{row['id']}").json()
+        assert client.get(f"/transactions/{head['reverses_id']}").json()["reverses_id"] == paid_by
+        assert row["category_path"] == "expenses.utilities"
         assert row["is_transfer"] is False
         # A matched bill payment carries no linked bank rows: nothing to unlink.
         assert row["has_linked_originals"] is False

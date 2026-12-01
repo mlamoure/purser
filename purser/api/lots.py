@@ -72,6 +72,14 @@ def _handle_capture(exc: ledger.LedgerError) -> HTTPException:
 # ---------------------------------------------------------------------------
 
 
+class LotLinkOut(BaseModel):
+    """The standing buy that records a captured lot's purchase (decision 167)."""
+
+    event_id: uuid.UUID
+    occurred_on: date_type
+    transaction_id: uuid.UUID | None  # the buy's cash row, if it moved cash
+
+
 class LotOut(BaseModel):
     id: uuid.UUID
     position_id: uuid.UUID
@@ -93,6 +101,7 @@ class LotOut(BaseModel):
     opened_by_event_id: uuid.UUID | None
     capture_id: uuid.UUID | None
     award_vest_id: uuid.UUID | None
+    linked_by: LotLinkOut | None = None  # the buy that is this captured lot's purchase
     dispositions: int
     voided_at: datetime | None
 
@@ -120,6 +129,15 @@ class LotOut(BaseModel):
             opened_by_event_id=lot.opened_by_event_id,
             capture_id=lot.capture_id,
             award_vest_id=v.award_vest_id,
+            linked_by=(
+                LotLinkOut(
+                    event_id=v.linked_by.event_id,
+                    occurred_on=v.linked_by.occurred_on,
+                    transaction_id=v.linked_by.transaction_id,
+                )
+                if v.linked_by is not None
+                else None
+            ),
             dispositions=v.dispositions,
             voided_at=lot.voided_at,
         )
@@ -509,7 +527,12 @@ def capture_lots(
     (`retry`); the same holdings observed later record freshness only
     (`repeat_of`). A lower remaining quantity, an increase, a lot missing
     from a complete capture, a differing basis, an ambiguous identity or an
-    older capture is a conflict, never a sale, a deletion or an edit."""
+    older capture is a conflict, never a sale, a deletion or an edit. A row
+    that matches no lot takes the one lot a buy opened on its date with no
+    reference and no plan holding exactly its quantity (`assign_ref`,
+    `assign_plan`; `identity_collision` when the plan's slot is taken), and a
+    partial capture never adopts a new lot beside such a lot
+    (`possible_duplicate`; decision 167)."""
     capture = body.capture(account_id)
     try:
         if body.dry_run:

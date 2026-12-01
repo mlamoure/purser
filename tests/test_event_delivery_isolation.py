@@ -336,13 +336,16 @@ class TestFailureIsolation:
         (notice,) = receiver.bodies("terminated")
         assert notice["error"]["code"] == service.UNSUPPORTED
 
-    def test_an_unreadable_row_is_faulted_and_the_rest_proceed(
+    def test_an_unreadable_row_is_held_then_faulted_and_the_rest_proceed(
         self,
         world: TestClient,  # noqa: F811
         admin_hook: AdminReceiver,
         agent: tuple[service.Caller, Receiver],
         migrated_engine: Engine,
     ) -> None:
+        """A row that cannot be read is held and retried (#735), and ends as
+        ``faulted`` only once that has lasted UNREADABLE_GRACE; the healthy
+        subscription and the admin webhooks go on throughout."""
         caller, receiver = agent
         _subscribe(caller, receiver.secrets[0], arguments={"min_amount": "5"})
         healthy = _subscribe(caller, receiver.secrets[0])
@@ -362,8 +365,24 @@ class TestFailureIsolation:
             for r in world.get("/events/subscriptions", params={"include_ended": True}).json()
         }
         assert rows[healthy["id"]]["status"] == "active"
-        assert [r["end_reason"] for h, r in rows.items() if h != healthy["id"]] == ["faulted"]
+        assert [r["status"] for h, r in rows.items() if h != healthy["id"]] == ["active"]
         assert [b["data"]["transaction_id"] for b in receiver.bodies()] == [tx]
+        with migrated_engine.begin() as conn:  # still unreadable a day later
+            conn.execute(
+                text(
+                    "UPDATE event_subscriptions SET unreadable_since = unreadable_since"
+                    " - :grace - interval '1 minute' WHERE unreadable_since IS NOT NULL"
+                ),
+                {"grace": service.UNREADABLE_GRACE},
+            )
+        _deliver(world)
+        rows = {
+            r["handle"]: r
+            for r in world.get("/events/subscriptions", params={"include_ended": True}).json()
+        }
+        assert rows[healthy["id"]]["status"] == "active"
+        assert [r["end_reason"] for h, r in rows.items() if h != healthy["id"]] == ["faulted"]
+        self._admin_once(admin_hook, migrated_engine)
 
 
 # -- finding 4: the real callback client ------------------------------------------

@@ -220,6 +220,69 @@ class TestFanOutCursor:
         assert len(receiver.received) == 1
 
 
+class TestDeliveryOrder:
+    """#907: deliveries made in one fan-out share created_at (the
+    transaction's now()). The admin pass must still send them in event order,
+    whatever order Postgres finds the rows in on disk."""
+
+    def test_one_fan_outs_deliveries_go_out_in_event_order_wherever_the_rows_sit(
+        self,
+        seeded: None,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        import purser.db
+        from purser import webhooks
+
+        hook = client.post(
+            "/webhooks", json={"url": "https://order.example/hook", "event_types": ["*"]}
+        )
+        assert hook.status_code == 201, hook.text
+        spent = [_spend(client, f"-{n}.00") for n in (1, 2, 3)]
+        with purser.db.get_sessionmaker()() as session:
+            webhooks.fan_out(session)  # queued, not sent: one transaction
+            session.commit()
+        first_event = "SELECT id FROM events WHERE type = 'transaction.posted' AND entity_id = :tx"
+        with migrated_engine.begin() as conn:
+            created = conn.execute(
+                text(
+                    "SELECT count(DISTINCT d.created_at) FROM webhook_deliveries d"
+                    " JOIN events e ON e.id = d.event_id WHERE e.type = 'transaction.posted'"
+                )
+            ).scalar_one()
+            assert created == 1  # the tie this test is about
+            # Move the first event's delivery to the end of the table with every
+            # value unchanged: what an update, a vacuum or reused free space
+            # can do on its own.
+            where = f" WHERE subscription_id IS NOT NULL AND event_id IN ({first_event})"
+            conn.execute(
+                text(
+                    "CREATE TEMP TABLE moved ON COMMIT DROP AS SELECT * FROM webhook_deliveries"
+                    + where
+                ),
+                {"tx": spent[0]},
+            )
+            conn.execute(text("DELETE FROM webhook_deliveries" + where), {"tx": spent[0]})
+            conn.execute(text("INSERT INTO webhook_deliveries SELECT * FROM moved"))
+        receiver = Receiver()
+        _patch_http(monkeypatch, receiver.transport())
+        assert client.post("/webhooks/deliver").json()["delivered"] >= 3
+        posted = [
+            body["entity_id"]
+            for body in (json.loads(r.content) for r in receiver.received)
+            if body["type"] == "transaction.posted"
+        ]
+        assert posted == spent
+        # The delivery log lists the same rows newest first, in event order.
+        with migrated_engine.connect() as conn:
+            event_of = {
+                str(conn.execute(text(first_event), {"tx": tx}).scalar_one()): tx for tx in spent
+            }
+        log = client.get(f"/webhooks/{hook.json()['id']}/deliveries").json()
+        assert [event_of[r["event_id"]] for r in log if r["event_id"] in event_of] == spent[::-1]
+
+
 def _corrupt_secret(migrated_engine: Engine, subscription_id: str) -> None:
     """Simulate a rotated/lost Fernet key: the stored secret no longer decrypts."""
     with migrated_engine.begin() as conn:
@@ -303,9 +366,25 @@ class TestPoisonDelivery:
                     )
                 )
 
+        # A value that does not decrypt is retried for a day before it is
+        # given up (#757: a key rotation may have restarted the API first).
+        (delivery,) = client.get(f"/webhooks/{sub['id']}/deliveries").json()
+        assert delivery["status"] == "pending"
+        assert delivery["attempts"] == MAX_ATTEMPTS
+        assert delivery["unreadable_since"] is not None
+        with migrated_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE webhook_deliveries SET next_attempt_at = now(),"
+                    " unreadable_since = unreadable_since - interval '25 hours'"
+                    " WHERE status = 'pending'"
+                )
+            )
+        client.post("/webhooks/deliver")
         (delivery,) = client.get(f"/webhooks/{sub['id']}/deliveries").json()
         assert delivery["status"] == "failed"
-        assert delivery["attempts"] == MAX_ATTEMPTS
+        assert delivery["attempts"] == MAX_ATTEMPTS + 1
+        assert delivery["unreadable_since"] is not None  # skipped, not refused
         assert receiver.received == []  # decryption fails before any HTTP call
 
 
@@ -313,14 +392,15 @@ class TestBillLate:
     def test_late_bill_event_fires_from_aging(
         self, seeded: None, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # An expected bill dated 4 days ago, never matched.
+        # An expected bill entered by hand dated 8 days ago, never matched:
+        # past the matcher's 5-day date window plus 2 days, so it is late (#824).
         resp = client.post(
             "/transactions",
             json={
                 "account": "assets.checking",
                 "category": "expenses.dining",
                 "amount": "-60.00",
-                "date": (today() - timedelta(days=4)).isoformat(),
+                "date": (today() - timedelta(days=8)).isoformat(),
                 "payee": "Trash Service",
                 "status": "expected",
             },
@@ -332,7 +412,7 @@ class TestBillLate:
         rows = client.get("/events", params={"type": "bill.late"}).json()
         (event,) = rows
         assert event["entity_id"] == tx_id
-        assert event["payload"]["aging_days"] == 4
+        assert event["payload"]["aging_days"] == 8
 
         # Deduped: the same late bill does not re-emit.
         stats = client.post("/webhooks/deliver").json()

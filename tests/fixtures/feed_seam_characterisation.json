@@ -1,0 +1,1784 @@
+{
+ "brokerage_true_ups": [
+  [
+   "assets.seam_brokerage",
+   "fetch:f2_v2",
+   "tx#23"
+  ]
+ ],
+ "events": [
+  {
+   "entity": "account:assets.seam_brokerage",
+   "payload": {
+    "account_id": "account:assets.seam_brokerage",
+    "amount": "-150.0000",
+    "as_of": "2026-06-15",
+    "currency": "USD",
+    "holdings_value": "5000.0000",
+    "path": "assets.seam_brokerage",
+    "postings_before": "750.0000",
+    "raw_fetch_id": "fetch:f2_v2",
+    "reported": "5600.0000",
+    "transaction_id": "tx#23"
+   },
+   "type": "account.balance_adjusted"
+  },
+  {
+   "entity": "account:assets.seam_checking",
+   "payload": {
+    "account": "assets.seam_checking",
+    "balance_date": "2026-06-10",
+    "currency": "USD",
+    "delta": "1198.5000",
+    "ledger_pending": "1156.5000",
+    "ledger_posted": "1211.5000",
+    "mode": "posted_only",
+    "raw_fetch_id": "fetch:f1_v1",
+    "reported": "2410.00"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "account:assets.seam_checking",
+   "payload": {
+    "account": "assets.seam_checking",
+    "balance_date": "2026-06-15",
+    "currency": "USD",
+    "delta": "1150.2500",
+    "ledger_pending": "1133.7500",
+    "ledger_posted": "1152.0000",
+    "mode": "posted_only",
+    "raw_fetch_id": "fetch:f2_v2",
+    "reported": "2302.25"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "account:assets.seam_checking",
+   "payload": {
+    "account": "assets.seam_checking",
+    "balance_date": "2026-06-25",
+    "currency": "USD",
+    "delta": "1300.2500",
+    "ledger_pending": "983.5000",
+    "ledger_posted": "983.5000",
+    "mode": "posted_only",
+    "raw_fetch_id": "fetch:f4_v2",
+    "reported": "2283.75"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "account:assets.seam_savings",
+   "payload": {
+    "account_id": "account:assets.seam_savings",
+    "amount": "800.0000",
+    "bank_balance": "812.5000",
+    "bank_balance_date": "2026-06-15",
+    "basis": "pending_inclusive",
+    "currency": "USD",
+    "date": "2026-06-10",
+    "path": "assets.seam_savings",
+    "previous_amount": "0.0000",
+    "raw_fetch_id": "fetch:f2_v2",
+    "reason": "set",
+    "transaction_id": "tx#16"
+   },
+   "type": "account.starting_balance_set"
+  },
+  {
+   "entity": "account:liabilities.seam_card",
+   "payload": {
+    "account": "liabilities.seam_card",
+    "account_id": "account:liabilities.seam_card",
+    "count": 1,
+    "feed_invert": true,
+    "first_date": "2026-06-04",
+    "imported": 0,
+    "last_date": "2026-06-04",
+    "pairs": [
+     {
+      "date": "2026-06-04",
+      "now": "-45.0000",
+      "original_id": "tx#6",
+      "outcome": "skipped",
+      "was": "45.0000"
+     }
+    ],
+    "raw_fetch_id": "fetch:f4_v2",
+    "skipped": 1,
+    "suggestion_id": "uuid#67"
+   },
+   "type": "feed.sign_changed"
+  },
+  {
+   "entity": "account:liabilities.seam_card",
+   "payload": {
+    "account": "liabilities.seam_card",
+    "balance_date": "2026-06-10",
+    "currency": "USD",
+    "delta": "-310.0000",
+    "ledger_pending": "155.0000",
+    "ledger_posted": "155.0000",
+    "mode": "pending_inclusive",
+    "raw_fetch_id": "fetch:f1_v1",
+    "reported": "-155.00"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "account:liabilities.seam_card",
+   "payload": {
+    "account": "liabilities.seam_card",
+    "balance_date": "2026-06-15",
+    "currency": "USD",
+    "delta": "-250.0000",
+    "ledger_pending": "125.0000",
+    "ledger_posted": "125.0000",
+    "mode": "pending_inclusive",
+    "raw_fetch_id": "fetch:f2_v2",
+    "reported": "-125.00"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "account:liabilities.seam_card",
+   "payload": {
+    "account": "liabilities.seam_card",
+    "balance_date": "2026-06-25",
+    "currency": "USD",
+    "delta": "-20.0000",
+    "ledger_pending": "137.7500",
+    "ledger_posted": "137.7500",
+    "mode": "pending_inclusive",
+    "raw_fetch_id": "fetch:f4_v2",
+    "reported": "117.75"
+   },
+   "type": "balance.drift"
+  },
+  {
+   "entity": "connection",
+   "payload": {
+    "code": "con.auth",
+    "conn_id": "SEAM-CONN-1",
+    "institution": "Seam Example Bank",
+    "message": "Seam Example Bank needs you to sign in again"
+   },
+   "type": "feed.auth_required"
+  },
+  {
+   "entity": "tx#0",
+   "payload": {
+    "date": "2026-05-15",
+    "description": "SEAM HARDWARE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#1",
+   "payload": {
+    "date": "2026-05-20",
+    "description": "SEAM HARDWARE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#10",
+   "payload": {
+    "date": "2026-06-06",
+    "description": "Transfer: SEAM CARD AUTOPAY / SEAM CARD PAYMENT THANK YOU"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#10",
+   "payload": {
+    "incoming_id": "tx#9",
+    "incoming_status": "posted",
+    "outgoing_id": "tx#8",
+    "outgoing_status": "posted",
+    "pair_key": "tx#8:tx#9",
+    "signal": "name"
+   },
+   "type": "transfer.auto_linked"
+  },
+  {
+   "entity": "tx#11",
+   "payload": {
+    "date": "2026-06-07",
+    "description": "SEAM UTILITY REF 884213"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#12",
+   "payload": {
+    "date": "2026-06-08",
+    "description": "SEAM MARKET"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#14",
+   "payload": {
+    "date": "2026-06-09",
+    "description": "SEAM COFFEE HOUSE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#16",
+   "payload": {
+    "date": "2026-06-10",
+    "description": "Balance before the first transaction, from the bank's reported balance"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#17",
+   "payload": {
+    "date": "2026-06-10",
+    "description": "SEAM FUEL 0042"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#18",
+   "payload": {
+    "date": "2026-06-11",
+    "description": "SEAM INTEREST"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#19",
+   "payload": {
+    "date": "2026-06-12",
+    "description": "SEAM BROKER DEPOSIT"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#2",
+   "payload": {
+    "date": "2026-06-01",
+    "description": "SEAM BROKER DEPOSIT"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#20",
+   "payload": {
+    "date": "2026-06-12",
+    "description": "SEAM CAFE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#21",
+   "payload": {
+    "date": "2026-06-14",
+    "description": "SEAM DELI"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#23",
+   "payload": {
+    "date": "2026-06-15",
+    "description": "Invested cash: the broker's balance less its holdings"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#24",
+   "payload": {
+    "date": "2026-06-20",
+    "description": "SEAM BANK FEE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#25",
+   "payload": {
+    "date": "2026-06-21",
+    "description": "SEAM NEWSSTAND"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#3",
+   "payload": {
+    "date": "2026-06-02",
+    "description": "SEAM COFFEE HOUSE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#4",
+   "payload": {
+    "date": "2026-06-03",
+    "description": "SEAM PARKING LOT"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#5",
+   "payload": {
+    "date": "2026-06-03",
+    "description": "SEAM PARKING LOT"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#6",
+   "payload": {
+    "date": "2026-06-04",
+    "description": "SEAM BOOKSTORE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#7",
+   "payload": {
+    "date": "2026-06-05",
+    "description": "SEAM EMPLOYER PAYROLL"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#8",
+   "payload": {
+    "date": "2026-06-06",
+    "description": "SEAM CARD AUTOPAY"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#9",
+   "payload": {
+    "date": "2026-06-06",
+    "description": "SEAM CARD PAYMENT THANK YOU"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "uuid#67",
+   "payload": {
+    "account": "liabilities.seam_card",
+    "confidence": null,
+    "count": 1,
+    "kind": "sign_change",
+    "source": "detected"
+   },
+   "type": "suggestion.created"
+  }
+ ],
+ "holdings": [
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-10",
+   "cost_basis": "3500.0000",
+   "market_value": "4000.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-10",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-15",
+   "cost_basis": "3500.0000",
+   "market_value": "4000.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-15",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-25",
+   "cost_basis": "3500.0000",
+   "market_value": "4100.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-25",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  }
+ ],
+ "holdings_after_replay": [
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-10",
+   "cost_basis": "3500.0000",
+   "market_value": "4000.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-10",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-15",
+   "cost_basis": "3500.0000",
+   "market_value": "4000.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-15",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-25",
+   "cost_basis": "3500.0000",
+   "market_value": "4100.0000",
+   "quantity": "10.000000",
+   "source": "feed",
+   "symbol": "AAAX"
+  },
+  {
+   "account": "assets.seam_brokerage",
+   "as_of": "2026-06-25",
+   "cost_basis": null,
+   "market_value": "1000.0000",
+   "quantity": "5.000000",
+   "source": "feed",
+   "symbol": "BBBX"
+  }
+ ],
+ "ledger": [
+  {
+   "content_hash": "identity:a7d39619c75ada322bd5012afb21ed3e82328957a4b4e09c26e5dd46b5ed5f20",
+   "date": "2026-05-15",
+   "description": "SEAM HARDWARE",
+   "label": "tx#0",
+   "origin": "import",
+   "payee": "SEAM HARDWARE",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-75.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "75.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f3_gap",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:a64142cf83d743966322e695a46acae495745d08a0f35e3b5d9d9736022e5266",
+   "date": "2026-05-20",
+   "description": "SEAM HARDWARE",
+   "label": "tx#1",
+   "origin": "import",
+   "payee": "SEAM HARDWARE",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-75.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "75.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f3_gap",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:e4fc191e102728d05af931440df947aeee76869c8913c9d3c46040aad0ea5d8f",
+   "date": "2026-06-01",
+   "description": "SEAM BROKER DEPOSIT",
+   "label": "tx#2",
+   "origin": "import",
+   "payee": "SEAM BROKER DEPOSIT",
+   "postings": [
+    [
+     "assets.seam_brokerage",
+     "250.0000",
+     "USD",
+     null
+    ],
+    [
+     "income.uncategorized",
+     "-250.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:a5a1ab4846380b367f30d09fd0c51340f0fa5cce3d3a86f35203311e46887892",
+   "date": "2026-06-02",
+   "description": "SEAM COFFEE HOUSE",
+   "label": "tx#3",
+   "origin": "import",
+   "payee": "Seam Coffee",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-4.5000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "4.5000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:87b2c8be0b758a1cfc30b0c1223799c76fe0c77d45382bcda59878f792e31ccb",
+   "date": "2026-06-03",
+   "description": "SEAM PARKING LOT",
+   "label": "tx#4",
+   "origin": "import",
+   "payee": "SEAM PARKING LOT",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-12.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "12.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:b82e652955cddb05f800349e653d8c6d19c96afe9145687d4bf6bb0c4096844d",
+   "date": "2026-06-03",
+   "description": "SEAM PARKING LOT",
+   "label": "tx#5",
+   "origin": "import",
+   "payee": "SEAM PARKING LOT",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-12.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "12.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:573fde60984ef7a55b84182c54f5c3a5afb3af710438399c204467df844e863e",
+   "date": "2026-06-04",
+   "description": "SEAM BOOKSTORE",
+   "label": "tx#6",
+   "origin": "import",
+   "payee": "SEAM BOOKSTORE",
+   "postings": [
+    [
+     "expenses.uncategorized",
+     "45.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_card",
+     "-45.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:ed06822804bfa338e1d2a9390082bccb476354fa9339d9fafb098c6531e69c9b",
+   "date": "2026-06-05",
+   "description": "SEAM EMPLOYER PAYROLL",
+   "label": "tx#7",
+   "origin": "import",
+   "payee": "SEAM EMPLOYER PAYROLL",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "1500.0000",
+     "USD",
+     null
+    ],
+    [
+     "income.uncategorized",
+     "-1500.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:0a53cbdd7dfc136fd9749cdd37b5576917b4e1c4ba927a81005a2700ff550de9",
+   "date": "2026-06-06",
+   "description": "SEAM CARD AUTOPAY",
+   "label": "tx#8",
+   "origin": "import",
+   "payee": "SEAM CARD AUTOPAY",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-200.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "200.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "void",
+   "superseded_by": "tx#10"
+  },
+  {
+   "content_hash": "identity:8a062d9013d626164ff67666b197dbb060957097643c5ce4014a9e55c35f2b2c",
+   "date": "2026-06-06",
+   "description": "SEAM CARD PAYMENT THANK YOU",
+   "label": "tx#9",
+   "origin": "import",
+   "payee": "SEAM CARD PAYMENT THANK YOU",
+   "postings": [
+    [
+     "income.uncategorized",
+     "-200.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_card",
+     "200.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "void",
+   "superseded_by": "tx#10"
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-06",
+   "description": "Transfer: SEAM CARD AUTOPAY / SEAM CARD PAYMENT THANK YOU",
+   "label": "tx#10",
+   "origin": "system",
+   "payee": null,
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-200.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_card",
+     "200.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": null,
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:44dd0535c4b82cfb7df2b0ca475d312aaeca1a03b8304d9ef2777cf0eaa08d6d",
+   "date": "2026-06-07",
+   "description": "SEAM UTILITY REF 884213",
+   "label": "tx#11",
+   "origin": "import",
+   "payee": "SEAM UTILITY REF 884213",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-60.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "60.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:ae45617ca4801ad8f6bf44c2c610e5e02eb6f61ef87496521fa84040d8e5be95",
+   "date": "2026-06-08",
+   "description": "SEAM MARKET",
+   "label": "tx#12",
+   "origin": "import",
+   "payee": "SEAM MARKET",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-20.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "20.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-08",
+   "description": "SEAM MARKET",
+   "label": "tx#13",
+   "origin": "import",
+   "payee": "SEAM MARKET",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-20.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "20.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "void",
+   "superseded_by": "tx#12"
+  },
+  {
+   "content_hash": "identity:a90c55dde991593f4a745cd5c4fe944c998f70407d098e998632bf9f1bac5bca",
+   "date": "2026-06-09",
+   "description": "SEAM COFFEE HOUSE",
+   "label": "tx#14",
+   "origin": "import",
+   "payee": "Seam Coffee",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-4.5000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "4.5000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:a9e1d07e83b81f591f7bae2c7db9f24b34e14fccf08379e6f4d26b8dcb3579cd",
+   "date": "2026-06-09",
+   "description": "SEAM FUEL PENDING",
+   "label": "tx#15",
+   "origin": "import",
+   "payee": "SEAM FUEL PENDING",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-35.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "35.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f1_v1",
+   "status": "void",
+   "superseded_by": "tx#17"
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-10",
+   "description": "Balance before the first transaction, from the bank's reported balance",
+   "label": "tx#16",
+   "origin": "system",
+   "payee": "Starting balance",
+   "postings": [
+    [
+     "assets.seam_savings",
+     "800.0000",
+     "USD",
+     null
+    ],
+    [
+     "equity.opening_balances",
+     "-800.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": null,
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:22b7bea7f345effc2682dcee183700b3070f2aca08d66a42047779834eb579b8",
+   "date": "2026-06-10",
+   "description": "SEAM FUEL 0042",
+   "label": "tx#17",
+   "origin": "import",
+   "payee": "SEAM FUEL 0042",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-35.0000",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "35.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:646ae9abd5ff4161ff236bf0cb7cd533d6b0bfa79ea6c50962b52c8e11f82e0f",
+   "date": "2026-06-11",
+   "description": "SEAM INTEREST",
+   "label": "tx#18",
+   "origin": "import",
+   "payee": "SEAM INTEREST",
+   "postings": [
+    [
+     "assets.seam_savings",
+     "12.5000",
+     "USD",
+     null
+    ],
+    [
+     "income.uncategorized",
+     "-12.5000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:e954be4619611ffaa7cb0c5f1adfeeeb669f9668df6af48726130c6dbc016015",
+   "date": "2026-06-12",
+   "description": "SEAM BROKER DEPOSIT",
+   "label": "tx#19",
+   "origin": "import",
+   "payee": "SEAM BROKER DEPOSIT",
+   "postings": [
+    [
+     "assets.seam_brokerage",
+     "500.0000",
+     "USD",
+     null
+    ],
+    [
+     "income.uncategorized",
+     "-500.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:324d85ed5128383aa646e7bd843538b81c224b7fe7404d6838a4cbe4f93ad92d",
+   "date": "2026-06-12",
+   "description": "SEAM CAFE",
+   "label": "tx#20",
+   "origin": "import",
+   "payee": "SEAM CAFE",
+   "postings": [
+    [
+     "expenses.uncategorized",
+     "30.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_card",
+     "-30.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:89e1d769b537fecaebd99158758f468fa30c634c39a083d6550cc2c61505aed1",
+   "date": "2026-06-14",
+   "description": "SEAM DELI",
+   "label": "tx#21",
+   "origin": "import",
+   "payee": "SEAM DELI",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-18.2500",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "18.2500",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f4_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-14",
+   "description": "SEAM DELI",
+   "label": "tx#22",
+   "origin": "import",
+   "payee": "SEAM DELI",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-18.2500",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "18.2500",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f2_v2",
+   "status": "void",
+   "superseded_by": "tx#21"
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-15",
+   "description": "Invested cash: the broker's balance less its holdings",
+   "label": "tx#23",
+   "origin": "system",
+   "payee": "Balance adjustment",
+   "postings": [
+    [
+     "assets.seam_brokerage",
+     "-150.0000",
+     "USD",
+     null
+    ],
+    [
+     "equity.securities",
+     "150.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": null,
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:98399b5bb2fee3ae798c22384cd60885bed41d55908cd427f903a0d17c2e1f30",
+   "date": "2026-06-20",
+   "description": "SEAM BANK FEE",
+   "label": "tx#24",
+   "origin": "import",
+   "payee": "SEAM BANK FEE",
+   "postings": [
+    [
+     "assets.seam_checking",
+     "-0.2500",
+     "USD",
+     null
+    ],
+    [
+     "expenses.uncategorized",
+     "0.2500",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f4_v2",
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
+   "content_hash": "identity:546f443c3d86d01b38e1dd9620bcc22e285d5197cb26d93f232bdcc055bd9543",
+   "date": "2026-06-21",
+   "description": "SEAM NEWSSTAND",
+   "label": "tx#25",
+   "origin": "import",
+   "payee": "SEAM NEWSSTAND",
+   "postings": [
+    [
+     "income.uncategorized",
+     "-12.7500",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_card",
+     "12.7500",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": "fetch:f4_v2",
+   "status": "posted",
+   "superseded_by": null
+  }
+ ],
+ "ledger_after_replay_matches": true,
+ "readers": {
+  "bank_snapshot": {
+   "age_days": 1,
+   "available_balance": null,
+   "available_balance_status": "missing",
+   "balance": "Decimal:2283.75",
+   "balance_at": "2026-06-25T13:00:00+00:00",
+   "balance_date": "2026-06-25",
+   "comparison": {
+    "basis": "posted_only",
+    "basis_learned": "posted_only",
+    "basis_pinned": false,
+    "difference": "Decimal:1300.2500",
+    "ledger_balance": "Decimal:983.5000",
+    "ledger_cutoff": "all_recorded_dates",
+    "matches_either_basis": false,
+    "pending_inclusive_balance": "Decimal:983.5000",
+    "posted_balance": "Decimal:983.5000"
+   },
+   "comparison_unavailable": null,
+   "currency": "USD",
+   "fetched_at": "2026-06-25T14:00:00+00:00",
+   "freshness": "fresh",
+   "kind": "latest",
+   "source": "simplefin",
+   "status": "ok",
+   "time_precision": "timestamp"
+  },
+  "connection_health": [
+   {
+    "backfill_complete": false,
+    "backfill_cursor": null,
+    "id": "connection",
+    "last_errors": [
+     "Seam Example Bank needs you to sign in again"
+    ],
+    "last_issues": [
+     {
+      "account_id": null,
+      "code": "con.auth",
+      "conn_id": "SEAM-CONN-1",
+      "msg": "Seam Example Bank needs you to sign in again"
+     }
+    ],
+    "protocol_version": 2,
+    "provider": "simplefin",
+    "status": "active"
+   }
+  ],
+  "current_feed": {
+   "bank_name": "Seam Everyday Checking",
+   "delivered": true,
+   "institution": "Seam Example Bank"
+  },
+  "discover_accounts": [
+   {
+    "ambiguous": false,
+    "available_balance": null,
+    "balance": "2283.75",
+    "balance_date": "2026-06-25",
+    "conn_id": "SEAM-CONN-1",
+    "currency": "USD",
+    "drift": "1300.2500",
+    "drift_basis": "posted_only",
+    "drift_basis_learned": "posted_only",
+    "drift_basis_pinned": false,
+    "external_id": "SEAM-CHK",
+    "ignored": false,
+    "ledger_balance": "983.5000",
+    "mapped_account_id": "account:assets.seam_checking",
+    "mapped_account_name": "Seam Everyday Checking",
+    "mapped_account_path": "assets.seam_checking",
+    "name": "Seam Everyday Checking",
+    "org": "Seam Example Bank",
+    "proposal": null
+   },
+   {
+    "ambiguous": false,
+    "available_balance": null,
+    "balance": "117.75",
+    "balance_date": "2026-06-25",
+    "conn_id": "SEAM-CONN-1",
+    "currency": "USD",
+    "drift": "-20.0000",
+    "drift_basis": "pending_inclusive",
+    "drift_basis_learned": "pending_inclusive",
+    "drift_basis_pinned": false,
+    "external_id": "SEAM-CARD",
+    "ignored": false,
+    "ledger_balance": "137.7500",
+    "mapped_account_id": "account:liabilities.seam_card",
+    "mapped_account_name": "Seam Rewards Card",
+    "mapped_account_path": "liabilities.seam_card",
+    "name": "Seam Rewards Card",
+    "org": "Seam Example Bank",
+    "proposal": null
+   },
+   {
+    "ambiguous": false,
+    "available_balance": null,
+    "balance": "5700.00",
+    "balance_date": "2026-06-25",
+    "conn_id": "SEAM-CONN-1",
+    "currency": "USD",
+    "drift": null,
+    "drift_basis": null,
+    "drift_basis_learned": null,
+    "drift_basis_pinned": false,
+    "external_id": "SEAM-BRK",
+    "ignored": false,
+    "ledger_balance": null,
+    "mapped_account_id": "account:assets.seam_brokerage",
+    "mapped_account_name": "Seam Brokerage",
+    "mapped_account_path": "assets.seam_brokerage",
+    "name": "Seam Brokerage",
+    "org": "Seam Example Bank",
+    "proposal": null
+   }
+  ],
+  "inventory": {
+   "connection_id": "connection",
+   "last_sync_at": null,
+   "logins": [
+    {
+     "accounts": [
+      {
+       "account": "assets.seam_checking",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": "SEAM-CHK",
+       "holdings": 0,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Everyday Checking",
+       "ref": "ref:SEAM-CHK",
+       "stale": false,
+       "transactions": 3
+      },
+      {
+       "account": "liabilities.seam_card",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": "SEAM-CARD",
+       "holdings": 0,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Rewards Card",
+       "ref": "ref:SEAM-CARD",
+       "stale": false,
+       "transactions": 2
+      },
+      {
+       "account": "assets.seam_brokerage",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": "SEAM-BRK",
+       "holdings": 2,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Brokerage",
+       "ref": "ref:SEAM-BRK",
+       "stale": false,
+       "transactions": 0
+      }
+     ],
+     "conn_id": "SEAM-CONN-1",
+     "institution": "Seam Example Bank",
+     "issue": {
+      "code": "con.auth",
+      "message": "Seam Example Bank needs you to sign in again"
+     },
+     "url": "https://bank.example.com"
+    }
+   ],
+   "protocol_version": 2,
+   "stale_days": 4,
+   "status": "active"
+  },
+  "inventory_redacted": {
+   "connection_id": null,
+   "last_sync_at": null,
+   "logins": [
+    {
+     "accounts": [
+      {
+       "account": "assets.seam_checking",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": null,
+       "holdings": 0,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Everyday Checking",
+       "ref": "ref:SEAM-CHK",
+       "stale": false,
+       "transactions": 3
+      },
+      {
+       "account": "liabilities.seam_card",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": null,
+       "holdings": 0,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Rewards Card",
+       "ref": "ref:SEAM-CARD",
+       "stale": false,
+       "transactions": 2
+      },
+      {
+       "account": "assets.seam_brokerage",
+       "ambiguous": false,
+       "balance_date": "2026-06-25",
+       "closed": false,
+       "connected": true,
+       "days_since_balance": 1,
+       "external_id": null,
+       "holdings": 2,
+       "ignored": false,
+       "issue": null,
+       "name": "Seam Brokerage",
+       "ref": "ref:SEAM-BRK",
+       "stale": false,
+       "transactions": 0
+      }
+     ],
+     "conn_id": null,
+     "institution": "Seam Example Bank",
+     "issue": {
+      "code": "con.auth",
+      "message": "Seam Example Bank needs you to sign in again"
+     },
+     "url": "https://bank.example.com"
+    }
+   ],
+   "protocol_version": 2,
+   "stale_days": 4,
+   "status": "active"
+  },
+  "proposal_for_unmapped": null
+ },
+ "replay": {
+  "fetches_replayed": 4,
+  "holdings_skipped_manual": 0,
+  "holdings_snapshots": 0,
+  "imported": 0,
+  "linked_trade_cash": 0,
+  "manual_period_rows_deleted": 0,
+  "manual_period_tombstones": 0,
+  "sign_changed": 1,
+  "skipped": 25,
+  "skipped_ambiguous_accounts": 0,
+  "skipped_before_feed_start": 1,
+  "skipped_masked_duplicate": 1,
+  "skipped_redescribed": 1,
+  "skipped_sign_changed": 1,
+  "skipped_trade_cash_pending": 0,
+  "skipped_zero_amount": 1,
+  "transfers_absorbed": 0,
+  "transfers_auto_linked": 0,
+  "unmapped_accounts": 0,
+  "voided_pendings": 0
+ },
+ "row_identities": {
+  "f1_v1": {
+   "SEAM-BRK": [
+    "identity:e4fc191e102728d05af931440df947aeee76869c8913c9d3c46040aad0ea5d8f"
+   ],
+   "SEAM-CARD": [
+    "identity:573fde60984ef7a55b84182c54f5c3a5afb3af710438399c204467df844e863e",
+    "identity:8a062d9013d626164ff67666b197dbb060957097643c5ce4014a9e55c35f2b2c"
+   ],
+   "SEAM-CHK": [
+    "identity:a5a1ab4846380b367f30d09fd0c51340f0fa5cce3d3a86f35203311e46887892",
+    "identity:b82e652955cddb05f800349e653d8c6d19c96afe9145687d4bf6bb0c4096844d",
+    "identity:87b2c8be0b758a1cfc30b0c1223799c76fe0c77d45382bcda59878f792e31ccb",
+    "identity:ed06822804bfa338e1d2a9390082bccb476354fa9339d9fafb098c6531e69c9b",
+    "identity:ae45617ca4801ad8f6bf44c2c610e5e02eb6f61ef87496521fa84040d8e5be95",
+    "identity:a9e1d07e83b81f591f7bae2c7db9f24b34e14fccf08379e6f4d26b8dcb3579cd",
+    "identity:b7aeffd1c8a9783118d0c7f0cf91c5f8dfe5852c649859b07d1c5f2ebf1e4fcb",
+    "identity:44dd0535c4b82cfb7df2b0ca475d312aaeca1a03b8304d9ef2777cf0eaa08d6d",
+    "identity:0a53cbdd7dfc136fd9749cdd37b5576917b4e1c4ba927a81005a2700ff550de9",
+    "identity:bd710559c1c8b9b8db8fa3b3e0f17fd68c86c36c64a0f6cee956c96e0880f991"
+   ],
+   "SEAM-LOAN": [],
+   "SEAM-SAV": []
+  },
+  "f2_v2": {
+   "SEAM-BRK": [
+    "identity:e954be4619611ffaa7cb0c5f1adfeeeb669f9668df6af48726130c6dbc016015"
+   ],
+   "SEAM-CARD": [
+    "identity:573fde60984ef7a55b84182c54f5c3a5afb3af710438399c204467df844e863e",
+    "identity:324d85ed5128383aa646e7bd843538b81c224b7fe7404d6838a4cbe4f93ad92d"
+   ],
+   "SEAM-CHK": [
+    "identity:ae45617ca4801ad8f6bf44c2c610e5e02eb6f61ef87496521fa84040d8e5be95",
+    "identity:22b7bea7f345effc2682dcee183700b3070f2aca08d66a42047779834eb579b8",
+    "identity:7256c71c64314b758d773831a2a837ecfce78a03eb6c7353ed6e5706880bc02e",
+    "identity:89e1d769b537fecaebd99158758f468fa30c634c39a083d6550cc2c61505aed1",
+    "identity:a90c55dde991593f4a745cd5c4fe944c998f70407d098e998632bf9f1bac5bca"
+   ],
+   "SEAM-LOAN": [],
+   "SEAM-SAV": [
+    "identity:646ae9abd5ff4161ff236bf0cb7cd533d6b0bfa79ea6c50962b52c8e11f82e0f"
+   ]
+  },
+  "f3_gap": {
+   "SEAM-CHK": [
+    "identity:a7d39619c75ada322bd5012afb21ed3e82328957a4b4e09c26e5dd46b5ed5f20",
+    "identity:a64142cf83d743966322e695a46acae495745d08a0f35e3b5d9d9736022e5266",
+    "identity:a5a1ab4846380b367f30d09fd0c51340f0fa5cce3d3a86f35203311e46887892"
+   ]
+  },
+  "f4_v2": {
+   "SEAM-BRK": [],
+   "SEAM-CARD": [
+    "identity:a55bcd5ee048e04311ecd48be3200b6d1d8a337f6d6d95d7438d543358dfc462",
+    "identity:546f443c3d86d01b38e1dd9620bcc22e285d5197cb26d93f232bdcc055bd9543"
+   ],
+   "SEAM-CHK": [
+    "identity:53ebda871741dde4b8b06ca90f9a4c211c24ac9e5a7990d6721fe1956e201a3d",
+    "identity:89e1d769b537fecaebd99158758f468fa30c634c39a083d6550cc2c61505aed1",
+    "identity:98399b5bb2fee3ae798c22384cd60885bed41d55908cd427f903a0d17c2e1f30"
+   ]
+  }
+ },
+ "steps": {
+  "f1_v1": {
+   "drift": {
+    "account:assets.seam_checking": {
+     "balance_date": "2026-06-10",
+     "basis": "posted_only",
+     "delta": "1198.5000",
+     "emitted": true,
+     "pending": "1156.5000",
+     "posted": "1211.5000",
+     "reported": "2410.00"
+    },
+    "account:liabilities.seam_card": {
+     "balance_date": "2026-06-10",
+     "basis": "pending_inclusive",
+     "delta": "-310.0000",
+     "emitted": true,
+     "pending": "155.0000",
+     "posted": "155.0000",
+     "reported": "-155.00"
+    }
+   },
+   "health": {
+    "balance_dates": {
+     "SEAM-BRK": "2026-06-10",
+     "SEAM-CARD": "2026-06-10",
+     "SEAM-CHK": "2026-06-10",
+     "SEAM-LOAN": "2026-06-10"
+    },
+    "failing": {},
+    "logins": {},
+    "repairs": {},
+    "stale": {}
+   },
+   "import": {
+    "holdings_skipped_manual": 0,
+    "holdings_snapshots": 2,
+    "imported": 11,
+    "linked_trade_cash": 0,
+    "manual_period_rows_deleted": 0,
+    "manual_period_tombstones": 0,
+    "redescribed": [],
+    "sign_changed": 0,
+    "sign_changes": [],
+    "skipped": 0,
+    "skipped_ambiguous_accounts": 0,
+    "skipped_before_feed_start": 1,
+    "skipped_masked_duplicate": 0,
+    "skipped_redescribed": 0,
+    "skipped_sign_changed": 0,
+    "skipped_trade_cash_pending": 0,
+    "skipped_zero_amount": 1,
+    "transfers_absorbed": 0,
+    "transfers_auto_linked": 1,
+    "unmapped_accounts": 1,
+    "voided_pendings": 0
+   },
+   "starting_balances": [],
+   "true_ups": [
+    {
+     "account_id": "account:assets.seam_brokerage",
+     "status": "in_step"
+    }
+   ]
+  },
+  "f2_v2": {
+   "drift": {
+    "account:assets.seam_checking": {
+     "balance_date": "2026-06-15",
+     "basis": "posted_only",
+     "delta": "1150.2500",
+     "emitted": true,
+     "pending": "1133.7500",
+     "posted": "1152.0000",
+     "reported": "2302.25"
+    },
+    "account:liabilities.seam_card": {
+     "balance_date": "2026-06-15",
+     "basis": "pending_inclusive",
+     "delta": "-250.0000",
+     "emitted": true,
+     "pending": "125.0000",
+     "posted": "125.0000",
+     "reported": "-125.00"
+    }
+   },
+   "health": {
+    "balance_dates": {
+     "SEAM-BRK": "2026-06-15",
+     "SEAM-CARD": "2026-06-15",
+     "SEAM-CHK": "2026-06-15",
+     "SEAM-LOAN": "2026-06-15"
+    },
+    "failing": {},
+    "logins": {},
+    "repairs": {},
+    "stale": {}
+   },
+   "import": {
+    "holdings_skipped_manual": 0,
+    "holdings_snapshots": 2,
+    "imported": 6,
+    "linked_trade_cash": 0,
+    "manual_period_rows_deleted": 0,
+    "manual_period_tombstones": 0,
+    "redescribed": [],
+    "sign_changed": 0,
+    "sign_changes": [],
+    "skipped": 1,
+    "skipped_ambiguous_accounts": 0,
+    "skipped_before_feed_start": 0,
+    "skipped_masked_duplicate": 1,
+    "skipped_redescribed": 0,
+    "skipped_sign_changed": 0,
+    "skipped_trade_cash_pending": 0,
+    "skipped_zero_amount": 0,
+    "transfers_absorbed": 0,
+    "transfers_auto_linked": 0,
+    "unmapped_accounts": 1,
+    "voided_pendings": 2
+   },
+   "mapped": "assets.seam_savings",
+   "starting_balances": [],
+   "true_ups": [
+    {
+     "account_id": "account:assets.seam_brokerage",
+     "amount": "-150.0000",
+     "status": "adjusted",
+     "transaction_id": "tx#23"
+    }
+   ]
+  },
+  "f3_gap": {
+   "import": {
+    "holdings_skipped_manual": 0,
+    "holdings_snapshots": 0,
+    "imported": 2,
+    "linked_trade_cash": 0,
+    "manual_period_rows_deleted": 0,
+    "manual_period_tombstones": 0,
+    "redescribed": [],
+    "sign_changed": 0,
+    "sign_changes": [],
+    "skipped": 1,
+    "skipped_ambiguous_accounts": 0,
+    "skipped_before_feed_start": 0,
+    "skipped_masked_duplicate": 0,
+    "skipped_redescribed": 0,
+    "skipped_sign_changed": 0,
+    "skipped_trade_cash_pending": 0,
+    "skipped_zero_amount": 0,
+    "transfers_absorbed": 0,
+    "transfers_auto_linked": 0,
+    "unmapped_accounts": 0,
+    "voided_pendings": 0
+   }
+  },
+  "f4_v2": {
+   "drift": {
+    "account:assets.seam_checking": {
+     "balance_date": "2026-06-25",
+     "basis": "posted_only",
+     "delta": "1300.2500",
+     "emitted": true,
+     "pending": "983.5000",
+     "posted": "983.5000",
+     "reported": "2283.75"
+    },
+    "account:liabilities.seam_card": {
+     "balance_date": "2026-06-25",
+     "basis": "pending_inclusive",
+     "delta": "-20.0000",
+     "emitted": true,
+     "pending": "137.7500",
+     "posted": "137.7500",
+     "reported": "117.75"
+    }
+   },
+   "health": {
+    "balance_dates": {
+     "SEAM-BRK": "2026-06-25",
+     "SEAM-CARD": "2026-06-25",
+     "SEAM-CHK": "2026-06-25"
+    },
+    "failing": {},
+    "logins": {
+     "SEAM-CONN-1": {
+      "code": "con.auth",
+      "institution": "Seam Example Bank",
+      "message": "Seam Example Bank needs you to sign in again"
+     }
+    },
+    "repairs": {},
+    "stale": {}
+   },
+   "import": {
+    "holdings_skipped_manual": 0,
+    "holdings_snapshots": 2,
+    "imported": 3,
+    "linked_trade_cash": 0,
+    "manual_period_rows_deleted": 0,
+    "manual_period_tombstones": 0,
+    "redescribed": [
+     {
+      "account_id": "account:assets.seam_checking",
+      "amount": "1500.0000",
+      "date": "2026-06-05",
+      "original_id": "tx#7"
+     }
+    ],
+    "sign_changed": 1,
+    "sign_changes": [
+     {
+      "account_id": "account:liabilities.seam_card",
+      "bank_row_id": "tx#6",
+      "date": "2026-06-04",
+      "now": "-45.0000",
+      "original_id": "tx#6",
+      "outcome": "skipped",
+      "raw_fetch_id": "fetch:f4_v2",
+      "was": "45.0000"
+     }
+    ],
+    "skipped": 0,
+    "skipped_ambiguous_accounts": 0,
+    "skipped_before_feed_start": 0,
+    "skipped_masked_duplicate": 0,
+    "skipped_redescribed": 1,
+    "skipped_sign_changed": 1,
+    "skipped_trade_cash_pending": 0,
+    "skipped_zero_amount": 0,
+    "transfers_absorbed": 0,
+    "transfers_auto_linked": 0,
+    "unmapped_accounts": 0,
+    "voided_pendings": 1
+   },
+   "starting_balances": [],
+   "true_ups": [
+    {
+     "account_id": "account:assets.seam_brokerage",
+     "status": "in_step"
+    }
+   ]
+  }
+ },
+ "valuations": [
+  [
+   "liabilities.seam_loan",
+   "2026-06-10",
+   "-150000.0000",
+   "api"
+  ],
+  [
+   "liabilities.seam_loan",
+   "2026-06-15",
+   "-149500.0000",
+   "api"
+  ]
+ ],
+ "valuations_after_replay": [
+  [
+   "liabilities.seam_loan",
+   "2026-06-10",
+   "-150000.0000",
+   "api"
+  ],
+  [
+   "liabilities.seam_loan",
+   "2026-06-15",
+   "-149500.0000",
+   "api"
+  ]
+ ]
+}

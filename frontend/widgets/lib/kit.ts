@@ -70,7 +70,7 @@ export function clear(node: Element): void {
 
 /* ----------------------------------------------------------------------- */
 /* Formatting. Amounts arrive as decimal strings (guardrail 1) and are     */
-/* formatted, compared and added as strings, by the admin SPA's money      */
+/* formatted, compared and added as strings, by the Purser UI's money      */
 /* module (#540, #550): Vite inlines it into each single-file bundle, so   */
 /* sharing it keeps the bundles self-contained (guardrail 8). The number   */
 /* conversion in num() only lays out pixels: positions, widths, scales.    */

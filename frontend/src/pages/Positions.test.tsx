@@ -6,6 +6,8 @@ import { renderWithProviders } from "../test/render";
 import PositionsPanel, { fmtQuantity } from "./Positions";
 
 type PositionOut = components["schemas"]["PositionOut"];
+type LotOut = components["schemas"]["LotOut"];
+type LotPageOut = components["schemas"]["LotPageOut"];
 
 // The server's ledger day (#471): a household zone's date, not UTC's or the
 // browser's, so the forms must send this one.
@@ -180,6 +182,215 @@ describe("PositionsPanel (#390)", () => {
         },
       }),
     );
+  });
+
+  it("records a plain buy, its cost from the account's cash", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([position()]),
+      "POST /positions/{position_id}/events": ok({}),
+    });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await user.click(
+      await screen.findByRole("button", { name: "Record buy of ACME" }),
+    );
+    const record = screen.getByRole("button", { name: "Record buy" });
+    expect(record).toBeDisabled();
+    await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
+    await user.type(screen.getByLabelText("Price per share of ACME"), "25.00");
+    await user.type(screen.getByLabelText("Fees for ACME (optional)"), "1");
+    await user.click(screen.getByLabelText("Paid from this account's cash"));
+    expect(screen.queryByText("This purchase is lot…")).not.toBeInTheDocument();
+    await user.click(record);
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith(
+        "/positions/{position_id}/events",
+        {
+          params: { path: { position_id: "pos-1" } },
+          body: {
+            kind: "buy",
+            occurred_on: LEDGER_DAY,
+            quantity: "4",
+            price: "25.00",
+            fees: "1",
+            funded_from: "cash",
+          },
+        },
+      ),
+    );
+  });
+
+  describe("a buy on a position whose lots were captured (#639)", () => {
+    const lot = (over: Partial<LotOut> = {}): LotOut => ({
+      id: "lot-1",
+      position_id: "pos-1",
+      status: "open",
+      acquired_on: LEDGER_DAY,
+      effective_on: LEDGER_DAY,
+      acquisition: "plan_purchase",
+      plan: "Plan A",
+      external_ref: null,
+      external_ref_withheld: false,
+      ordinal: 1,
+      quantity: "4.000000",
+      remaining: "4.000000",
+      basis_per_share: null,
+      cost_basis: null,
+      remaining_basis: null,
+      basis_source: null,
+      origin: "capture",
+      opened_by_event_id: null,
+      capture_id: "cap-1",
+      award_vest_id: null,
+      linked_by: null,
+      dispositions: 0,
+      voided_at: null,
+      ...over,
+    });
+    const page = (lots: LotOut[]): LotPageOut => ({
+      lots,
+      total: lots.length,
+      next_cursor: null,
+      summary: {
+        position_id: "pos-1",
+        symbol: "ACME",
+        quantity: "414.500000",
+        tracks_lots: true,
+        open_lots: lots.length,
+        lots_quantity: "4.000000",
+        unallocated_quantity: "410.500000",
+        basis_known: "0.0000",
+        basis_unknown_quantity: "4.000000",
+        cost_basis: null,
+        capture: null,
+      },
+    });
+    const tracked = position({ tracks_lots: true, open_lots: 1 });
+
+    it("preselects the one captured lot of that day and links it", async () => {
+      mockApi({
+        ...CLOCK,
+        "GET /accounts/{account_id}/positions": ok([tracked]),
+        "GET /positions/{position_id}/lots": ok(
+          page([
+            lot(),
+            lot({
+              id: "lot-linked",
+              linked_by: {
+                event_id: "e",
+                occurred_on: LEDGER_DAY,
+                transaction_id: null,
+              },
+            }),
+            lot({ id: "lot-other-day", acquired_on: "2026-11-02" }),
+          ]),
+        ),
+        "POST /positions/{position_id}/events": ok({}),
+      });
+      const { user } = renderWithProviders(
+        <PositionsPanel accountId="acct-1" />,
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "Record buy of ACME" }),
+      );
+      const picker = await screen.findByLabelText("This purchase is lot…");
+      expect(picker).toHaveValue("lot-1");
+      expect(screen.getAllByRole("option")).toHaveLength(2); // the lot and "A new lot"
+      await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
+      await user.type(screen.getByLabelText("Price per share of ACME"), "25");
+      await user.click(screen.getByRole("button", { name: "Record buy" }));
+      await waitFor(() =>
+        expect(apiMock.POST).toHaveBeenCalledWith(
+          "/positions/{position_id}/events",
+          {
+            params: { path: { position_id: "pos-1" } },
+            body: {
+              kind: "buy",
+              occurred_on: LEDGER_DAY,
+              quantity: "4",
+              price: "25",
+              funded_from: "none",
+              link_lot: "lot-1",
+            },
+          },
+        ),
+      );
+    });
+
+    it("names a sale before the capture that took shares from no lot", async () => {
+      mockApi({
+        ...CLOCK,
+        "GET /accounts/{account_id}/positions": ok([tracked]),
+        "GET /positions/{position_id}/lots": ok(page([lot()])),
+        "POST /positions/{position_id}/events": ok({
+          event: {},
+          position: tracked,
+          lot_tracking_started: false,
+          unallocated_before_capture: [
+            { event_id: "sale-1", occurred_on: "2026-11-05", unallocated_quantity: "1" },
+          ],
+        }),
+      });
+      const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+      await user.click(await screen.findByRole("button", { name: "Record buy of ACME" }));
+      await screen.findByLabelText("This purchase is lot…");
+      await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
+      await user.type(screen.getByLabelText("Price per share of ACME"), "25");
+      await user.click(screen.getByRole("button", { name: "Record buy" }));
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "1 sale(s) between this purchase and the capture day",
+      );
+    });
+
+    it("opens a new lot beside it only as a different purchase, and shows a refusal", async () => {
+      mockApi({
+        ...CLOCK,
+        "GET /accounts/{account_id}/positions": ok([tracked]),
+        "GET /positions/{position_id}/lots": ok(page([lot()])),
+        "POST /positions/{position_id}/events": fail(409, {
+          code: "link_not_absorbed",
+          message: "no recount on or before that day absorbs its shares",
+          day: LEDGER_DAY,
+        }),
+      });
+      const { user } = renderWithProviders(
+        <PositionsPanel accountId="acct-1" />,
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "Record buy of ACME" }),
+      );
+      await user.selectOptions(
+        await screen.findByLabelText("This purchase is lot…"),
+        "",
+      );
+      await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
+      await user.type(screen.getByLabelText("Price per share of ACME"), "25");
+      const record = screen.getByRole("button", { name: "Record buy" });
+      expect(record).toBeDisabled(); // a new lot beside the captured one must be meant
+      await user.click(screen.getByLabelText(/It is a different purchase/));
+      await user.click(record);
+      await waitFor(() =>
+        expect(apiMock.POST).toHaveBeenCalledWith(
+          "/positions/{position_id}/events",
+          {
+            params: { path: { position_id: "pos-1" } },
+            body: {
+              kind: "buy",
+              occurred_on: LEDGER_DAY,
+              quantity: "4",
+              price: "25",
+              funded_from: "none",
+              force_new_lot: true,
+            },
+          },
+        ),
+      );
+      expect(
+        await screen.findByText(
+          "no recount on or before that day absorbs its shares",
+        ),
+      ).toBeInTheDocument();
+    });
   });
 
   it("offers no split on a position that holds nothing", async () => {

@@ -254,3 +254,82 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
     listing = admin_client.get(f"/accounts/{broker}/awards").json()
     assert listing["awards"][0]["unvested_quantity"] == "10.000000"
     assert listing["awards"][0]["grant_ref"] == "GRANT-1"  # the owner's session sees it
+
+
+def test_a_buy_links_the_captured_lot_over_rest(admin_client: TestClient, broker: str) -> None:
+    """POST /positions/{id}/events kind buy with link_lot (#639, decision
+    167): 409s with their codes, the link on the event and on the lot."""
+    bought_on = _as_of() - timedelta(days=4)
+    row = {"external_ref": "LOT-P", "acquired_on": bought_on.isoformat(), "quantity": "4"}
+    _commit(admin_client, broker, _body("SYNP", [row]))
+    [position] = admin_client.get(f"/accounts/{broker}/positions").json()
+    position_id = position["id"]
+    buy = {
+        "kind": "buy",
+        "occurred_on": bought_on.isoformat(),
+        "quantity": "4",
+        "price": "25",
+        "fees": "1",
+        "funded_from": "cash",
+    }
+    beside = admin_client.post(f"/positions/{position_id}/events", json=buy)
+    assert beside.status_code == 409, beside.text
+    detail = beside.json()["detail"]
+    assert detail["code"] == "possible_duplicate" and len(detail["lot_ids"]) == 1
+    lot_id = detail["lot_ids"][0]
+    wrong = admin_client.post(
+        f"/positions/{position_id}/events", json={**buy, "link_lot": "LOT-P", "price": "30"}
+    )
+    assert wrong.status_code == 201, wrong.text  # no basis on the lot yet: it takes this one
+    reversed_ = admin_client.post(
+        f"/position-events/{wrong.json()['event']['id']}/reverse", json={}
+    )
+    assert reversed_.status_code == 200, reversed_.text
+    # The reversal released the link and the basis the wrong buy filled
+    # (#639 review): the right buy, at another price, fills it again.
+    lot = admin_client.get(f"/lots/{lot_id}").json()
+    assert lot["basis_per_share"] is None and lot["basis_source"] is None
+    linked = admin_client.post(f"/positions/{position_id}/events", json={**buy, "link_lot": lot_id})
+    assert linked.status_code == 201, linked.text
+    event = linked.json()["event"]
+    assert event["links_lot_id"] == lot_id
+    assert linked.json()["position"]["quantity"] == "4.000000"
+    lots = admin_client.get(f"/positions/{position_id}/lots").json()
+    [lot] = lots["lots"]
+    assert lot["linked_by"] == {
+        "event_id": event["id"],
+        "occurred_on": bought_on.isoformat(),
+        "transaction_id": event["transaction_id"],
+    }
+    void = admin_client.post(f"/lots/{lot_id}/void", json={})
+    assert void.status_code == 422 and void.json()["detail"]["code"] == "lot_linked_to_buy"
+    again = admin_client.post(f"/positions/{position_id}/events", json={**buy, "link_lot": lot_id})
+    assert again.status_code == 409 and again.json()["detail"]["code"] == "lot_linked"
+    # A buy that opens a position's first lot says it starts lot tracking.
+    resp = admin_client.post(
+        f"/accounts/{broker}/positions",
+        json={
+            "symbol": "SYNQ",
+            "quantity": "5",
+            "as_of": (_as_of() - timedelta(days=9)).isoformat(),
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    opened = admin_client.post(
+        f"/positions/{resp.json()['id']}/events",
+        json={**buy, "funded_from": "none", "lot": {"plan": "Plan B"}},
+    )
+    assert opened.status_code == 201, opened.text
+    assert opened.json()["lot_tracking_started"] is True
+    assert linked.json()["lot_tracking_started"] is False
+    split = admin_client.post(
+        f"/positions/{position_id}/events",
+        json={
+            "kind": "split",
+            "occurred_on": today().isoformat(),
+            "split_numerator": 2,
+            "split_denominator": 1,
+            "link_lot": lot_id,
+        },
+    )
+    assert split.status_code == 422 and "link_lot" in split.text

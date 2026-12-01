@@ -18,7 +18,7 @@ OpenClaw agent or a custom runtime.
 - Auth: the header `Authorization: Bearer` followed by an API token, the same
   scoped tokens REST uses.
 
-Create the token in the admin UI (**Settings -> Agents & API**), or in the setup
+Create the token in the Purser UI (**Settings -> Agents & API**), or in the setup
 wizard's last step. Both show the steps below with your address and the new
 token already filled in, so you can copy them straight from Purser.
 Recommended agent scopes: **`read + write`**.
@@ -31,7 +31,7 @@ Recommended agent scopes: **`read + write`**.
 
 Your agent acts for you: with `write` it writes directly when carrying out
 your request, and proposes instead when acting on its own initiative (a draft
-rule or financial note, or a schedule suggestion). Every write is attributed to its
+rule or a schedule suggestion). Every write is attributed to its
 token in the audit log and reversible. A token with only `read + write`
 cannot create tokens or grant itself more access. Token creation requires
 `admin`: reserve that scope for trusted administration.

@@ -114,6 +114,33 @@ class TestConfigApi:
         )
         assert bad_sched.status_code == 422
 
+    def test_attention_uncategorized_days(
+        self, admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Needs attention's look-back window (#750): 90 by default, an
+        integer from 1 to 3650, from PURSER_ATTENTION_UNCATEGORIZED_DAYS,
+        overridden at runtime and reset by DELETE."""
+        values = admin_client.get("/config").json()["values"]
+        assert values["attention_uncategorized_days"] == 90
+        for bad in (0, 3651, -1, "x", None, 1.5):
+            resp = admin_client.put("/config", json={"attention_uncategorized_days": bad})
+            assert resp.status_code == 422, bad
+        for good in (1, 3650, 30):
+            resp = admin_client.put("/config", json={"attention_uncategorized_days": good})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["values"]["attention_uncategorized_days"] == good
+        assert "attention_uncategorized_days" in resp.json()["overridden"]
+        assert appsettings.effective().attention_uncategorized_days == 30
+        monkeypatch.setenv("PURSER_ATTENTION_UNCATEGORIZED_DAYS", "45")
+        purser.config.get_settings.cache_clear()
+        assert admin_client.get("/config").json()["values"]["attention_uncategorized_days"] == 30
+        resp = admin_client.delete("/config/attention_uncategorized_days")
+        assert resp.json()["values"]["attention_uncategorized_days"] == 45
+        for bad_env in ("0", "3651"):
+            monkeypatch.setenv("PURSER_ATTENTION_UNCATEGORIZED_DAYS", bad_env)
+            with pytest.raises(ValueError):
+                purser.config.Settings()
+
     def test_delete_resets_to_env_default(self, admin_client: TestClient) -> None:
         default = purser.config.Settings().session_ttl_days
         admin_client.put("/config", json={"session_ttl_days": 3})
@@ -270,7 +297,16 @@ class TestEffectiveConsumption:
     def test_categorize_status_sees_override(self, admin_client: TestClient) -> None:
         admin_client.put("/config", json={"ai_provider": "openai", "ai_model": "gpt-test"})
         status = admin_client.get("/categorize/status").json()
-        assert status == {"provider": "openai", "model": "gpt-test", "configured": True}
+        assert status == {
+            "provider": "openai",
+            "model": "gpt-test",
+            "configured": True,
+            "daily_limit": 200,
+            "asked_today": 0,
+            "remaining_today": 200,
+            "waiting": 0,
+            "unplaced": 0,
+        }
 
     def test_session_ttl_override_reaches_sessions(self, admin_client: TestClient) -> None:
         from purser.admin import service

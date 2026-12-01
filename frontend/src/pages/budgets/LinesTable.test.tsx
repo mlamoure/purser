@@ -108,6 +108,23 @@ const cell = (category: string, col: string) => row(category).querySelector(`[da
 afterEach(() => vi.restoreAllMocks());
 
 describe("LinesTable", () => {
+  it("names balance adjustments under the table, in no line or total", () => {
+    renderTable({
+      status: {
+        ...STATUS,
+        balance_adjustments: { category: "expenses.reconciliation_adjustments", total: "12.34", transaction_count: 1 },
+      },
+    });
+    expect(screen.getByTestId("budget-balance-adjustments")).toHaveTextContent(
+      "Balance adjustments, never spending and in no line or total: $12.34 (1 transaction)",
+    );
+  });
+
+  it("has no balance adjustments line without any", () => {
+    renderTable();
+    expect(screen.queryByTestId("budget-balance-adjustments")).not.toBeInTheDocument();
+  });
+
   it("lists lines in category-tree order with everything else, the unbudgeted row and totals", () => {
     renderTable();
     const spending = screen.getByRole("rowgroup", { name: "Spending" });

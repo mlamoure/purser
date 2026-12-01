@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button } from "../../components/ui";
+import { Segmented } from "../../components/Segmented";
 import { CopyButton } from "./CopyButton";
 
 /** The MCP clients Purser documents, in the order people most often use them. */
@@ -81,16 +81,13 @@ export function ClientInstructions({ token }: { token: string }) {
   );
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-2" role="group" aria-label="Your client">
-        {CLIENTS.map((c) => (
-          <Button key={c.id} type="button" size="sm"
-            variant={client === c.id ? "default" : "outline"}
-            aria-pressed={client === c.id}
-            onClick={() => setClient(c.id)}>
-            {c.label}
-          </Button>
-        ))}
-      </div>
+      <Segmented
+        label="Your client"
+        className="w-fit max-w-full flex-wrap rounded-2xl"
+        options={CLIENTS.map((c) => ({ value: c.id, label: c.label }))}
+        value={client}
+        onChange={setClient}
+      />
 
       {client === "claude-code" && (
         <div className="space-y-3 text-sm">

@@ -650,8 +650,8 @@ def test_rotate_key_covers_every_ciphertext_column_in_the_schema(
     assert rotated - schema == set()
 
 
-def test_rotation_rewraps_a_memory(scratch_db: tuple[Config, sa.Engine]) -> None:
-    """One of the columns rotate-key used to miss (#414): a memory reads
+def test_rotation_rewraps_a_rule_note(scratch_db: tuple[Config, sa.Engine]) -> None:
+    """One of the columns rotate-key used to miss (#414): a rule's note reads
     under the NEW key alone after a rotation."""
     import os
 
@@ -664,9 +664,12 @@ def test_rotation_rewraps_a_memory(scratch_db: tuple[Config, sa.Engine]) -> None
     cfg, engine = scratch_db
     command.upgrade(cfg, "head")
     with engine.begin() as conn:
-        memory = conn.execute(
-            sa.text("INSERT INTO memories (text_enc) VALUES (:t) RETURNING id"),
-            {"t": crypto.encrypt("rent is due on the 3rd")},
+        rule = conn.execute(
+            sa.text(
+                "INSERT INTO rules (type, payee_name_enc, note_enc) "
+                "VALUES ('rename', :p, :t) RETURNING id"
+            ),
+            {"p": crypto.encrypt("Synthetic Payee"), "t": crypto.encrypt("rent is due on the 3rd")},
         ).scalar_one()
     new_key = Fernet.generate_key().decode()
     old_key = os.environ["PURSER_ENCRYPTION_KEY"]
@@ -676,14 +679,14 @@ def test_rotation_rewraps_a_memory(scratch_db: tuple[Config, sa.Engine]) -> None
         with Session(engine) as session:
             counts = rotate(session)
             session.commit()
-        assert counts["memories.text_enc"] == 1
+        assert counts["rules.note_enc"] == 1
         os.environ["PURSER_ENCRYPTION_KEY"] = new_key
         purser.config.get_settings.cache_clear()
         with engine.connect() as conn:
-            text_enc = conn.execute(
-                sa.text("SELECT text_enc FROM memories WHERE id = :id"), {"id": memory}
+            note_enc = conn.execute(
+                sa.text("SELECT note_enc FROM rules WHERE id = :id"), {"id": rule}
             ).scalar_one()
-        assert crypto.decrypt(bytes(text_enc)) == "rent is due on the 3rd"
+        assert crypto.decrypt(bytes(note_enc)) == "rent is due on the 3rd"
     finally:
         os.environ["PURSER_ENCRYPTION_KEY"] = old_key
         purser.config.get_settings.cache_clear()

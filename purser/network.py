@@ -1,4 +1,4 @@
-"""The names Purser answers to (#633, decision 132) and how it is reached (#632).
+"""The names Purser answers to (#633, decision 132) and how it is reached (#632, #771).
 
 ``PURSER_PUBLIC_URL`` is the one address Purser gives out: connection steps,
 links and the OIDC callback use it. ``PURSER_ALLOWED_HOSTS`` lists the other
@@ -15,8 +15,10 @@ themselves are FastMCP's (``purser/mcp/mount.py``) and ``admin.auth``.
 
 from __future__ import annotations
 
+import os
 import re
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -177,14 +179,12 @@ def accepts(host_header: str, public_url: str, entries: tuple[str, ...]) -> bool
 # -- How the install is reached (#632) -------------------------------------
 
 Reach = Literal["this_machine", "home_network", "reverse_proxy", "unknown"]
+PortReach = Literal["this_machine", "home_network", "unknown"]
 
 
-def reach_mode(public_url: str, bind_address: str | None) -> Reach:
-    """How people and agents reach this Purser, from what the deployment says.
+def port_reach(bind_address: str | None) -> PortReach:
+    """Where Purser's own port is published, from what the deployment says.
 
-    - ``reverse_proxy``: PURSER_PUBLIC_URL is https. Purser serves plain HTTP
-      only, so something in front of it terminates TLS; who can reach that
-      address is the proxy's business.
     - ``unknown``: the deployment does not report the address it publishes
       Purser's port on (Compose passes PURSER_BIND_ADDRESS; a custom
       deployment may not), or reports something unreadable. Never guessed.
@@ -193,8 +193,6 @@ def reach_mode(public_url: str, bind_address: str | None) -> Reach:
 
     The app runs inside a container and cannot see the host's port
     publishing itself, which is why the deployment has to say."""
-    if urlsplit(public_url).scheme.lower() == "https":
-        return "reverse_proxy"
     bind = (bind_address or "").strip()
     if not bind:
         return "unknown"
@@ -205,6 +203,140 @@ def reach_mode(public_url: str, bind_address: str | None) -> Reach:
     except ValueError:
         return "unknown"
     return "this_machine" if address.is_loopback else "home_network"
+
+
+def reach_mode(public_url: str, bind_address: str | None) -> Reach:
+    """How people and agents reach this Purser, from what the deployment says.
+
+    ``reverse_proxy``: PURSER_PUBLIC_URL is https. Purser serves plain HTTP
+    only, so something in front of it terminates TLS; who can reach that
+    address is the proxy's business. Otherwise where the port is published
+    (``port_reach``): ``this_machine``, ``home_network`` or ``unknown``."""
+    if urlsplit(public_url).scheme.lower() == "https":
+        return "reverse_proxy"
+    return port_reach(bind_address)
+
+
+# -- Which proxy's forwarded headers are believed (#784, decision 163) -------
+
+TRUST_SETTING = "FORWARDED_ALLOW_IPS"
+
+
+def trusted_proxies() -> str | None:
+    """The proxies whose forwarded headers Purser applies, as the operator
+    wrote them in ``FORWARDED_ALLOW_IPS`` (uvicorn's own variable and syntax:
+    addresses, networks, ``*``); ``None`` when it is unset or blank.
+
+    Read from the process environment, as uvicorn reads it, so a value set
+    for uvicorn means the same here. ``None`` means no proxy is trusted:
+    uvicorn's own default, which believes ``X-Forwarded-For`` from 127.0.0.1
+    and ::1, let a caller on loopback choose its own throttle key with each
+    request (#784)."""
+    value = os.environ.get(TRUST_SETTING, "").strip()
+    return value or None
+
+
+def trusts_everyone(value: str | None) -> bool:
+    """Whether a ``FORWARDED_ALLOW_IPS`` value believes every address: ``*``
+    (uvicorn's "trust everything"), or a network of prefix length 0
+    (``0.0.0.0/0``, ``::/0``). Any client can then choose the address the
+    sign-in and setup-code throttles count and the audit log records, which
+    is the #784 hole. Allowed, since a person may mean it, but said."""
+    if value is None:
+        return False
+    if value.strip() == "*":
+        return True
+    for entry in value.split(","):
+        try:
+            if ip_network(entry.strip(), strict=False).prefixlen == 0:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def forwarded_sent(forwarded_for: str | None, forwarded_proto: str | None) -> bool:
+    """Whether a request carried ``X-Forwarded-For`` or ``X-Forwarded-Proto``,
+    the two headers ``FORWARDED_ALLOW_IPS`` decides about. The RFC 7239
+    ``Forwarded`` header is left out: it is never applied, so setting the
+    variable would not change what Purser sees."""
+    return bool((forwarded_for or "").strip() or (forwarded_proto or "").strip())
+
+
+# -- A reverse proxy in front, as one request shows it (#771) ----------------
+
+
+@dataclass(frozen=True)
+class ProxyReport:
+    """What one request says about a proxy in front of Purser.
+
+    ``forwarded``: the request carried a proxy's forwarded headers.
+    ``trusted``: whether the server applied them (only for a peer listed in
+    FORWARDED_ALLOW_IPS, and for none while it is unset, #784); ``None``
+    when the request does not tell.
+    ``address``: the address the proxy connected from when its headers were
+    not applied, which is the value FORWARDED_ALLOW_IPS needs."""
+
+    forwarded: bool
+    trusted: bool | None
+    address: str | None
+
+
+def _forwarded_host(entry: str) -> str:
+    """One X-Forwarded-For entry without its port, lowercased: ``1.2.3.4:5``,
+    ``[::1]:5`` and a bare IPv6 address all come back as the address."""
+    text = entry.strip().strip('"').lower()
+    if text.startswith("["):
+        return text[1 : text.find("]")] if "]" in text else text[1:]
+    if text.count(":") == 1:
+        return text.split(":", 1)[0]
+    return text
+
+
+def _same_address(a: str, b: str) -> bool:
+    try:
+        return ip_address(a) == ip_address(b)
+    except ValueError:
+        return a == b
+
+
+def proxy_report(
+    forwarded_for: str | None,
+    forwarded_proto: str | None,
+    forwarded: str | None,
+    client_host: str | None,
+    peer_trusted: bool | None = None,
+) -> ProxyReport:
+    """Read one request's forwarded headers against the client address the
+    server settled on.
+
+    ``peer_trusted`` is what ``ForwardedHeaders`` recorded before applying
+    anything: whether the connecting peer is on the FORWARDED_ALLOW_IPS list
+    (False whenever the list is unset, #784). When it is known it decides,
+    because a client address found in X-Forwarded-For proves nothing: a
+    browser on the proxy's own machine puts the peer's own address there.
+    Without it (a caller outside the app), a client address that appears in
+    the header is read as applied and one that does not as the proxy itself.
+    A proxy that sends no X-Forwarded-For leaves nothing to compare."""
+    entries = [_forwarded_host(e) for e in (forwarded_for or "").split(",") if e.strip()]
+    seen = bool(entries or (forwarded_proto or "").strip() or (forwarded or "").strip())
+    if not seen:
+        return ProxyReport(forwarded=False, trusted=None, address=None)
+    client = (client_host or "").strip().lower()
+    if not entries or not client:
+        return ProxyReport(forwarded=True, trusted=None, address=None)
+    if peer_trusted is None and trusted_proxies() is None:
+        peer_trusted = False
+    if peer_trusted is not None:
+        # Not applied, so the client address is the peer's own.
+        return ProxyReport(
+            forwarded=True,
+            trusted=peer_trusted,
+            address=None if peer_trusted else client,
+        )
+    if any(_same_address(client, entry) for entry in entries):
+        return ProxyReport(forwarded=True, trusted=True, address=None)
+    return ProxyReport(forwarded=True, trusted=False, address=client)
 
 
 def public_url_is_local(public_url: str) -> bool:
@@ -219,9 +351,30 @@ DOCS_SITE = "https://mlamoure.github.io/purser"
 GUIDE_SECTION = "/tutorials/ai-setup/#use-purser-from-another-machine-on-the-home-network"
 
 
+PROXY_GUIDE = "/how-to/reverse-proxy/"
+FORGOT_PASSWORD = "/how-to/forgot-password/"
+# The SPA page where a reset code is redeemed (#785).
+RESET_PAGE = "/reset-password"
+
+
 def guide_url(docs_url: str | None) -> str:
     """The setup guide's home-network section, on the configured docs site."""
     return f"{(docs_url or DOCS_SITE).rstrip('/')}{GUIDE_SECTION}"
+
+
+def proxy_guide_url(docs_url: str | None) -> str:
+    """The reverse proxy how-to, on the configured docs site."""
+    return f"{(docs_url or DOCS_SITE).rstrip('/')}{PROXY_GUIDE}"
+
+
+def forgot_password_url(docs_url: str | None) -> str:
+    """The "Forgot your password" how-to, on the configured docs site (#785)."""
+    return f"{(docs_url or DOCS_SITE).rstrip('/')}{FORGOT_PASSWORD}"
+
+
+def reset_page_url(public_url: str) -> str:
+    """Purser's own page where a reset code and a new password are entered."""
+    return f"{public_url.rstrip('/')}{RESET_PAGE}"
 
 
 # -- Where MCP event webhooks may go (#721, decision 150) --------------------

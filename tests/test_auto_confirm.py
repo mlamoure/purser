@@ -302,6 +302,63 @@ class TestTheMatcher:
         assert (match.state, match.auto_rule) == ("confirmed", "within")
         assert _open_cards(client) == []
 
+    def test_setting_a_rule_first_withdraws_a_proposal_whose_line_is_settled(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """#824 round 4 item 3: an open proposal on bank row X while X's
+        replacement already settles another bill (the state an earlier
+        version could leave) is withdrawn when a rule is set, as a matching
+        pass would withdraw it, instead of waiting for a person."""
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        bank = _bank(client, migrated_engine, "-186.00", due + timedelta(days=1))
+        assert _run(client)["proposed"] == 1
+        proposal = _match_row(migrated_engine, bank)
+        resp = client.patch(f"/transactions/{bank}", json={"category": "expenses.utilities"})
+        assert resp.status_code == 200, resp.text
+        replacement = resp.json()["id"]
+        other = client.post(
+            "/transactions",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.utilities",
+                "amount": "-186.00",
+                "date": (due + timedelta(days=1)).isoformat(),
+                "payee": PAYEE,
+                "status": "expected",
+            },
+        )
+        assert other.status_code == 201, other.text
+        with migrated_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO matches (expected_id, posted_id, score, variance, state)"
+                    " VALUES (:e, :p, 1.0, 0, 'confirmed')"
+                ),
+                {"e": other.json()["id"], "p": replacement},
+            )
+            conn.execute(
+                text("UPDATE transactions SET status = 'void', superseded_by = :p WHERE id = :e"),
+                {"e": other.json()["id"], "p": replacement},
+            )
+        assert [c["id"] for c in _open_cards(client)]  # the card still waits
+
+        resp = client.patch(
+            f"/schedules/{schedule['id']}",
+            json={"auto_confirm": "within", "auto_confirm_percent": "5"},
+        )
+        assert resp.status_code == 200, resp.text
+        with migrated_engine.connect() as conn:
+            state = conn.execute(
+                text("SELECT state FROM matches WHERE id = :i"), {"i": proposal.id}
+            ).scalar_one()
+            confirmed = conn.execute(
+                text("SELECT count(*) FROM matches WHERE state = 'confirmed'")
+            ).scalar_one()
+        assert state == "rejected"
+        assert confirmed == 1
+        assert _open_cards(client) == []
+
 
 # --------------------------------------------------------------------------
 # Back to review, and undo
@@ -394,6 +451,52 @@ class TestBackToReview:
         assert (
             client.get(f"/suggestions/{card['id']}").json()["status"] == "rejected"
         )  # nothing changed
+
+    def test_undo_is_refused_once_the_line_settles_another_bill(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """#824 round 4 item 3: reject the card for bank row X, correct X to
+        X', settle another bill against X', then undo the rejection. Before,
+        the card reopened on X and its accept answered 422 until the next
+        pass withdrew it. The line already settles a bill: refused now."""
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        bank = _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
+        _run(client)
+        (card,) = _open_cards(client)
+        assert _decide(client, card["id"], "reject").status_code == 200
+        resp = client.patch(f"/transactions/{bank}", json={"category": "expenses.utilities"})
+        assert resp.status_code == 200, resp.text
+        replacement = resp.json()["id"]
+        assert replacement != bank
+        other = client.post(
+            "/transactions",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.utilities",
+                "amount": "-195.00",
+                "date": (due + timedelta(days=1)).isoformat(),
+                "payee": PAYEE,
+                "status": "expected",
+            },
+        )
+        assert other.status_code == 201, other.text
+        paid = client.post(
+            "/matching/match", json={"expected_id": other.json()["id"], "posted_id": replacement}
+        )
+        assert paid.status_code == 200, paid.text
+
+        resp = client.post(f"/suggestions/{card['id']}/undo")
+        assert resp.status_code == 422, resp.text
+        assert other.json()["id"] in resp.json()["detail"]
+        assert client.get(f"/suggestions/{card['id']}").json()["status"] == "rejected"
+        assert _open_cards(client) == []
+        with migrated_engine.connect() as conn:
+            live = conn.execute(
+                text("SELECT count(*) FROM matches WHERE posted_id = :p AND state = 'proposed'"),
+                {"p": bank},
+            ).scalar_one()
+        assert live == 0
 
     def test_an_open_card_has_nothing_to_undo(
         self, seeded: None, client: TestClient, migrated_engine: Engine

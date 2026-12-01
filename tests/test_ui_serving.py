@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_SETUP
 
 
 class TestSetupStatus:
@@ -19,7 +19,7 @@ class TestSetupStatus:
         assert resp.status_code == 200
         assert resp.json() == {"setup_needed": True}
 
-        client.post("/auth/setup", json=ADMIN_CREDENTIALS)
+        client.post("/auth/setup", json=ADMIN_SETUP)
         assert client.get("/auth/setup/status").json() == {"setup_needed": False}
 
 
@@ -54,10 +54,12 @@ class TestSpaServing:
         # MCP `present` returns {public URL}/selection?id=…, a path, not a hash
         # route: the server must answer it with the app shell, which moves it
         # into the hash (frontend/src/lib/hashRoute.ts, #542). The same holds
-        # for a pasted Settings path. No API route may shadow either.
+        # for a pasted Settings path, and for the Needs attention page that
+        # MCP `needs_attention` links to (#750). No API route may shadow them.
         for path in (
             "/selection?id=00000000-0000-0000-0000-000000000001&note=two+largest",
             "/settings/connections",
+            "/needs-attention?type=late_bills&card=00000000-0000-0000-0000-000000000001",
         ):
             resp = client.get(path)
             assert resp.status_code == 200, path

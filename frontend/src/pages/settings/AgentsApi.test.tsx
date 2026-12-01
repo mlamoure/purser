@@ -2,7 +2,7 @@ import { screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { meQuery } from "../../lib/me";
 import { apiMock, mockApi, ok } from "../../test/api";
-import { configOut } from "../../test/fixtures";
+import { networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import AgentsApi from "./AgentsApi";
 
@@ -12,54 +12,39 @@ function renderAs(scopes: string[]) {
   return view;
 }
 
-describe("Settings, Agents & API (#542)", () => {
-  it("shows an admin the tokens and sign-ins, and no privacy settings (#613)", async () => {
-    mockApi({
-      "GET /tokens": ok([]),
-      "GET /config": ok(configOut()),
-      "GET /events/subscriptions": ok([]),
-      "GET /config/network": ok({
-        reach: "this_machine",
-        public_url: "http://localhost:8000",
-        mcp_url: "http://localhost:8000/mcp",
-        allowed_hosts: [],
-        bind_address: "127.0.0.1",
-        public_url_is_local: true,
-        request_host: "localhost:8000",
-        request_host_accepted: true,
-        guide_url: "https://docs.example.com/tutorials/ai-setup/",
-      }),
-    });
+describe("Settings, Agents & API: the Tokens tab (#542, #771)", () => {
+  it("shows an admin where agents connect and the tokens, and nothing from the other tabs", async () => {
+    mockApi({ "GET /tokens": ok([]), "GET /config/network": ok(networkOut()) });
     renderAs(["read", "write", "admin"]);
 
     expect(await screen.findByRole("heading", { name: "API tokens" })).toBeInTheDocument();
-    // How Purser is reached, next to the connection steps (#632).
-    expect(await screen.findByRole("heading", { name: "How Purser is reached" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Login sessions" })).toBeInTheDocument();
-    // Session lifetime is an admin setting under Security; the list says where.
-    expect(screen.getByRole("link", { name: "Security" })).toHaveAttribute("href", "/settings/security");
-    // Privacy is the agent's per-call choice now: nothing to set (#613). The
-    // admin's settings here are Ask me before (#722), read from GET /config,
-    // and the event callback origins with the agents' subscriptions (#721).
+    // The address agents use, next to the connection steps; the whole picture is under General.
+    expect(await screen.findByRole("heading", { name: "Where agents connect" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "How Purser is reached" })).toHaveAttribute(
+      "href",
+      "/settings/general",
+    );
+    expect(screen.queryByRole("heading", { name: "How Purser is reached" })).not.toBeInTheDocument();
+    // Privacy is the agent's per-call choice: nothing to set (#613).
     expect(screen.queryByText("Privacy with agents")).not.toBeInTheDocument();
-    expect(await screen.findByRole("heading", { name: "Ask me before" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Event subscriptions" })).toBeInTheDocument();
+    // Tabs of their own (#771, #779).
+    expect(screen.queryByRole("heading", { name: "Login sessions" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Event subscriptions" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Ask me before" })).not.toBeInTheDocument();
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/config");
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/events/subscriptions");
   });
 
-  it("gives a member their own tokens and sign-ins without reading GET /config", async () => {
+  it("gives a member the tokens without reading an admin route", async () => {
     mockApi({ "GET /tokens": ok([]) });
     renderAs(["read", "write"]);
 
-    expect(await screen.findByRole("heading", { name: "Login sessions" })).toBeInTheDocument();
-    expect(screen.queryByText("Privacy with agents")).not.toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Ask me before" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Security" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "API tokens" })).toBeInTheDocument();
+    expect(screen.getByText(/Only an admin can create API tokens/)).toBeInTheDocument();
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config");
     // The network report is admin configuration (#632).
-    expect(screen.queryByRole("heading", { name: "How Purser is reached" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Where agents connect" })).not.toBeInTheDocument();
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config/network");
-    // Event subscriptions are an admin's to see and end (#721).
-    expect(screen.queryByRole("heading", { name: "Event subscriptions" })).not.toBeInTheDocument();
     expect(apiMock.GET).not.toHaveBeenCalledWith("/events/subscriptions");
   });
 });

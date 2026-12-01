@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { api, errorDetail } from "../lib/api";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../components/ui";
 
@@ -18,9 +19,9 @@ export default function Login({ onLogin }: { onLogin: () => void }) {
   });
 
   return (
-    <div className="flex min-h-screen items-center justify-center">
-      <Card className="w-96">
-        <CardTitle>Sign in to Purser</CardTitle>
+    <div className="flex min-h-screen items-center justify-center p-4">
+      <Card className="w-full max-w-sm">
+        <CardTitle className="text-2xl tracking-tight">Sign in to Purser</CardTitle>
         <form
           className="space-y-4"
           onSubmit={async (e) => {
@@ -47,6 +48,11 @@ export default function Login({ onLogin }: { onLogin: () => void }) {
             {busy ? "Signing in…" : "Sign in"}
           </Button>
           <ErrorText>{error}</ErrorText>
+          <p className="text-sm">
+            <Link to="/reset-password" className="font-medium text-primary hover:underline">
+              Forgot your password?
+            </Link>
+          </p>
         </form>
         {methods.data?.oidc && (
           <Button

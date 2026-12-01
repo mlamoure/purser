@@ -42,6 +42,7 @@ EXPECTED_TOOLS = {
     "card_statement_cycle",
     "search_transactions",
     "get_transaction",
+    "get_transaction_history",
     "list_categories",
     "list_schedules",
     "list_unmatched",
@@ -71,6 +72,7 @@ EXPECTED_TOOLS = {
     "record_position",
     "record_price",
     "record_sale",
+    "record_buy",
     "record_split",
     "reverse_position_event",
     "reopen_position",
@@ -85,13 +87,10 @@ EXPECTED_TOOLS = {
     "void_lot",
     "correct_lot_basis",
     "update_award_vest",
-    # tools_memories
-    "list_memories",
-    "propose_memory",
-    "archive_memory",
     # tools_review
     "review_batch",
     "accept_reconciliation_adjustment",
+    "recategorize_with_ai",
     # tools_rules
     "list_rules",
     "preview_rule",
@@ -116,6 +115,7 @@ EXPECTED_TOOLS = {
     "confirm_transfer",
     "split_transaction",
     "unsplit_transaction",
+    "void_transaction",
     "reconcile_account",
     "set_starting_balance",
     "record_valuation",
@@ -786,6 +786,59 @@ class TestMcpServer:
         assert all(a["min_balance"] is None for a in client.get("/accounts").json())
         assert client.get("/audit", params={"action": "account.update"}).json()["items"] == []
 
+    def test_bracket_category_on_a_hand_entry_with_one_feed_is_refused(
+        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
+    ) -> None:
+        """#824 round 2: an expected row with no schedule made a transfer to
+        an account with no bank feed, from one that has one, would lose a
+        side when the bank row settles it; the tool error says what to do."""
+        from sqlalchemy import select
+
+        from purser import db
+        from purser.models import Account, Connection
+
+        assert (
+            client.post(
+                "/accounts", json={"name": "Savings", "type": "savings", "path": "assets.savings"}
+            ).status_code
+            == 201
+        )
+        with db.get_sessionmaker()() as session:
+            conn = Connection(provider="simplefin")
+            session.add(conn)
+            session.flush()
+            checking = session.execute(
+                select(Account).where(Account.path == "assets.checking")
+            ).scalar_one()
+            checking.connection_id = conn.id
+            session.commit()
+        resp = client.post(
+            "/transactions",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.groceries",
+                "amount": "-80.00",
+                "date": today().isoformat(),
+                "payee": "Monthly savings",
+                "status": "expected",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        (refused,) = _mcp_call(
+            live_server.url,
+            seeded_tokens["operator"],
+            [
+                (
+                    "update_transaction",
+                    {"transaction_id": resp.json()["id"], "category": "[assets.savings]"},
+                )
+            ],
+        )
+        assert "error" in refused, refused
+        assert "Only Checking has a bank feed" in refused["error"]
+        assert "“Transfer to Savings”" in refused["error"]
+        assert client.get(f"/transactions/{resp.json()['id']}").json()["is_transfer"] is False
+
     def test_bracket_category_converts_to_transfer(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
     ) -> None:
@@ -1394,12 +1447,12 @@ class TestMcpServer:
         amount, date, and both — moves both legs and pins the instance."""
         client.post(
             "/accounts",
-            json={"name": "Amex", "type": "credit_card", "path": "liabilities.amex"},
+            json={"name": "Rewards Card", "type": "credit_card", "path": "liabilities.rewards"},
         )
         client.post(
             "/transactions",
             json={
-                "account": "liabilities.amex",
+                "account": "liabilities.rewards",
                 "category": "expenses.dining",
                 "amount": "-412.00",
                 "date": today().isoformat(),
@@ -1409,9 +1462,9 @@ class TestMcpServer:
         created = client.post(
             "/schedules",
             json={
-                "name": "Amex payment",
+                "name": "Rewards Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.amex",
+                "counterparty_account": "liabilities.rewards",
                 "rrule": "FREQ=WEEKLY",
                 "dtstart": (today() - timedelta(days=3)).isoformat(),
                 "amount_type": "estimated",
@@ -1460,7 +1513,7 @@ class TestMcpServer:
             p["account_path"]: p["amount"]
             for p in client.get(f"/transactions/{first['transaction_id']}").json()["postings"]
         }
-        assert legs == {"assets.checking": "-8350.2500", "liabilities.amex": "8350.2500"}
+        assert legs == {"assets.checking": "-8350.2500", "liabilities.rewards": "8350.2500"}
 
     def test_rename_relabels_and_reset_instance_round_trip(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient

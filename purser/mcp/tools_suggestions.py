@@ -1,7 +1,7 @@
 """Suggestions inbox tools (issue #233, DESIGN decisions 57, 67, 86 and 102).
 
 `list_suggestions` (read) and `decide_suggestion` (write) are the agent's
-rendering of the same rows the Dashboard cards show. Nothing here creates a
+rendering of the same rows the Needs attention cards show. Nothing here creates a
 suggestion: detection, the liability-added hook, `create_schedule` with
 `propose=true`, a manual `confirm_transfer`, the matcher and the
 transfer-candidate pass after an import do that.
@@ -37,6 +37,10 @@ SUGGESTION_AMOUNTS = (
     "items[].draft.to_amount",
     "items[].draft.template_amount",
     "items[].draft.lines[].amount",
+    "items[].draft.pairs[].was",
+    "items[].draft.pairs[].now",
+    "items[].draft.line_amount",
+    "items[].draft.rows[].amount",
     "items[].evidence_summary.amount_range",
     "items[].evidence_summary.latest_amount",
 )
@@ -82,8 +86,16 @@ async def list_suggestions(
     account, match_field, match_mode, match_text, direction).
     kind='price_change': a fixed-amount schedule's latest charges posted at a
     new price (draft = schedule_id, label, from_amount, to_amount); accept
-    sets the schedule's amount, reject dismisses that price. Omit kind for
-    all. Each row carries a
+    sets the schedule's amount, reject dismisses that price.
+    kind='sign_change': a problem, not an offer — the bank re-sent rows the
+    ledger holds with the opposite sign, so it may have changed how it signs
+    amounts on that account (draft = account, count, skipped, imported and
+    pairs: date, was, now as the bank sent them); tell the person, never
+    change a setting yourself; accept acknowledges it.
+    kind='split_backing': a bank row (or one day's rows from one fetch) that
+    may be the other side of a split's unbacked account line (draft =
+    split_transaction_id, line_target, line_amount, account, rows); accept
+    attaches them. Omit kind for all. Each row carries a
     one-line headline naming accounts as people know them (the draft keeps
     their paths, which other tools take), the typed draft accept would apply
     unchanged, an
@@ -94,8 +106,8 @@ async def list_suggestions(
     scored). Snoozed rows are hidden until their date. `open` counts every
     open row and `open_by_kind` each kind's, so `limit` never hides how
     many wait; `offset` skips the rows of earlier pages to reach the rest.
-    sort: confidence (scored first, the default), oldest (the Dashboard's
-    and needs_attention's order), or difference (match cards with the
+    sort: confidence (scored first, the default), oldest (the order of the
+    Needs attention page and of needs_attention), or difference (match cards with the
     largest difference from the scheduled amount first).
     Decide with decide_suggestion; GET /suggestions/{id} has the
     full evidence."""
@@ -144,7 +156,7 @@ async def decide_suggestion(
     activates it on the Rules page, confirming that count. edit_then_accept
     applies it with `edits` (schedule draft fields: name, rrule, dtstart,
     amount, amount_type, estimate_basis, payee, category,
-    counterparty_account, autopost_policy; transfer_link: amount_exact as a
+    counterparty_account; transfer_link: amount_exact as a
     decimal string, window_days 0 to 14, effective_from YYYY-MM-DD;
     trade_rule: match_field, match_mode, match_text, direction). A trade_rule
     suggestion becomes a DRAFT categorize rule marking rows as a securities
@@ -164,7 +176,13 @@ async def decide_suggestion(
     split_transaction does; split{transaction_id} in the result) and
     edit_then_accept with edits={"lines": [...]} (same line shape as
     split_transaction) applies changed lines; reject (reject_scope=
-    counterparty: never for this payee on this account). reject
+    counterparty: never for this payee on this account). A sign_change
+    suggestion: accept acknowledges it once the person has seen it (nothing
+    else changes; only a newly re-sent row opens it again). A split_backing
+    suggestion: accept attaches its rows to the split's account line without
+    rewriting the split (split_backing{transaction_id, backing_ids}); reject
+    means they are not its backing, remembered (exact only); nothing to
+    edit — re-split with backing_ids to choose other rows. reject
     is durable — reject_scope=counterparty means never suggest this
     payee/counterparty on this account again (for a transfer_link: this
     account pair, any payee; for a trade_rule: any trade rule for this
@@ -233,6 +251,11 @@ async def decide_suggestion(
             }
         if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
             out["split"] = {"transaction_id": str(row.result_entity_id)}
+        if row.kind == service.KIND_SPLIT_BACKING and row.result_entity_id is not None:
+            out["split_backing"] = {
+                "transaction_id": str(row.result_entity_id),
+                "backing_ids": [r["id"] for r in (row.draft or {}).get("rows", [])],
+            }
         if isinstance(created, service.TransferPairConfirmed):
             from purser import matching
 

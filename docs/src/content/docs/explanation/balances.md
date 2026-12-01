@@ -116,7 +116,7 @@ the window: daily for a year, weekly for five, at most `max_points` (default
 earlier than the account's first activity. The response carries the change
 over the window (`change`, and `change_pct` when the window does not open at
 zero) and the `low` and `high`, all computed by the server. The account page
-in the admin interface draws this series above the register.
+in the Purser UI draws this series above the register.
 
 The account type decides the method once for the whole window — an account
 does not change how it is valued partway through. The close cutoff, though,
@@ -140,6 +140,11 @@ Manual brokerage accounts require `component: "cash"` and reconcile only
 cash, excluding securities and unvested awards. Share price changes leave
 the cash claim unchanged. See
 [Reconcile an account](../../how-to/reconcile-an-account/).
+
+An adjustment corrects the record, so it keeps the balance right on its date
+without counting as spending or income: it goes to the one
+[balance-adjustments category](../../explanation/categories/#balance-adjustments),
+which every spending report leaves out and shows on its own line.
 
 ## Recording a valuation
 
@@ -220,12 +225,12 @@ The three questions and their tools:
 ten years back, and its `series_uri` serves that same window day by day.
 
 
-## Future value on the Dashboard
+## Future value on the Overview
 
-The Dashboard keeps current owned values prominent in the **Net worth** and **Assets**
-cards. When unvested awards exist, each card adds an **Including unvested**
-line; expand **Unvested stock** in Assets for valuation details. With no
-unvested awards, the cards show only the current values. The future totals add the current
+The Overview keeps current owned values prominent in the **Net worth** card
+and its **Assets**. When unvested awards exist, the card adds an **Including
+unvested** line for each; expand **Unvested stock** for valuation details.
+With no unvested awards, the card shows only the current values. The future totals add the current
 recorded value of unvested stock to owned value, assuming all captured awards
 vest. These are gross amounts before tax withholding, using recorded stock
 prices; they do not predict future prices or guaranteed proceeds.
@@ -234,7 +239,7 @@ Owned balances and the historical net-worth chart continue to count owned
 assets. Unvested awards enter owned holdings only when a vest is recorded.
 Closed accounts are excluded from the future view; hidden accounts count.
 
-If remaining units or a usable price are missing, the Dashboard labels the valuation
+If remaining units or a usable price are missing, the Overview labels the valuation
 incomplete and shows the known priced portion. Full future totals stay unknown.
 Stale prices are identified, with the oldest price date shown. Awards in a
 non-USD account require currency conversion and leave the total incomplete.

@@ -30,7 +30,7 @@ def run_migrations_online() -> None:
     if handed_over is not None:
         _run_on(handed_over)
         return
-    engine = create_engine(_database_url())
+    engine = create_engine(_database_url(), hide_parameters=True)
     with engine.connect() as connection:
         _run_on(connection)
     engine.dispose()

@@ -529,38 +529,45 @@ class TestMcp:
         # The unbacked account line lists the exact candidate to back it.
         assert dry["lines"][2]["candidates"][0]["id"] == contribution["id"]
         head = split["transaction_id"]
+        before = client.get(f"/transactions/{head}").json()
+        assert before["split"]["lines"][2]["unbacked"] is True
         backed = [*lines[:2], {**lines[2], "backing_ids": [contribution["id"]]}]
-        resplit, _detail, unsplit = _mcp_call(
+        # Same lines, only backing_ids differ: the row is attached without a
+        # correction pair, so the split keeps its id (decision 180).
+        resplit, detail = _mcp_call(
             live_server.url,
             operator.json()["token"],
             [
                 ("split_transaction", {"transaction_id": head, "lines": backed}),
                 ("get_transaction", {"transaction_id": head}),
-                ("unsplit_transaction", {"transaction_id": head}),
             ],
         )
         assert resplit["backing_added"] == [contribution["id"]]
-        assert "error" in unsplit  # the old head was corrected by the re-split
-        (detail2, unsplit2) = _mcp_call(
-            live_server.url,
-            operator.json()["token"],
-            [
-                ("get_transaction", {"transaction_id": resplit["transaction_id"]}),
-                ("unsplit_transaction", {"transaction_id": resplit["transaction_id"]}),
-            ],
-        )
-        assert detail2["split"]["account"] == CHECKING
-        assert detail2["split"]["lines"][2] == {
+        assert resplit["transaction_id"] == head and "replaces_id" not in resplit
+        assert detail["split"]["account"] == CHECKING
+        assert detail["split"]["lines"][2] == {
             "category": f"[{RETIREMENT}]",
             "amount": "-600.0000",
             "backing_ids": [contribution["id"]],
         }
-        assert len(unsplit2["restored_ids"]) == 1
+        (unsplit,) = _mcp_call(
+            live_server.url,
+            operator.json()["token"],
+            [("unsplit_transaction", {"transaction_id": head})],
+        )
+        assert len(unsplit["restored_ids"]) == 1
         assert _balance(client, RETIREMENT) == D("600.00")
         assert (
             _count(
                 migrated_engine,
                 "SELECT COUNT(*) FROM audit_log WHERE action = 'transaction.split'",
             )
-            == 2
+            == 1
+        )
+        assert (
+            _count(
+                migrated_engine,
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'transaction.split_attach'",
+            )
+            == 1
         )

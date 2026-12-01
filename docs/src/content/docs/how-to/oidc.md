@@ -32,7 +32,9 @@ are present**:
 
 These are **runtime-editable** in **Settings -> Security** (or the admin-scoped
 `/config` API); the environment values are just the bootstrap default, and a
-database override wins. Every change is audited.
+database override wins. Every change is audited. To keep the client secret out
+of the environment, set `PURSER_OIDC_CLIENT_SECRET_FILE` to a file that holds
+it instead ([Secrets in files](../../reference/configuration/#secrets-in-files)).
 
 ## Who gets in
 
@@ -49,7 +51,7 @@ able to take over a local account.
 | Is not linked to SSO | It links to this identity on first sign-in (audited `user.link_oidc`). |
 | Is linked through another provider | It relinks to this identity (audited `user.link_oidc`, with the previous issuer). This is how you move to a new provider. |
 | Is linked to another subject of this provider | Refused with `403` "this account is linked to a different SSO identity; ask an administrator to unlink it", and audited `user.link_oidc_refused`. Nothing changes. |
-| Does not exist | Refused with "account not provisioned" by default. Pre-create the user in the admin UI (matching the verified email), or set `PURSER_OIDC_AUTO_PROVISION` (also runtime-editable) to auto-create member accounts, again only for verified emails. |
+| Does not exist | Refused with "account not provisioned" by default. Pre-create the user in the Purser UI (matching the verified email), or set `PURSER_OIDC_AUTO_PROVISION` (also runtime-editable) to auto-create member accounts, again only for verified emails. |
 
 `email_verified` must be the JSON boolean `true`; a string `"true"` counts as
 unverified. An account stays linked to its identity: a later change of email

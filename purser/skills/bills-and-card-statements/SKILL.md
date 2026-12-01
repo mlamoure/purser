@@ -82,8 +82,12 @@ owed, so "past $4,500 owed" is `"-4500.00"`.
 
 ## Bills that did not arrive
 
-`list_unmatched(direction="expected")` lists the expected rows past their date
-with no bank row. A row with `proposed_posted_id` already has a proposed bank
+`list_unmatched(direction="expected")` lists the expected rows with no bank
+row; the late ones carry `late=true`. A one-off bill you recorded ahead is late
+from the day after its date. A purchase entered after the fact (dated on or
+before the day it was entered) is late only once its date is more than 7 days
+back, since its bank row can still arrive; go by `late`, not by `aging_days`.
+A row with `proposed_posted_id` already has a proposed bank
 row: confirm it with `match(expected_id, posted_id)` (or decide its `match`
 card with `decide_suggestion`). `skip_instance(transaction_id)` is "not this
 month": the occurrence is voided and does not come back.

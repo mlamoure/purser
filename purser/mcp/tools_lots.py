@@ -115,8 +115,10 @@ async def list_lots(
     price_as_of, the quote's date. Each lot: lot_id (to name it in
     record_sale, record_transfer_out or void_lot), acquired_on, acquisition,
     status, remaining, basis_per_share (null: unknown), and term_if_sold_today
-    (long only after the one-year anniversary). status is open (default),
-    closed, voided, reversed or all. next_cursor pages."""
+    (long only after the one-year anniversary); linked_by is the buy event
+    that records a captured lot's purchase (record_buy with lot), absent
+    while none does. status is open (default), closed, voided, reversed or
+    all. next_cursor pages."""
 
     def op(session: Session) -> CallToolResult:
         from purser import appsettings
@@ -187,6 +189,8 @@ async def list_lots(
             }
             if view.award_vest_id is not None:
                 line["vest_linked"] = True
+            if view.linked_by is not None:
+                line["linked_by"] = str(view.linked_by.event_id)
             lines.append(line)
             if not _fits(payload) and len(lines) > 1:
                 lines.pop()
@@ -584,12 +588,18 @@ async def upsert_lots(
     with preview_stale if anything changed). Re-sending the exact same
     request is a no-op (retry); the same holdings read again later only
     record freshness. New lots are adopted; a complete capture recounts
-    the position up to the broker's total. Never applied, always
+    the position up to the broker's total. A row that matches no lot meets
+    a purchase recorded earlier halfway: the one lot a buy opened on its
+    acquired_on with no reference and no plan, holding exactly its
+    quantity, takes the row's reference and plan instead of a second lot
+    being adopted. A buy recorded after the capture links the captured lot
+    (record_buy with lot). Never applied, always
     conflicts: a lot with fewer remaining shares (record the sale or
     transfer out naming that lot first), more shares, a lot missing from a
     complete list, a differing basis (basis_policy='replace' takes the
     broker's when nothing drew on the lot), an ambiguous identity, a
-    partial capture whose new lots exceed the unallocated shares, or a
+    partial capture whose new lots exceed the unallocated shares or would
+    sit beside a lot a buy opened that day (possible_duplicate), or a
     capture older than one applied. skip_conflicts=true applies the
     symbols without any."""
 

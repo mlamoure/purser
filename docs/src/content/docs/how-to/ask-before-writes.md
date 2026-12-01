@@ -20,19 +20,21 @@ token you no longer trust.
 
 ## Turn it on
 
-1. Sign in to Purser as an administrator and open **Settings -> Agents & API**.
+1. Sign in to Purser as an administrator and open **Settings -> Agents & API
+   -> Ask me before**, the last tab.
 2. Under **Ask me before**, choose:
-   - **Never** (the default): Purser never asks; agents work as they always
+   - **Off** (the default): Purser never asks; agents work as they always
      have.
-   - **When the app can ask**: Purser asks whenever the agent's app can show
-     a question. An app that cannot goes ahead as before.
-   - **Always**: Purser asks, and refuses the write when the app cannot ask.
+   - **Ask when the agent's app can**: Purser asks whenever the agent's app
+     can show a question. An app that cannot goes ahead as before.
+   - **Always ask**: Purser asks, and refuses the write when the app cannot
+     ask.
 3. Select **Save**. The change applies to the next call, and the audit log
    records it.
 
 An admin token can set the same thing over REST: `PUT /config` with
 `{"ask_before": "when_supported"}` (`never`, `when_supported` or `always`), and
-`DELETE /config/ask_before` returns to **Never**.
+`DELETE /config/ask_before` returns to **Off**.
 
 ## What Purser asks about
 
@@ -52,11 +54,11 @@ your answer does not count for the new figure and you are asked again.
 
 ## Which account did you mean
 
-With **When the app can ask** or **Always**, an account named in a way that
+With **Ask when the agent's app can** or **Always ask**, an account named in a way that
 matches several of your accounts is put to you as a choice instead of failing.
 An agent that passes `account="Joint"` when two accounts are named Joint (or
 their paths end in `joint`) gets a question listing both by name and path, and
-the call continues with the one you pick. With **Never**, or an app that
+the call continues with the one you pick. With **Off**, or an app that
 cannot ask, the call fails as before: `account path 'Joint' not found`. An id
 or a full account path is never questioned.
 
@@ -78,20 +80,28 @@ declined choice of account is an error that says the account was not chosen.
 
 ## Which apps can ask
 
-The question uses MCP elicitation, which the agent's app declares when it
-connects. Not every app does; check your app's documentation. Purser asks only when the app
-declares it, and only over a connection that can carry the question: with MCP
-2026-07-28 the question travels in the reply and the app repeats the call with
-your answer. Purser's endpoint is stateless, so an older (handshake) MCP client
-cannot be asked even if it declares elicitation; it counts as an app that
-cannot ask.
+Purser cannot show you a question itself: the agent's app has to. The MCP
+feature for this is called elicitation, and the setting does something only
+when both of these are true of the app your agent runs in:
+
+- **It supports elicitation.** The app declares this when it connects. Not
+  every app does; look for "MCP elicitation" in your app's documentation.
+- **It connects with MCP 2026-07-28 or later.** With that version the question
+  travels in the reply and the app repeats the call with your answer. Purser's
+  endpoint is stateless, so an older (handshake) MCP client cannot be asked
+  even if it declares elicitation; it counts as an app that cannot ask.
+
+For an app that cannot ask, **Ask when the agent's app can** changes nothing:
+the agent goes ahead as before. **Always ask** refuses the writes on the list
+above from that app. The settings page says the same, and the
+[audit trail](#the-audit-trail) shows which happened for each call.
 
 ### Agents with nobody at the keyboard
 
 Purser cannot know whether anyone is present. If you run an agent unattended
 (a scheduled job, a background runtime), configure it not to declare
-elicitation. With **When the app can ask** it then goes ahead as before. With
-**Always** its writes on the list above are refused, with a message that says
+elicitation. With **Ask when the agent's app can** it then goes ahead as
+before. With **Always ask** its writes on the list above are refused, with a message that says
 so and where you can make the change yourself (for example the asset's page,
 **Sell or dispose**, or the **Budgets** page, **Make active**).
 

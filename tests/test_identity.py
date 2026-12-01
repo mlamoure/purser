@@ -15,11 +15,11 @@ from sqlalchemy.orm import Session
 
 import purser.config
 from purser.admin import security, service
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_CREDENTIALS, ADMIN_SETUP, TEST_SETUP_CODE
 
 
 def _setup_admin(client: TestClient) -> None:
-    resp = client.post("/auth/setup", json=ADMIN_CREDENTIALS)
+    resp = client.post("/auth/setup", json=ADMIN_SETUP)
     assert resp.status_code == 201, resp.text
 
 
@@ -44,7 +44,12 @@ class TestBootstrapAndSessions:
     def test_setup_only_once(self, clean_db: None, client: TestClient) -> None:
         _setup_admin(client)
         resp = client.post(
-            "/auth/setup", json={"email": "two@example.com", "password": "password123"}
+            "/auth/setup",
+            json={
+                "email": "two@example.com",
+                "password": "password123",
+                "setup_code": TEST_SETUP_CODE,
+            },
         )
         assert resp.status_code == 409
 
@@ -102,7 +107,7 @@ class TestBootstrapAndSessions:
         monkeypatch.setenv("PURSER_SESSION_TTL_DAYS", "1")
         purser.config.get_settings.cache_clear()
         try:
-            resp = client.post("/auth/setup", json=ADMIN_CREDENTIALS)
+            resp = client.post("/auth/setup", json=ADMIN_SETUP)
             assert resp.status_code == 201
             assert "max-age=86400" in resp.headers["set-cookie"].lower()
             (session_row,) = client.get("/tokens").json()
@@ -479,7 +484,7 @@ class TestRedaction:
             conn.execute(
                 text(
                     "INSERT INTO accounts (name, type, path, external_id) "
-                    "VALUES ('Citi Card', 'credit_card', 'liabilities.citicard', "
+                    "VALUES ('Example Card', 'credit_card', 'liabilities.card', "
                     "'ACT-9f2e8a71-simplefin')"
                 )
             )
@@ -634,9 +639,8 @@ class TestSessionCleanup:
         checked, so a dead session that had saved a setting was picked for
         deletion and the whole DELETE failed on app_settings_updated_by_fkey —
         taking the unreferenced dead sessions' cleanup down with it."""
-        # Session A (the setup session) saves a setting and writes a memory.
+        # Session A (the setup session) saves a setting.
         assert admin_client.put("/config", json={"session_ttl_days": 3}).status_code == 200
-        assert admin_client.post("/memories", json={"text": "a nuance"}).status_code == 201
         # Session B signs in and does nothing; session C is the current one.
         for _ in range(2):
             admin_client.cookies.clear()
@@ -647,9 +651,6 @@ class TestSessionCleanup:
             ).scalars()
             assert conn.execute(
                 text("SELECT count(*) FROM app_settings WHERE updated_by = :a"), {"a": a}
-            ).scalar_one()
-            assert conn.execute(
-                text("SELECT count(*) FROM memories WHERE created_by = :a"), {"a": a}
             ).scalar_one()
             conn.execute(
                 text(

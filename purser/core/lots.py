@@ -91,6 +91,8 @@ class LotFact:
     ordinal: int
     adopted: bool  # from a capture: counts from the END of effective_on
     opened_by: UUID | None = None  # the opening event; None when adopted
+    # A captured lot a standing buy is the purchase of (decision 167).
+    purchase: "Purchased | None" = None
 
     def counted_on(self, day: date) -> bool:
         """Whether the lot is part of the position at the end of ``day``."""
@@ -99,6 +101,27 @@ class LotFact:
     def disposable_on(self, day: date) -> bool:
         """Whether an event dated ``day`` may draw on the lot."""
         return day > self.effective_on if self.adopted else day >= self.effective_on
+
+
+@dataclass(frozen=True)
+class Purchased:
+    """What a captured lot a standing buy links carries (``as_purchase``,
+    decision 167): the capture's day and figures, and the buy's shares and
+    cost (``bought_cost`` only when it is the lot's basis per share)."""
+
+    captured_on: date
+    captured_quantity: Decimal
+    captured_cost_basis: Decimal | None
+    bought: Decimal
+    bought_cost: Decimal | None
+
+    def drawn_before(self, lot_id: UUID, disposals: Iterable["Disposal"]) -> Decimal:
+        """The shares disposals dated on or before the capture day drew on the
+        lot: the capture's figure already left them out."""
+        return sum(
+            (d.quantity for d in disposals if d.lot_id == lot_id and d.on <= self.captured_on),
+            Decimal(0),
+        )
 
 
 @dataclass(frozen=True)
@@ -146,6 +169,17 @@ class Book:
     )
 
     def __post_init__(self) -> None:
+        if any(lot.purchase is not None for lot in self.lots):
+            object.__setattr__(
+                self,
+                "lots",
+                tuple(
+                    _counted_purchase(lot, lot.purchase.drawn_before(lot.id, self.disposals))
+                    if lot.purchase is not None
+                    else lot
+                    for lot in self.lots
+                ),
+            )
         grouped: dict[UUID, list[Disposal]] = defaultdict(list)
         for d in self.disposals:
             if d.lot_id is not None:
@@ -366,21 +400,77 @@ def _next_day(day: date) -> date:
     return date.fromordinal(day.toordinal() + 1)
 
 
+def as_purchase(lot: LotFact, buy: core.Event) -> LotFact:
+    """An adopted lot as the timeline counts it while a standing buy is its
+    purchase (decision 167): from the buy's date, as a lot that event opened
+    would (drawable that day), at the lot's basis per share. It holds what
+    the capture counted plus what disposals dated on or before the capture
+    day drew on it (the capture's figure already left those out), at most
+    the shares bought (``check``); ``Book`` works that count out from its
+    disposals (``_counted_purchase``). Derived at read time: the stored lot
+    keeps its capture day, quantity and single origin."""
+    bought_cost: Decimal | None = None
+    if buy.price is not None and lot.basis_per_share is not None and buy.quantity > 0:
+        with localcontext() as ctx:
+            ctx.prec = _PRECISION
+            cost = core.money(buy.quantity * buy.price + (buy.fees or Decimal(0)))
+            if (cost / buy.quantity).quantize(core.PRICE_QUANT) == lot.basis_per_share:
+                bought_cost = cost
+    return replace(
+        lot,
+        effective_on=buy.occurred_on,
+        adopted=False,
+        purchase=Purchased(
+            captured_on=lot.effective_on,
+            captured_quantity=lot.quantity,
+            captured_cost_basis=lot.cost_basis,
+            bought=buy.quantity,
+            bought_cost=bought_cost,
+        ),
+    )
+
+
+def _counted_purchase(lot: LotFact, drawn_before: Decimal) -> LotFact:
+    """A linked lot's count from its buy's date: the capture's figure plus
+    the shares drawn on it on or before the capture day; its total basis is
+    the buy's cost when that count is every share bought (and the cost is the
+    lot's per-share basis), else the capture's total scaled to the count."""
+    purchase = lot.purchase
+    assert purchase is not None
+    quantity = purchase.captured_quantity + drawn_before
+    cost_basis = purchase.captured_cost_basis
+    if purchase.bought_cost is not None and quantity == purchase.bought:
+        cost_basis = purchase.bought_cost
+    elif cost_basis is not None and quantity != purchase.captured_quantity:
+        with localcontext() as ctx:
+            ctx.prec = _PRECISION
+            cost_basis = core.money(cost_basis * quantity / purchase.captured_quantity)
+    return replace(lot, quantity=quantity, cost_basis=cost_basis)
+
+
 def live(
     lots: Iterable[LotFact],
     disposals: Iterable[Disposal],
     effective_ids: Iterable[UUID],
     splits: Iterable[SplitFact] = (),
+    purchases: Mapping[UUID, core.Event] | None = None,
 ) -> Book:
     """The lots whose opening event is effective (or that were adopted) and
     the dispositions whose event is effective; ``splits`` are the effective
-    splits (``core.holdings.split_points``)."""
+    splits (``core.holdings.split_points``). ``purchases`` maps an adopted
+    lot to the standing buy that links it: that lot counts as its purchase
+    (``as_purchase``)."""
     ids = set(effective_ids)
+    bought = purchases or {}
     return Book(
         splits=tuple(splits),
         lots=tuple(
             sorted(
-                (lot for lot in lots if lot.opened_by is None or lot.opened_by in ids),
+                (
+                    as_purchase(lot, bought[lot.id]) if lot.id in bought else lot
+                    for lot in lots
+                    if lot.opened_by is None or lot.opened_by in ids
+                ),
                 key=lambda lot: (lot.acquired_on, lot.ordinal, lot.effective_on, lot.id),
             )
         ),
@@ -435,6 +525,15 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
                     d.on,
                 )
         for lot in book.lots:
+            if lot.purchase is not None and lot.quantity > lot.purchase.bought:
+                raise LotError(
+                    "overdrawn",
+                    f"lot {lot.id} is the purchase of {lot.purchase.bought} shares; with the "
+                    f"{lot.purchase.captured_quantity} its capture counted, disposals before "
+                    f"{lot.purchase.captured_on.isoformat()} would take "
+                    f"{lot.quantity - lot.purchase.captured_quantity}, more than were bought",
+                    lot.effective_on,
+                )
             left = book.remaining(lot)
             if left < 0:
                 first = _first_negative(book, lot)
@@ -514,6 +613,11 @@ def available(book: Book, lot: LotFact, day: date | None = None) -> Decimal:
     sale only draws on shares no later disposal consumed), in ``day``'s
     shares: undone by every split after ``day`` (floored to six places, so
     never more than is there). Without later splits, simply what is left."""
+    purchase = lot.purchase
+    if purchase is not None and day is not None and day <= purchase.captured_on:
+        # Before the capture counted it, a linked lot gives what was bought
+        # and not yet drawn on before the capture (decision 167).
+        return max(purchase.bought - lot.quantity, Decimal(0))
     left = book.remaining(lot)
     later = Fraction(1)
     for sp in book.splits:
@@ -648,7 +752,10 @@ def disposal_basis(
     left_basis = book.remaining_basis(lot)
     if left_basis is None or lot.cost_basis is None:
         return None
-    if quantity == available(book, lot, day):
+    before_capture = (
+        lot.purchase is not None and day is not None and day <= lot.purchase.captured_on
+    )
+    if quantity == available(book, lot, day) and not before_capture:
         return left_basis
     factor = book.factor(lot, day)
     with localcontext() as ctx:
@@ -861,7 +968,8 @@ class KnownLot:
 
 @dataclass(frozen=True)
 class Change:
-    kind: str  # new_lot | fill_basis | replace_basis | assign_ref | recount | open_position
+    kind: str  # new_lot | fill_basis | replace_basis | assign_ref | assign_plan | recount
+    # | open_position
     row: int | None = None
     lot_id: UUID | None = None
     quantity: Decimal | None = None
@@ -947,6 +1055,13 @@ def plan_capture(
     - A row matches a lot by reference, else by (acquired_on, plan, ordinal).
       A referenced row meeting exactly one reference-less lot of its date and
       plan assigns the reference; meeting several is ambiguous.
+    - Captures meet buys halfway (decision 167): a row that matches nothing
+      that way takes the ONE lot opened by an event with no reference and no
+      plan, acquired on its date, whose remaining quantity on ``as_of`` is
+      the row's (quantity is a guard on a unique date match, never identity
+      alone); it assigns the row's reference and plan (``assign_ref``,
+      ``assign_plan``; a plan whose (date, plan, ordinal) slot another lot
+      holds is ``identity_collision``). Several such lots is ambiguous.
     - A matched row equal to the lot's remaining on ``as_of`` changes
       nothing; a lower figure is ``quantity_decrease`` (record the sale or
       transfer out first), a higher one ``quantity_increase``.
@@ -960,7 +1075,9 @@ def plan_capture(
       total when that is more (the new lots); a total below Purser's count is
       ``unexplained_decrease`` (record the disposal first). A partial capture
       never changes the count: a new lot must fit in the position's unallocated shares on every day
-      from ``as_of`` (``insufficient_unallocated``).
+      from ``as_of`` (``insufficient_unallocated``), and it never adopts a
+      new lot while an unmatched event-opened lot of the row's date could be
+      that row's lot (``possible_duplicate``).
     - ``stale`` (older than the newest capture applied): differences are
       conflicts, nothing is applied.
     """
@@ -973,6 +1090,7 @@ def plan_capture(
         (k.fact.acquired_on, k.plan, k.fact.ordinal): k for k in known
     }
     matched: dict[UUID, int] = {}
+    assigned: dict[tuple[date, str | None, int], KnownLot] = {}  # plans this capture sets
     new_rows: list[CaptureRow] = []
 
     def claim(lot: KnownLot, row: CaptureRow) -> bool:
@@ -990,9 +1108,28 @@ def plan_capture(
         matched[lot.fact.id] = row.index
         return True
 
+    def halfway(row: CaptureRow) -> list[KnownLot]:
+        """The lots a row matching nothing else may be: opened by an event,
+        with no reference and no plan, acquired on its date, holding exactly
+        its quantity on ``as_of`` (decision 167)."""
+        if row.quantity == 0:
+            return []
+        return [
+            k
+            for k in known
+            if not k.fact.adopted
+            and k.ref is None
+            and k.plan is None
+            and k.fact.id not in matched
+            and k.fact.acquired_on == row.acquired_on
+            and k.fact.counted_on(as_of)
+            and book.remaining(k.fact, as_of) == row.quantity
+        ]
+
     for row in rows:
         lot: KnownLot | None = None
         assign = False
+        met_halfway = False
         if row.ref is not None:
             lot = by_ref.get(row.ref)
             if lot is None:
@@ -1021,6 +1158,23 @@ def plan_capture(
             assert row.ordinal is not None  # validate_rows
             lot = by_key.get((row.acquired_on, row.plan, row.ordinal))
         if lot is None:
+            met = halfway(row)
+            if len(met) > 1:
+                conflicts.append(
+                    Conflict(
+                        "ambiguous_identity",
+                        f"row {row.index}: {len(met)} lots opened by events on "
+                        f"{row.acquired_on.isoformat()} hold its {row.quantity} shares with no "
+                        "reference and no plan; reverse the buy that duplicates another, or "
+                        "record each buy with its reference",
+                        row.index,
+                    )
+                )
+                continue
+            if met:
+                lot, met_halfway = met[0], True
+                assign = row.ref is not None
+        if lot is None:
             if row.quantity == 0:
                 skipped_zero += 1
             else:
@@ -1029,7 +1183,32 @@ def plan_capture(
         if not claim(lot, row):
             continue
         fact = lot.fact
-        if fact.acquired_on != row.acquired_on or lot.plan != row.plan:
+        # The broker's plan on a lot recorded without one (decision 167): met
+        # halfway, or named by its reference (a buy that knew the reference
+        # but not the plan label).
+        assign_plan = (
+            row.plan is not None
+            and lot.plan is None
+            and fact.acquired_on == row.acquired_on
+            and (met_halfway or (row.ref is not None and lot.ref == row.ref))
+        )
+        if assign_plan:
+            slot = (fact.acquired_on, row.plan, fact.ordinal)
+            holder = by_key.get(slot) or assigned.get(slot)
+            if holder is not None and holder.fact.id != fact.id:
+                conflicts.append(
+                    Conflict(
+                        "identity_collision",
+                        f"row {row.index}: it is lot {fact.id}, but giving that lot the row's "
+                        f"plan would take lot {holder.fact.id}'s identity (acquired "
+                        f"{fact.acquired_on.isoformat()}, ordinal {fact.ordinal}); give the "
+                        "row its broker reference, or void the lot it duplicates",
+                        row.index,
+                        fact.id,
+                    )
+                )
+                continue
+        elif fact.acquired_on != row.acquired_on or lot.plan != row.plan:
             conflicts.append(
                 Conflict(
                     "identity_mismatch",
@@ -1113,6 +1292,12 @@ def plan_capture(
                 continue
         if assign:
             row_changes.append(Change("assign_ref", row.index, fact.id))
+        if assign_plan:
+            row_changes.append(Change("assign_plan", row.index, fact.id, ordinal=fact.ordinal))
+            assert row.plan is not None
+            # Kept apart from by_key: a later row's key match must find the
+            # lots as they stand, not one this capture renames (#639 review).
+            assigned[(fact.acquired_on, row.plan, fact.ordinal)] = lot
         if row_changes:
             changes.extend(row_changes)
         else:
@@ -1130,8 +1315,15 @@ def plan_capture(
                     "missing_from_capture",
                     f"lot {k.fact.id} holds {book.remaining(k.fact, as_of)} shares on "
                     f"{as_of.isoformat()} and the complete capture does not list it; record "
-                    "what took it (a sale or transfer out naming it), or void it if it was "
-                    "recorded wrong — a missing row is never taken as a sale",
+                    "what took it (a sale or transfer out naming it), or "
+                    + (
+                        "void it if it was recorded wrong"
+                        if k.fact.adopted
+                        else "if it is one of the listed lots recorded by a buy with other "
+                        "details, reverse that buy, capture again, and record the buy "
+                        "again linking the captured lot (lot / link_lot)"
+                    )
+                    + " — a missing row is never taken as a sale",
                     None,
                     k.fact.id,
                 )
@@ -1139,8 +1331,41 @@ def plan_capture(
         else:
             not_in_capture += 1
 
-    used = {(k.fact.acquired_on, k.plan, k.fact.ordinal) for k in known}
+    used = {(k.fact.acquired_on, k.plan, k.fact.ordinal) for k in known} | set(assigned)
     new_facts: list[LotFact] = []
+    if not complete:
+        # A partial capture never adopts a lot out of unallocated shares
+        # while a lot a buy opened that day could be the row's own
+        # (decision 167): a reference or a plan that differs tells them apart.
+        kept: list[CaptureRow] = []
+        for row in new_rows:
+            maybe = [
+                k
+                for k in known
+                if not k.fact.adopted
+                and k.fact.id not in matched
+                and k.fact.acquired_on == row.acquired_on
+                and k.fact.counted_on(as_of)
+                and book.remaining(k.fact, as_of) > 0
+                and not (k.ref is not None and row.ref is not None)
+                and not (k.plan is not None and row.plan is not None and k.plan != row.plan)
+            ]
+            if maybe:
+                conflicts.append(
+                    Conflict(
+                        "possible_duplicate",
+                        f"row {row.index}: lot {maybe[0].fact.id}, opened by an event on "
+                        f"{row.acquired_on.isoformat()}, may be this row's lot, so the partial "
+                        "capture does not adopt another out of unallocated shares; give the "
+                        "row the lot's quantity (or its reference), or reverse that buy and "
+                        "record it again linking the captured lot",
+                        row.index,
+                        maybe[0].fact.id,
+                    )
+                )
+            else:
+                kept.append(row)
+        new_rows = kept
     for row in new_rows:
         # A reference-less row keeps its ordinal (its identity; it matched
         # nothing, so it is free). A referenced one takes the next free.

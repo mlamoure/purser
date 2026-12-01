@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from purser import budgets as service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
+from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import get_session
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Budget
@@ -457,6 +458,11 @@ class BudgetStatusOut(BaseModel):
     )
     yearly_totals: BudgetTotalsOut | None
     unbudgeted: BudgetUnbudgetedOut
+    balance_adjustments: BalanceAdjustmentsOut | None = Field(
+        default=None,
+        description="Balance adjustments in the view's dates (decision 182): never spending, "
+        "so in no line, total or unbudgeted figure; shown here on their own.",
+    )
     warnings: list[BudgetWarningOut]
     counts: BudgetCountsOut
 

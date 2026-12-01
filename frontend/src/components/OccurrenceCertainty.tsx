@@ -7,6 +7,9 @@ import { formatDate, formatDayOrTimestamp } from "../lib/dates";
 import { useClock } from "../lib/clock";
 import { Badge, Button, ErrorText, Input, Label } from "./ui";
 
+// The app's one select look: the inputs' border and card background (#829).
+const selectClass = "mt-1 block h-9 w-full rounded-md border border-border bg-card px-2 text-sm";
+
 type Certainty = components["schemas"]["CertaintyOut"];
 type Evidence = components["schemas"]["AmountEvidence"];
 const labels: Record<Certainty["status"], string> = {
@@ -71,13 +74,13 @@ export function OccurrenceEvidence({ transactionId, slot, onSaved }: {
   return <details className="mt-1 text-xs" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary className="cursor-pointer underline">Update evidence</summary>
     {open && <div className="mt-2 flex flex-col gap-2">
-      <Label>Dimension<select aria-label="Evidence dimension" value={dimension} onChange={e => { setDimension(e.target.value as "amount" | "date"); setValue(""); }}>
+      <Label>Dimension<select className={selectClass} aria-label="Evidence dimension" value={dimension} onChange={e => { setDimension(e.target.value as "amount" | "date"); setValue(""); }}>
         <option value="amount">Amount</option><option value="date">Date</option>
       </select></Label>
-      <Label>Certainty<select aria-label="Evidence certainty" value={state} onChange={e => setState(e.target.value as Evidence["state"])}>
+      <Label>Certainty<select className={selectClass} aria-label="Evidence certainty" value={state} onChange={e => setState(e.target.value as Evidence["state"])}>
         <option value="estimated">Estimated</option><option value="confirmed">Confirmed by evidence</option>
       </select></Label>
-      <Label>Source<select aria-label="Evidence source" value={source} onChange={e => setSource(e.target.value as Evidence["source"])}>
+      <Label>Source<select className={selectClass} aria-label="Evidence source" value={source} onChange={e => setSource(e.target.value as Evidence["source"])}>
         {["history", "statement", "payroll", "invoice", "approval", "user", "agent", "other"].map(s => <option key={s} value={s}>{s}</option>)}
       </select></Label>
       <Label>As of<Input type="date" aria-label="Evidence as of" value={asOf} onChange={e => setAsOf(e.target.value)} /></Label>

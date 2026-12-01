@@ -111,9 +111,31 @@ def require_admin(token: CurrentToken) -> ApiToken:
     return token
 
 
+SESSION_ONLY = "this needs a person signed in to Purser's web app; an API token cannot do it"
+
+
+def require_session(token: CurrentToken) -> ApiToken:
+    """A person's own sign-in, never an API token (#785): who may change a
+    password or hand out a reset code is a person, so an agent's token,
+    whatever its scopes, is refused. Any signed-in person passes; the route
+    adds what else it needs (``require_admin_session``)."""
+    if token.kind != "session":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, SESSION_ONLY)
+    return token
+
+
+def require_admin_session(token: Annotated[ApiToken, Depends(require_session)]) -> ApiToken:
+    """An administrator's own sign-in: the admin scope, on a session."""
+    if not security.is_admin(token.scopes):
+        raise _forbid("admin")
+    return token
+
+
 ReadToken = Annotated[ApiToken, Depends(require_read)]
 WriteToken = Annotated[ApiToken, Depends(require_write)]
 AdminToken = Annotated[ApiToken, Depends(require_admin)]
+SessionToken = Annotated[ApiToken, Depends(require_session)]
+AdminSessionToken = Annotated[ApiToken, Depends(require_admin_session)]
 
 
 # Documented factory form for less common combinations.

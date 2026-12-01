@@ -1,5 +1,7 @@
 """Ledger errors and the caller-path check every path boundary runs (issue #214)."""
 
+from datetime import date
+
 import psycopg
 from sqlalchemy.exc import DBAPIError
 
@@ -22,6 +24,15 @@ class RowChanged(LedgerError):
     """The row a write is about to change was corrected, merged or voided
     since the caller read it (#386 review): 422 at the API layer; an
     automatic pass skips the row and goes on."""
+
+
+def refuse_out_of_range(day: date | None, what: str) -> None:
+    """A date a caller gives a write that dates a ledger row or a record
+    beside one (a reconciliation, a valuation, a close, a schedule's start, a
+    statement): refused outside ``core.EARLIEST_DATE`` .. ``LATEST_DATE``
+    (#1013), in the same words as a transaction's date."""
+    if day is not None and (problem := core.date_range_problem(day, what)) is not None:
+        raise LedgerError(problem)
 
 
 class RowBusy(LedgerError):
@@ -79,3 +90,26 @@ def ltree_input_refusal(exc: DBAPIError) -> str | None:
     detail = orig.diag.message_detail
     reason = f"{primary}; {detail}" if detail else primary
     return f"invalid path: the database refused it ({reason})"
+
+
+# SQLSTATEs of two transactions that met on the same rows and could not both
+# go on: Postgres rolled this one back, and the same request may succeed now.
+_CONCURRENT_CONFLICTS = {
+    "40P01",  # deadlock_detected
+    "40001",  # serialization_failure
+}
+
+CONCURRENT_CONFLICT_MESSAGE = (
+    "another change to the same transactions was being saved at the same time, "
+    "so nothing was saved; try again"
+)
+
+
+def concurrent_conflict(exc: DBAPIError) -> bool:
+    """Whether ``exc`` is Postgres ending this transaction because another
+    one held what it needed (a deadlock, a serialization failure): nothing
+    was written, and repeating the request is the answer (#824 round 5).
+    The REST app answers it 409 and the MCP session runner with
+    ``CONCURRENT_CONFLICT_MESSAGE``, never a 500."""
+    orig = exc.orig
+    return isinstance(orig, psycopg.Error) and (orig.sqlstate or "") in _CONCURRENT_CONFLICTS

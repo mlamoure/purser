@@ -31,8 +31,8 @@ curl -X PATCH https://purser.example.com/accounts/<id> \
   -d '{"holdings_source": "manual"}'
 ```
 
-In the admin UI the switch is the **Holdings** selector on the account page
-(admins only).
+In the Purser UI the switch is **Holdings…** under **Account options** on the
+account page (admins only).
 
 - The feed keeps importing the account's **cash** transactions. It stops
   recording **holdings** for it: those rows are counted as
@@ -79,7 +79,7 @@ curl -X POST https://purser.example.com/accounts/<id>/positions \
   -d '{"symbol": "ACME", "quantity": "412.5", "as_of": "2026-10-14"}'
 ```
 
-In the admin UI, the account page gains a **Positions** tab with
+In the Purser UI, the account page gains a **Positions** tab with
 **+ position** and a **Set quantity** editor on every row.
 
 - `quantity` is a decimal string, up to 6 places. `cost_basis` (optional) is the
@@ -92,6 +92,11 @@ In the admin UI, the account page gains a **Positions** tab with
   date, and net worth heals by itself.
 - Writes need **write** scope. A position has no draft state: a record is
   final, and a correction is a new event.
+
+Years of history at once: a Quicken for Mac data file knows what every
+investment account held on each day and what it was worth.
+[Move from Quicken for Mac](../move-from-quicken-mac/#investment-accounts)
+records it as positions and prices like the ones on this page.
 
 ## Buys, sells and corrections
 
@@ -160,7 +165,7 @@ curl -X POST https://purser.example.com/positions/<position id>/events \
   -d '{"kind": "split", "occurred_on": "2026-06-10", "split_numerator": 2, "split_denominator": 1}'
 ```
 
-In the admin interface, use **Record split** on the position's row in the
+In the Purser UI, use **Record split** on the position's row in the
 Positions tab. An agent calls
 `record_split(account, symbol, ratio="2:1", effective_date="2026-06-10")`.
 
@@ -254,6 +259,11 @@ curl -X POST https://purser.example.com/positions/<position id>/events \
 - A buy takes its cost (quantity x price + fees, rounded to the cent) off the
   account only with `funded_from: "cash"`. By default a buy moves no cash:
   plan purchases are usually funded by payroll, from outside the account.
+  Over MCP, `record_buy(account, symbol, quantity, price, trade_date,
+  funded_from="cash")` records one; the first buy of a symbol opens its
+  position. On a position that tracks lots, a purchase whose lot you already
+  captured links that lot instead of opening a second one
+  ([Record a purchase against a captured lot](../../how-to/lots-and-awards/#record-a-purchase-against-a-captured-lot)).
 
 ### When the account already shows the cash
 
@@ -341,7 +351,8 @@ cash date. `unrealized_gain` covers the shares only.
 
 Some plan accounts reach SimpleFIN as a cash sweep: the feed's balance is the
 sweep's cash, not the account's value. For such an account, an admin can turn
-on **Feed balance is cash** (admin only; `PATCH /accounts/<id>` with
+on **Feed balance is cash** (admin only: under **Account options ->
+Holdings…** on the account page, or `PATCH /accounts/<id>` with
 `{"feed_balance_is_cash": true}`). Each sync then compares the feed's balance
 with the account's transactions, exactly as it does for a checking account,
 and reports drift in **Settings -> Connections**, as `balance.drift` events and in
@@ -389,7 +400,7 @@ threshold. Market data prices the holdings of every account that isn't
 connected through SimpleFIN; SimpleFIN accounts are valued by the bank on
 each sync. The page shows when the daily job last ran and runs next, and
 names the symbols whose price is stale or missing. Every holding of every
-brokerage account, with its price, is on the **Holdings** page
+brokerage account, with its price, is on the **Investments** page
 (`GET /holdings/portfolio`); a price entered by hand is marked
 **manual price** (`manual_price`). The settings:
 
@@ -523,7 +534,7 @@ the feed fills, so everything that reads holdings picks them up unchanged:
   listed, and the daily price job can move later pages to a newer set;
 - `whats_new` reports symbols whose price turned stale (`stale_prices`) and
   feed positions no price values yet (`unpriced_holdings`);
-- the account page in the admin interface shows a **Holdings** table for
+- the account page in the Purser UI shows a **Holdings** table for
   every brokerage account, entered in Purser or from SimpleFIN: each holding's
   value, unrealized gain and share of the account, a cash row and the total
   (the account's balance), with stale, unpriced and in-transit lines marked.
@@ -534,9 +545,9 @@ the feed fills, so everything that reads holdings picks them up unchanged:
 See [Balances](../../explanation/balances/) for how the postings and holdings
 figures combine, and [Events and webhooks](../../reference/events-webhooks/) for
 `position.updated`, `price.stale`, `price.fetch_failed` and
-`holding.unpriced`. Agents record share counts with `record_position`, sales
-with `record_sale` and splits with `record_split`, and undo a wrong one with
-`reverse_position_event`
-(reopening a closed position first with `reopen_position`); buys and closing a
-position are REST (or the admin UI's Positions tab, for share counts and
-closing).
+`holding.unpriced`. Agents record share counts with `record_position`,
+purchases with `record_buy`, sales with `record_sale` and splits with
+`record_split`, and undo a wrong one with `reverse_position_event`
+(reopening a closed position first with `reopen_position`); closing a
+position is REST (or the Purser UI's Positions tab, which also records share
+counts, purchases and splits).

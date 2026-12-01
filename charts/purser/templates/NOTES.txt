@@ -1,12 +1,15 @@
-Purser is deploying. This chart is EXPERIMENTAL and outside the supported
-release matrix; Docker Compose is the supported deployment.
+Purser is deploying.
 
 1. Port-forward to reach the first-run wizard:
    kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "purser.fullname" . }} 8000:{{ .Values.service.port }}
    open http://localhost:8000
 
+   The wizard asks for the setup code. Every API pod prints the same one to
+   its log at start, until the admin account exists:
+   kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "purser.fullname" . }}-api | grep setup_code
+
 2. Agents connect to the MCP endpoint at /mcp with a Bearer API token
-   (create one in the admin UI).
+   (create one in the Purser UI).
 
 3. RECORD your PURSER_ENCRYPTION_KEY somewhere safe: archived bank data
    is encrypted with it and unrecoverable without it.

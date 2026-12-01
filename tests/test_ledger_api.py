@@ -451,11 +451,30 @@ class TestLifecycle:
         assert created["status"] == "pending"
         posted = client.post(f"/transactions/{created['id']}/post").json()
         assert posted["status"] == "posted"
-        # Bare posted->void erases balance effect with no lineage (DESIGN §4).
+        # Bare posted->void erases balance effect with no lineage (DESIGN §4):
+        # a posted row is voided only as a correction to zero, which needs a
+        # reason (decision 174), and the status funnel still refuses it.
         resp = client.post(f"/transactions/{created['id']}/void")
         assert resp.status_code == 422
-        assert "cannot be voided directly" in resp.json()["detail"]
+        assert "needs a reason" in resp.json()["detail"]
         assert client.get(f"/transactions/{created['id']}").json()["status"] == "posted"
+        import uuid as _uuid
+
+        from purser import db, ledger
+        from purser.core import ledger as core
+
+        with db.get_sessionmaker()() as session:
+            try:
+                ledger.transition_status(
+                    session,
+                    tx_id=_uuid.UUID(created["id"]),
+                    new_status=core.Status.VOID,
+                    token=None,
+                )
+            except ledger.LedgerError as exc:
+                assert "cannot be voided directly" in str(exc)
+            else:
+                raise AssertionError("the status funnel voided a posted row")
 
     def test_pending_to_void_is_terminal(self, seeded: dict[str, str], client: TestClient) -> None:
         created = client.post(

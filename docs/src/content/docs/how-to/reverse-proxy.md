@@ -27,17 +27,21 @@ not supported: the web UI, the API and `/mcp` all use root-absolute paths.
    `X-Forwarded-Proto`, and passes the browser's `Origin` and `Sec-Fetch-Site`
    headers through unchanged.
 4. **Purser trusts the forwarded headers from the proxy's address only**,
-   through `FORWARDED_ALLOW_IPS`.
+   through `FORWARDED_ALLOW_IPS`. Until it is set, Purser trusts no proxy,
+   not even one on the same machine.
 5. **The proxy allows request bodies up to 32 MiB**, and does not buffer the
-   MCP endpoint's streamed responses.
+   MCP endpoint's streamed responses. Uploading a Quicken for Mac data file
+   through the proxy needs more: see [Request body size](#request-body-size).
 
 Caddy and Traefik meet points 3 and 5 with their defaults; nginx needs the
 settings shown below.
 
 ## Give Purser a fixed network address
 
-Inside the container, Purser never sees a request as coming from
-`127.0.0.1`. A proxy on the Docker host reaches it through the published port,
+Inside its container, Purser sees a request as coming from `127.0.0.1` only
+from a proxy that shares its network (see
+[A proxy that reaches Purser on 127.0.0.1](#a-proxy-that-reaches-purser-on-127001)).
+A proxy on the Docker host reaches it through the published port,
 so requests arrive from the gateway address of the Compose network; a proxy
 running in Compose connects from its own container address. Docker assigns
 both when it creates the network, so pin the network's address range in
@@ -227,23 +231,75 @@ changing it. It decides:
 
 ### Forwarded headers and FORWARDED_ALLOW_IPS
 
-The image runs Purser under uvicorn, which honours `X-Forwarded-For` and
-`X-Forwarded-Proto` only from the addresses listed in its own
-`FORWARDED_ALLOW_IPS` variable (default `127.0.0.1,::1`). It accepts single
-addresses and networks such as `172.30.80.0/24`. Purser uses the resulting
-client address for [sign-in throttling](../../reference/configuration/#sign-in-throttling)
-and records it on failed sign-ins in the audit log.
+Purser can replace the client address with the one in a proxy's
+`X-Forwarded-For` header, and the request's scheme with the one in
+`X-Forwarded-Proto`. It does that only for connections from the addresses
+listed in `FORWARDED_ALLOW_IPS` (uvicorn's variable and syntax), and for **no
+address at all while the variable is unset**. It takes single addresses and networks such as `172.30.80.0/24`,
+separated by commas, and is read when Purser starts. Purser uses the
+resulting client address for
+[sign-in throttling](../../reference/configuration/#sign-in-throttling), for
+the limit on wrong setup codes, and in the audit log's entries for failed
+sign-ins.
 
 List the proxy's address and nothing else. Any address on the list can claim
-to be any client, so never use `*`, and do not list a network that untrusted
-machines share. If the proxy's address is missing from the list, every request
-appears to come from the proxy: the per-address sign-in limit then counts all
-failed sign-ins together, and a password-guessing attack pauses password
-sign-in for everyone until the lockout ends.
+to be any client, so never use `*`, `0.0.0.0/0` or `::/0`, which trust every
+address and let any client choose the address the sign-in and setup-code
+limits count (Purser accepts them, but warns at start and on **Settings ->
+General**), and do not list a network that untrusted machines share. If the
+proxy's address is missing from the list, every request appears to come from
+the proxy: the per-address sign-in limit then counts all failed sign-ins
+together, a password-guessing attack pauses password sign-in for everyone
+until the lockout ends, and the audit log shows the proxy's address. Purser
+says so once in its log (`forwarded headers ignored`), and **Settings ->
+General** shows the address to list. Requests also keep `http` as their
+scheme: an API client that calls a path with a stray trailing slash is
+redirected to an `http://` address of the same name, which the proxy then
+has to send back to `https://`.
+
+Secure cookies, the single sign-on address and links come from
+`PURSER_PUBLIC_URL`, not from `X-Forwarded-Proto`, so they are right whether
+or not Purser trusts the proxy. The scheme matters in one place: a browser
+that does not send `Sec-Fetch-Site` and opens Purser at a name that is
+neither `PURSER_PUBLIC_URL` nor in `PURSER_ALLOWED_HOSTS` has its writes
+checked against the address it used, which is `https` only when the proxy is
+trusted.
 
 To check it, make one failed sign-in from another machine and look at the
 `auth.login_failed` entry in the audit log: it should show that machine's
 address, not the proxy's.
+
+#### A proxy that reaches Purser on 127.0.0.1
+
+A proxy connects from `127.0.0.1` (or `::1`) when it shares Purser's network:
+
+- you run `purser serve` directly on a machine and the proxy runs on that
+  machine too;
+- under Docker Compose, the proxy's service has
+  `network_mode: "service:purser"`, or both services use
+  `network_mode: host`.
+
+A proxy on the Docker host that reaches the published port, or one in its own
+container on the Compose network, does not (see
+[Give Purser a fixed network address](#give-purser-a-fixed-network-address)).
+For the cases above, set the variable and restart Purser: in the environment
+`purser serve` starts with, or under the `purser` service's `environment:` in
+`docker-compose.override.yml` followed by `docker compose up -d`:
+
+```bash
+FORWARDED_ALLOW_IPS=127.0.0.1
+```
+
+Every program on that machine can then claim to be any client, so do this
+only where you trust what runs there.
+
+**Upgrading:** earlier versions trusted `127.0.0.1` and `::1` without being
+told (uvicorn's own default), so such a setup worked with nothing set. That
+default also let any program on the machine choose its own address for the
+sign-in and setup-code limits with each request, so it was removed. After the
+upgrade, until you set the line above, every visitor appears as `127.0.0.1`
+and shares one sign-in limit. A Compose or Kubernetes install that already
+sets `FORWARDED_ALLOW_IPS` keeps working as it did.
 
 ### Host, Origin and Sec-Fetch-Site
 
@@ -265,6 +321,15 @@ Traefik set none by default; nginx defaults to 1 MiB, which is why the example
 sets `client_max_body_size 32m`. A QIF or CSV import larger than the proxy's
 limit fails with a `413` from the proxy before Purser sees it.
 
+Four routes take more: `POST /import/quicken`, `POST /import/quicken/investments`
+and the preview of each accept a Quicken for Mac data file of up to 1 GiB as a
+`multipart/form-data` upload
+([`PURSER_QUICKEN_MAX_FILE_BYTES`](../../reference/configuration/#environment-only)).
+To upload one through the proxy, raise the proxy's body limit and read timeout
+for `/import/quicken`; or leave the proxy alone and run `purser import-quicken`
+where Purser runs, which sends nothing through it (see
+[Move from Quicken for Mac](../move-from-quicken-mac/)).
+
 ### MCP streaming
 
 `/mcp` uses MCP's streamable HTTP transport without sessions: each request is
@@ -284,10 +349,26 @@ From another machine:
 curl https://purser.example.com/healthz
 ```
 
-Expected: `{"status":"ok","database":"ok"}`. Then sign in to the web UI over
-HTTPS, change a setting to confirm that writes are accepted, and connect an
-agent to `https://purser.example.com/mcp` (see
-[Connect an agent](../connect-an-agent/)).
+Expected: `"status": "ok"` and `"database": "ok"`, with the build that answers
+(`version`, `commit`, `built_at`, `schema_revision`). Then sign in to the web UI over
+HTTPS and open **Settings -> General**. **How Purser is reached** checks the
+setup from the request your browser just made through the proxy:
+
+- **The address.** If `PURSER_PUBLIC_URL` is not the HTTPS address you opened,
+  the card says so and shows the line to set. Until then links and connection
+  steps name the old address, agents that use the new one get `421`, and the
+  session cookie is not marked `Secure`.
+- **Forwarded headers.** The card says whether Purser trusts the proxy's
+  `X-Forwarded-For`. When it does not, it says whether `FORWARDED_ALLOW_IPS`
+  is set and shows the address the proxy connected from, which is the value
+  `FORWARDED_ALLOW_IPS` needs.
+- **The port.** With `PURSER_BIND_ADDRESS` other than `127.0.0.1`, the card
+  says that port 8000 is also open on the home network beside the proxy.
+
+Purser reports these; it does not change them. All three are set where Purser
+is installed and read when it starts. Finally, change a setting to confirm
+that writes are accepted, and connect an agent to
+`https://purser.example.com/mcp` (see [Connect an agent](../connect-an-agent/)).
 
 ## Related
 

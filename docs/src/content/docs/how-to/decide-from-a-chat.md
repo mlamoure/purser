@@ -1,79 +1,212 @@
 ---
 title: Decide from a chat
-description: Let your agent show what needs your attention in a messaging app, one message per item with buttons, using the needs_attention tool's links and ready-made actions.
+description: Let your agent show what needs your attention in a messaging app, one message per item with buttons, using the needs_attention tool's types, counts, links and ready-made actions.
 ---
 
 Personal agents often live in a messaging app, where you decide by tapping a
 button. The MCP tool `needs_attention` gives an agent everything it needs
-for that in one call: what the Dashboard's **Needs attention** card shows,
-with a link and the allowed decisions on every item.
+for that in one call: what the web app's **Needs attention** page shows, with
+a link and the allowed decisions on every item. What each type means for the
+person is in
+[What needs your attention](../../how-to/suggestions/#what-needs-your-attention).
 
 ## What the tool returns
 
 `needs_attention` answers in three parts, like Purser's other summary tools:
 
-- a one-sentence headline of counts ("4 items need attention: Scheduled
-  transactions not seen 1; Possible transfers 1; Transactions that need
-  review 2."),
-- `structuredContent` with the groups and their items,
+- a one-sentence headline of counts, what counts first ("8 items need
+  attention (3 problems, 5 to decide): Late bills 2; Reconciliation
+  adjustments 1; Payment variations 2; Possible transfers 1; Uncategorized
+  transactions 1; Agent proposals 1. Recommendations: Recommended scheduled
+  transactions 1; Category rules 3."),
+- `structuredContent` with the levels, the types and their items,
 - the `attention` widget, for chat apps that show MCP Apps (see below).
 
-The groups come in the Dashboard card's order, with its titles, and only when
-they hold something:
+## Types and levels
 
-| `key` | Title | What is in it |
+Every item belongs to one **type**: the heading the person reads. Each type
+has a **level**, which sets its order, how the web app colours it and whether
+it counts:
+
+| Level | Title | Counts toward `total` |
 | --- | --- | --- |
-| `late_bills` | Scheduled transactions not seen | expected transactions past their date with no bank transaction yet |
-| `match` | Confirm scheduled transactions | a bank transaction the matcher thinks paid a scheduled one |
-| `price_change` | Price changes | a fixed bill that now posts at a new amount |
-| `transfer_pair` | Possible transfers | two bank transactions that may be one transfer |
-| `split` | Split like last time | a new bank transaction to split like the payee's last one |
-| `schedule` | Suggested scheduled transactions | a recurring pattern to add to your forecast |
-| `transfer_link` | Transfer rules | a rule to link transfers like one you confirmed |
-| `trade_rule` | Securities trade rules | a rule to mark brokerage rows like one you marked |
-| `auto_confirmed` | Confirmed automatically | what schedules confirmed on their own in the last 7 days (nothing to decide) |
-| `review` | Transactions that need review | bank transactions with no category and unaccepted reconciliation adjustments |
+| `problem` | Problems | yes: something may be wrong |
+| `decide` | To decide | yes: a decision only the person can make |
+| `recommended` | Recommendations | no: optional, nothing goes wrong if it waits |
+| `done` | Done for you | no: already done, nothing to decide |
 
-Each group carries its exact `count`, its first items (`limit`, 1 to 10,
-default 3) and `more`: the existing call that lists the rest, such as
-`list_suggestions` with `kind`, `sort: "oldest"` and `offset`. `total`
-counts what waits for a decision. The answer is kept to a fixed size: when
-many groups are busy, every group gets its first item before any gets a
-second, `truncated` is `true` and the counts stay exact. Pass `kind` to read
-one group, or `account` (an id or path) for one account.
+The types come in this order, the same as on the Needs attention page, and
+only when they hold something (`groups` in the answer):
 
-## One message per item
+| `key` | Title | Level | What is in it |
+| --- | --- | --- | --- |
+| `late_bills` | Late bills | `problem` | expected transactions past their date with no bank transaction yet (and none proposed for them) |
+| `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
+| `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
+| `payment_variations` | Payment variations | `decide` | suggestion kinds `match` (a bank transaction the matcher thinks paid a scheduled one), then `price_change` (a fixed bill whose charges agree on a new amount) |
+| `possible_transfers` | Possible transfers | `decide` | suggestion kind `transfer_pair`: two bank transactions that may be one transfer |
+| `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
+| `agent_proposals` | Agent proposals | `decide` | transactions an agent proposed, pending in their account's register (accounts and counts, no items) |
+| `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
+| `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `transfer_link` (a rule to link transfers like one you confirmed), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
+| `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own in the last 7 days |
 
-Every item has a `url` and `actions`:
+A suggestion kind newer than this table is a type of its own: its `key` is
+the kind, its title the kind in words, its level `decide` (so it counts), and
+it comes after the other `decide` types. Its items have a headline and a
+`url` and no buttons.
+
+Every group has `key`, `title` and `help` (one line saying what the type
+holds; show both as written), `level`, `count`, `counted`, `url` (the Needs
+attention page with that type selected) and its first `items`.
+
+## What counts
+
+`total` is the number of items that need the person: every `problem` and
+`decide` item. It is the same number the web app shows on its **Needs
+attention** link and in the Overview card's header. `levels` lists each level
+that has something in it, with its `title`, a `help` line saying what the
+level means for the person, its `count` and `counted`. A `recommended` or
+`done` group has its own `count` and a `counted` of 0: it never adds to
+`total`. When you report, lead with what counts and offer recommendations as
+optional.
+
+**Uncategorized transactions** have two numbers. `count` is every bank
+transaction with no category; `counted` is the ones whose transaction date is
+within the last `days` days (90 unless the person changed the look-back
+window; see
+[What the number counts](../../how-to/suggestions/#what-the-number-counts)).
+Only `counted` adds to `total`; every row stays listed, and nothing is hidden
+or dismissed. When some are older, the headline says both: "Uncategorized
+transactions 1 in the last 90 days (4 in all)". When nothing counts, the
+headline begins "Nothing counted needs a decision:" if a problem or decision
+type still lists something (older uncategorized transactions), and "All
+clear: nothing needs a decision." if none does; either way, the
+recommendations and what was confirmed automatically can follow it.
+
+## Reading one type, one account, more items
+
+Pass `kind` (a type key from the table, or a newer kind's own key) to read
+one type, and `account` (an id or path) to narrow every type to one account.
+An older group key that became exactly one type is read as that type: `match`
+answers as `payment_variations`. `review` became three types and is refused
+with their keys (`uncategorized`, `reconciliation_adjustments`,
+`agent_proposals`); pass one. Any other key that names no type is refused
+with the list of type keys. With `kind`,
+only `groups` narrows: `total` and `levels` stay those of the whole picture.
+The headline names the type first, with its level and counts, then the whole
+picture, labelled as such: "Uncategorized transactions (to decide): 4, 1 of
+them in the last 90 days. Everything together: 8 items need attention (3
+problems, 5 to decide)." A type that never counts says so: "Category rules
+(recommendations, not counted): 3. Everything together: …".
+
+Each group lists its first items (`limit`, 1 to 10, default 3). The answer is
+kept to 13,000 characters of compact JSON, enough for every busy type's first
+item at the default limit. When a long answer would go past that, every type
+gets its first item before any gets a second, `truncated` is `true`, and the
+counts stay exact.
+When a group has more than it lists, `more` is the existing call that lists
+the rest, `{tool, arguments}`:
+
+- **A type of several suggestion kinds** (Payment variations, Category rules)
+  lists its kinds in order, each oldest first, and every item names its
+  `kind`. `kinds` gives each kind's count in that order. `more` is
+  `list_suggestions` for the first kind with items left, with `sort:
+  "oldest"` and `offset` set past the ones already listed. Page on with
+  `offset` until that kind is done, then call `list_suggestions` for each
+  later kind in `kinds` from `offset: 0`. A type of one kind works the same
+  way.
+- **Late bills**: `more` is `list_unmatched` with `direction: "expected"`;
+  keep the rows with `late` true and no `has_proposed_match`. A row past its
+  date is not always late: a purchase entered by hand after the fact waits 7
+  days for its bank row first, and `late` already says so.
+- **Uncategorized transactions** and **Reconciliation adjustments**: `more`
+  is `review_batch` with the type's `reason` (`uncategorized` or
+  `reconciliation_adjustment`) and `offset` set past the rows already listed,
+  such as `{"tool": "review_batch", "arguments": {"limit": 25, "reason":
+  "uncategorized", "offset": 3}}`. Call it, add the rows it returns to
+  `offset`, and call again until its `remaining` is 0. Both types also carry
+  `accounts`: the first three accounts with their count and a link to the
+  account's register filtered to the rows that need review, and
+  `account_count` when there are more.
+- **Agent proposals** lists no items: its `accounts` link each account's
+  register filtered to the pending rows. **Confirmed automatically** lists
+  what was confirmed, with `variance`, and has nothing to decide.
+
+An abridged answer with `limit: 1` (two of its eight types shown):
 
 ```json
 {
-  "id": "0b8e4a52-6f1d-4c3e-9a71-2d5f8c1e7b40",
-  "headline": "Example Streaming: monthly -15.99 on Checking",
-  "url": "https://purser.example.com/?attention=schedule&card=0b8e4a52-6f1d-4c3e-9a71-2d5f8c1e7b40",
-  "actions": [
+  "total": 8,
+  "levels": [
+    {"key": "problem", "title": "Problems", "help": "Something may be wrong. Check these first.", "count": 3, "counted": 3},
+    {"key": "decide", "title": "To decide", "help": "Waiting for your decision. These count toward the total.", "count": 5, "counted": 5},
+    {"key": "recommended", "title": "Recommendations", "help": "Optional. Things Purser could do for you from now on.", "count": 4, "counted": 0}
+  ],
+  "groups": [
     {
-      "label": "Create scheduled transaction",
-      "tool": "decide_suggestion",
-      "arguments": {
-        "suggestion_id": "0b8e4a52-6f1d-4c3e-9a71-2d5f8c1e7b40",
-        "decision": "accept"
-      }
+      "key": "payment_variations",
+      "title": "Payment variations",
+      "help": "A scheduled payment came in different from the plan.",
+      "level": "decide",
+      "count": 2,
+      "counted": 2,
+      "url": "https://purser.example.com/needs-attention?type=payment_variations",
+      "items": [
+        {
+          "id": "56fc1712-7717-4a65-89c4-9d8606c189ff",
+          "kind": "match",
+          "headline": "City Utilities: -95.00 on 2026-11-26 against -180.00 scheduled 2026-11-23 on Checking — 85.00 less than scheduled",
+          "url": "https://purser.example.com/needs-attention?type=payment_variations&card=56fc1712-7717-4a65-89c4-9d8606c189ff",
+          "actions": [
+            {"label": "Confirm", "tool": "decide_suggestion", "arguments": {"suggestion_id": "56fc1712-7717-4a65-89c4-9d8606c189ff", "decision": "accept"}},
+            {"label": "Not this one", "tool": "decide_suggestion", "arguments": {"suggestion_id": "56fc1712-7717-4a65-89c4-9d8606c189ff", "decision": "reject"}}
+          ]
+        }
+      ],
+      "kinds": {"match": 1, "price_change": 1},
+      "more": {"tool": "list_suggestions", "arguments": {"kind": "price_change", "sort": "oldest", "offset": 0}}
     },
     {
-      "label": "Snooze 30d",
-      "tool": "decide_suggestion",
-      "arguments": {
-        "suggestion_id": "0b8e4a52-6f1d-4c3e-9a71-2d5f8c1e7b40",
-        "decision": "snooze"
-      }
+      "key": "uncategorized",
+      "title": "Uncategorized transactions",
+      "help": "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.",
+      "level": "decide",
+      "count": 1,
+      "counted": 1,
+      "url": "https://purser.example.com/needs-attention?type=uncategorized",
+      "items": [
+        {
+          "id": "d5b9a830-065b-4228-8f8b-33943c2fba49",
+          "reason": "uncategorized",
+          "account": "Example Card",
+          "date": "2026-11-27",
+          "payee": "Example Market",
+          "description": "EXAMPLE MARKET 0042",
+          "amount": "-33.0000",
+          "category": "expenses.uncategorized",
+          "url": "https://purser.example.com/?attention=review&account=d6155f39-cc1a-4f83-aed8-bf7e4a22d13e&transaction=d5b9a830-065b-4228-8f8b-33943c2fba49",
+          "actions": [
+            {"label": "Set category", "tool": "update_transaction", "arguments": {"transaction_id": "d5b9a830-065b-4228-8f8b-33943c2fba49"}, "needs": ["category"]}
+          ]
+        }
+      ],
+      "days": 90,
+      "accounts": [
+        {"id": "d6155f39-cc1a-4f83-aed8-bf7e4a22d13e", "name": "Example Card", "count": 1, "url": "https://purser.example.com/?attention=review&account=d6155f39-cc1a-4f83-aed8-bf7e4a22d13e"}
+      ]
     }
-  ]
+  ],
+  "truncated": false
 }
 ```
 
+## One message per item
+
+Every item has a `url` and `actions`, as above.
+
 - Use each action's `label` as the button text. Labels are fixed words (the
-  same as the admin UI's buttons) and never contain a payee, a description or
+  same as the Purser UI's buttons) and never contain a payee, a description or
   an amount.
 - When the person taps a button, call `tool` with `arguments` exactly as
   given. The call goes through the usual tool, so it needs a token with write
@@ -82,10 +215,12 @@ Every item has a `url` and `actions`:
   category path, for a transaction with no category) or `posted_id` (the id
   of the bank transaction that paid a late bill). Ask the person, add the
   value to `arguments` and call.
-- Offer the `url` as "Open in Purser". It opens the admin UI on that item:
-  the Dashboard with the group expanded and the card in view, or the
-  account's register filtered to the transactions that need review. It
-  carries ids only.
+- Offer the `url` as "Open in Purser". It opens Purser on that item:
+  the Needs attention page with the type selected and the card in view, or
+  the account's register filtered to the transactions that need review. It
+  carries ids only. Links an older Purser sent
+  (`/?attention=<group>&card=<id>`) still open the type that now holds the
+  item.
 
 Some decisions have no button because no MCP tool makes them, or because they
 need more than a tap: editing a suggestion's draft before accepting it,
@@ -96,7 +231,8 @@ the tool's list of decisions shows its headline and `url` with no buttons.
 ## In a chat app that shows MCP Apps
 
 Hosts that support MCP Apps draw the answer as the **Needs attention**
-widget: the same groups and cards, with one button per action. A click calls
+widget: the same types in the same order, with their counts and cards, and
+one button per action. A click calls
 that action's tool through the host, exactly as an agent would, so the
 person's token, the audit log and disclosure are unchanged; four decisions
 take four clicks and no model turns.

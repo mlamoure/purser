@@ -17,8 +17,10 @@ KEPT = {
     "connections": "feed tests create fresh rows; raw_fetches references them",
     "encryption_canary": "seeded by migration 0007 to verify the encryption key",
     "encryption_keys": "the narrative-encryption keys the whole suite shares",
+    "plaid_items": "one per Plaid connection, which reset_db keeps (#688)",
     "ledger_clock": "a singleton row: the env time zone every startup rewrites (#471)",
     "raw_fetches": "append-only: TRUNCATE is trigger-blocked",
+    "setup_code": "a singleton row: reset_db replaces it with the suite's code (#657)",
 }
 
 

@@ -136,7 +136,8 @@ def load(session: Session, position_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID,
 
 def book(loaded: Loaded | None, events: Sequence[core.Event]) -> core_lots.Book:
     """The live book of one position, given its events: its live lots and
-    dispositions, and its effective splits (#624)."""
+    dispositions, its effective splits (#624), and each captured lot a
+    standing buy links counted as that purchase (decision 167)."""
     effective = core.effective_events(events)
     splits = [
         core_lots.SplitFact(e.occurred_on, e.split[0], e.split[1])
@@ -150,6 +151,8 @@ def book(loaded: Loaded | None, events: Sequence[core.Event]) -> core_lots.Book:
         (disposal_fact(d) for d in loaded.disposals),
         {e.id for e in effective},
         splits,
+        # A captured lot a standing buy links counts as that purchase (#639).
+        {e.links_lot: e for e in effective if e.links_lot is not None},
     )
 
 

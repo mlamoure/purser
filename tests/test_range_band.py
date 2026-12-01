@@ -337,9 +337,9 @@ class TestServiceBands:
         resp = client.post(
             "/schedules",
             json={
-                "name": "Citi payment",
+                "name": "Example Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
                 "amount_type": "estimated",
                 "estimate_basis": "counterparty_balance",
@@ -370,7 +370,7 @@ class TestServiceBands:
         assert current["range"] == {"low": "-500.0000", "high": "-300.0000"}
 
         # The card's side sees the negation, ends swapped.
-        _card, card_events = _events(client, "liabilities.citicard", 60)
+        _card, card_events = _events(client, "liabilities.card", 60)
         card_side = {e["transaction_id"]: e for e in card_events if e["transaction_id"]}
         assert card_side[second["transaction_id"]]["amount"] == "500.0000"
         assert card_side[second["transaction_id"]]["range"] == {
@@ -487,7 +487,7 @@ class TestMcpBand:
         _mcp_estimated(
             client,
             migrated_engine,
-            name="Citi payment",
+            name="Example Card payment",
             amount="-1000.00",
             history=["-900.00", "-1500.00"],
             rrule="FREQ=MONTHLY;INTERVAL=3",
@@ -521,17 +521,17 @@ class TestMcpBand:
             {"account": "assets.checking", "days": 20},
         )
         data = got["structured"]
-        citi = [e for e in data["events"] if e["name"] == "Citi payment"]
+        card = [e for e in data["events"] if e["name"] == "Example Card payment"]
         gym = [e for e in data["events"] if e["name"] == "Gym"]
-        assert citi and gym
-        assert citi[0]["range"] == {"low": "-1500.00", "high": "-900.00"}
+        assert card and gym
+        assert card[0]["range"] == {"low": "-1500.00", "high": "-900.00"}
         assert all("range" not in e for e in gym)
         point_low = D(data["low"]["balance"])
         band = data["low"]["range"]
         assert D(band["low"]) < 0 <= point_low <= D(band["high"])
         assert (
-            f"It could dip to {band['low']} on {band['low_date']} if Citi payment comes in high."
-            in got["text"]
+            f"It could dip to {band['low']} on {band['low_date']} "
+            "if Example Card payment comes in high." in got["text"]
         )
 
         daily = json.loads(
@@ -542,7 +542,7 @@ class TestMcpBand:
             for event in day["events"]:
                 assert "range" in event and "basis" in event
         ranged = [e for d in daily["days"] for e in d["events"] if e["range"]]
-        assert {e["name"] for e in ranged} == {"Citi payment"}
+        assert {e["name"] for e in ranged} == {"Example Card payment"}
 
     def test_no_band_keeps_the_payload_as_it_was(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient

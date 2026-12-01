@@ -1,4 +1,4 @@
-/** Scheduled transactions page (#236, #535): the rules behind the forecast.
+/** Bills & forecast page (#236, #535; the shared pieces #829): the rules behind the forecast.
  * The account forecast comes first; below it every scheduled transaction is
  * listed under its account (a transfer under both of its accounts), with
  * pause / resume / end, "Detect now" into the suggestions inbox, a
@@ -13,14 +13,17 @@ import { api, errorDetail } from "../lib/api";
 import { overrideBody } from "../lib/utils";
 import { compareMoney, formatEstimate, formatMoney, negateMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
+import { ATTENTION_PAGE } from "../lib/attention";
 import { amountBasisLabel } from "../lib/labels";
 import { useCategoryNames, type PathName } from "../lib/names";
-import { plotCoordinate } from "../lib/plot";
+import type { ChartPoint } from "../lib/balanceChart";
 import type { components } from "../api/schema";
 import { EstimatedAmount } from "../components/EstimatedAmount";
 import { OccurrenceCertainty, OccurrenceEvidence } from "../components/OccurrenceCertainty";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from "../components/ui";
 import { QueryState } from "../components/QueryState";
+import { PageHeader } from "../components/PageHeader";
+import { TrendChart, type TrendBand, type TrendDot, type TrendMark, type TrendReference } from "../components/TrendChart";
 import { cadenceLabel, selectClass } from "./schedules/cadence";
 import ScheduleForm from "./schedules/ScheduleForm";
 
@@ -171,7 +174,7 @@ export function InstancesPanel({
             <tr key={i.transaction_id}>
               <Td className="whitespace-nowrap">{formatDate(i.date)}</Td>
               <Td className="whitespace-nowrap text-muted-foreground">{formatDate(i.occurrence_date)}</Td>
-              <Td className="text-right font-mono">{formatMoney(i.amount, { currency })}</Td>
+              <Td className="text-right">{formatMoney(i.amount, { currency })}</Td>
               <Td>
                 <span className="flex gap-1">
                   {i.overdue && <Badge variant="red">overdue</Badge>}
@@ -304,11 +307,20 @@ export function InstancesPanel({
  * Forecast chart
  * ------------------------------------------------------------------------ */
 
-/** How a forecast event's amount came about (decisions 80, 85). */
-const CHART_W = 720;
-const CHART_H = 220;
-const PAD = { l: 56, r: 12, t: 12, b: 28 };
+type ForecastDays = 30 | 90 | 365;
+const FORECAST_RANGES: { value: `${ForecastDays}`; label: string }[] = [
+  { value: "30", label: "30d" },
+  { value: "90", label: "90d" },
+  { value: "365", label: "365d" },
+];
 
+/** The account forecast (#236, #829): the balance day by day, drawn by the
+ * shared TrendChart in the balance chart's line style. Today is the first
+ * point; the line turns dashed where it rests on projected occurrences (not
+ * yet materialized), the low day is marked, each event is a dot (hollow when
+ * projected) with its amount in the tooltip, and the estimate range is
+ * shaded. The scale follows the balances (and a floor, when the account has
+ * one), not zero. Hovering a day lists its events above the chart. */
 export function ForecastChart({
   accountPath,
   currency,
@@ -321,7 +333,7 @@ export function ForecastChart({
   // An estimated event's amount reads "≈ −$95.00" (#556).
   const eventAmount = (e: { amount: string; certainty?: { amount_estimated: boolean } | null }) =>
     e.certainty?.amount_estimated ? formatEstimate(e.amount, { currency }) : money(e.amount);
-  const [days, setDays] = useState<30 | 90 | 365>(30);
+  const [days, setDays] = useState<ForecastDays>(30);
   const forecast = useQuery({
     queryKey: ["forecast", accountPath, days],
     enabled: accountPath !== "",
@@ -334,114 +346,97 @@ export function ForecastChart({
     },
   });
   const data = forecast.data;
-  const geometry = useMemo(() => {
-    if (!data) return null;
-    // Money stays decimal strings: the extremes, the floor and the low day
-    // are picked by exact string comparison, and the axis labels show those
-    // original strings. Only the pixel positions go through plotCoordinate.
-    const balances = data.days.map((d) => d.balance);
-    // The estimate range band (#247): every day's pessimistic/optimistic
-    // balance, present only when an estimated event carries a range.
-    const banded = data.days.filter((d) => d.low != null && d.high != null);
-    const bandValues = banded.flatMap((d) => [d.low!, d.high!]);
-    const floor = data.min_balance ?? "0";
-    const all = [...balances, ...bandValues, floor, data.start_balance];
-    const lo = all.reduce((a, b) => (compareMoney(b, a) < 0 ? b : a));
-    const hi = all.reduce((a, b) => (compareMoney(b, a) > 0 ? b : a));
-    const loY = plotCoordinate(lo);
-    const span = plotCoordinate(hi) - loY || 1;
-    const x = (i: number) => PAD.l + (i / Math.max(data.days.length - 1, 1)) * (CHART_W - PAD.l - PAD.r);
-    const y = (value: string | null | undefined) =>
-      PAD.t + (1 - (plotCoordinate(value) - loY) / span) * (CHART_H - PAD.t - PAD.b);
-    // A step line: the balance holds until the day an event lands.
-    const path = data.days
-      .map((d, i) =>
-        i === 0
-          ? `M${x(0).toFixed(1)},${y(d.balance).toFixed(1)}`
-          : `H${x(i).toFixed(1)} V${y(d.balance).toFixed(1)}`,
-      )
-      .join(" ");
-    const events = data.days.flatMap((d, i) =>
-      d.events.map((e) => ({ ...e, x: x(i), y: y(d.balance), date: d.date })),
-    );
+  const view = useMemo(() => {
+    if (!data || data.days.length === 0) return null;
+    // Money stays decimal strings: the low day is picked by exact string
+    // comparison; only TrendChart's pixel positions become numbers.
+    const points: ChartPoint[] = data.days.map((d) => ({ date: d.date, balance: d.balance }));
     // The first day at the lowest balance.
-    const lowIndex = balances.reduce(
-      (best, b, i) => (compareMoney(b, balances[best]) < 0 ? i : best),
+    const lowIndex = points.reduce(
+      (best, p, i) => (compareMoney(p.balance, points[best].balance) < 0 ? i : best),
       0,
     );
-    // Stepped like the line: highs left to right, back along the lows.
-    const edge = (pick: "low" | "high") =>
-      data.days.flatMap((d, i) => {
-        const v = y(d[pick]);
-        const prev = i > 0 ? y(data.days[i - 1][pick]) : v;
-        return i === 0 ? [[x(0), v]] : [[x(i), prev], [x(i), v]];
-      });
-    const band =
-      banded.length === data.days.length && banded.length > 1
-        ? `${[...edge("high"), ...edge("low").reverse()]
-            .map(([px, py], i) => `${i === 0 ? "M" : "L"}${px.toFixed(1)},${py.toFixed(1)}`)
-            .join(" ")} Z`
-        : null;
-    return { x, y, path, events, floor, lo, hi, lowIndex, band };
-  }, [data]);
+    // The estimate range band (#247), when every day carries one.
+    const band: TrendBand[] | null = data.days.every((d) => d.low != null && d.high != null)
+      ? data.days.map((d) => ({ low: d.low!, high: d.high! }))
+      : null;
+    const dots: TrendDot[] = data.days.flatMap((d, index) =>
+      d.events.map((e) => ({
+        index,
+        hollow: e.projected,
+        title:
+          `${e.label} ${eventAmount(e)} · ${formatDate(d.date)}${e.projected ? " · projected" : ""}${e.overdue ? " · overdue" : ""}` +
+          (e.basis ? ` · ${amountBasisLabel(e.basis)}` : "") +
+          (e.range ? ` · ${money(e.range.low)} to ${money(e.range.high)}` : ""),
+      })),
+    );
+    // Dashed from the step into the first projected occurrence.
+    const firstProjected = data.days.findIndex((d) => d.events.some((e) => e.projected));
+    const dashFrom = firstProjected < 0 ? undefined : Math.max(0, firstProjected - 1);
+    const references: TrendReference[] = data.min_balance
+      ? [{ id: "floor", value: data.min_balance, label: "Floor" }]
+      : [];
+    const marks: TrendMark[] = [{ index: lowIndex, label: "Low" }];
+    return { points, lowIndex, band, dots, dashFrom, references, marks };
+    // money and eventAmount change only with currency.
+  }, [data, currency]);
+
+  const label =
+    view && data
+      ? `Forecast for ${accountPath}: ${money(view.points[0].balance)} on ${formatDate(view.points[0].date)} to ` +
+        `${money(view.points[view.points.length - 1].balance)} on ${formatDate(view.points[view.points.length - 1].date)}, ` +
+        `low ${money(view.points[view.lowIndex].balance)} on ${formatDate(view.points[view.lowIndex].date)}. Use the arrow keys to read each day.`
+      : `Forecast for ${accountPath}`;
+  const dayOf = (date: string) => data?.days.find((d) => d.date === date);
 
   return (
     <div>
-      <div className="flex items-center justify-between">
-        <p className="text-sm font-medium">Forecast</p>
-        <div className="flex gap-1">
-          {([30, 90, 365] as const).map((d) => (
-            <Button key={d} size="sm" variant={d === days ? "default" : "outline"} onClick={() => setDays(d)}>
-              {d}d
-            </Button>
-          ))}
-        </div>
-      </div>
-      <QueryState query={forecast} what="the forecast" />
-      {data && geometry && (
+      <TrendChart
+        points={view && view.points.length > 1 ? view.points : null}
+        currency={currency ?? "USD"}
+        label={label}
+        drawKey={`${accountPath}:${days}`}
+        loading={forecast.isLoading}
+        error={forecast.error ? `Could not load the forecast: ${forecast.error.message}` : null}
+        empty={data ? "Nothing to forecast yet." : null}
+        nowIndex={0}
+        marks={view?.marks}
+        references={view?.references}
+        dots={view?.dots}
+        band={view?.band}
+        dashFrom={view?.dashFrom}
+        range={{
+          value: `${days}` as `${ForecastDays}`,
+          options: FORECAST_RANGES,
+          onChange: (value) => setDays(Number(value) as ForecastDays),
+        }}
+        header={(hovered) => {
+          const day = hovered ? dayOf(hovered.date) : undefined;
+          return (
+            <div className="flex min-h-7 flex-wrap items-baseline gap-x-2" aria-live="polite">
+              {hovered ? (
+                <>
+                  <span className="text-lg font-semibold">{money(hovered.balance)}</span>
+                  <span className="text-sm text-muted-foreground">
+                    {formatDate(hovered.date)}
+                    {day?.events.map((e) => ` · ${e.label} ${eventAmount(e)}`).join("")}
+                  </span>
+                </>
+              ) : view ? (
+                <>
+                  <span className="text-sm text-muted-foreground">Low</span>
+                  <span className="text-lg font-semibold">{money(view.points[view.lowIndex].balance)}</span>
+                  <span className="text-sm text-muted-foreground">
+                    on {formatDate(view.points[view.lowIndex].date)}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          );
+        }}
+      />
+      {data && view && (
         <>
-          <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} className="mt-2 w-full" role="img" aria-label={`Forecast for ${accountPath}`}>
-            <line
-              x1={PAD.l}
-              x2={CHART_W - PAD.r}
-              y1={geometry.y(geometry.floor)}
-              y2={geometry.y(geometry.floor)}
-              stroke="currentColor"
-              strokeDasharray="4 4"
-              opacity={0.4}
-            />
-            <text x={PAD.l - 6} y={geometry.y(geometry.hi) + 4} textAnchor="end" fontSize={10} fill="currentColor">
-              {money(geometry.hi)}
-            </text>
-            <text x={PAD.l - 6} y={geometry.y(geometry.lo) + 4} textAnchor="end" fontSize={10} fill="currentColor">
-              {money(geometry.lo)}
-            </text>
-            {geometry.band && <path data-testid="forecast-band" d={geometry.band} fill="var(--chart-band)" stroke="none" />}
-            <path d={geometry.path} fill="none" stroke="currentColor" strokeWidth={1.5} />
-            {geometry.events.map((e, i) => (
-              <circle
-                key={i}
-                cx={e.x}
-                cy={e.y}
-                r={3.5}
-                fill={e.projected ? "var(--color-card)" : "currentColor"}
-                stroke="currentColor"
-                strokeWidth={1.5}
-              >
-                <title>
-                  {`${e.label} ${eventAmount(e)} · ${formatDate(e.date)}${e.projected ? " · projected" : ""}${e.overdue ? " · overdue" : ""}` +
-                    (e.basis ? ` · ${amountBasisLabel(e.basis)}` : "") +
-                    (e.range ? ` · ${money(e.range.low)} to ${money(e.range.high)}` : "")}
-                </title>
-              </circle>
-            ))}
-            <text x={PAD.l} y={CHART_H - 8} fontSize={10} fill="currentColor">
-              {formatDate(data.days[0]?.date)}
-            </text>
-            <text x={CHART_W - PAD.r} y={CHART_H - 8} fontSize={10} textAnchor="end" fill="currentColor">
-              {formatDate(data.days[data.days.length - 1]?.date)}
-            </text>
-          </svg>
           <details className="mt-2 text-sm">
             <summary>Upcoming occurrences and estimate details</summary>
             <div className="max-h-80 space-y-2 overflow-auto">
@@ -463,7 +458,7 @@ export function ForecastChart({
           <p className="mt-1 text-xs text-muted-foreground">
             {data.coverage.schedules_active === 0
               ? "No scheduled transactions are modeled on this account — the line is flat by construction."
-              : `Modeled from ${data.coverage.schedules_active} scheduled transaction${data.coverage.schedules_active === 1 ? "" : "s"}: ${data.coverage.instances} instance${data.coverage.instances === 1 ? "" : "s"}, ${data.coverage.projected} projected (hollow).`}
+              : `Modeled from ${data.coverage.schedules_active} scheduled transaction${data.coverage.schedules_active === 1 ? "" : "s"}: ${data.coverage.instances} instance${data.coverage.instances === 1 ? "" : "s"}, ${data.coverage.projected} projected (dashed, hollow dots).`}
             {data.coverage.suggestions_open > 0 && (
               <>
                 {" "}
@@ -476,9 +471,9 @@ export function ForecastChart({
             {(data.coverage.matches_pending ?? 0) > 0 &&
               ` ${data.coverage.matches_pending} awaiting match confirmation (left out as paid).`}
             {data.first_shortfall && ` Projected below the floor on ${formatDate(data.first_shortfall)}.`}
-            {` Low ${money(data.days[geometry.lowIndex]?.balance)} on ${formatDate(data.days[geometry.lowIndex]?.date)}.`}
+            {` Low ${money(view.points[view.lowIndex].balance)} on ${formatDate(view.points[view.lowIndex].date)}.`}
             {data.pessimistic_low &&
-              compareMoney(data.pessimistic_low.balance, geometry.floor) < 0 &&
+              compareMoney(data.pessimistic_low.balance, data.min_balance ?? "0") < 0 &&
               !data.first_shortfall &&
               ` Could dip to ${money(data.pessimistic_low.balance)} on ${formatDate(data.pessimistic_low.date)} if estimates come in at the edge of their range (shaded).`}
           </p>
@@ -616,39 +611,42 @@ export default function Schedules() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center gap-3">
-        <h1 className="text-2xl font-bold">Scheduled transactions</h1>
-        <select
-          className={selectClass}
-          aria-label="Show status"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
-        >
-          <option value="active">Active</option>
-          <option value="paused">Paused</option>
-          <option value="ended">Ended</option>
-          <option value="all">All</option>
-        </select>
-        <span className="grow" />
-        <Button variant="outline" disabled={detect.isPending} onClick={() => detect.mutate()}>
-          Detect now
-        </Button>
-        <Button
-          onClick={() => {
-            setEditing(null);
-            setCreating(true);
-          }}
-        >
-          New scheduled transaction
-        </Button>
-      </div>
+      <PageHeader
+        title="Bills & forecast"
+        actions={
+          <>
+            <select
+              className={selectClass}
+              aria-label="Show status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+            >
+              <option value="active">Active</option>
+              <option value="paused">Paused</option>
+              <option value="ended">Ended</option>
+              <option value="all">All</option>
+            </select>
+            <Button variant="outline" disabled={detect.isPending} onClick={() => detect.mutate()}>
+              Detect now
+            </Button>
+            <Button
+              onClick={() => {
+                setEditing(null);
+                setCreating(true);
+              }}
+            >
+              New scheduled transaction
+            </Button>
+          </>
+        }
+      />
       {suggestionsOpen > 0 && (
         <p className="text-sm text-muted-foreground">
           {suggestionsOpen} suggestion{suggestionsOpen === 1 ? " awaits" : "s await"} a decision on the{" "}
-          <Link to="/" className="underline">
-            Dashboard
-          </Link>
-          .
+          <Link to={ATTENTION_PAGE} className="underline">
+            Needs attention
+          </Link>{" "}
+          page.
         </p>
       )}
       {notice && <p className="text-sm text-muted-foreground">{notice}</p>}
@@ -678,9 +676,9 @@ export default function Schedules() {
         />
       )}
 
-      <Card>
-        <div className="mb-2 flex flex-wrap items-center gap-3">
-          <CardTitle>Account forecast</CardTitle>
+      <Card role="region" aria-label="Account forecast">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+          <CardTitle className="mb-0">Account forecast</CardTitle>
           <select
             className={selectClass}
             aria-label="Forecast account"
@@ -866,7 +864,7 @@ function rowLabels({ schedule: s, mirror, other }: Row) {
     formatMoney(amount, { currency: s.currency })
   );
   // Muted, with where the estimate comes from on hover: table and phone list.
-  const amountClass = `whitespace-nowrap font-mono${estimated ? " text-muted-foreground" : ""}`;
+  const amountClass = `whitespace-nowrap${estimated ? " text-muted-foreground" : ""}`;
   const amountTitle = estimated
     ? s.estimate_basis
       ? `Estimated from the ${amountBasisLabel(s.estimate_basis)}`

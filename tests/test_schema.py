@@ -45,6 +45,7 @@ EXPECTED_TABLES = {
     "ledger_clock",  # the env time zone the readmodel's ledger day reads (#471)
     "budgets",  # tracking budgets (#706, decision 143)
     "budget_lines",  # their effective-dated targets per category (#706)
+    "ai_category_asks",  # one row per AI provider answer (#776, decision 161)
 }
 
 
@@ -81,7 +82,7 @@ def test_required_extensions_installed(migrated_engine: Engine) -> None:
 
 def _make_connection(session: Session) -> uuid.UUID:
     return session.execute(
-        text("INSERT INTO connections (access_url_enc) VALUES (:enc) RETURNING id"),
+        text("INSERT INTO connections (credential_enc) VALUES (:enc) RETURNING id"),
         {"enc": b"test-encrypted-url"},
     ).scalar_one()
 

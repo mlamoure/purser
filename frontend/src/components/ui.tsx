@@ -28,7 +28,9 @@ export function Button({
   variant,
   size,
   ...props
-}: React.ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants>) {
+}: React.ComponentProps<"button"> & VariantProps<typeof buttonVariants>) {
+  // ComponentProps carries `ref` (a plain prop in React 19), so a caller can
+  // hold the button to return focus to it.
   return <button className={cn(buttonVariants({ variant, size }), className)} {...props} />;
 }
 
@@ -48,17 +50,17 @@ export function Label({ className, ...props }: React.LabelHTMLAttributes<HTMLLab
   return <label className={cn("text-sm font-medium", className)} {...props} />;
 }
 
-export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+export function Card({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
-      className={cn("min-w-0 rounded-xl border border-border bg-card p-4 shadow-sm sm:p-6", className)}
+      className={cn("min-w-0 rounded-xl border border-border bg-card p-4 sm:p-6", className)}
       {...props}
     />
   );
 }
 
 export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
-  return <h2 className={cn("mb-4 text-lg font-semibold", className)} {...props} />;
+  return <h2 className={cn("mb-4 text-base font-semibold", className)} {...props} />;
 }
 
 const badgeVariants = cva(

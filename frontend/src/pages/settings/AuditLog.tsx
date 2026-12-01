@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
+import { auditRequestLink } from "../../lib/auditLink";
 import { useFormatTimestamp } from "../../lib/clock";
 import {
   Badge,
@@ -11,6 +12,7 @@ import {
   ErrorText,
   Input,
 } from "../../components/ui";
+import { Segmented } from "../../components/Segmented";
 import type { components, paths } from "../../api/schema";
 
 type Event = components["schemas"]["ActivityOut"];
@@ -46,6 +48,7 @@ const ENTITIES: Record<string, string> = {
   networth: "Net worth",
   series: "Financial series",
   schedule: "Scheduled transactions",
+  // Financial notes were removed (#744); this names audit entries written before that.
   memory: "Financial notes",
   rule: "Rules",
   suggestion: "Suggestions",
@@ -132,12 +135,6 @@ function EventDetails({ event }: { event: Event }) {
     typeof grant?.granted_by === "string" ? grant.granted_by : null;
   const grantAt =
     typeof grant?.granted_at === "string" ? grant.granted_at : null;
-  const related = new URLSearchParams({
-    view: "technical",
-    request_id: event.request_id ?? "",
-    since: "1970-01-01T00:00:00.000Z",
-    until: new Date().toISOString(),
-  });
   return (
     <div className="space-y-4 border-t border-border p-4 text-sm">
       <dl className="grid gap-4 sm:grid-cols-2">
@@ -279,9 +276,11 @@ function EventDetails({ event }: { event: Event }) {
           <dd className="text-muted-foreground">
             {event.completion_point === "http_send"
               ? "HTTP response completion"
-              : event.completion_point
-                ? "MCP result returned to the transport"
-                : "Completion point not recorded"}
+              : event.completion_point === "events_webhook"
+                ? "Event webhook accepted by the receiver"
+                : event.completion_point
+                  ? "MCP result returned to the transport"
+                  : "Completion point not recorded"}
             . Downstream receipt or forwarding is not verified.
           </dd>
         </div>
@@ -289,7 +288,7 @@ function EventDetails({ event }: { event: Event }) {
       {event.before_after && <Changes value={event.before_after} />}
       <div className="flex flex-wrap gap-4">
         {event.request_id && (
-          <Link className="underline" to={`/settings/audit?${related}`}>
+          <Link className="underline" to={auditRequestLink(event.request_id ?? "")}>
             View related activity
           </Link>
         )}
@@ -504,18 +503,13 @@ export default function AuditLog() {
           who granted access. Purser cannot verify what an integration
           subsequently forwarded.
         </p>
-        <nav aria-label="Audit views" className="mb-5 flex flex-wrap gap-2">
-          {VIEWS.map(([key, label]) => (
-            <Button
-              key={key}
-              variant={view === key ? "default" : "outline"}
-              aria-pressed={view === key}
-              onClick={() => update("view", key)}
-            >
-              {label}
-            </Button>
-          ))}
-        </nav>
+        <Segmented
+          label="Audit views"
+          className="mb-5 w-fit max-w-full flex-wrap rounded-2xl"
+          options={VIEWS.map(([value, label]) => ({ value, label }))}
+          value={view}
+          onChange={(key) => update("view", key)}
+        />
         <div className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="min-w-0 space-y-1 text-sm">
             <span>Integrator</span>

@@ -176,6 +176,7 @@ def _extra_read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]
         ("list_holdings", {"account": "assets.broker"}),
         ("realized_gains", {"account": "assets.broker", "year": today().year}),
         ("read_skill", {"name": "budgets"}),
+        ("get_transaction_history", {"transaction_id": seeded["tx_ids"][0]}),
     ]
 
 
@@ -340,6 +341,11 @@ class TestIdempotent:
             ("reverse_value_change", {"transaction_id": seeded["value_change"]}),
             ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
             ("unsplit_transaction", {"transaction_id": seeded["tx_ids"][3]}),
+            # A repeat is refused: the row is already voided (decision 174).
+            (
+                "void_transaction",
+                {"transaction_id": seeded["tx_ids"][7], "reason": "other", "note": "test row"},
+            ),
             (
                 "record_split",
                 {

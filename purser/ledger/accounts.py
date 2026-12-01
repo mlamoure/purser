@@ -100,8 +100,16 @@ CAPITAL_PATH = "equity.capital"
 ASSET_ENTRY_PATHS = frozenset({REVALUATION_PATH, CAPITAL_PATH})
 # The other side of an account's starting balance (#585, decision 123): what
 # the account held before the first transaction Purser knows, taken from the
-# bank's reported balance. Only the starting-balance service books here.
+# bank's reported balance. The starting-balance service books here, and so do
+# the opening balances a file import reads (#860, decision 173).
 OPENING_PATH = "equity.opening_balances"
+# The one balance-adjustments category (decision 182): where a reconcile
+# posts its difference (decision 61) and where a file import books the lines
+# its request names balance-only (#983). An ordinary expense category a
+# person may choose, but never spending: every report of spending, income and
+# budgets leaves its subtree out and shows it on its own line
+# (``ledger.reporting``).
+BALANCE_ADJUSTMENTS_PATH = "expenses.reconciliation_adjustments"
 # The subtree the system accounts live in. Nothing else may: a category under
 # equity.securities, or an ``equity`` category, would share the subtree that
 # path-based reports and filters read, and mix with trade cash there.
@@ -145,8 +153,28 @@ def is_value_change(postings: "Iterable[Posting]") -> bool:
 
 
 def is_starting_balance(postings: "Iterable[Posting]") -> bool:
-    """An account's starting balance: a leg on equity.opening_balances."""
+    """An account's starting balance: a leg on equity.opening_balances. That
+    is the one Purser derives from the bank's balance (decision 123), or an
+    opening balance a file import recorded there (origin ``import``, issue
+    #860); both are neither income nor spending."""
     return any(p.account is not None and p.account.path == OPENING_PATH for p in postings)
+
+
+def is_opening_cash(postings: "Iterable[Posting]") -> bool:
+    """A brokerage account's opening cash (#688 slice 2): Purser's entry
+    against equity.opening_balances on a brokerage account, derived from the
+    broker's cash and kept in step as the account's transactions arrive."""
+    legs = list(postings)
+    return is_starting_balance(legs) and any(
+        p.account is not None and p.account.type == "brokerage" for p in legs
+    )
+
+
+OPENING_CASH_REFUSAL = (
+    "this row is the brokerage account's opening cash: Purser derives it from the cash "
+    "the broker reported (its balance less its holdings) less the account's rows, and "
+    "moves it only when those rows change, so it is not edited, voided or matched"
+)
 
 
 def is_capital(postings: "Iterable[Posting]") -> bool:
@@ -353,6 +381,14 @@ def refuse_trade_cash_lineage(
             f"entry against {REVALUATION_PATH}, so it cannot {what}. Reverse it "
             "(reverse_value_change) and record the right figure if it is wrong"
         )
+    if found and is_starting_balance(tx.postings) and tx.origin == "import":
+        raise LedgerError(
+            f"transaction {tx.id} is the opening balance a file import recorded, against "
+            f"{OPENING_PATH}, so it cannot {what}; reconcile the account to a statement "
+            "(reconcile_account) if its balance is wrong"
+        )
+    if found and is_opening_cash(tx.postings):
+        raise LedgerError(f"transaction {tx.id}: {OPENING_CASH_REFUSAL}")
     if found and is_starting_balance(tx.postings):
         raise LedgerError(
             f"transaction {tx.id} is an account's starting balance: it is Purser's own "
@@ -764,7 +800,10 @@ def update_account(
                 account.hidden_at = datetime.now(UTC)
         else:
             account.hidden_at = None
+    earlier_feed = False
     if feed_start_set:
+        old_start = account.feed_start
+        earlier_feed = old_start is not None and (feed_start is None or feed_start < old_start)
         account.feed_start = feed_start
     if feed_invert is not None:
         account.feed_invert = feed_invert
@@ -825,6 +864,14 @@ def update_account(
         from purser import schedules as schedules_service
 
         schedules_service.resize_card_payments(session, account, actor_token_id=actor_token_id)
+    if earlier_feed:
+        # A Plaid account's feed start moved earlier (#688 slice 2): its
+        # older rows come from Purser's archive now, and the next sync asks
+        # Plaid for the whole window once more. A later feed start removes
+        # nothing (decision 40): rows already imported stay.
+        from purser.feed import importer
+
+        importer.feed_start_moved_earlier(session, account)
     return account
 
 

@@ -6,7 +6,8 @@ block that is ALWAYS present — an empty answer included — then a compact
 write tools are write scope, like ``record_valuation`` (decision 73): a
 position has no pending state, so a token without ``write`` gets a tool
 error, never a draft. ``record_sale`` (decision 103) goes through the same
-service path as REST ``POST /positions/{id}/events`` kind ``sell``, and
+service path as REST ``POST /positions/{id}/events`` kind ``sell``,
+``record_buy`` (decision 167) as its kind ``buy``, and
 ``reverse_position_event`` through REST ``POST /position-events/{id}/reverse``
 (an agent that recorded a wrong sale undoes it). Registered on import.
 """
@@ -26,6 +27,7 @@ from purser.mcp._registry import _principal, _run, _token_row, audited_tool
 from purser.mcp.toolschemas import (
     HoldingsResult,
     LotAllocationInput,
+    RecordBuyResult,
     RecordPositionResult,
     RecordSaleResult,
     RecordSplitResult,
@@ -35,7 +37,7 @@ from purser.mcp.toolschemas import (
 from purser.privacy import NOTHING, Emits
 
 if TYPE_CHECKING:
-    from purser.holdings.service import Sale
+    from purser.holdings.service import Purchase, Sale
 
 # The structuredContent character budget (guardrail 6): 1,900 characters of
 # JSON keeps the payload under the < 500-token target the contract tests
@@ -449,9 +451,9 @@ async def record_position(
     note: str | None = None,
     source_note: str | None = None,
 ) -> Annotated[CallToolResult, RecordPositionResult]:
-    """Record that a manually tracked brokerage account holds quantity
-    shares of symbol on as_of (write scope). "I hold 412.5 ACME as of
-    2026-10-14" is one call: it opens the position if the account has none
+    """Record that a brokerage account whose holdings are entered in Purser
+    holds quantity shares of symbol on as_of (write scope). "I hold 412.5
+    ACME as of 2026-10-14" is one call: it opens the position if the account has none
     open in that symbol, then records a set_quantity event. The account must
     be a brokerage account whose holdings_source is manual (an admin sets
     that once). quantity is a decimal string (up to 6 places); as_of is
@@ -582,8 +584,8 @@ async def record_sale(
     lot_method: str | None = None,
 ) -> Annotated[CallToolResult, RecordSaleResult]:
     """Record a sale of quantity shares of symbol at price on trade_date
-    (YYYY-MM-DD, today or earlier) on a manually tracked brokerage account
-    (write scope). The net proceeds (quantity x price - fees, rounded to
+    (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings
+    are entered in Purser (write scope). The net proceeds (quantity x price - fees, rounded to
     the cent) land on the account's cash on trade_date, the day the shares
     leave the holdings (settle_date posts them on a later settlement date
     instead), booked against the system account equity.securities — never
@@ -665,7 +667,7 @@ async def record_sale(
             )
         except CashAlreadyRecorded as exc:
             # The REST 409's code first, so an agent can match on it.
-            raise LedgerError(f"cash_already_recorded: {exc}") from exc
+            raise LedgerError(f"cash_already_recorded: {exc.plain}") from exc
         return _sale_answer(sale, sold=figure, trade_date=trade_date)
 
     return await _run(op)
@@ -815,6 +817,265 @@ def _sale_answer(sale: "Sale", *, sold: Decimal, trade_date: str) -> CallToolRes
     scope="write",
     emits=Emits(
         amount=(
+            "cash.amount",
+            "already_recorded.amount",
+            "cash_probe_overridden.amount",
+        )
+    ),
+)
+async def record_buy(
+    account: str,
+    symbol: str,
+    quantity: str,
+    price: str,
+    trade_date: str,
+    fees: str | None = None,
+    funded_from: str = "none",
+    transaction_id: str | None = None,
+    settle_date: str | None = None,
+    lot: str | None = None,
+    lot_ref: str | None = None,
+    plan: str | None = None,
+    acquisition: str | None = None,
+    acquired_on: str | None = None,
+    unallocated: bool = False,
+    force_new_lot: bool = False,
+    force_cash: bool = False,
+    note: str | None = None,
+    dry_run: bool = False,
+    start_lot_tracking: bool = False,
+) -> Annotated[CallToolResult, RecordBuyResult]:
+    """Record a purchase of quantity shares of symbol at price on trade_date
+    (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings are
+    entered in Purser (write scope); the first buy of a symbol opens its
+    position. quantity, price and fees are decimal strings. Cash:
+    funded_from='none' (the default: the money came from outside the
+    account, e.g. a payroll plan deduction) moves none; funded_from='cash'
+    takes the cost (quantity x price + fees, to the cent) from the account's
+    cash on trade_date (settle_date: a later settlement date), against
+    equity.securities. If the account already shows a row of exactly that
+    amount, the call is refused with cash_already_recorded naming it: pass
+    transaction_id to link that row when it is this purchase's cash, or
+    force_cash=true when it is a different payment.
+
+    On a position that tracks lots (list_lots), a purchase is one lot. When
+    the broker's lot list was already captured (upsert_lots), the purchase
+    IS one of those lots: pass lot (its lot_id or the broker's lot
+    reference) to link it. No second lot opens and the cash moves as usual;
+    the lot must be acquired on trade_date (or acquired_on), hold the bought
+    shares (fewer if some were sold before the capture), and its basis must
+    agree with the price paid (an unknown basis takes it). The capture's
+    count already holds the shares: a purchase no later count absorbs is
+    refused (link_not_absorbed: record_position the broker's count first).
+    Otherwise the buy opens a lot (lot_ref, plan, acquisition, acquired_on
+    describe it; basis = the price paid with fees). It is refused with
+    possible_duplicate, naming the lots, when a lot acquired that day exists
+    (a captured one no buy links yet: link it; one a purchase or vest already
+    is: do not record it again); force_new_lot=true for a different purchase.
+    unallocated=true keeps the shares outside every lot. A later capture
+    that lists the purchase gives its lot the broker's reference and plan.
+    On a position that tracks no lots, lot_ref, plan, acquisition and
+    acquired_on are refused: they would start lot tracking (its earlier
+    shares outside every lot, its basis unknown, every later sale naming
+    lots); pass start_lot_tracking=true only when that is meant. The lot
+    then counts from the buy's date; unallocated_before_capture lists
+    sales between the buy and the capture day recorded before the link that
+    drew on no lot: reverse and record them again to draw on it.
+    dry_run=true answers with what the call would do (shares before and
+    after, the lot, the cash, already_recorded) and writes nothing. Undo
+    with reverse_position_event (the cash goes with it; a linked lot stays,
+    released)."""
+
+    def op(session: Session) -> CallToolResult:
+        import uuid
+
+        from purser.holdings import service as holdings_service
+        from purser.holdings.cash import CashAlreadyRecorded
+        from purser.ledger import LedgerError
+
+        principal = _principal()
+        figure = _decimal(quantity, "quantity")
+        per_share = _decimal(price, "price")
+        if figure is None or per_share is None:
+            raise ValueError("quantity and price are required")
+        try:
+            link = uuid.UUID(transaction_id) if transaction_id else None
+        except ValueError as exc:
+            raise ValueError(f"transaction_id must be a UUID, got {transaction_id!r}") from exc
+        opened_on = date_type.fromisoformat(acquired_on) if acquired_on else None
+        spec = None
+        if any(v is not None for v in (lot_ref, plan, acquisition, opened_on)):
+            spec = holdings_service.LotSpec(
+                acquisition=acquisition,
+                external_ref=lot_ref,
+                plan=plan,
+                acquired_on=opened_on,
+            )
+        try:
+            bought = holdings_service.record_buy(
+                session,
+                account_ref=account,
+                symbol=symbol,
+                quantity=figure,
+                price=per_share,
+                trade_date=date_type.fromisoformat(trade_date),
+                fees=_decimal(fees, "fees"),
+                funded_from=funded_from,
+                transaction_id=link,
+                settle_on=date_type.fromisoformat(settle_date) if settle_date else None,
+                link_lot=lot,
+                lot=spec,
+                unallocated=unallocated,
+                force_new_lot=force_new_lot,
+                force_cash=force_cash,
+                note=note,
+                token=_token_row(session, principal),
+                dry_run=dry_run,
+                start_lot_tracking=start_lot_tracking,
+            )
+        except CashAlreadyRecorded as exc:
+            raise LedgerError(f"cash_already_recorded: {exc.plain}") from exc
+        except holdings_service.BuyLinkConflict as exc:
+            raise LedgerError(f"{exc.code}: {exc}") from exc
+        return _buy_answer(bought, bought_quantity=figure, trade_date=trade_date)
+
+    return await _run(op)
+
+
+def _found(found: Any) -> dict[str, Any]:
+    return {
+        "transaction_id": str(found.transaction_id),
+        "date": found.date.isoformat(),
+        "amount": _cents(found.amount),
+    }
+
+
+def _buy_answer(bought: "Purchase", *, bought_quantity: Decimal, trade_date: str) -> CallToolResult:
+    """record_buy's three tiers: a headline and the compact payload."""
+    symbol = bought.symbol
+    shares = f"{_plain(bought.quantity_before)} -> {_plain(bought.quantity_after)} shares"
+    cash: dict[str, Any] | None = None
+    if bought.cash_amount is not None and bought.settle_on is not None:
+        cash = {
+            "amount": _cents(bought.cash_amount),
+            "settle_on": bought.settle_on.isoformat(),
+            "transaction_id": (
+                str(bought.cash_transaction_id) if bought.cash_transaction_id is not None else None
+            ),
+        }
+    lot: dict[str, Any] | None = None
+    if bought.lot_linked or bought.lot_opened:
+        lot = {
+            "lot_id": str(bought.lot_id) if bought.lot_id is not None else None,
+            "linked": bought.lot_linked,
+            "opened": bought.lot_opened,
+            "basis_filled": bought.basis_filled,
+            "started_tracking": bought.started_lot_tracking,
+        }
+    overridden = bought.cash_probe_overridden
+    payload: dict[str, Any] = {
+        "position": {
+            "position_id": str(bought.position_id),
+            "symbol": symbol,
+            "quantity_before": _plain(bought.quantity_before),
+            "quantity_after": _plain(bought.quantity_after),
+        },
+        "opened_position": bought.opened_position,
+        "cash": cash,
+        "linked": bought.linked,
+        "lot": lot,
+        "dry_run": bought.dry_run,
+        "event_id": str(bought.event_id) if bought.event_id is not None else None,
+        "cash_probe_overridden": (
+            {
+                "transaction_id": str(overridden.id),
+                "date": overridden.date.isoformat(),
+                "amount": _cents(
+                    next(
+                        Decimal(p.amount)
+                        for p in overridden.postings
+                        if p.account_id == bought.account.id
+                    )
+                ),
+            }
+            if overridden is not None
+            else None
+        ),
+    }
+    if bought.unallocated_before_capture:
+        payload["unallocated_before_capture"] = [
+            {"event_id": str(e), "date": on.isoformat(), "quantity": _plain(q)}
+            for e, on, q in bought.unallocated_before_capture[:5]
+        ]
+    found = bought.already_recorded
+    if bought.dry_run:
+        payload["already_recorded"] = _found(found) if found is not None else None
+    would = bought.dry_run
+    what = f"{_plain(bought_quantity)} {symbol} on {bought.account.path} ({trade_date})"
+    if lot is None:
+        lot_text = ""
+    elif bought.lot_linked:
+        lot_text = (
+            f"; it {'would be' if would else 'is'} the purchase of captured lot {lot['lot_id']}"
+            + (" (its basis taken from the price paid)" if bought.basis_filled else "")
+        )
+    else:
+        lot_text = f"; {'would open' if would else 'opened'} a lot" + (
+            f" ({lot['lot_id']})" if lot["lot_id"] else ""
+        )
+        if bought.started_lot_tracking:
+            lot_text += (
+                f", {'starting' if would else 'which starts'} lot tracking on this position: "
+                "its earlier shares are outside every lot and later sales name lots"
+            )
+    if bought.unallocated_before_capture:
+        lot_text += (
+            f"; {len(bought.unallocated_before_capture)} sale(s) between the buy and the "
+            "capture day drew on no lot (unallocated_before_capture): reverse and record them "
+            "again to draw on this lot"
+        )
+    if cash is None:
+        money = f"no cash {'would move' if would else 'moves'} (funded_from none)"
+    elif bought.linked:
+        money = (
+            f"the account's row of {cash['amount']} on {cash['settle_on']} "
+            f"{'would be' if would else 'is'} the purchase's cash"
+        )
+    else:
+        money = (
+            f"{cash['amount']} {'would leave' if would else 'leaves'} the cash on "
+            f"{cash['settle_on']}, against equity.securities"
+        )
+    forced = (
+        f" (force_cash: {'would post' if would else 'posted'} over transaction {overridden.id} "
+        f"of the same amount on {overridden.date.isoformat()})"
+        if overridden is not None
+        else ""
+    )
+    opened = " (a new position)" if bought.opened_position else ""
+    if not would:
+        return presentation.three_tier(
+            f"Bought {what}{opened}: {shares}{lot_text}; {money}{forced}.", payload
+        )
+    headline = f"Dry run, nothing written: buying {what}{opened} would take {shares}{lot_text}"
+    if found is not None:
+        headline += (
+            f", but the account already shows this cash (transaction {found.transaction_id} on "
+            f"{found.date.isoformat()} for {_cents(found.amount)}), so the call would be "
+            "refused: pass transaction_id to link that row if it is this purchase's cash, or "
+            "force_cash=true if it is a different payment."
+        )
+    else:
+        headline += f"; {money}{forced}."
+    return presentation.three_tier(headline, payload)
+
+
+@audited_tool(
+    kind="write",
+    entity="position",
+    scope="write",
+    emits=Emits(
+        amount=(
             "cash_in_lieu.amount",
             "cash_in_lieu.lots.cost_basis",
             "cash_in_lieu.lots.proceeds",
@@ -835,8 +1096,8 @@ async def record_split(
     lot_method: str | None = None,
     note: str | None = None,
 ) -> Annotated[CallToolResult, RecordSplitResult]:
-    """Record a stock split of symbol on a manually tracked brokerage
-    account (write scope). ratio is new:old shares — '2:1' for a 2-for-1
+    """Record a stock split of symbol on a brokerage account whose holdings
+    are entered in Purser (write scope). ratio is new:old shares — '2:1' for a 2-for-1
     forward split, '1:10' for a 1-for-10 reverse split; effective_date
     (YYYY-MM-DD, today or earlier) is the first day the shares trade split.
     At the start of that day every share held the day before becomes that
@@ -898,7 +1159,7 @@ async def record_split(
                 token=_token_row(session, principal),
             )
         except CashAlreadyRecorded as exc:
-            raise LedgerError(f"cash_already_recorded: {exc}") from exc
+            raise LedgerError(f"cash_already_recorded: {exc.plain}") from exc
         return _split_answer(
             session,
             position,
@@ -1099,7 +1360,7 @@ async def record_price(symbol: str, date: str, close: str) -> dict[str, Any]:
     close a decimal string per share (up to 6 places). It replaces your
     earlier manual close of that date and wins over a provider's close of
     the SAME date; a newer close from any source still supersedes it (prices
-    resolve newest date first). Every manually tracked position in the
+    resolve newest date first). Every position entered in Purser in the
     symbol is re-valued from that date, and so is a feed position the feed
     values at 0 (a plan-only fund no provider prices: record its unit price
     from the plan's site; weekly is enough, the newest close carries

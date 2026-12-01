@@ -57,7 +57,10 @@ class Disclosure:
 DISCLOSURES = (
     Disclosure(
         capability="categorize",
-        when="To categorize a transaction that no rule or earlier choice covers",
+        when=(
+            "To categorize a transaction that no rule or earlier choice covers, and "
+            "when you ask it to re-categorize transactions you choose"
+        ),
         sends=(
             Sent("its payee, description and amount", ("payee", "description", "amount")),
             Sent(
@@ -68,12 +71,6 @@ DISCLOSURES = (
                 "the names and paths of your open accounts, offered as transfer targets",
                 ("categories", "category_descriptions"),
             ),
-            # Memories (§3.6) are "financial notes" in the user docs.
-            Sent(
-                "your financial notes that apply everywhere, and the ones linked to its "
-                "account or payee",
-                ("memories",),
-            ),
         ),
     ),
 )
@@ -81,9 +78,19 @@ DISCLOSURES = (
 
 @dataclass(frozen=True)
 class Suggestion:
+    """A model's answer: an offered entry and the model's confidence, a
+    finite number from 0 to 1 (DESIGN §11.1, #799). The confidence floor, the
+    bracket bar and the ask record (``ai_category_asks.confidence``) all rely
+    on that range, so no Suggestion holds any other value."""
+
     category_path: str
     confidence: float
     model: str
+
+    def __post_init__(self) -> None:
+        # A NaN fails both comparisons, so it is refused here too.
+        if not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("a confidence is a number from 0 to 1")
 
 
 ErrorKind = Literal["config", "transport", "timeout", "status", "malformed"]
@@ -108,7 +115,6 @@ def _prompt(
     amount: Decimal,
     categories: list[str],
     category_descriptions: dict[str, str] | None = None,
-    memories: list[str] | None = None,
 ) -> str:
     """Category descriptions (DESIGN §3.2) ride along as ``path — description``
     lines — they are written for exactly this classifier.
@@ -132,17 +138,9 @@ def _prompt(
         if bracketed
         else ""
     )
-    context = (
-        "Things the user has told Purser to remember:\n"
-        + "\n".join(f"- {m}" for m in memories)
-        + "\n"
-        if memories
-        else ""
-    )
     return (
         "Categorize this personal-finance transaction into exactly one of the "
         "allowed categories.\n"
-        f"{context}"
         f"Payee: {payee or '(unknown)'}\n"
         f"Description: {description or '(none)'}\n"
         f"Amount: {amount} (negative = money out)\n"
@@ -153,15 +151,44 @@ def _prompt(
     )
 
 
+def _confidence(value: object) -> float | None:
+    """The reply's confidence when it is one: a finite number from 0 to 1.
+
+    A JSON number counts, and so does a string holding one (``"0.9"``):
+    small local models often quote their numbers. ``NaN``, ``Infinity``
+    (Python's ``json`` and ``float()`` accept both), a negative number, a
+    number above 1, a boolean, ``null`` and any other string (``"high"``,
+    ``"95%"``) are not a confidence, and the reply is then no answer (DESIGN
+    §11.1, #799). Nothing is clamped and a percent is not divided by 100: a
+    model that ignores the scale it was asked for gave no figure the floor
+    can trust, and clamping 95 to 1 would hand a garbled figure the highest
+    confidence there is."""
+    number: int | float
+    if isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    elif isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    else:
+        number = value
+    # Compared before float(): an integer too large for a float stays an int.
+    # NaN fails both comparisons; infinity fails one.
+    if not 0 <= number <= 1:
+        return None
+    return float(number)
+
+
 def _parse_reply(text: str, categories: list[str], model: str) -> Suggestion | None:
     try:
         start, end = text.index("{"), text.rindex("}") + 1
         data = json.loads(text[start:end])
         category = str(data["category"])
-        confidence = float(data.get("confidence", 0.5))
+        confidence = _confidence(data.get("confidence", 0.5))
     except (ValueError, KeyError, TypeError):
         return None
-    if category not in categories:
+    if confidence is None or category not in categories:
         return None
     return Suggestion(category_path=category, confidence=confidence, model=model)
 
@@ -174,7 +201,6 @@ def suggest(
     amount: Decimal,
     categories: list[str],
     category_descriptions: dict[str, str] | None = None,
-    memories: list[str] | None = None,
     client: httpx.Client | None = None,
 ) -> Suggestion | None:
     """Ask the configured provider for a category. None when unconfigured,
@@ -185,7 +211,7 @@ def suggest(
     exception type only — never the API key)."""
     if settings.ai_provider == "none" or not settings.ai_model:
         return None
-    prompt = _prompt(payee, description, amount, categories, category_descriptions, memories)
+    prompt = _prompt(payee, description, amount, categories, category_descriptions)
     text = _complete(settings, prompt, client)
     return _parse_reply(text, categories, model=str(settings.ai_model))
 
@@ -334,19 +360,53 @@ def _anthropic_headers(settings: Settings) -> dict[str, str]:
     }
 
 
+# (base URL, model) pairs that refused ``temperature: 0`` in this process
+# (#782). Purser asks for 0 so the same row gets the same answer; some hosted
+# models accept only their default and answer HTTP 400 naming the parameter.
+_NO_TEMPERATURE: set[tuple[str, str]] = set()
+
+
+def _refuses_temperature(resp: httpx.Response) -> bool:
+    """True for a 400 whose OpenAI-style error names ``temperature``. Reads
+    only ``error.param``, never the message: provider text is not carried."""
+    if resp.status_code != 400:
+        return False
+    try:
+        error = resp.json().get("error")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(error, dict) and error.get("param") == "temperature"
+
+
+def temperature_refused(settings: Settings) -> bool:
+    """Whether this provider address and model refused ``temperature: 0``
+    earlier in this process, so its requests go without it."""
+    try:
+        url = base_url(settings)
+    except AiProviderError:
+        return False
+    return (url, str(settings.ai_model)) in _NO_TEMPERATURE
+
+
 def _openai_text(settings: Settings, prompt: str, *, client: httpx.Client | None) -> str:
-    body = {
+    base = base_url(settings)
+    url, remembered = f"{base}/chat/completions", (base, str(settings.ai_model))
+    body: dict[str, Any] = {
         "model": settings.ai_model,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
     }
-    resp = _post(
-        f"{base_url(settings)}/chat/completions",
-        body,
-        _openai_headers(settings),
-        client,
-        _timeout(settings),
-    )
+    if remembered not in _NO_TEMPERATURE:
+        body["temperature"] = 0
+    headers, timeout = _openai_headers(settings), _timeout(settings)
+    resp = _request("POST", url, headers=headers, timeout=timeout, client=client, body=body)
+    if "temperature" in body and _refuses_temperature(resp):
+        # The model takes only its default: ask once more without it and
+        # skip it for the rest of the process (one request per row).
+        _NO_TEMPERATURE.add(remembered)
+        del body["temperature"]
+        resp = _request("POST", url, headers=headers, timeout=timeout, client=client, body=body)
+    if resp.status_code != 200:
+        raise AiProviderError(f"provider returned HTTP {resp.status_code}", status=resp.status_code)
     return _envelope_text(resp, ("choices", 0, "message", "content"))
 
 
@@ -658,11 +718,20 @@ def check_connection(
         if model_listed is False
         else ""
     )
+    default_temperature = (
+        " This model refuses temperature 0, so Purser uses the model's default: "
+        "the same transaction can get a different answer on another run."
+        if settings.ai_provider in OPENAI_COMPATIBLE and temperature_refused(settings)
+        else ""
+    )
     return report(
         ok=True,
         authenticated=True,
         model_listed=model_listed,
         answered=True,
         elapsed_ms=elapsed_ms,
-        message=f"Connected: {settings.ai_model} answered in {elapsed_ms / 1000:.1f} s.{unlisted}",
+        message=(
+            f"Connected: {settings.ai_model} answered in {elapsed_ms / 1000:.1f} s."
+            f"{unlisted}{default_temperature}"
+        ),
     )

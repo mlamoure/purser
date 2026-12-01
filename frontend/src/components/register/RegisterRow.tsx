@@ -1,0 +1,1178 @@
+/* One row of a register (#112, restyled in #824): date, payee with what is
+ * worth knowing about the row as tags under it, the category cell with the
+ * decisions the row is waiting for, the amount, the balance (or, in a list
+ * across every account, the account), the row's History (#981) and a "more
+ * actions" menu. Panels a row
+ * opens (the split editor, voiding it, an override, accepting an adjustment,
+ * editing a hand entry, "Mark paid") open in a full-width row under it.
+ *
+ * Shared by the account register and the Transactions page (#825) through
+ * RegisterTable. */
+
+import { Fragment, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { Link } from "react-router-dom";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontal } from "lucide-react";
+import type { components } from "../../api/schema";
+import { api, errorDetail } from "../../lib/api";
+import { askAi, askResultText, type AskResult } from "../../lib/categorize";
+import { formatDate } from "../../lib/dates";
+import { formatMoney, moneyEditText, moneySign } from "../../lib/money";
+import { categoryValueLabel, usePathNames } from "../../lib/names";
+import { cn, overrideBody } from "../../lib/utils";
+import CategorySelect, { SECURITIES_TRADE_VALUE } from "../CategorySelect";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
+import PaidPicker from "../PaidPicker";
+import SplitEditor from "../SplitEditor";
+import { Badge, Button, ErrorText, Input, Td } from "../ui";
+import { RowHistoryButton } from "./RowHistory";
+import { VoidForm, canVoid, voidReasonLabel } from "./VoidForm";
+
+type TransactionOut = components["schemas"]["TransactionOut"];
+type MatchOut = components["schemas"]["MatchOut"];
+type TransferCandidateOut = components["schemas"]["TransferCandidateOut"];
+
+/** The table's columns: Date, Payee, Category, Amount, Balance or Account,
+ * and the menu. Panels under a row span them all. */
+export const REGISTER_COLUMNS = 6;
+
+/** A quiet button for a decision in the category cell. */
+function DecisionButton({
+  primary = false,
+  className,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & { primary?: boolean }) {
+  return (
+    <Button
+      size="sm"
+      variant={primary ? "default" : "outline"}
+      className={cn("h-7 px-2.5", className)}
+      {...props}
+    />
+  );
+}
+
+/** A split transaction's cell (issues #274 and #590, decisions 87 and 118):
+ * "Split (n)" — n category and account lines — opens the split editor. Seen
+ * from the register of an account one of its lines books to, the row reads
+ * "Split from <account>": the split belongs to that other account's row. */
+export function SplitCell({
+  t,
+  accountPath,
+  open,
+  onToggle,
+}: {
+  t: TransactionOut;
+  accountPath: string;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const pathName = usePathNames();
+  const elsewhere = t.split_account_path && t.split_account_path !== accountPath;
+  const button = (
+    <Button
+      size="sm"
+      variant="outline"
+      className="h-7 px-2.5"
+      title="A split row: one bank amount across categories and accounts. Open to edit its lines."
+      aria-expanded={open}
+      onClick={onToggle}
+    >
+      {elsewhere ? `Split from ${pathName(t.split_account_path)}` : `Split (${t.split_lines})`}
+    </Button>
+  );
+  // An account line whose bank row has not arrived a week after the split
+  // (#627, decision 180): the line's leg is still Purser's own.
+  if (!t.split_unbacked) return button;
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {button}
+      <Badge
+        variant="amber"
+        title="An account line of this split has no bank row backing it yet. When the row arrives Purser attaches it, or offers it in Needs attention; you can also back the line in the split editor."
+      >
+        no matching row yet
+      </Badge>
+    </span>
+  );
+}
+
+/** The category cell of an asset value entry: what it is, and Undo for a
+ * live one (the reversal pair; the original stays in the history). */
+function ValueChangeCell({ t }: { t: TransactionOut }) {
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const undo = useMutation({
+    mutationFn: async () => {
+      const { error: err } = await api.POST("/value-changes/{transaction_id}/reverse", {
+        params: { path: { transaction_id: t.id } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["register"] });
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      qc.invalidateQueries({ queryKey: ["account"] });
+      qc.invalidateQueries({ queryKey: ["networth"] });
+    },
+    onError: (e) => setError(e.message),
+  });
+  const live = t.status === "posted" && moneySign(t.amount) !== 0 && !t.has_linked_originals;
+  return (
+    <span className="flex flex-col">
+      <span className="flex items-center gap-2 text-sm text-muted-foreground">
+        <span
+          title={
+            t.money_put_in
+              ? "Money put into this asset that no tracked account paid. To correct it, undo it and record the right figure."
+              : "A change in this asset's value. To correct it, undo it (an agent's reverse_value_change, or the REST API) and record the right figure."
+          }
+        >
+          {t.money_put_in ? "Money put in" : "Value change"}
+        </span>
+        {live && (
+          <button
+            type="button"
+            className="text-xs font-medium text-primary hover:underline disabled:opacity-50"
+            disabled={undo.isPending}
+            aria-label={`Undo the ${formatDate(t.date)} ${t.money_put_in ? "money put in" : "value change"}`}
+            onClick={() => {
+              if (window.confirm("Undo this entry? Purser records a reversal; the original stays in the history."))
+                undo.mutate();
+            }}
+          >
+            Undo
+          </button>
+        )}
+      </span>
+      {error && <span className="text-xs text-destructive">{error}</span>}
+    </span>
+  );
+}
+
+/** The PATCH body for a category cell value: "Securities trade" is sent as
+ * `securities_trade: true` (#591, decision 119), anything else as a category
+ * (with the register account, the side a transfer keeps). */
+export function categoryBody(
+  value: string,
+  accountPath: string,
+): { securities_trade: true } | { category: string; account: string } {
+  return value === SECURITIES_TRADE_VALUE
+    ? { securities_trade: true }
+    : { category: value, account: accountPath };
+}
+
+/** An entry made ahead of the bank (#824): an expected row no schedule made
+ * that a person or an agent entered, waiting for the bank's row to match it
+ * (the server's `status=hand_entered`). The copy an undone match leaves of
+ * one keeps its origin, so it is one too; a manual import's uncleared rows
+ * are plain expected rows. */
+export function isHandEntry(t: Pick<TransactionOut, "status" | "schedule_id" | "origin">): boolean {
+  return t.status === "expected" && !t.schedule_id && (t.origin === "human" || t.origin === "agent");
+}
+
+/** A quiet tag whose meaning is its tooltip and, for a screen reader, part
+ * of its name (as "Needs review" carries its reason). */
+function ExplainedTag({ label, why, className }: { label: string; why: string; className?: string }) {
+  return (
+    <Badge className={className} title={why}>
+      {label}
+      <span className="sr-only">: {why}</span>
+    </Badge>
+  );
+}
+
+/** Splits (#590): a bank pending is split once it posts (the posted row
+ * replaces it); transfers, trade cash and asset value entries never split. */
+export function canSplit(t: TransactionOut): boolean {
+  return (
+    t.split_lines === 0 &&
+    !t.is_transfer &&
+    !t.securities_trade &&
+    !t.value_change &&
+    !t.starting_balance &&
+    moneySign(t.amount) !== 0 &&
+    !t.void &&
+    (t.status === "posted" || (t.status === "pending" && t.origin !== "import"))
+  );
+}
+
+const REVIEW_REASONS: Record<NonNullable<TransactionOut["review_reason"]>, { label: string; help: string }> = {
+  uncategorized: {
+    label: "no category",
+    help: "A bank-sync row with no category. Give it one and it no longer needs review.",
+  },
+  reconciliation_adjustment: {
+    label: "reconciliation adjustment",
+    help: "The difference a reconcile posted. Change its category or split it to explain it, or accept it as it is.",
+  },
+};
+
+/** "Needs review", its reason the tooltip (decision 141) and, for a screen
+ * reader, part of its name. */
+export function ReviewTag({ reason }: { reason?: TransactionOut["review_reason"] }) {
+  const why = reason ? REVIEW_REASONS[reason] : null;
+  return (
+    <Badge variant="amber" title={why ? `Needs review: ${why.label}. ${why.help}` : undefined}>
+      Needs review
+      {why && <span className="sr-only">: {why.label}</span>}
+    </Badge>
+  );
+}
+
+/** Where a category came from (the audit trail's provenance), as a quiet tag. */
+// A manual entry's category and one chosen on the pending row read alike,
+// "manual" (#981): a person or an API token chose it either way, and the
+// row's history says who and when.
+const MANUAL_CATEGORY = {
+  label: "manual",
+  title:
+    "A person or an API token chose this category: on a manual entry this row settled, or on the pending row before it posted.",
+};
+const PROVENANCE: Record<string, { label: string; title: string }> = {
+  rule: { label: "by a rule", title: "A categorization rule set this category." },
+  ai: { label: "by AI", title: "The AI model you set up chose this category." },
+  deterministic: {
+    label: "automatic",
+    title: "Purser set this category from the payee's history or the bank's own category.",
+  },
+  hand_entry: MANUAL_CATEGORY,
+  person: MANUAL_CATEGORY,
+};
+
+export type RegisterRowProps = {
+  t: TransactionOut;
+  /** The account the row is seen from: the register's, or the row's own in
+   * a list across every account. */
+  accountPath: string;
+  /** The register account's currency (USD when unknown). */
+  currency?: string | null;
+  candidates: TransferCandidateOut[];
+  proposed: MatchOut[];
+  /** The register is a brokerage account whose holdings come from the feed:
+   * its category picker offers "Securities trade" (#591, decision 119). */
+  brokerageFeed?: boolean;
+  /** This row is the replacement of a posted row recategorized in this
+   * session; the value is the category cell it had before (#541). */
+  correctedFrom?: string;
+  /** A posted row was corrected: `id` is the replacement row the register
+   * now shows, `previous` the category cell value it replaced. */
+  onCorrected?: (id: string, previous: string) => void;
+  /** The correction on this row was undone. */
+  onUndone?: (id: string) => void;
+  /** An AI provider is configured, so the row offers "Ask AI" (#776). */
+  aiConfigured?: boolean;
+  /** What the AI answered about this row, when the register asked. */
+  aiResult?: AskResult;
+  /** The AI answered: `id` is the row that carries the answer now (a posted
+   * row that changed is replaced, so its answer belongs to the replacement). */
+  onAiResult?: (id: string, result: AskResult) => void;
+  /** The fifth column: the running balance (the register), or the row's
+   * account (a list across every account, #825). */
+  fifth?: ReactNode;
+};
+
+type Panel = "split" | "void" | "override" | "paid" | "accept" | "edit" | null;
+
+export function RegisterRow({
+  t,
+  accountPath,
+  brokerageFeed = false,
+  currency,
+  candidates,
+  proposed,
+  correctedFrom,
+  onCorrected,
+  onUndone,
+  aiConfigured = false,
+  aiResult,
+  onAiResult,
+  fifth,
+}: RegisterRowProps) {
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const refresh = () => qc.invalidateQueries();
+  const pathName = usePathNames();
+  const [panel, setPanel] = useState<Panel>(null);
+  const open = (next: Panel) => {
+    setError(null);
+    setPanel(next);
+  };
+  const close = () => {
+    setError(null);
+    setPanel(null);
+  };
+  // A panel that closes hands focus back to the row's "More actions" button
+  // (it would otherwise drop to the page with the panel's buttons).
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const hadPanel = useRef(false);
+  useEffect(() => {
+    if (panel) hadPanel.current = true;
+    else if (hadPanel.current) {
+      hadPanel.current = false;
+      moreButton.current?.focus();
+    }
+  }, [panel]);
+
+  const credit = moneySign(t.amount) > 0;
+  const direction = credit ? "credit" : "debit";
+  const name = t.payee || t.description || `the ${formatDate(t.date)} transaction`;
+  const candidate = candidates.find((c) => c.outgoing_id === t.id || c.incoming_id === t.id);
+  const match = proposed.find((m) => m.posted_id === t.id);
+  const handEntry = isHandEntry(t);
+  // Schedule-instance actions (#236): an `expected` row a schedule
+  // materialized can be overridden (pins it), skipped (the slot stays
+  // filled, it never comes back) or marked paid against a posted row.
+  const isInstance = t.status === "expected" && !!t.schedule_id;
+  const unscheduled = t.status === "expected" && !t.schedule_id;
+
+  const categoryValue = t.is_transfer
+    ? `[${t.transfer_account_path ?? ""}]`
+    : t.securities_trade
+      ? SECURITIES_TRADE_VALUE
+      : (t.category_path ?? "");
+  const uncategorized = categoryValue === "" || /(^|\.)uncategorized$/.test(categoryValue);
+
+  // A posted row is immutable (DESIGN §4): recategorizing it records a
+  // reversal and a corrected replacement. That is the normal way to fix a
+  // category, so it asks nothing first (#541); the replacement row then
+  // offers "Changed from X · Undo".
+  const [ruleProposed, setRuleProposed] = useState(false);
+  const recategorize = useMutation({
+    mutationFn: async (category: string) => {
+      const { data, error: err } = await api.PATCH("/transactions/{tx_id}", {
+        params: { path: { tx_id: t.id } },
+        body: categoryBody(category, accountPath),
+      });
+      if (err) throw new Error(errorDetail(err));
+      return data;
+    },
+    onSuccess: (data) => {
+      setError(null);
+      setRuleProposed(!!data?.suggestion_id);
+      if (t.status === "posted" && data?.id) onCorrected?.(data.id, categoryValue);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+  // Undo puts the previous category back the only way a posted row allows:
+  // one more correction (reversal + replacement), through the same PATCH.
+  // The ledger keeps both corrections; the register shows the row as it was.
+  const undoCorrection = useMutation({
+    mutationFn: async (previous: string) => {
+      const { error: err } = await api.PATCH("/transactions/{tx_id}", {
+        params: { path: { tx_id: t.id } },
+        body: categoryBody(previous, accountPath),
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      onUndone?.(t.id);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  const useAction = (fn: () => Promise<{ error?: unknown }>) =>
+    useMutation({
+      mutationFn: async () => {
+        const { error: err } = await fn();
+        if (err) throw new Error(errorDetail(err));
+      },
+      onSuccess: refresh,
+      onError: (e: Error) => setError(e.message),
+    });
+
+  const confirmMatch = useAction(() =>
+    api.POST("/matching/{match_id}/confirm", { params: { path: { match_id: match?.id ?? "" } } }),
+  );
+  const rejectMatch = useAction(() =>
+    api.POST("/matching/{match_id}/reject", { params: { path: { match_id: match?.id ?? "" } } }),
+  );
+  const unlink = useAction(() =>
+    api.POST("/transactions/{tx_id}/unlink-transfer", { params: { path: { tx_id: t.id } } }),
+  );
+  const postTx = useAction(() =>
+    api.POST("/transactions/{tx_id}/post", { params: { path: { tx_id: t.id } } }),
+  );
+  // Void an agent's pending row; skip a schedule instance; delete a hand entry.
+  const voidTx = useAction(() =>
+    api.POST("/transactions/{tx_id}/void", { params: { path: { tx_id: t.id } } }),
+  );
+  // A voided row (#637): the zero row a posted void left, or a voided pending
+  // (a void row). Restore undoes it.
+  const voided = !!t.void;
+  const restoreTx = useAction(() =>
+    api.POST("/transactions/{tx_id}/restore", { params: { path: { tx_id: t.id } } }),
+  );
+
+  const confirmTransfer = useMutation({
+    mutationFn: async (pair: { outgoing_id: string; incoming_id: string }) => {
+      const { error: err } = await api.POST("/matching/confirm-transfer", { body: pair });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: refresh,
+    onError: (e) => setError(e.message),
+  });
+  // "Not a transfer" (#386): a pair with an inbox card is rejected through
+  // the card, so the inbox and the register agree; an older pair, which has
+  // no card, through the candidate endpoint. Either way it is remembered and
+  // nothing links the pair automatically again.
+  const notATransfer = useMutation({
+    mutationFn: async (pair: TransferCandidateOut) => {
+      if (pair.suggestion_id) {
+        const { error: err } = await api.POST("/suggestions/{suggestion_id}/decide", {
+          params: { path: { suggestion_id: pair.suggestion_id } },
+          body: { decision: "reject", reject_scope: "exact" },
+        });
+        if (err) throw new Error(errorDetail(err));
+        return;
+      }
+      const { error: err } = await api.POST("/matching/transfer-candidates/reject", {
+        body: { outgoing_id: pair.outgoing_id, incoming_id: pair.incoming_id },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: refresh,
+    onError: (e) => setError(e.message),
+  });
+
+  // A reconciliation adjustment needs review until it is explained (its
+  // category changed or split away from expenses.reconciliation_adjustments)
+  // or accepted as it is (decision 141). Accepting is recorded on the
+  // reconciliation and audited, with an optional note.
+  const [acceptNote, setAcceptNote] = useState("");
+  const accept = useMutation({
+    mutationFn: async () => {
+      const note = acceptNote.trim();
+      const { error: err } = await api.POST("/transactions/{tx_id}/accept-adjustment", {
+        params: { path: { tx_id: t.id } },
+        ...(note ? { body: { note } } : {}),
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      setPanel(null);
+      setAcceptNote("");
+      // The row's flag and every review count read the same predicate.
+      qc.invalidateQueries({ queryKey: ["register"] });
+      qc.invalidateQueries({ queryKey: ["needs-review"] });
+      qc.invalidateQueries({ queryKey: ["search"] });
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  const [override, setOverride] = useState<{ amount: string; date: string }>({
+    amount: t.amount ?? "",
+    date: t.date,
+  });
+  const overrideTx = useMutation({
+    mutationFn: async () => {
+      // Only what changed (#350); an amount is this register's leg, so it
+      // names the account — on a transfer instance that picks the side.
+      const changed = overrideBody(t, override);
+      if (Object.keys(changed).length === 0) return; // nothing changed: no edit, no pin
+      const body = changed.amount === undefined ? changed : { ...changed, account: accountPath };
+      const { error: err } = await api.PATCH("/transactions/{tx_id}", {
+        params: { path: { tx_id: t.id } },
+        body,
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setPanel(null);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+  const markPaid = useMutation({
+    mutationFn: async (postedId: string) => {
+      const { error: err } = await api.POST("/matching/match", {
+        body: { expected_id: t.id, posted_id: postedId },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setPanel(null);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  // Ask AI (#776): the model's answer for this one row, whether or not it
+  // has a category. Only rows with one account and one category can take
+  // one; the server skips the others, so they are not offered it.
+  const canAskAi =
+    aiConfigured &&
+    (t.status === "pending" || t.status === "posted") &&
+    t.split_lines === 0 &&
+    !t.is_transfer &&
+    !t.securities_trade &&
+    !t.value_change &&
+    !t.starting_balance &&
+    !t.balance_adjustment;
+  const [asked, setAsked] = useState<AskResult | null>(null);
+  const askModel = useMutation({
+    mutationFn: () => askAi([t.id]),
+    onSuccess: (out) => {
+      const result = out.results[0];
+      if (!result) return;
+      setError(null);
+      setAsked(result);
+      const now = result.current_id ?? t.id;
+      onAiResult?.(now, result);
+      // A posted row is corrected, not edited: its replacement offers Undo,
+      // as it does after a correction made by hand (#541).
+      if (result.outcome === "changed" && now !== t.id) onCorrected?.(now, categoryValue);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+  const shownAiResult = aiResult ?? asked;
+
+  const autoLinked = t.is_transfer && t.origin === "system";
+  // A split loan payment (DESIGN §3.3, decision 62) is a transfer that ALSO
+  // books an interest/fee remainder to a category. The select shows the
+  // counterparty account; the remainder posting is shown under it, never
+  // hidden behind the [account] value.
+  const splitRemainder =
+    t.is_transfer && t.remainder_amount != null && t.category_path
+      ? { amount: t.remainder_amount, category: t.category_path }
+      : null;
+  const provenance = t.category_source ? PROVENANCE[t.category_source] : null;
+  const agentPending = t.origin === "agent" && t.status === "pending";
+
+  // The "more actions" menu: everything that is not a decision the row is
+  // waiting for.
+  const actions: { key: string; label: string; onSelect: () => void; destructive?: boolean; disabled?: boolean }[] =
+    [];
+  if (canSplit(t) && panel !== "split")
+    actions.push({ key: "split", label: "Split…", onSelect: () => open("split") });
+  // A bank row that should not count is voided (#637, decision 174).
+  if (canVoid(t) && panel !== "void")
+    actions.push({ key: "void", label: "Void…", onSelect: () => open("void") });
+  if (voided)
+    actions.push({
+      key: "restore",
+      label: "Restore",
+      disabled: restoreTx.isPending,
+      onSelect: () => restoreTx.mutate(),
+    });
+  if (t.has_linked_originals)
+    actions.push({
+      key: "unlink",
+      label: "Unlink transfer",
+      onSelect: () => {
+        if (window.confirm("Unlink this transfer? The original bank rows come back.")) unlink.mutate();
+      },
+    });
+  if (isInstance) {
+    actions.push({
+      key: "override",
+      label: "Override",
+      onSelect: () => {
+        setOverride({ amount: t.amount ?? "", date: t.date });
+        open("override");
+      },
+    });
+    actions.push({ key: "paid", label: "Mark paid", onSelect: () => open("paid") });
+    actions.push({
+      key: "skip",
+      label: "Skip",
+      destructive: true,
+      onSelect: () => {
+        if (window.confirm("Skip this occurrence? It will not come back.")) voidTx.mutate();
+      },
+    });
+  }
+  // Every expected row no schedule made waits for a bank row: a hand entry,
+  // and a manual import's uncleared row too. Each can be marked paid against
+  // the bank's row or deleted; only a hand entry is edited here.
+  if (unscheduled) {
+    if (handEntry) actions.push({ key: "edit", label: "Edit", onSelect: () => open("edit") });
+    actions.push({ key: "paid", label: "Mark paid", onSelect: () => open("paid") });
+    actions.push({
+      key: "delete",
+      label: "Delete",
+      destructive: true,
+      onSelect: () => {
+        if (window.confirm("Delete this entry? It was never in the balance; Purser keeps it in the history as void."))
+          voidTx.mutate();
+      },
+    });
+  }
+
+  const tags: ReactNode[] = [];
+  if (t.status === "pending") tags.push(<Badge key="pending" variant="amber">Pending</Badge>);
+  if (t.status === "void" && !voided) tags.push(<Badge key="void">Void</Badge>);
+  if (voided)
+    tags.push(
+      <Badge key="voided" title="Voided: it counts zero, and no sync brings it back. Restore undoes it.">
+        VOID
+      </Badge>,
+    );
+  if (isInstance)
+    tags.push(
+      <ExplainedTag key="expected" label="Expected" why="Expected from a scheduled transaction; not in the balance yet" />,
+    );
+  else if (t.status === "expected" && !handEntry)
+    tags.push(<ExplainedTag key="expected" label="Expected" why="Not in the balance until the bank's row matches it" />);
+  if (handEntry)
+    tags.push(
+      <ExplainedTag key="hand" label="Manual entry" why="Not in the balance until the bank's row arrives and matches it" />,
+    );
+  // Who made a row, and when, is in its history (the History button, #981),
+  // not a tag: a token is not known to be an agent.
+  if (autoLinked) tags.push(<Badge key="linked" title="Purser linked the two bank rows of this transfer">auto-linked</Badge>);
+  if (t.schedule_pinned)
+    tags.push(
+      <Badge key="pinned" title="You edited this occurrence; the rule leaves it alone">
+        pinned
+      </Badge>,
+    );
+  // Whether a row needs review, and why, is the server's call (decision
+  // 141): the same predicate as ?needs_review=true and the Overview's counts.
+  // It clears when the reason is gone.
+  if (t.needs_review) tags.push(<ReviewTag key="review" reason={t.review_reason} />);
+
+  const secondLine = t.payee ? t.description : null;
+  let category: ReactNode;
+  if (voided) {
+    // A voided row counts zero and refuses edits until it is restored.
+    category = (
+      <span className="text-sm text-muted-foreground">
+        {voidReasonLabel(t.void?.reason)}
+        {t.void?.note ? `: ${t.void.note}` : ""}
+      </span>
+    );
+  } else if (t.value_change) {
+    // An entry in a hand-valued asset's value (#566, #567): a change in value
+    // (equity.revaluation) or money put in (equity.capital), corrected by
+    // reversing it, so it has no category to pick.
+    category = <ValueChangeCell t={t} />;
+  } else if (t.opening_balance) {
+    // An opening balance a file import recorded (#860): against
+    // equity.opening_balances, like a starting balance, so it is neither
+    // income nor spending and has no category to pick.
+    category = (
+      <span
+        className="text-sm text-muted-foreground"
+        title="What the account held when the imported file began, as the file states it. It is neither spending nor income. To correct the account's balance, reconcile it to a statement."
+      >
+        Opening balance
+      </span>
+    );
+  } else if (t.opening_cash) {
+    // A brokerage account's opening cash (#688 slice 2): booked to
+    // equity.opening_balances and kept in step by Purser as the account's
+    // transactions arrive, so it has no category to pick.
+    category = (
+      <span
+        className="text-sm text-muted-foreground"
+        title="The cash the account held before its first transaction: the broker's balance less its holdings, less the transactions Purser received. It is neither spending nor income. Purser moves it by itself when older transactions arrive, so the account's balance today does not change."
+      >
+        Opening cash
+      </span>
+    );
+  } else if (t.starting_balance) {
+    // The account's starting balance from the bank (#585, decision 123):
+    // booked to the system account equity.opening_balances and kept in step
+    // by Purser, so it has no category to pick.
+    category = (
+      <span
+        className="text-sm text-muted-foreground"
+        title="What the account held before its first transaction, taken from the balance the bank reported. It is neither spending nor income. Purser lowers it by itself when older history is imported; to correct the account's balance, reconcile it to a statement."
+      >
+        Starting balance
+      </span>
+    );
+  } else if (t.balance_adjustment) {
+    // Purser's post-sync balance true-up (#591, decision 119): cash put in
+    // step with the broker's balance less its holdings.
+    category = (
+      <span
+        className="text-sm text-muted-foreground"
+        title="Purser posted this after a sync so the account's cash plus its holdings equal the balance the broker reported (for example a buy the broker never sent as a row). It is neither spending nor income. Turn the balance true-up off in the account's settings to stop future ones."
+      >
+        Balance adjustment (invested cash)
+      </span>
+    );
+  } else if (t.securities_trade && t.securities_trade_locked) {
+    // A recorded trade's cash (#390, decision 103): booked to the system
+    // account equity.securities, it moves only with its trade.
+    category = (
+      <span
+        className="text-sm text-muted-foreground"
+        title="The cash of a securities trade. It moves with the trade: to correct it, reverse the trade's position event (an agent's reverse_position_event, or the REST API) instead of editing this row."
+      >
+        Securities trade
+      </span>
+    );
+  } else if (t.split_lines > 0) {
+    category = (
+      <SplitCell
+        t={t}
+        accountPath={accountPath}
+        open={panel === "split"}
+        onToggle={() => (panel === "split" ? close() : open("split"))}
+      />
+    );
+  } else {
+    category = (
+      <CategorySelect
+        value={categoryValue}
+        currentAccountPath={accountPath}
+        direction={direction}
+        securitiesTrade={(brokerageFeed && !t.is_transfer) || t.securities_trade}
+        onChange={(next) => recategorize.mutate(next)}
+        disabled={recategorize.isPending || undoCorrection.isPending}
+        aria-label={`Category for ${name}`}
+        // Reads as text until hovered or focused; a row with no category
+        // keeps its outline so it stands out.
+        className={cn(
+          "h-8 w-auto min-w-0 max-w-full cursor-pointer border-transparent bg-transparent px-1.5 text-sm hover:border-border focus-visible:border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          uncategorized && "border-border text-muted-foreground",
+        )}
+      />
+    );
+  }
+
+  const otherDescription = candidate
+    ? candidate.outgoing_id === t.id
+      ? candidate.incoming_description
+      : candidate.outgoing_description
+    : null;
+
+  return (
+    <>
+      <tr
+        id={`transaction-${t.id}`}
+        className={cn("group align-top", (t.status === "void" || voided) && "opacity-50", panel && "bg-background")}
+      >
+        <Td className="whitespace-nowrap py-3 pl-4 text-muted-foreground sm:pl-6">{formatDate(t.date)}</Td>
+        <Td className="py-3">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="font-medium">{t.payee || t.description || "—"}</span>
+            {(secondLine || t.schedule_id) && (
+              <span className="text-[13px] text-muted-foreground">
+                {secondLine}
+                {secondLine && t.schedule_id && " · "}
+                {t.schedule_id && (
+                  <Link
+                    to="/schedules"
+                    className="text-primary hover:underline"
+                    title="Expected from a scheduled transaction"
+                  >
+                    scheduled
+                  </Link>
+                )}
+              </span>
+            )}
+            {tags.length > 0 && <span className="mt-0.5 flex flex-wrap gap-1">{tags}</span>}
+          </div>
+        </Td>
+        <Td className="py-2">
+          <div className="flex min-w-0 flex-col items-start gap-1.5">
+            <div className="flex max-w-full flex-wrap items-center gap-1.5">
+              {category}
+              {provenance && <ExplainedTag className="px-2 text-[11px]" label={provenance.label} why={provenance.title} />}
+            </div>
+
+            {candidate && (
+              <div className="flex flex-col items-start gap-1">
+                <span
+                  className="text-xs text-muted-foreground"
+                  title={`A ${formatMoney(candidate.amount, { currency })} row on another account, ${candidate.date_gap_days} day(s) apart`}
+                >
+                  Looks like a transfer{otherDescription ? `: ${otherDescription}` : ""}
+                </span>
+                <span className="flex flex-wrap gap-1.5">
+                  <DecisionButton
+                    primary
+                    disabled={confirmTransfer.isPending}
+                    onClick={() =>
+                      confirmTransfer.mutate({
+                        outgoing_id: candidate.outgoing_id,
+                        incoming_id: candidate.incoming_id,
+                      })
+                    }
+                  >
+                    Link transfer
+                  </DecisionButton>
+                  <DecisionButton
+                    title="These two rows are never linked automatically"
+                    disabled={notATransfer.isPending}
+                    onClick={() => notATransfer.mutate(candidate)}
+                  >
+                    Not a transfer
+                  </DecisionButton>
+                </span>
+              </div>
+            )}
+
+            {match && (
+              <div className="flex flex-col items-start gap-1">
+                <span className="text-xs text-muted-foreground">
+                  Matches the expected {match.expected_payee ?? match.expected_description ?? "row"},{" "}
+                  {formatMoney(match.expected_amount, { currency })} on {formatDate(match.expected_date)}
+                </span>
+                <span className="flex flex-wrap gap-1.5">
+                  <DecisionButton primary disabled={confirmMatch.isPending} onClick={() => confirmMatch.mutate()}>
+                    Match
+                  </DecisionButton>
+                  <DecisionButton disabled={rejectMatch.isPending} onClick={() => rejectMatch.mutate()}>
+                    Not this one
+                  </DecisionButton>
+                </span>
+              </div>
+            )}
+
+            {(t.review_reason === "reconciliation_adjustment" && panel !== "accept") ||
+            canAskAi ||
+            agentPending ? (
+              <span className="flex flex-wrap gap-1.5">
+                {t.review_reason === "reconciliation_adjustment" && panel !== "accept" && (
+                  <DecisionButton
+                    title="The difference is right as it is: accept it, and it no longer needs review. To explain it instead, change its category or split it."
+                    onClick={() => open("accept")}
+                  >
+                    Accept…
+                  </DecisionButton>
+                )}
+                {canAskAi && (
+                  <DecisionButton
+                    title="Ask the AI model you set up to categorize this transaction. Its payee, description and amount are sent to it."
+                    aria-label={`Ask AI to categorize ${name}`}
+                    disabled={askModel.isPending}
+                    onClick={() => askModel.mutate()}
+                  >
+                    {askModel.isPending ? "Asking…" : "Ask AI"}
+                  </DecisionButton>
+                )}
+                {agentPending && (
+                  <>
+                    <DecisionButton primary disabled={postTx.isPending} onClick={() => postTx.mutate()}>
+                      Post
+                    </DecisionButton>
+                    <DecisionButton
+                      className="text-destructive"
+                      disabled={voidTx.isPending}
+                      onClick={() => voidTx.mutate()}
+                    >
+                      Void
+                    </DecisionButton>
+                  </>
+                )}
+              </span>
+            ) : null}
+
+            {correctedFrom && (
+              <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                <span title="A posted row is never edited: Purser recorded a reversal and this corrected copy.">
+                  Changed from {categoryValueLabel(correctedFrom, pathName, direction)}
+                </span>
+                ·
+                <button
+                  type="button"
+                  className="font-medium text-primary hover:underline disabled:opacity-50"
+                  disabled={undoCorrection.isPending}
+                  aria-label={`Undo: back to ${categoryValueLabel(correctedFrom, pathName, direction)}`}
+                  onClick={() => undoCorrection.mutate(correctedFrom)}
+                >
+                  Undo
+                </button>
+              </span>
+            )}
+            {shownAiResult && (
+              <span role="status" className="block text-xs text-muted-foreground">
+                {askResultText(shownAiResult, pathName, direction)}
+              </span>
+            )}
+            {ruleProposed && (
+              <span className="block text-xs text-muted-foreground">
+                Marked as a securities trade. A rule for rows like this one is waiting in{" "}
+                <Link to="/needs-attention" className="underline">
+                  Needs attention
+                </Link>
+                .
+              </span>
+            )}
+            {splitRemainder && (
+              <span
+                className="flex items-center gap-1 text-xs text-muted-foreground"
+                title="Split loan payment: both bank legs stay exact; this interest/fee remainder books to the category"
+              >
+                <Badge>split</Badge>
+                <span>{formatMoney(splitRemainder.amount, { currency })}</span>
+                <span className="max-w-40 truncate">{pathName(splitRemainder.category)}</span>
+              </span>
+            )}
+          </div>
+        </Td>
+        <Td className={cn("whitespace-nowrap py-3 text-right font-medium", credit && "text-success")}>
+          {formatMoney(t.amount, { currency, signDisplay: credit ? "always" : "auto" })}
+          {voided && t.void?.amount != null && (
+            <span className="block text-xs font-normal text-muted-foreground">
+              was {formatMoney(t.void.amount, { currency })}
+            </span>
+          )}
+        </Td>
+        <Td className="whitespace-nowrap py-3 text-right text-muted-foreground">{fifth}</Td>
+        <Td className="py-2 pr-4 sm:pr-6">
+          <div className="flex items-center justify-end gap-0.5">
+            <RowHistoryButton t={t} />
+            {actions.length > 0 && (
+              <Menu>
+                <MenuTrigger asChild>
+                  <Button
+                    ref={moreButton}
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 w-8 px-0 text-muted-foreground"
+                    aria-label={`More actions for ${name}`}
+                  >
+                    <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+                  </Button>
+                </MenuTrigger>
+                <MenuContent>
+                  {actions.map((a, i) => (
+                    <Fragment key={a.key}>
+                      {a.destructive && i > 0 && !actions[i - 1].destructive && <MenuSeparator />}
+                      <MenuItem destructive={a.destructive} disabled={a.disabled} onSelect={a.onSelect}>
+                        {a.label}
+                      </MenuItem>
+                    </Fragment>
+                  ))}
+                </MenuContent>
+              </Menu>
+            )}
+          </div>
+        </Td>
+      </tr>
+
+      {panel === "accept" && (
+        <PanelRow>
+          <form
+            aria-label="Accept the reconciliation adjustment"
+            className="flex flex-wrap items-center gap-2 text-sm"
+            onSubmit={(e) => {
+              e.preventDefault();
+              accept.mutate();
+            }}
+          >
+            <span className="text-muted-foreground">
+              Accept this adjustment of {formatMoney(t.amount, { currency })} as it is? Purser records who
+              accepted it and when.
+            </span>
+            <Input
+              className="h-8 w-full sm:w-72"
+              aria-label="Why the adjustment is right (optional)"
+              placeholder="Why it is right (optional)"
+              maxLength={200}
+              value={acceptNote}
+              onChange={(e) => setAcceptNote(e.target.value)}
+            />
+            <Button size="sm" type="submit" disabled={accept.isPending}>
+              Accept adjustment
+            </Button>
+            <Button size="sm" type="button" variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+          </form>
+        </PanelRow>
+      )}
+      {panel === "void" && (
+        <PanelRow>
+          <VoidForm
+            t={t}
+            accountPath={accountPath}
+            currency={currency}
+            onCancel={close}
+            onDone={() => {
+              close();
+              refresh();
+            }}
+          />
+        </PanelRow>
+      )}
+      {panel === "override" && (
+        <PanelRow>
+          <form
+            aria-label="Override this occurrence"
+            className="flex flex-wrap items-center gap-2 text-sm"
+            onSubmit={(e) => {
+              e.preventDefault();
+              overrideTx.mutate();
+            }}
+          >
+            <span className="text-muted-foreground">This occurrence only:</span>
+            <Input
+              className="h-8 w-32"
+              aria-label="Amount"
+              inputMode="decimal"
+              value={override.amount}
+              onChange={(e) => setOverride({ ...override, amount: e.target.value })}
+            />
+            <Input
+              className="h-8 w-40"
+              type="date"
+              aria-label="Date"
+              value={override.date}
+              onChange={(e) => setOverride({ ...override, date: e.target.value })}
+            />
+            <Button size="sm" type="submit" disabled={overrideTx.isPending}>
+              Save
+            </Button>
+            <Button size="sm" type="button" variant="ghost" onClick={close}>
+              Cancel
+            </Button>
+          </form>
+        </PanelRow>
+      )}
+      {panel === "edit" && (
+        <PanelRow>
+          <EditHandEntry t={t} accountPath={accountPath} onDone={() => { close(); refresh(); }} onCancel={close} />
+        </PanelRow>
+      )}
+      {panel === "split" && (
+        <PanelRow>
+          {/* #804 adds each saved account line's state (waiting, backed,
+              backed automatically with Detach) inside the editor, under the
+              line; nothing here changes for it. */}
+          <SplitEditor
+            txId={t.id}
+            isSplit={t.split_lines > 0}
+            amount={t.amount}
+            accountPath={accountPath}
+            category={t.category_path}
+            currency={currency}
+            onClose={close}
+            onDone={refresh}
+          />
+        </PanelRow>
+      )}
+      {panel === "paid" && (
+        <PanelRow>
+          <PaidPicker
+            accountPath={accountPath}
+            currency={currency}
+            around={t.date}
+            onPick={(id) => markPaid.mutate(id)}
+            onCancel={close}
+          />
+        </PanelRow>
+      )}
+      {error && (
+        <tr>
+          <Td colSpan={REGISTER_COLUMNS}>
+            <ErrorText>{error}</ErrorText>
+          </Td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+/** A full-width row under a register row, holding the panel it opened. */
+function PanelRow({ children }: { children: ReactNode }) {
+  return (
+    <tr className="bg-background">
+      <Td colSpan={REGISTER_COLUMNS} className="px-4 pb-4 pt-1 sm:pl-24 sm:pr-6">
+        {children}
+      </Td>
+    </tr>
+  );
+}
+
+/** Edit a hand entry before the bank's row arrives (#824): its date, payee,
+ * description and amount, in place (an expected row is editable, DESIGN §4).
+ * Only what changed is sent; an amount names this account, the side a
+ * transfer's amount is. The category changes from the row's picker. */
+function EditHandEntry({
+  t,
+  accountPath,
+  onDone,
+  onCancel,
+}: {
+  t: TransactionOut;
+  accountPath: string;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState({
+    date: t.date,
+    payee: t.payee ?? "",
+    description: t.description ?? "",
+    amount: t.amount != null ? moneyEditText(t.amount) : "",
+  });
+  const [error, setError] = useState<string | null>(null);
+  const amountValid = /^-?\d{1,16}(\.\d{1,4})?$/.test(draft.amount.trim()) && moneySign(draft.amount.trim()) !== 0;
+  const save = useMutation({
+    mutationFn: async () => {
+      const body: components["schemas"]["TransactionUpdate"] = {};
+      if (draft.date && draft.date !== t.date) body.date = draft.date;
+      if (draft.payee.trim() !== (t.payee ?? "")) body.payee = draft.payee.trim();
+      if (draft.description.trim() !== (t.description ?? "")) body.description = draft.description.trim();
+      const amount = draft.amount.trim();
+      if (t.amount == null || moneyEditText(t.amount) !== amount) {
+        body.amount = amount;
+        body.account = accountPath;
+      }
+      if (Object.keys(body).length === 0) return;
+      const { error: err } = await api.PATCH("/transactions/{tx_id}", {
+        params: { path: { tx_id: t.id } },
+        body,
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: onDone,
+    onError: (e) => setError(e.message),
+  });
+  return (
+    <form
+      aria-label="Edit this entry"
+      className="flex flex-wrap items-end gap-2 text-sm"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (amountValid) save.mutate();
+      }}
+    >
+      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+        Date
+        <Input className="h-8 w-40" type="date" value={draft.date} onChange={(e) => setDraft({ ...draft, date: e.target.value })} />
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+        Payee
+        <Input className="h-8 w-48" value={draft.payee} onChange={(e) => setDraft({ ...draft, payee: e.target.value })} />
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+        Description
+        <Input
+          className="h-8 w-56"
+          value={draft.description}
+          onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+        Amount (negative is money out)
+        <Input
+          className="h-8 w-32 text-right"
+          inputMode="decimal"
+          aria-invalid={!amountValid}
+          value={draft.amount}
+          onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
+        />
+      </label>
+      <Button size="sm" type="submit" disabled={!amountValid || save.isPending}>
+        Save
+      </Button>
+      <Button size="sm" type="button" variant="ghost" onClick={onCancel}>
+        Cancel
+      </Button>
+      {error && <ErrorText>{error}</ErrorText>}
+    </form>
+  );
+}

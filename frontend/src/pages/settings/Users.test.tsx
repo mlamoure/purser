@@ -166,4 +166,75 @@ describe("Users", () => {
     expect(await screen.findByText("user has no SSO link")).toBeInTheDocument();
     confirm.mockRestore();
   });
+
+  it("issues a reset code behind a confirm and shows it once with the address", async () => {
+    let pending: string | null = null;
+    mockApi({
+      "GET /users": () =>
+        ok([
+          userRow(),
+          userRow({
+            id: "u-2",
+            email: "member@example.test",
+            role: "member",
+            password_reset_expires_at: pending,
+          }),
+          userRow({ id: "u-3", email: "sso@example.test", has_password: false, has_oidc: true }),
+        ]),
+      "POST /users/{user_id}/password-reset": () => {
+        pending = "2026-01-06T12:00:00Z";
+        return ok(
+          {
+            reset_code: "K7QM-2XPA-9TDW-4HRC",
+            expires_at: pending,
+            reset_url: "http://localhost:8000/reset-password",
+            sessions_ended: 1,
+          },
+          201,
+        );
+      },
+      "DELETE /users/{user_id}/password-reset": () => {
+        pending = null;
+        return ok({ status: "cancelled" });
+      },
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { user } = renderWithProviders(<Users />);
+
+    const row = (await screen.findByText("member@example.test")).closest("tr")!;
+    // No reset for an SSO-only user: they have no password.
+    const ssoRow = screen.getByText("sso@example.test").closest("tr")!;
+    expect(within(ssoRow).queryByRole("button", { name: "Reset password" })).toBeNull();
+
+    await user.click(within(row).getByRole("button", { name: "Reset password" }));
+    expect(confirm.mock.calls[0][0]).toMatch(/API tokens keep working/);
+    expect(apiMock.POST).toHaveBeenCalledWith("/users/{user_id}/password-reset", {
+      params: { path: { user_id: "u-2" } },
+    });
+    const shown = await screen.findByRole("status");
+    expect(shown).toHaveTextContent("Reset code for member@example.test, shown once:");
+    expect(shown).toHaveTextContent("K7QM-2XPA-9TDW-4HRC");
+    expect(shown).toHaveTextContent("http://localhost:8000/reset-password");
+    expect(within(shown).getByRole("button", { name: "Copy code" })).toBeInTheDocument();
+    expect(await within(row).findByText("reset code out")).toBeInTheDocument();
+
+    await user.click(within(row).getByRole("button", { name: "Cancel reset code" }));
+    await waitFor(() => expect(within(row).queryByText("reset code out")).toBeNull());
+    expect(screen.queryByText("K7QM-2XPA-9TDW-4HRC")).toBeNull();
+    confirm.mockRestore();
+  });
+
+  it("shows why the server refused a reset", async () => {
+    mockApi({
+      "GET /users": ok([userRow({ id: "u-2", email: "member@example.test", role: "member" })]),
+      "POST /users/{user_id}/password-reset": fail(409, "member@example.test signs in only through SSO"),
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { user } = renderWithProviders(<Users />);
+
+    await user.click(await screen.findByRole("button", { name: "Reset password" }));
+    expect(await screen.findByText(/signs in only through SSO/)).toBeInTheDocument();
+    expect(screen.queryByText(/shown once/)).toBeNull();
+    confirm.mockRestore();
+  });
 });

@@ -6,6 +6,8 @@ keys configured::
 
     PURSER_ENCRYPTION_KEY="<new>,<old>" purser admin rotate-key
 
+(or ``<new>,<old>`` in the file PURSER_ENCRYPTION_KEY_FILE names, #760).
+
 The three wrapped DEK rows (``encryption_keys``: ``blind_index``,
 ``content_hash``, ``payee_ref``) rotate the same way, so their unwrapped
 plaintext — and therefore every ``payees.name_bidx``,
@@ -14,6 +16,13 @@ byte-identical before and after. That is the payoff of storing DEKs wrapped
 rather than deriving them from the primary key (HKDF-from-primary would force a
 global rehash on every rotation). After a clean rotation, drop the old key
 from ``PURSER_ENCRYPTION_KEY``.
+
+Every running Purser process must hold both keys BEFORE this runs (restart
+``serve`` and ``worker`` with ``<new>,<old>`` first, or stop them): the rewrite commits in
+one transaction, and from then on a process that still holds only the old key
+can read nothing. Its scheduled jobs fail until it is restarted with the new
+key; nothing is lost, and agents' event subscriptions are held, not ended
+(#735, decision 150).
 
 The posted-immutability guards and the raw_fetches append-only guard are
 disabled for the rewrite window (re-encryption is an UPDATE on posted /
@@ -38,8 +47,13 @@ BATCH = 200
 # instead (#414), so a new encrypted column is rotated without an edit here.
 _RAW_CIPHERTEXT: tuple[tuple[str, str], ...] = (
     ("raw_fetches", "payload_enc"),
-    ("connections", "access_url_enc"),
+    ("connections", "credential_enc"),
     ("webhook_subscriptions", "secret_enc"),
+    # An admin webhook's filters, authorization header value and OpenClaw
+    # options (#1014).
+    ("webhook_subscriptions", "filters_enc"),
+    ("webhook_subscriptions", "auth_header_value_enc"),
+    ("webhook_subscriptions", "openclaw_enc"),
     # MCP Events subscriptions' signing secrets (#721).
     ("event_subscriptions", "secret_enc"),
     ("event_subscriptions", "previous_secret_enc"),
@@ -83,6 +97,9 @@ _GUARD_TRIGGERS: tuple[tuple[str, str], ...] = (
     ("postings", "postings_posted_immutable"),
     ("position_events", "position_events_immutable"),  # append-only (#390)
     ("holdings_captures", "holdings_captures_immutable"),  # append-only (#393)
+    # A person's resolutions of held share movements (#688 slice 2): their
+    # notes are encrypted, the rows append-only.
+    ("share_movement_resolutions", "share_movement_resolutions_immutable"),
 )
 
 
@@ -140,16 +157,25 @@ def rotate(session: Session) -> dict[str, int]:
 
 def run_rotate() -> None:
     """Entry point for `purser admin rotate-key`."""
+    from purser.config import get_settings
     from purser.db import get_sessionmaker
 
+    # The key may come from PURSER_ENCRYPTION_KEY or from its key file (#760).
+    where = "the key file" if get_settings().encryption_key_file else "PURSER_ENCRYPTION_KEY"
     keys = crypto._keys()
     if len(keys) < 2:
         typer.echo(
-            "warning: only one key in PURSER_ENCRYPTION_KEY — rotation will re-wrap "
-            "under the SAME key. Configure PURSER_ENCRYPTION_KEY='<new>,<old>' to "
+            f"warning: only one key in {where} — rotation will re-wrap "
+            f"under the SAME key. Put '<new>,<old>' in {where} to "
             "actually rotate.",
             err=True,
         )
+    typer.echo(
+        "Every running Purser process (serve, worker) must already hold both keys, or be "
+        f"stopped: restart them with the same two keys in {where} first. One that still "
+        "holds only the old key can read nothing once this finishes, until it is restarted.",
+        err=True,
+    )
     typer.echo(f"Rotating ciphertext to primary key fingerprint {crypto.key_fingerprint()} …")
     with get_sessionmaker()() as session:
         counts = rotate(session)
@@ -160,6 +186,6 @@ def run_rotate() -> None:
     for name, n in counts.items():
         typer.echo(f"  {name}: {n} row(s)")
     typer.echo(
-        "Done. Verify the app starts, then drop the old key from "
-        "PURSER_ENCRYPTION_KEY (leave only the new primary)."
+        f"Done. Verify the app works, then drop the old key from {where} "
+        "(leave only the new primary) and restart every Purser process."
     )

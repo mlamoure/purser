@@ -10,13 +10,13 @@ exchanges cash for shares the holdings already count. It is neither spending
 nor income, so Purser books it as a **securities trade**: the system account
 `equity.securities`, which no report reads as spending or income.
 
-Purser never decides by itself which rows are trades, because brokers word
-them differently. You mark them, and you write a rule for the rest; marking
-one row proposes that rule for you.
+Purser never decides by itself which rows are trades from their wording,
+because brokers word them differently. You mark them, and you write a rule
+for the rest; marking one row proposes that rule for you.
 
 This page covers brokerage accounts whose holdings come from the feed. On an
 account whose holdings are [entered in Purser](../../how-to/manual-holdings/), record the
-trade itself (a buy or sell position event, or an agent's `record_sale`) and
+trade itself (a buy or sell position event, or an agent's `record_buy` or `record_sale`) and
 link the bank row as its cash: the shares and the cash then move together.
 Marking a row there is refused.
 
@@ -60,8 +60,8 @@ reverse that trade to correct it.
 ## Let a rule mark the next ones
 
 When you mark a row, Purser proposes a rule in the
-[suggestions inbox](../../how-to/suggestions/) (Needs attention, "Securities trade
-rules"): rows on this account whose payee or description starts with the same
+[suggestions inbox](../../how-to/suggestions/) (Needs attention, under **Category
+rules**): rows on this account whose payee or description starts with the same
 first two words, in the same direction (money out for a buy, money in for a
 sale), become securities trades. The response to the mark carries its
 `suggestion_id`; marking more rows like it refreshes the same card.
@@ -72,9 +72,10 @@ On the card:
   either; starts with, contains or is; the text; the direction.
 - **Create draft rule** creates the rule as a draft and says how many rows in
   your history it matches today. A draft marks nothing.
-- **Activate** turns it on for new rows. To mark past rows, use the rule's
-  apply to history on the Rules page (**Settings -> Categories -> Rules**),
-  which previews first.
+- **Activate** turns it on for new rows. To mark past rows, apply the rule to
+  history over REST (`POST /rules/{id}/apply-history`, a dry run first; see
+  [Applying a rule to history](../../how-to/rules/#applying-a-rule-to-history)).
+  The Purser UI has no control for it.
 - **Reject** remembers the proposal; **Never for this account** stops trade
   rule proposals for the account.
 
@@ -128,6 +129,13 @@ feed, and it never fires on data it cannot trust:
   the next day's first sync;
 - the account is closed, its holdings are entered in Purser, or the switch is
   off;
+- a bank row on the account waits in Needs attention as the possible other
+  side of a split's line (a `split_backing` card): attaching it changes the
+  account's cash, so that row's amount is held back until you answer, while
+  any other difference is still adjusted (when nothing else is left the sync
+  records `split_card_open`). Attach it and the account is in step; say
+  **Not this one** and the next sync adjusts its amount once (see
+  [Split a transaction](../../how-to/split-transactions/#when-the-other-accounts-row-arrives));
 - the same sync already adjusted the account.
 
 Each adjustment is audited (`account.balance_true_up`), emits an
@@ -136,10 +144,18 @@ shows in the register as a balance adjustment.
 If you know what the gap was (a fee, say), recategorize the entry. A buy row
 the broker sends later is matched by the next sync's adjustment.
 
+An adjustment that is exactly what rows imported with the wrong sign would
+leave (twice a row of this sync, or twice the rows of this sync that share a
+description, the other way round) still posts, and its event names those rows
+in `suspect_sign`; `whats_new` lists it under `suspect_true_ups`. Check them:
+the broker may have changed how it signs amounts (see
+[When a bank changes its sign convention](../simplefin/#when-a-bank-changes-its-sign-convention)).
+A missing buy row leaves once its amount, and is not flagged.
+
 ### Turn it off
 
-Clear **Keep cash in step with the broker's balance** in the account's
-settings, or:
+On the account's page, open **Account options -> Holdings…** and clear
+**Keep cash in step with the broker's balance**, or:
 
 ```http
 PATCH /accounts/{id}
@@ -148,8 +164,8 @@ PATCH /accounts/{id}
 
 An agent calls `update_account(account, balance_true_up=false)`. Turning it
 off stops future adjustments; past ones stay in the register. Switching the
-account's holdings to tracked-by-hand turns it off; switching back to the feed
-turns it on again.
+account's holdings to entered in Purser turns it off; switching back to the
+feed turns it on again.
 
 For the design, see decision 119 in
 [DESIGN.md](https://github.com/mlamoure/purser/blob/main/DESIGN.md).

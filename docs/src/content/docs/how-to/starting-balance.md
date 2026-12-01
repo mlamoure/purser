@@ -13,6 +13,9 @@ before the first transaction Purser knows. Purser derives it from the balance
 the bank reported in the latest sync. Nobody passes a date, a sign or a
 figure.
 
+A brokerage account has no starting balance: its value is its holdings plus
+its cash.
+
 ## When it is set
 
 - **Mapping a bank account.** The map form (the setup wizard and **Settings ->
@@ -117,6 +120,25 @@ The row is Purser's own, so it cannot be edited or recategorized. To remove
 it, an agent calls `set_starting_balance(account, remove=true)`; over REST it
 is `DELETE /accounts/{id}/starting-balance`. The entry is reversed to zero and
 Purser stops keeping it.
+On an account reconciled to a statement, removing it is refused and changes
+nothing: it would move the balance the reconciliation recorded, and a new
+one could not be set afterwards. To remove it anyway, pass `force=true`
+(`DELETE /accounts/{id}/starting-balance?force=true`, or
+`set_starting_balance(account, remove=true, force=true)`): the answer says
+`reconciliation_affected: true`, and that reconciliation now reads stale.
+
+## Set it again
+
+`POST /accounts/{id}/starting-balance` with `{"reset": true}` (an agent:
+`set_starting_balance(account, reset=true)`) sets an existing starting
+balance again in place, from the bank's latest balance and the ledger as it
+is now. It is the one call a refused void asks for when Purser cannot tell
+what the starting balance counted for a row (after a purge and replay, see
+[Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
+It is checked first: on a reconciled account it is refused, changing
+nothing, whenever the figure would move, because that would move the balance
+the reconciliation recorded; when the ledger is the same as before, the
+figure is the same and the call goes through.
 
 ```bash
 curl -s -X POST "$PURSER_URL/accounts/$ACCOUNT_ID/starting-balance" \

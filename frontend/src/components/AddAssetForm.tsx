@@ -133,7 +133,7 @@ export function AddAssetForm({ onCancel }: { onCancel: () => void }) {
           <span className="block text-muted-foreground">Purchase price (optional)</span>
           <Input
             aria-label="Purchase price"
-            className="font-mono"
+           
             inputMode="decimal"
             placeholder="450000.00"
             value={price}

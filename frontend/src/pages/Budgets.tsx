@@ -1,7 +1,8 @@
 /** Budgets page (#706, DESIGN §3.8): set up and edit a tracking budget
  * without an agent, and see it against actual in one chart. Deeper reporting
  * belongs to the agent, so the page stays at setup, editing and that chart:
- * a budget picker and period control, the header actions, a summary strip,
+ * a budget picker and period control, the header actions, a summary strip
+ * of StatTiles (#829),
  * the chart and the lines table. Every figure comes from the server; the
  * page only formats. It uses the same REST surface agents use. */
 
@@ -13,6 +14,9 @@ import { useLedgerToday } from "../lib/clock";
 import { formatMoney, moneySign, absMoney } from "../lib/money";
 import { useCategoryNames } from "../lib/names";
 import { cn } from "../lib/utils";
+import { PageHeader } from "../components/PageHeader";
+import { Segmented } from "../components/Segmented";
+import { StatTile } from "../components/StatTile";
 import { Badge, Button, Card, CardTitle, ErrorText, Input } from "../components/ui";
 import { QueryState } from "../components/QueryState";
 import { selectClass } from "./schedules/cadence";
@@ -32,6 +36,11 @@ import {
   type BudgetStatus,
   type ViewMode,
 } from "./budgets/model";
+
+const VIEW_OPTIONS: { value: ViewMode; label: string }[] = [
+  { value: "month", label: "Month" },
+  { value: "year", label: "Year" },
+];
 
 function useBudgets(includeArchived: boolean) {
   return useQuery({
@@ -77,42 +86,46 @@ function SummaryStrip({ status, mode }: { status: BudgetStatus; mode: ViewMode }
   const left = expense.left;
   const tile = "rounded-lg bg-muted/50 px-3 py-2";
   return (
-    <dl className={cn("grid grid-cols-2 gap-3", hasIncome && status.paced ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
-      <div className={tile}>
-        <dt className="text-xs text-muted-foreground">Spent</dt>
-        <dd className="font-mono text-lg font-semibold">{formatMoney(expense.actual)}</dd>
-        <dd className="text-xs text-muted-foreground">of {formatMoney(expense.budget)} budgeted</dd>
-      </div>
+    <section
+      aria-label="Summary"
+      className={cn("grid grid-cols-2 gap-3", hasIncome && status.paced ? "lg:grid-cols-4" : "lg:grid-cols-3")}
+    >
+      <StatTile
+        className={tile}
+        label="Spent"
+        value={formatMoney(expense.actual)}
+        hint={`of ${formatMoney(expense.budget)} budgeted`}
+      />
       {hasIncome && (
-        <div className={tile}>
-          <dt className="text-xs text-muted-foreground">Income</dt>
-          <dd className="font-mono text-lg font-semibold">{formatMoney(income.actual)}</dd>
-          <dd className="text-xs text-muted-foreground">of {formatMoney(income.budget)} planned</dd>
-        </div>
+        <StatTile
+          className={tile}
+          label="Income"
+          value={formatMoney(income.actual)}
+          hint={`of ${formatMoney(income.budget)} planned`}
+        />
       )}
       {status.paced && (
-        <div className={tile}>
-          <dt className="text-xs text-muted-foreground">Scheduled bills to come</dt>
-          <dd className="font-mono text-lg font-semibold">{formatMoney(expense.scheduled_remaining)}</dd>
-          <dd className="text-xs text-muted-foreground">
-            from scheduled transactions, this {mode === "year" ? "year" : "month"}
-          </dd>
-        </div>
+        <StatTile
+          className={tile}
+          label="Scheduled bills to come"
+          value={formatMoney(expense.scheduled_remaining)}
+          hint={`from scheduled transactions, this ${mode === "year" ? "year" : "month"}`}
+        />
       )}
-      <div className={tile}>
-        <dt className="text-xs text-muted-foreground">{moneySign(left) < 0 ? "Over budget" : "Left to spend"}</dt>
-        <dd className={cn("font-mono text-lg font-semibold", moneySign(left) < 0 && "text-destructive")}>
-          {formatMoney(absMoney(left))}
-        </dd>
-        <dd className="text-xs text-muted-foreground">
-          {expense.per_day != null && expense.days_remaining != null
+      <StatTile
+        className={tile}
+        label={moneySign(left) < 0 ? "Over budget" : "Left to spend"}
+        value={formatMoney(absMoney(left))}
+        tone={moneySign(left) < 0 ? "negative" : "default"}
+        hint={
+          expense.per_day != null && expense.days_remaining != null
             ? `${formatMoney(expense.per_day)} a day for ${expense.days_remaining} day${expense.days_remaining === 1 ? "" : "s"}`
             : status.paced
               ? "budget less spent and bills to come"
-              : "budget less spent"}
-        </dd>
-      </div>
-    </dl>
+              : "budget less spent"
+        }
+      />
+    </section>
   );
 }
 
@@ -134,22 +147,7 @@ function PeriodControl({
   const isCurrent = mode === "year" ? month.slice(0, 4) === ledgerMonth.slice(0, 4) : month === ledgerMonth;
   return (
     <div className="flex flex-wrap items-center gap-3">
-      <div role="group" aria-label="View" className="flex shrink-0 gap-0.5 rounded-full bg-muted p-0.5">
-        {(["month", "year"] as const).map((m) => (
-          <button
-            key={m}
-            type="button"
-            aria-pressed={m === mode}
-            onClick={() => onMode(m)}
-            className={cn(
-              "rounded-full px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground",
-              m === mode && "bg-card text-foreground shadow-sm",
-            )}
-          >
-            {m === "month" ? "Month" : "Year"}
-          </button>
-        ))}
-      </div>
+      <Segmented label="View" options={VIEW_OPTIONS} value={mode} onChange={onMode} />
       <div className="flex items-center gap-1">
         <Button size="sm" variant="ghost" className="px-2" aria-label={`Previous ${unit}`} onClick={() => onMonth(addMonths(month, -step))}>
           <ChevronLeft aria-hidden="true" className="h-4 w-4" />
@@ -278,12 +276,10 @@ export default function Budgets() {
   );
 
   const header = (
-    <div>
-      <h1 className="text-2xl font-semibold">Budgets</h1>
-      <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-        Targets for your categories, measured against what you actually spend and receive.
-      </p>
-    </div>
+    <PageHeader
+      title="Budgets"
+      subtitle="Targets for your categories, measured against what you actually spend and receive."
+    />
   );
 
   if (budgets.data === undefined || (list.length === 0 && !showArchived)) {

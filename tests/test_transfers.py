@@ -20,7 +20,7 @@ from sqlalchemy import Engine, text
 
 from purser import crypto
 from purser.core import matching as core_matching
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_SETUP
 
 RealHttpxClient = httpx.Client
 SETUP_TOKEN = base64.b64encode(b"https://bridge.example.com/simplefin/claim/TEST123").decode()
@@ -63,7 +63,7 @@ class Harness:
     def __init__(self, client: TestClient, monkeypatch: pytest.MonkeyPatch):
         self.client = client
         self.monkeypatch = monkeypatch
-        assert client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+        assert client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
 
     def use_payload(self, payload: dict[str, Any]) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -119,7 +119,7 @@ def _event_count(engine: Engine, type_: str) -> int:
 
 class TestSignal:
     def test_keyword_tokens_hit(self) -> None:
-        for token_text in ("TRANSFER TO SAVINGS", "CITI AUTOPAY", "E-PYMT received", "ACH PMT"):
+        for token_text in ("TRANSFER TO SAVINGS", "EXAMPLE AUTOPAY", "E-PYMT received", "ACH PMT"):
             assert core_matching.has_transfer_signal(text=token_text, counterparty_name="")
 
     def test_keyword_is_token_not_substring(self) -> None:
@@ -131,23 +131,23 @@ class TestSignal:
     def test_counterparty_name_matches_across_spacing(self) -> None:
         # Whole-token phrase form.
         assert core_matching.has_transfer_signal(
-            text="TO CITI CARD ENDING 4433", counterparty_name="Citi Card"
+            text="TO EXAMPLE CARD ENDING 4433", counterparty_name="Example Card"
         )
-        # Space-squashed bank spelling ("CITICARD" ~ "Citi Card").
+        # Space-squashed bank spelling ("EXAMPLECARD" ~ "Example Card").
         assert core_matching.has_transfer_signal(
-            text="CITICARD ONLINE 8842", counterparty_name="Citi Card"
+            text="EXAMPLECARD ONLINE 8842", counterparty_name="Example Card"
         )
         assert not core_matching.has_transfer_signal(
             text="CHIPOTLE 2419 DENVER", counterparty_name="Savings"
         )
 
     def test_counterparty_never_matches_inside_a_word(self) -> None:
-        # An account named "Chase" must not hit "PURCHASE RETURN".
+        # An account named "Ridge" must not hit "BRIDGE TOLL".
         assert not core_matching.has_transfer_signal(
-            text="PURCHASE RETURN 9921", counterparty_name="Chase"
+            text="BRIDGE TOLL 9921", counterparty_name="Ridge"
         )
         assert core_matching.has_transfer_signal(
-            text="CHASE EPAY RECEIVED", counterparty_name="Chase"
+            text="RIDGE EPAY RECEIVED", counterparty_name="Ridge"
         )
 
     def test_short_counterparty_never_signals(self) -> None:

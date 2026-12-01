@@ -205,6 +205,37 @@ class TestPoll:
         second = _poll(caller, first["cursor"])
         assert [e["eventId"] for e in second["events"]] == [str(early_id), _event_id(late)]
 
+    def test_the_barrier_counts_client_sessions_only(self, world: TestClient) -> None:
+        """An autovacuum worker has a transaction open while it works and
+        never writes an event: it must not hold events back. With it counted,
+        a delivery cycle that ran while autovacuum was on a table sent only
+        the events recorded before the worker started (the single-process
+        suite's test_no_filters_is_unchanged failure)."""
+        with purser.db.get_sessionmaker()() as session:
+            # A temporary table shadows the system view for this transaction.
+            session.execute(
+                text(
+                    "CREATE TEMP TABLE pg_stat_activity (datname name, pid int,"
+                    " xact_start timestamptz, backend_type text) ON COMMIT DROP"
+                )
+            )
+            now = service.db_now(session)
+
+            def open_since(minutes: int, backend_type: str) -> None:
+                session.execute(
+                    text(
+                        "INSERT INTO pg_stat_activity VALUES (current_database(), 0,"
+                        " now() - make_interval(mins => :m), :b)"
+                    ),
+                    {"m": minutes, "b": backend_type},
+                )
+
+            open_since(60, "autovacuum worker")
+            assert service.barrier(session) == now
+            open_since(30, "client backend")
+            assert service.barrier(session) == now - timedelta(minutes=30)
+            session.rollback()
+
     def test_malformed_cursor_and_unknown_event(self, world: TestClient) -> None:
         caller = _token(world)
         assert _error(lambda: _poll(caller, "nope")).code == service.INVALID_PARAMS

@@ -21,15 +21,14 @@ image.
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.11.8/docker-compose.yml
-PURSER_ENCRYPTION_KEY=keygen docker compose pull
-docker run --rm ghcr.io/mlamoure/purser:v2026.11.8 keygen
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/docker-compose.yml
+docker compose pull
+docker run --rm ghcr.io/mlamoure/purser:v2026.12.0 keygen
 ```
 
-The compose file belongs to the latest release, 2026.11.8, and names its image,
-`ghcr.io/mlamoure/purser:v2026.11.8` (linux/amd64 and linux/arm64). Every
+The compose file belongs to the latest release, 2026.12.0, and names its image,
+`ghcr.io/mlamoure/purser:v2026.12.0` (linux/amd64 and linux/arm64). Every
 release publishes its own at the same address under its tag (`vYYYY.M.PATCH`).
-The temporary `keygen` value satisfies Compose interpolation for the pull.
 The last command generates a key without starting the app or connecting
 to the database.
 
@@ -48,11 +47,13 @@ Instead of exporting the key in every shell, you can put the line
 `PURSER_ENCRYPTION_KEY=` followed by the key in a `.env` file next to
 `docker-compose.yml` (readable only by you); Compose reads it automatically.
 
-Expected: `{"status":"ok","database":"ok"}`. Two containers run: the app and
+Expected: an answer that starts `{"status":"ok","database":"ok"` (the rest names the build). Two containers run: the app and
 PostgreSQL 16. Migrations apply automatically on startup. Purser refuses to
-start without the key. If another program already uses port 8000, add
-`PURSER_HOST_PORT=8010` to `.env` and use that port below. Compose publishes
-Purser on this machine only; to use it from another machine at home, see
+start without the key: Compose still starts the containers, but `purser` keeps
+restarting and `docker compose logs purser` says the key is not set. If another
+program already uses port 8000, add `PURSER_HOST_PORT=8010` to `.env` and use
+that port below. Compose publishes Purser on this machine only; to use it from
+another machine at home, see
 [Another machine on your home network](../../how-to/docker-compose/#another-machine-on-your-home-network).
 
 ## 3. Run the setup wizard
@@ -60,15 +61,26 @@ Purser on this machine only; to use it from another machine at home, see
 Open `http://localhost:8000`. The first-run wizard walks you through
 everything else:
 
-1. Create the admin account.
+1. Create the admin account. The page asks for a **setup code** first, which
+   Purser printed to its log when it started:
+
+   ```bash
+   docker compose logs purser | grep setup_code
+   ```
+
+   Enter the 16 letters and digits after `setup_code` (capitals and hyphens do
+   not matter). The code is there because the setup page is open to anyone who
+   can reach the address until the admin exists; only someone who can read the
+   log can finish it. It stops working once the admin account is created.
 2. Confirm the encryption key: the wizard shows the key Purser is running with
    until you acknowledge it. Check that it matches the key you stored, then
    acknowledge it.
-3. (Optional) Paste a SimpleFIN **setup token** to connect your bank, then
-   map the discovered accounts: Purser proposes a type for each from the
-   bank's name, and starts each account from the balance your bank reports.
-4. (Optional) Import bank history from a QIF or CSV export.
-5. Connect your AI agent: the wizard creates a scoped **read + write** API
+3. (Optional) Paste a SimpleFIN **setup token** to connect your bank.
+4. Map the discovered accounts, when you connected a bank in step 3: Purser
+   proposes a type for each from the bank's name, and starts each account
+   from the balance your bank reports.
+5. (Optional) Import bank history from a QIF or CSV export.
+6. Connect your AI agent: the wizard creates a scoped **read + write** API
    token and shows the exact steps for your client, with the address and
    token filled in: Claude Code, Claude Desktop, Codex, Gemini, OpenClaw or
    any other MCP client. That scope pair lets your agent
@@ -83,12 +95,12 @@ connection without claiming the token twice. You can also skip the feed and
 finish setup; errors appear as announcements for assistive technology.
 
 If you reload or close the page after creating the admin, sign in instead: the
-wizard does not come back, but the Dashboard shows a **Finish setting up** card
+wizard does not come back, but the Overview shows a **Finish setting up** card
 listing what is still open (recording the encryption key, connecting a feed,
 mapping its accounts, connecting an agent), each with the reason and a link to
 where it gets done. The card disappears once everything is done, or when you
 dismiss it. A bank account that arrives after setup is not part of this card:
-the Dashboard lists it separately until you map or ignore it.
+the Overview lists it separately until you map or ignore it.
 
 ## Balances match your bank from the start
 
@@ -108,7 +120,7 @@ build (this needs Git), then continue with the key and step 2 in the clone:
 ```bash
 git clone https://github.com/mlamoure/purser.git
 cd purser
-PURSER_ENCRYPTION_KEY=keygen docker compose build purser
+docker compose build purser
 ```
 
 The local build takes the image name from the compose file and stands in for

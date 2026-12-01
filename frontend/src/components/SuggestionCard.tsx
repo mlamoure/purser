@@ -20,7 +20,14 @@
  * prefilled and accepts the edited lines; never applied on its own. A `trade_rule`
  * suggestion (#591, decision 119) — proposed when you mark a row as a
  * securities trade — accepts into a DRAFT categorize rule that marks rows
- * like it as a securities trade; activating it is the next step.
+ * like it as a securities trade; activating it is the next step. A
+ * `sign_change` card (#638, decision 165) is a problem, not an offer: the
+ * bank re-sent transactions with the opposite sign; it shows the pairs and
+ * what to do, and Acknowledge closes the episode. A
+ * `split_backing` suggestion (#627, decision 180) offers a bank row (or one
+ * day's rows from one sync) as the other side of a split's waiting account
+ * line: accept attaches it without rewriting the split, Not this one is
+ * remembered, and there is nothing to edit.
  *
  * Every card reads accounts and categories by name (#552): the server's
  * headline names them, and the card's own lines turn the draft's paths into
@@ -43,6 +50,8 @@ import { useAccountNames, usePathNames } from "../lib/names";
 export type SuggestionOut = components["schemas"]["SuggestionOut"];
 type Decision = components["schemas"]["DecisionRequest"];
 type DecisionOut = components["schemas"]["DecisionOut"];
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** The standard transfer window, when a transfer_link draft sets none. */
 const STANDARD_WINDOW_DAYS = 3;
@@ -116,7 +125,7 @@ function EvidenceTable({ id }: { id: string }) {
                 )}
               </Td>
               {pairs && <Td>{o.incoming_date ? formatDate(o.incoming_date) : ""}</Td>}
-              <Td className="text-right font-mono">{formatMoney(o.amount)}</Td>
+              <Td className="text-right">{formatMoney(o.amount)}</Td>
             </tr>
           ))}
         </tbody>
@@ -303,7 +312,115 @@ export function SuggestionCard({
     return <TradeRuleCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "price_change")
     return <PriceChangeCard suggestion={suggestion} onDecided={onDecided} />;
+  if (suggestion.kind === "sign_change")
+    return <SignChangeCard suggestion={suggestion} onDecided={onDecided} />;
+  if (suggestion.kind === "split_backing")
+    return <SplitBackingCard suggestion={suggestion} onDecided={onDecided} />;
   return <ScheduleCard suggestion={suggestion} onDecided={onDecided} />;
+}
+
+type SplitBackingDraft = {
+  split_transaction_id: string;
+  split_account: string;
+  split_date: string;
+  payee: string | null;
+  line_target: string;
+  line_amount: string;
+  account: string;
+  rows: { id: string; date: string; amount: string; status: string }[];
+  automatic: boolean;
+};
+
+/** A split_backing suggestion (#627, decision 180): a split's account line
+ * no bank row backs yet, and the row on that account (or one day's rows
+ * from one sync, which add up to it together) that may be its other side.
+ * Purser attaches a row on its own only when it is certain; this card is
+ * the rest. Attach merges the rows into the split without rewriting it (the
+ * money then counts once); Not this one is remembered; snooze only hides
+ * the card. To pick another row, edit the split's backing in the register. */
+function SplitBackingCard({
+  suggestion,
+  onDecided,
+}: {
+  suggestion: SuggestionOut;
+  onDecided?: () => void;
+}) {
+  const qc = useQueryClient();
+  const accountName = useAccountNames();
+  const draft = suggestion.draft as unknown as SplitBackingDraft;
+  const { decide, error } = useDecide(suggestion.id, () => {
+    for (const key of ["suggestions", "register", "accounts", "transaction", "transfer-candidates"])
+      qc.invalidateQueries({ queryKey: [key] });
+    onDecided?.();
+  });
+  const several = draft.rows.length > 1;
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      <CardHeader suggestion={suggestion} />
+      <p className="mt-1 text-xs text-muted-foreground">
+        The split of {formatDate(draft.split_date)} on {accountName(draft.split_account)}
+        {draft.payee ? ` (${draft.payee})` : ""} has a line to {accountName(draft.account)} of{" "}
+        {formatMoney(negateMoney(draft.line_amount))} that no bank row backs yet.
+      </p>
+      <Table className="mt-2 text-xs">
+        <thead>
+          <tr>
+            <Th>Bank row on {accountName(draft.account)}</Th>
+            <Th>Status</Th>
+            <Th className="text-right">Amount</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {draft.rows.map((r) => (
+            <tr key={r.id}>
+              <Td>{formatDate(r.date)}</Td>
+              <Td>{r.status}</Td>
+              <Td className="text-right tabular-nums">{formatMoney(r.amount)}</Td>
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {several
+          ? "These rows arrived together and add up to the line exactly. Attaching them counts the money once."
+          : "Its amount is exactly the line's. Attaching it counts the money once instead of twice."}
+      </p>
+      <Link
+        className="mt-2 inline-block text-xs underline"
+        to={`/selection?id=${draft.split_transaction_id}${draft.rows.map((r) => `&id=${r.id}`).join("")}`}
+      >
+        Inspect the split and {several ? "the rows" : "the row"}
+      </Link>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          disabled={decide.isPending}
+          title="Merges the row into the split as the other side of its line, without changing the split"
+          onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+        >
+          Attach to the split
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={decide.isPending}
+          onClick={() => decide.mutate({ decision: "snooze", reject_scope: "exact" })}
+        >
+          Snooze 30d
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={decide.isPending}
+          title="Remembered: this row is never attached to that line, by a card or on its own"
+          onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
+        >
+          Not this one
+        </Button>
+      </div>
+      {error && <ErrorText>{error}</ErrorText>}
+    </div>
+  );
 }
 
 type SplitDraft = {
@@ -367,7 +484,7 @@ function SplitCard({
                 {lineName(l.target)}
                 {l.memo ? <span className="text-muted-foreground"> · {l.memo}</span> : null}
               </Td>
-              <Td className="text-right font-mono">{formatMoney(l.amount)}</Td>
+              <Td className="text-right">{formatMoney(l.amount)}</Td>
               <Td className="text-muted-foreground">
                 {/^\[.*\]$/.test(l.target)
                   ? l.backing_ids.length
@@ -514,14 +631,14 @@ function TransferPairCard({
             <Td>{accountName(draft.from_account)}</Td>
             <Td>{formatDate(draft.outgoing_date)}</Td>
             <Td className="max-w-56 truncate">{draft.outgoing_description ?? ""}</Td>
-            <Td className="text-right font-mono">{formatMoney(negateMoney(draft.amount))}</Td>
+            <Td className="text-right">{formatMoney(negateMoney(draft.amount))}</Td>
           </tr>
           <tr>
             <Td>Arrives</Td>
             <Td>{accountName(draft.to_account)}</Td>
             <Td>{formatDate(draft.incoming_date)}</Td>
             <Td className="max-w-56 truncate">{draft.incoming_description ?? ""}</Td>
-            <Td className="text-right font-mono">{formatMoney(draft.amount)}</Td>
+            <Td className="text-right">{formatMoney(draft.amount)}</Td>
           </tr>
         </tbody>
       </Table>
@@ -816,6 +933,124 @@ function PriceChangeCard({
   );
 }
 
+type SignChangeDraft = {
+  account: string;
+  account_id: string;
+  feed_invert: boolean;
+  count: number;
+  skipped: number;
+  imported: number;
+  pairs: {
+    date: string;
+    was: string;
+    now: string;
+    original_id: string;
+    outcome: string;
+    /** The line was one you voided (#637): its copy is skipped too. */
+    voided?: boolean;
+  }[];
+};
+
+/** A bank that re-sent transactions with the opposite sign (#638, decision
+ * 159): the mirrored pairs (what the bank sent before and now, its own
+ * sign), what Purser did with them, what the person should do while sign
+ * rules do not exist yet, and a link to the account's feed settings.
+ * Acknowledge closes the episode; only a newly re-sent transaction opens
+ * another. */
+function SignChangeCard({
+  suggestion,
+  onDecided,
+}: {
+  suggestion: SuggestionOut;
+  onDecided?: () => void;
+}) {
+  const qc = useQueryClient();
+  const accountName = useAccountNames();
+  const draft = suggestion.draft as unknown as SignChangeDraft;
+  const [done, setDone] = useState(false);
+  const { decide, error } = useDecide(suggestion.id, () => {
+    qc.invalidateQueries({ queryKey: ["suggestions"] });
+    setDone(true);
+    onDecided?.();
+  });
+  const name = accountName(draft.account);
+  const rows = plural(draft.count, "transaction");
+  const more = draft.count - draft.pairs.length;
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span className="font-medium">The bank re-sent {rows} with the opposite sign</span>
+        <span className="text-xs text-muted-foreground">{name}</span>
+      </div>
+      <p className="mt-1">
+        Purser already had {draft.count === 1 ? "it" : "them"}. The bank may have changed how it
+        signs amounts on this account, so new transactions there may be landing backwards.
+        {draft.skipped > 0 && ` ${plural(draft.skipped, "copy", "copies")} skipped.`}
+        {draft.imported > 0 &&
+          ` ${plural(draft.imported, "copy", "copies")} of a pending transaction imported, as usual.`}
+      </p>
+      <Table className="mt-2">
+        <thead>
+          <tr>
+            <Th>Date</Th>
+            <Th>Bank sent before</Th>
+            <Th>Bank sends now</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {draft.pairs.map((pair, i) => (
+            <tr key={`${pair.original_id}-${i}`}>
+              <Td>{formatDate(pair.date)}</Td>
+              <Td>{formatMoney(pair.was)}</Td>
+              <Td>
+                {formatMoney(pair.now)}
+                {pair.voided && (
+                  <span className="ml-2 text-xs text-muted-foreground">
+                    (you voided this one; skipped)
+                  </span>
+                )}
+              </Td>
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+      {more > 0 && <p className="mt-1 text-xs text-muted-foreground">and {more} more</p>}
+      <p className="mt-2">
+        <b>What to do:</b> check this account&apos;s new transactions. If the bank now sends every
+        kind of transaction with the opposite sign, {draft.feed_invert ? "turn off" : "turn on"}{" "}
+        &ldquo;The bank sends amounts with the opposite sign&rdquo; in the account&apos;s feed
+        settings, then correct any new transaction that landed backwards.
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {!done && (
+          <>
+            <Button
+              size="sm"
+              disabled={decide.isPending}
+              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+            >
+              Acknowledge
+            </Button>
+            <Link
+              to={`/accounts/${encodeURIComponent(draft.account_id)}?feed_settings=1`}
+              className="text-sm underline"
+            >
+              Open {name}&apos;s feed settings
+            </Link>
+          </>
+        )}
+        {done && (
+          <span role="status">
+            Acknowledged. Purser tells you again only if the bank re-sends another transaction
+            this way.
+          </span>
+        )}
+      </div>
+      {error && <ErrorText>{error}</ErrorText>}
+    </div>
+  );
+}
+
 /** A match card (#705, decision 86): is this bank transaction the scheduled
  * one? The two rows side by side with the bank's own description, the
  * difference in words, and why Purser asked when that matters. Confirm and
@@ -925,7 +1160,7 @@ function MatchCard({
             <Td className="w-20 text-muted-foreground">Scheduled</Td>
             <Td className="w-28 whitespace-nowrap">{formatDate(draft.expected_date)}</Td>
             <Td className="text-muted-foreground">{draft.note ?? ""}</Td>
-            <Td className="text-right font-mono">
+            <Td className="text-right">
               {draft.amount_estimated ? (
                 <EstimatedAmount value={draft.expected_amount} />
               ) : (
@@ -937,7 +1172,7 @@ function MatchCard({
             <Td className="w-20 text-muted-foreground">Bank</Td>
             <Td className="w-28 whitespace-nowrap">{formatDate(draft.posted_date)}</Td>
             <Td className="text-muted-foreground">{draft.posted_description ?? ""}</Td>
-            <Td className="text-right font-mono">{formatMoney(draft.posted_amount)}</Td>
+            <Td className="text-right">{formatMoney(draft.posted_amount)}</Td>
           </tr>
         </tbody>
       </Table>
@@ -1078,7 +1313,7 @@ function ScheduleCard({
         ) : (
           formatMoney(edits.amount)
         )}
-        . Pause or edit it from Scheduled transactions.
+        . Pause or edit it from Bills &amp; forecast.
       </p>
 
       {editing && (
@@ -1418,8 +1653,8 @@ const MATCH_MODE_LABEL: Record<TradeRuleDraft["match_mode"], string> = {
  * marks rows like it the same way. Purser never decides which rows are
  * trades by itself (brokers word them differently), so the wording is
  * yours to edit. Accept creates the rule as a draft; activating it is the
- * next step, and history is marked only through the Rules page's
- * apply-history (a dry run first). */
+ * next step, and history is marked only through the REST API's
+ * apply-history (a dry run first); the Purser UI has no control for it. */
 function TradeRuleCard({
   suggestion,
   onDecided,
@@ -1494,8 +1729,8 @@ function TradeRuleCard({
         <p className="mt-2">
           Rule created as a <strong>draft</strong>. It matches <strong>{created.projected}</strong>{" "}
           row(s) in your history today. Active, it marks new rows like these as a securities trade
-          as they arrive; mark past rows from the Rules page (apply to history, with a preview
-          first).
+          as they arrive. Past rows are marked only by applying the rule to history through the
+          REST API (<code>POST /rules/{"{rule_id}"}/apply-history</code>, a dry run first).
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <Button size="sm" disabled={activate.isPending} onClick={() => activate.mutate(created.id)}>

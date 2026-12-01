@@ -1,13 +1,16 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
-import { configOut } from "../../test/fixtures";
+import { categorizeStatus, configOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import AiCategorization, {
   AiCard,
   CLOUD_DEFAULT_BASE_URL,
+  DailyLimitCard,
   confidencePercent,
+  daysAtLimit,
   parseConfidencePercent,
+  parseDailyLimit,
 } from "./AiCategorization";
 
 const freshInstall = () => configOut({ ai_base_url: CLOUD_DEFAULT_BASE_URL });
@@ -89,7 +92,7 @@ describe("AI categorization card (#640)", () => {
     await user.selectOptions(screen.getByLabelText("Provider"), "local");
     const box = screen.getByRole("region", { name: "What Purser sends" });
     expect(box).toHaveTextContent(
-      "To categorize a transaction that no rule or earlier choice covers, Purser sends the server at this address:",
+      "To categorize a transaction that no rule or earlier choice covers, and when you ask it to re-categorize transactions you choose, Purser sends the server at this address:",
     );
     expect(within(box).getByText("its payee, description and amount")).toBeInTheDocument();
     expect(within(box).getByText("your categories and their descriptions")).toBeInTheDocument();
@@ -382,5 +385,180 @@ describe("confidence percentages (#694)", () => {
     ["0.75", null],
   ])("reads %j as %s", (typed, value) => {
     expect(parseConfidencePercent(typed)).toBe(value);
+  });
+});
+
+describe("Daily limit (#776)", () => {
+  const hosted = (over = {}) =>
+    configOut({ ai_provider: "openai", ai_model: "example-model", ...over });
+
+  it("reads a whole number from 0 to 10000 and nothing else", () => {
+    expect(parseDailyLimit("200")).toBe(200);
+    expect(parseDailyLimit(" 0 ")).toBe(0);
+    expect(parseDailyLimit("10000")).toBe(10000);
+    for (const bad of ["", "10001", "-1", "1.5", "many", "1e3"]) {
+      expect(parseDailyLimit(bad)).toBeNull();
+    }
+  });
+
+  it("works out the days a backlog takes at a limit", () => {
+    expect(daysAtLimit(5000, 200)).toBe(25);
+    expect(daysAtLimit(201, 200)).toBe(2);
+    expect(daysAtLimit(1, 200)).toBe(1);
+    expect(daysAtLimit(40, 0)).toBeNull();
+  });
+
+  it("shows the limit and saves a new one", async () => {
+    const config = hosted();
+    mockApi({ "PUT /config": ok(config) });
+    const { user } = renderWithProviders(<DailyLimitCard initial={config} />);
+
+    const field = screen.getByLabelText("Daily limit");
+    expect(field).toHaveValue("200");
+    await user.clear(field);
+    await user.type(field, "50");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { ai_daily_limit: 50 } }),
+    );
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
+  });
+
+  it("refuses a limit that is not a whole number from 0 to 10000", async () => {
+    const { user } = renderWithProviders(<DailyLimitCard initial={hosted()} />);
+    const field = screen.getByLabelText("Daily limit");
+    for (const bad of ["10001", "a few", "2.5"]) {
+      await user.clear(field);
+      await user.type(field, bad);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("whole number from 0 to 10000");
+    }
+    expect(apiMock.PUT).not.toHaveBeenCalled();
+  });
+
+  it("shows asked today, what is waiting and for how long, and what could not be placed", async () => {
+    mockApi({
+      "GET /categorize/status": ok(
+        categorizeStatus({
+          provider: "openai",
+          model: "example-model",
+          configured: true,
+          daily_limit: 200,
+          asked_today: 120,
+          remaining_today: 80,
+          waiting: 450,
+          unplaced: 7,
+        }),
+      ),
+    });
+    renderWithProviders(<DailyLimitCard initial={hosted()} />);
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("120 of 200 asked today.");
+    expect(status).toHaveTextContent(
+      "450 transactions with no category are waiting: about 3 days at this limit.",
+    );
+    expect(status).toHaveTextContent("The model could not place 7 transactions.");
+    expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status");
+  });
+
+  it("says nothing is sent while the limit is 0, and when nothing is waiting", async () => {
+    mockApi({
+      "GET /categorize/status": ok(
+        categorizeStatus({ configured: true, daily_limit: 0, remaining_today: 0, waiting: 1 }),
+      ),
+    });
+    const first = renderWithProviders(<DailyLimitCard initial={hosted({ ai_daily_limit: 0 })} />);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "1 transaction with no category is waiting, and none will be sent while the limit is 0.",
+    );
+    expect(screen.getByRole("status")).not.toHaveTextContent("The model could not place");
+    first.unmount();
+
+    mockApi({ "GET /categorize/status": ok(categorizeStatus({ configured: true })) });
+    renderWithProviders(<DailyLimitCard initial={hosted()} />);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "No uncategorized transactions are waiting.",
+    );
+  });
+
+  it("shows no figures while AI categorization is off", async () => {
+    renderWithProviders(<DailyLimitCard initial={configOut()} />);
+    expect(screen.getByText(/applies once you choose a provider/)).toBeInTheDocument();
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("is on the AI categorization tab, between the provider and the confidence floor", async () => {
+    mockApi({ "GET /config": ok(hosted()) });
+    renderWithProviders(<AiCategorization />);
+    const titles = (await screen.findAllByRole("heading", { level: 2 })).map((h) => h.textContent);
+    expect(titles).toEqual(["AI categorization", "Daily limit", "Minimum confidence"]);
+  });
+});
+
+describe("What saving a hosted provider will send (#776)", () => {
+  const waiting = (over = {}) =>
+    mockApi({
+      "GET /categorize/status": ok(
+        categorizeStatus({ daily_limit: 200, waiting: 450, unplaced: 0, ...over }),
+      ),
+    });
+
+  it("says how many transactions go to a hosted service before it is saved", async () => {
+    waiting();
+    const { user } = renderWithProviders(<AiCard initial={freshInstall()} />);
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
+    expect(screen.queryByRole("note")).not.toBeInTheDocument(); // no provider chosen
+
+    await user.selectOptions(screen.getByLabelText("Provider"), "anthropic");
+    const note = await screen.findByRole("note");
+    expect(note).toHaveTextContent("450 transactions have no category yet.");
+    expect(note).toHaveTextContent(
+      "With this provider saved, Purser sends them to Anthropic: up to 200 a day, newest first, starting with the next bank sync (about 3 days).",
+    );
+    expect(note).toHaveTextContent("lower the daily limit below before you save");
+    expect(apiMock.PUT).not.toHaveBeenCalled();
+  });
+
+  it("does not warn about a local model, which keeps them at home", async () => {
+    waiting();
+    const { user } = renderWithProviders(<AiCard initial={freshInstall()} />);
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
+    await user.selectOptions(screen.getByLabelText("Provider"), "local");
+    expect(screen.getByRole("region", { name: "What Purser sends" })).toBeInTheDocument();
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  });
+
+  it("counts the rows the saved model could not place when the model changes", async () => {
+    waiting({ provider: "openai", model: "example-model", configured: true, waiting: 4, unplaced: 6 });
+    const config = configOut({ ai_provider: "openai", ai_model: "example-model" });
+    const { user } = renderWithProviders(<AiCard initial={config} />);
+
+    // The saved model is still owed the 4 it has not been asked about.
+    expect(await screen.findByRole("note")).toHaveTextContent("4 transactions have no category yet.");
+    // Another model has been asked about none of the 10.
+    await user.clear(screen.getByLabelText("Model"));
+    await user.type(screen.getByLabelText("Model"), "another-model");
+    expect(screen.getByRole("note")).toHaveTextContent("10 transactions have no category yet.");
+  });
+
+  it("says nothing when no transaction is waiting, and that a limit of 0 sends none", async () => {
+    waiting({ waiting: 0 });
+    const first = renderWithProviders(
+      <AiCard initial={configOut({ ai_provider: "openai", ai_model: "example-model" })} />,
+    );
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
+    expect(screen.queryByRole("note")).not.toBeInTheDocument();
+    first.unmount();
+
+    waiting({ daily_limit: 0, waiting: 1 });
+    renderWithProviders(
+      <AiCard initial={configOut({ ai_provider: "openai", ai_model: "example-model" })} />,
+    );
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      "1 transaction has no category yet. With this provider saved, Purser would send them to the service at this URL, but the daily limit is 0, so none are sent until you raise it.",
+    );
   });
 });

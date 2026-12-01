@@ -16,6 +16,7 @@ import { MapFeedAccountForm, mapFeedAccount } from "../wizard/MapFeedAccountForm
 import { AccountIcon } from "../../components/AccountIcon";
 import { useAccounts } from "../../components/AccountsTable";
 import { pathLeafLabel } from "../../lib/labels";
+import { PlaidCard, PlaidRepairButton } from "./Plaid";
 
 type SyncSchedule = components["schemas"]["SyncSchedule"];
 type ConfigOut = components["schemas"]["ConfigOut"];
@@ -44,7 +45,9 @@ type InventoryLogin = components["schemas"]["InventoryLoginOut"];
 type InventoryAccount = components["schemas"]["InventoryAccountOut"];
 
 function providerName(provider: string): string {
-  return provider === "simplefin" ? "SimpleFIN" : provider;
+  if (provider === "simplefin") return "SimpleFIN";
+  if (provider === "plaid") return "Plaid";
+  return provider;
 }
 
 const PRESETS: [SyncSchedule["preset"], string][] = [
@@ -236,15 +239,26 @@ type BankGroup = {
   /** Set when several logins share the bank's name: "login 2". */
   label?: string;
   issue: InventoryLogin["issue"];
+  /** What the person does about the login's issue (#688). */
+  action: InventoryLogin["action"];
+  /** A Plaid link's bank or card accounts, which this version does not read. */
+  otherAccounts?: number;
+  /** A Plaid link whose investment history may still be arriving (#688). */
+  historyPending?: boolean;
   rows: AccountRow[];
 };
 
-const isWaiting = (r: AccountRow) =>
+export const isWaiting = (r: AccountRow) =>
   r.disc
     ? !r.disc.mapped_account_id && !r.disc.ignored
     : !!r.inv && !r.inv.account && !r.inv.ignored;
 const isIgnored = (r: AccountRow) => r.disc?.ignored ?? r.inv?.ignored ?? false;
-const needsLogin = (g: BankGroup) => !!g.issue && g.issue.code.startsWith("con.auth");
+/** A login that needs the person: a SimpleFIN sign-in again, or a Plaid
+ * link to repair or link again (#688). */
+export const needsLogin = (g: BankGroup) =>
+  g.action === "repair" ||
+  g.action === "link_again" ||
+  (!!g.issue && g.issue.code.startsWith("con.auth"));
 
 /** The page's one list: the inventory's bank logins, each with its accounts,
  * joined with the discovery rows by SimpleFIN account id. A discovery row
@@ -263,6 +277,9 @@ export function bankGroups(
       key: login.conn_id ?? `login-${i}`,
       name: login.institution ?? "Unknown bank",
       issue: login.issue ?? null,
+      action: login.action ?? null,
+      otherAccounts: login.other_accounts ?? 0,
+      historyPending: login.history_pending ?? false,
       rows: [],
     };
     login.accounts.forEach((inv, j) => {
@@ -283,7 +300,7 @@ export function bankGroups(
     const key = disc.conn_id ?? `bank-${disc.org ?? ""}`;
     let group = groups.find((g) => g.key === key);
     if (!group) {
-      group = { key, name: disc.org ?? "Unknown bank", issue: null, rows: [] };
+      group = { key, name: disc.org ?? "Unknown bank", issue: null, action: null, rows: [] };
       groups.push(group);
     }
     group.rows.push({ key: disc.external_id, disc });
@@ -336,8 +353,9 @@ function useDiscovered(connectionId: string, enabled: boolean) {
   });
 }
 
-/** One SimpleFIN connection: a summary of the latest sync in words, then its
- * banks and their accounts in one list (#561). */
+/** One SimpleFIN or Plaid connection: a summary of the latest sync in words,
+ * then its banks and their accounts in one list (#561). A Plaid link that
+ * needs a repair gets its Repair button here (#688). */
 function ConnectionCard({
   connection,
   inventory,
@@ -347,6 +365,8 @@ function ConnectionCard({
 }) {
   const qc = useQueryClient();
   const isAdmin = useIsAdmin();
+  // Plaid is not released (#1030): no Plaid control unless the server has it on.
+  const plaidEnabled = useQuery({ ...configQuery, enabled: isAdmin }).data?.plaid_enabled === true;
   const formatTimestamp = useFormatTimestamp();
   const [error, setError] = useState<string | null>(null);
   const [gapRepair, setGapRepair] = useState<GapRepair | null>(null);
@@ -381,6 +401,8 @@ function ConnectionCard({
   const stale = rows.filter((r) => r.inv?.stale && r.inv.connected).length;
   const messages = otherMessages(connection, groups);
   const healthy = login + failing + waiting + stale + messages.length === 0;
+  const plaid = connection.provider === "plaid";
+  const repairs = plaid ? groups.filter((g) => g.action === "repair") : [];
 
   return (
     <Card role="region" aria-label={`${providerName(connection.provider)} connection`}>
@@ -394,8 +416,8 @@ function ConnectionCard({
         {connection.last_fetch_at
           ? `Last sync ${formatTimestamp(connection.last_fetch_at)}`
           : "Not synced yet"}
-        {" · "}
-        {connection.fetches_today} of 24 fetches used today
+        {/* The 24 a day is SimpleFIN Bridge's budget; Plaid has none. */}
+        {!plaid && ` · ${connection.fetches_today} of 24 fetches used today`}
       </p>
       {connection.status === "disabled" ? (
         <p className="mt-2 text-sm">
@@ -443,7 +465,7 @@ function ConnectionCard({
       )}
       {messages.length > 0 && (
         <div className="mt-3 rounded-md border border-warning/40 bg-warning-soft p-3 text-sm">
-          <p className="font-medium">SimpleFIN reported with the latest sync:</p>
+          <p className="font-medium">{providerName(connection.provider)} reported with the latest sync:</p>
           <ul className="mt-1 list-disc pl-5">
             {messages.map((m, i) => (
               <li key={i} className="break-words">
@@ -453,6 +475,18 @@ function ConnectionCard({
           </ul>
         </div>
       )}
+      {repairs.map((g) => (
+        <div
+          key={g.key}
+          className="mt-3 rounded-md border border-warning/40 bg-warning-soft p-3 text-sm"
+        >
+          <p className="mb-2">
+            Plaid needs you to sign in to {g.name} again; its accounts stop updating until you repair
+            the link.{isAdmin ? "" : " An administrator can repair it here."}
+          </p>
+          {isAdmin && plaidEnabled && <PlaidRepairButton connectionId={connection.id} institution={g.name} />}
+        </div>
+      ))}
       <ErrorText>{error}</ErrorText>
       {gapRepair && <GapRepairNote repair={gapRepair} />}
       {discovered.error && !discovered.data && (
@@ -463,6 +497,7 @@ function ConnectionCard({
       {groups.length > 0 && (
         <BankAccounts
           connectionId={connection.id}
+          provider={connection.provider}
           groups={groups}
           waiting={waiting}
           admin={isAdmin && !!discovered.data}
@@ -474,11 +509,13 @@ function ConnectionCard({
 
 function BankAccounts({
   connectionId,
+  provider,
   groups,
   waiting,
   admin,
 }: {
   connectionId: string;
+  provider: string;
   groups: BankGroup[];
   waiting: number;
   admin: boolean;
@@ -523,12 +560,15 @@ function BankAccounts({
 
   // An unmapped account with the name and currency of a mapped one is most
   // often the same account delivered through a second login (a joint account).
+  // Where the provider states the account number's last characters (Plaid's
+  // mask, #961), those must agree too.
   const twinOf = (d: DiscoveredOut) => {
     if (d.mapped_account_id || d.ignored || !d.name) return undefined;
     const twin = all.find(
       (r) =>
         r.disc?.mapped_account_path &&
         r.disc.name === d.name &&
+        (r.disc.mask ?? null) === (d.mask ?? null) &&
         r.disc.currency === d.currency,
     )?.disc;
     return twin?.mapped_account_path ? accountName(twin.mapped_account_path, twin) : undefined;
@@ -575,12 +615,29 @@ function BankAccounts({
                     <Badge variant="green">ok</Badge>
                   )}
                   <span className="text-xs font-normal text-muted-foreground">
-                    {needsLogin(g)
-                      ? "Log in to this bank again in SimpleFIN Bridge; its accounts stop updating until you do."
-                      : g.issue
+                    {g.action === "repair"
+                      ? "Repair this Plaid link; its accounts stop updating until you do."
+                      : g.action === "link_again"
+                        ? "Plaid no longer has this link. Link it again through Plaid to resume updates."
+                        : needsLogin(g) && provider !== "plaid"
+                          ? "Log in to this bank again in SimpleFIN Bridge; its accounts stop updating until you do."
+                          : g.issue
                         ? g.issue.message
                         : plural(g.rows.length, "account")}
                   </span>
+                  {g.historyPending ? (
+                    <span className="text-xs font-normal text-muted-foreground">
+                      Investment history may still be arriving: Purser keeps asking Plaid for the
+                      whole 24 months.
+                    </span>
+                  ) : null}
+                  {g.otherAccounts ? (
+                    <span className="text-xs font-normal text-muted-foreground">
+                      {plural(g.otherAccounts, "bank or card account")} at this link{" "}
+                      {g.otherAccounts === 1 ? "is" : "are"} not read: this version reads only
+                      investment accounts.
+                    </span>
+                  ) : null}
                 </span>
               </Th>
             </tr>
@@ -595,6 +652,12 @@ function BankAccounts({
                   <tr id={d ? feedRowId(d.external_id) : undefined}>
                     <Td className="pl-6">
                       {name}
+                      {/* The account number's last characters, as Plaid states
+                          them apart from the name (#961): only this admin
+                          view has them, to tell same-named accounts apart. */}
+                      {d?.mask && (
+                        <span className="text-muted-foreground"> · ending {d.mask}</span>
+                      )}
                       {twin && (
                         <span className="block text-xs text-muted-foreground">
                           Looks like a duplicate of {twin}, delivered through another bank login.
@@ -670,7 +733,7 @@ function BankAccounts({
                     </Td>
                     <Td>
                       {admin && d && (
-                        <span className="font-mono">
+                        <span>
                           {formatMoney(d.balance, { currency: d.currency })}
                         </span>
                       )}
@@ -686,12 +749,61 @@ function BankAccounts({
                           </Badge>
                         )}
                       </span>
+                      {r.inv?.cash_difference && (
+                        <span className="mt-1 block max-w-xs text-xs text-warning">
+                          Plaid&apos;s cash and the balance less holdings differ by{" "}
+                          {formatMoney(r.inv.cash_difference, { currency: d?.currency })}; no cash
+                          adjustment was made.
+                        </span>
+                      )}
+                      {r.inv?.holdings_missing && r.inv.connected && (
+                        <span className="mt-1 block max-w-xs text-xs text-warning">
+                          Not updated at the latest sync: Plaid sent no holdings for it.
+                        </span>
+                      )}
+                      {r.inv?.history_waiting && r.inv.connected && (
+                        <span className="mt-1 block max-w-xs text-xs text-warning">
+                          {historyWaitingNote(r.inv.history_waiting)}
+                        </span>
+                      )}
+                      {r.inv?.cash_other_currency ? (
+                        <span className="mt-1 block max-w-xs text-xs text-muted-foreground">
+                          {r.inv.cash_other_currency} cash transaction(s) in another currency were
+                          not booked to this account; their shares still count.
+                        </span>
+                      ) : null}
+                      {r.inv?.rows_unreadable ? (
+                        <span className="mt-1 block max-w-xs text-xs text-muted-foreground">
+                          {r.inv.rows_unreadable} transaction(s) from the provider had a field
+                          Purser cannot read and were skipped; the rest imported.
+                        </span>
+                      ) : null}
+                      {r.inv?.reconciliation_affected && (
+                        <span className="mt-1 block max-w-xs text-xs text-warning">
+                          Transactions that arrived moved the balance on the day this account is
+                          reconciled through: check that reconciliation.
+                        </span>
+                      )}
+                      {(r.inv?.movements_to_review || r.inv?.movements_resolved) && (
+                        <HeldMovements
+                          accountId={d?.mapped_account_id ?? null}
+                          counts={r.inv.movements_to_review ?? {}}
+                          resolved={r.inv.movements_resolved ?? 0}
+                          canResolve={admin}
+                        />
+                      )}
+                      {r.inv?.unvested && (
+                        <span className="mt-1 block max-w-xs text-xs text-muted-foreground">
+                          Holdings count only vested units, so this reads below the broker&apos;s
+                          balance; no cash adjustment was made.
+                        </span>
+                      )}
                     </Td>
                     {admin && (
                       <Td>
                         {d?.drift != null ? (
                           <Badge variant="amber" title={d.drift_basis ? DRIFT_BASIS[d.drift_basis].hint : undefined}>
-                            <span className="font-mono">
+                            <span>
                               {formatMoney(d.drift, { currency: d.currency })}
                             </span>
                             &nbsp;off
@@ -773,12 +885,12 @@ function ComparisonCard({ connectionId, fetched }: { connectionId: string; fetch
           {rows.map((d) => (
             <tr key={d.external_id}>
               <Td>{mappedName(d)}</Td>
-              <Td className="font-mono">{formatMoney(d.balance, { currency: d.currency })}</Td>
-              <Td className="font-mono">{formatMoney(d.ledger_balance, { currency: d.currency })}</Td>
+              <Td>{formatMoney(d.balance, { currency: d.currency })}</Td>
+              <Td>{formatMoney(d.ledger_balance, { currency: d.currency })}</Td>
               <Td>
                 {d.drift != null ? (
                   <span className="inline-flex flex-wrap items-center gap-2">
-                    <span className="font-mono">{formatMoney(d.drift, { currency: d.currency })}</span>
+                    <span>{formatMoney(d.drift, { currency: d.currency })}</span>
                     {d.drift_basis ? (
                       <span className="text-xs text-muted-foreground" title={DRIFT_BASIS[d.drift_basis].hint}>
                         {DRIFT_BASIS[d.drift_basis].label}
@@ -917,7 +1029,18 @@ function AddConnectionCard() {
   );
 }
 
-/** Settings -> Connections (#561): each SimpleFIN connection as a summary
+/** GET /connections (read scope), shared with the Settings overview. */
+export const connectionsQuery = {
+  queryKey: ["connections"],
+  queryFn: async () => {
+    const { data, error: err } = await api.GET("/connections");
+    if (err) throw new Error(errorDetail(err));
+    return data ?? [];
+  },
+};
+
+/** Settings -> Connections (#561): each bank-feed connection (SimpleFIN, or
+ * Plaid when an admin added keys, #688) as a summary
  * and one list of its banks and accounts, then the rarely used controls
  * under Maintenance. A member session (read + write) syncs, fetches older
  * history, re-fetches and sees every bank's state; balances, mapping, the
@@ -925,14 +1048,7 @@ function AddConnectionCard() {
  * connection are admin-scoped, so a member's view never calls them (#542). */
 export default function Connections() {
   const isAdmin = useIsAdmin();
-  const connections = useQuery({
-    queryKey: ["connections"],
-    queryFn: async () => {
-      const { data, error: err } = await api.GET("/connections");
-      if (err) throw new Error(errorDetail(err));
-      return data ?? [];
-    },
-  });
+  const connections = useQuery(connectionsQuery);
   const inventory = useQuery(inventoryQuery);
   const config = useQuery({ ...configQuery, enabled: isAdmin });
   const list = connections.data ?? [];
@@ -964,6 +1080,7 @@ export default function Connections() {
         </Card>
       )}
       {isAdmin && connections.isSuccess && list.length === 0 && <AddConnectionCard />}
+      {isAdmin && config.data?.plaid_enabled && <PlaidCard />}
 
       {(list.length > 0 || isAdmin) && connections.isSuccess && (
         <details className="group rounded-xl border border-border">
@@ -982,8 +1099,9 @@ export default function Connections() {
             )}
             {list.map((c) => (
               <Fragment key={c.id}>
-                <OlderHistoryCard connection={c} />
-                <RefetchCard connectionId={c.id} />
+                {/* Plaid has no date-range fetch (#688). */}
+                {c.provider !== "plaid" && <OlderHistoryCard connection={c} />}
+                {c.provider !== "plaid" && <RefetchCard connectionId={c.id} />}
                 {isAdmin && <ComparisonCard connectionId={c.id} fetched={!!c.last_fetch_at} />}
               </Fragment>
             ))}
@@ -992,5 +1110,204 @@ export default function Connections() {
         </details>
       )}
     </div>
+  );
+}
+
+
+/** Why an account's investment cash transactions wait (#688 slice 2), in
+ * the person's words: a reason only the institution can change is a
+ * standing note; the others say what the person can do. */
+export function historyWaitingNote(reason: string): string {
+  const held =
+    "Its share movements are recorded; its cash transactions are held until Purser can set its opening cash";
+  if (reason === "unvested_holdings")
+    return `${held}: the broker counts units not vested yet, so its cash cannot be told from its balance. Turning off "Keep cash in step with the broker's balance" lands them without moving today's balance.`;
+  if (reason === "currency")
+    return `${held}: the account is not in the currency Purser keeps investment cash in.`;
+  if (reason === "cash_mismatch")
+    return `${held}: Plaid's cash and the balance less holdings disagree. Turning off "Keep cash in step with the broker's balance" lands them without moving today's balance.`;
+  if (reason === "reconciled")
+    return `${held}: the account is reconciled, and they would change balances before that day.`;
+  return `${held} (${reason.replaceAll("_", " ")}); the next sync tries again.`;
+}
+
+type HeldItem = components["schemas"]["ShareMovementReviewOut"];
+
+const REVIEW_LABEL: Record<string, string> = {
+  unresolved_cancel: "a cancellation Purser could not match",
+  type_missing: "a share movement with no type",
+  type_unknown: "a share movement of a type Purser does not know",
+  no_security: "a share movement with no security",
+  amount_sign: "a buy or sale whose cash runs the wrong way",
+};
+
+/** The share movements Purser holds for a person on one account (#688
+ * slice 2): a cancellation is matched to the movement it cancels or taken as
+ * cash only; anything else is marked seen. Each choice is recorded for good. */
+export function HeldMovements({
+  accountId,
+  counts,
+  resolved = 0,
+  canResolve,
+}: {
+  accountId: string | null;
+  counts: Record<string, number>;
+  resolved?: number;
+  canResolve: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const total = Object.values(counts).reduce((n, k) => n + k, 0);
+  const summary = Object.entries(counts)
+    .map(([why, n]) => `${REVIEW_LABEL[why] ?? why.replaceAll("_", " ")} (${n})`)
+    .join(", ");
+  const label = total
+    ? `Resolve ${total === 1 ? "it" : "them"}`
+    : `Review ${resolved === 1 ? "it" : "them"}`;
+  return (
+    <span className={`mt-1 block max-w-xs text-xs ${total ? "text-warning" : "text-muted-foreground"}`}>
+      {total ? `Held for you to look at: ${summary}.` : `Share movements you resolved: ${resolved}.`}
+      {canResolve && accountId ? (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="text-primary underline"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+          >
+            {open ? "Hide" : label}
+          </button>
+          {open && <HeldMovementList accountId={accountId} />}
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+function HeldMovementList({ accountId }: { accountId: string }) {
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const held = useQuery({
+    queryKey: ["share-movements-review", accountId],
+    queryFn: async () => {
+      const { data, error: err } = await api.GET("/accounts/{account_id}/share-movements/review", {
+        params: { path: { account_id: accountId }, query: { include_resolved: true } },
+      });
+      if (err) throw new Error(errorDetail(err));
+      return data.items;
+    },
+  });
+  const resolve = useMutation({
+    mutationFn: async (body: {
+      id: string;
+      action: "cancels" | "cash_only" | "acknowledged";
+      cancels_id?: string;
+      change?: boolean;
+    }) => {
+      const { error: err } = await api.POST("/accounts/{account_id}/share-movements/{movement_id}/resolve", {
+        params: { path: { account_id: accountId, movement_id: body.id } },
+        body: {
+          action: body.action,
+          cancels_id: body.cancels_id ?? null,
+          change: body.change ?? false,
+        },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onMutate: () => setError(null),
+    onError: (e) => setError(e.message),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["share-movements-review", accountId] });
+      qc.invalidateQueries({ queryKey: ["inventory"] });
+    },
+  });
+  return (
+    <QueryState query={held} what="the held share movements">
+      {(items) => (
+        <ul className="mt-2 space-y-2 text-foreground" aria-label="Held share movements">
+          {items.map((item) => (
+            <HeldMovementRow key={item.id} item={item} onResolve={(b) => resolve.mutate({ id: item.id, ...b })} busy={resolve.isPending} />
+          ))}
+          {error && <ErrorText>{error}</ErrorText>}
+        </ul>
+      )}
+    </QueryState>
+  );
+}
+
+const RESOLUTION_LABEL: Record<string, string> = {
+  cancels: "it cancels a movement",
+  cash_only: "cash only",
+  acknowledged: "seen",
+};
+
+function HeldMovementRow({
+  item,
+  onResolve,
+  busy,
+}: {
+  item: HeldItem;
+  onResolve: (body: {
+    action: "cancels" | "cash_only" | "acknowledged";
+    cancels_id?: string;
+    change?: boolean;
+  }) => void;
+  busy: boolean;
+}) {
+  const [target, setTarget] = useState(item.candidates?.[0]?.id ?? "");
+  const [changing, setChanging] = useState(false);
+  const what = `${item.symbol} ${item.quantity} on ${formatDate(item.occurred_on)}`;
+  const change = !!item.resolution;
+  const resolve = (body: { action: "cancels" | "cash_only" | "acknowledged"; cancels_id?: string }) =>
+    onResolve({ ...body, ...(change ? { change: true } : {}) });
+  return (
+    <li className="space-y-1">
+      <span className="block">
+        {REVIEW_LABEL[item.review] ?? item.review}: {item.provider_type ?? "no type"} {what}
+        {item.amount != null ? `, cash ${formatMoney(item.amount)}` : ""}
+      </span>
+      {item.resolution && !changing ? (
+        <span className="flex flex-wrap items-center gap-2">
+          <span>Resolved: {RESOLUTION_LABEL[item.resolution.action] ?? item.resolution.action}.</span>
+          {item.review === "unresolved_cancel" && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => setChanging(true)}>
+              Change
+            </Button>
+          )}
+        </span>
+      ) : item.review === "unresolved_cancel" ? (
+        <span className="flex flex-wrap items-center gap-2">
+          {item.candidates && item.candidates.length > 0 && (
+            <>
+              <label className="sr-only" htmlFor={`cancels-${item.id}`}>
+                The movement it cancels
+              </label>
+              <select
+                id={`cancels-${item.id}`}
+                value={target}
+                onChange={(e) => setTarget(e.target.value)}
+                className="rounded border border-border bg-background px-1 py-0.5"
+              >
+                {item.candidates.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.kind} {c.symbol} {c.quantity} on {formatDate(c.occurred_on)}
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" disabled={busy || !target} onClick={() => resolve({ action: "cancels", cancels_id: target })}>
+                It cancels this
+              </Button>
+            </>
+          )}
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => resolve({ action: "cash_only" })}>
+            Cash only
+          </Button>
+        </span>
+      ) : (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => resolve({ action: "acknowledged" })}>
+          Mark seen
+        </Button>
+      )}
+    </li>
   );
 }

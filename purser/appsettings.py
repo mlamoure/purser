@@ -49,9 +49,20 @@ PRICE_KEY_BINDINGS = {
     PRICE_FALLBACK_API_KEY: "price_fallback_api_key_provider",
 }
 _UNBOUND_PRICE_KEY_PROVIDER = {PRICE_API_KEY: "tiingo", PRICE_FALLBACK_API_KEY: None}
+# A person's own Plaid keys (#688 slice 1b, DESIGN §7.7): standalone keys
+# with no PURSER_* default, set only from an administrator's own browser
+# sign-in (``PUT /plaid/keys``), never through ``PUT /config``. The client id
+# and secret are secrets (Fernet, write-only); the environment (``sandbox`` or
+# ``production``) says which Plaid host every call goes to.
+PLAID_CLIENT_ID = "plaid_client_id"
+PLAID_SECRET = "plaid_secret"
+PLAID_ENVIRONMENT = "plaid_environment"
+PLAID_KEYS = (PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENVIRONMENT)
 # Keys that overlay Settings attributes 1:1 (names must match config.Settings).
 OVERLAY_KEYS = (
     "transfer_auto_link",
+    # Automatic attach of a split line's other side (#627, decision 180).
+    "split_backing_auto_attach",
     "ai_provider",
     "ai_model",
     "ai_base_url",
@@ -73,6 +84,10 @@ OVERLAY_KEYS = (
     # decision 141).
     "ai_min_confidence",
     "review_uncategorized",
+    # The automatic pass's daily limit on provider requests (#776, decision 161).
+    "ai_daily_limit",
+    # The look-back window of Needs attention's uncategorized count (#750).
+    "attention_uncategorized_days",
     "price_provider",
     "price_fallback_provider",
     "price_stale_days",
@@ -99,9 +114,19 @@ ALL_KEYS = (
     PRICE_API_KEY,
     PRICE_FALLBACK_API_KEY,
     *PRICE_KEY_BINDINGS.values(),
+    *PLAID_KEYS,
     *OVERLAY_KEYS,
 )
-SECRET_KEYS = frozenset({"ai_api_key", "oidc_client_secret", PRICE_API_KEY, PRICE_FALLBACK_API_KEY})
+SECRET_KEYS = frozenset(
+    {
+        "ai_api_key",
+        "oidc_client_secret",
+        PRICE_API_KEY,
+        PRICE_FALLBACK_API_KEY,
+        PLAID_CLIENT_ID,
+        PLAID_SECRET,
+    }
+)
 CACHE_TTL_SECONDS = 30.0
 
 _MASK_SET = "set"

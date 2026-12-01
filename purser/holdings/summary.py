@@ -1,7 +1,7 @@
 """One brokerage account's holdings as a table (#595): the newest set,
 each line's gain and share of the account, a cash line and totals.
 
-Every figure is computed here in Decimal so the admin UI only formats
+Every figure is computed here in Decimal so the Purser UI only formats
 strings (guardrail 1). The rules are the ones MCP ``list_holdings`` already
 applies per line: cash still in transit is no gain (decision 104), a feed row
 with no ticker cannot be priced (decision 92), a close past

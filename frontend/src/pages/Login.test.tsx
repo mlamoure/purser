@@ -58,4 +58,13 @@ describe("Login", () => {
     expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
     expect(onLogin).not.toHaveBeenCalled();
   });
+
+  it("links a forgotten password to the reset page", async () => {
+    mockApi({ "GET /auth/methods": ok({ password: true, oidc: false }) });
+    renderWithProviders(<Login onLogin={vi.fn()} />);
+    expect(screen.getByRole("link", { name: "Forgot your password?" })).toHaveAttribute(
+      "href",
+      "/reset-password",
+    );
+  });
 });

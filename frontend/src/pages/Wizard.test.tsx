@@ -24,11 +24,14 @@ const discovered = (mappedPath: string | null) => ({
   mapped_account_name: mappedPath ? "Everyday Checking" : null,
 });
 
+const SETUP_CODE = "TEST-C0DE-F0R-TEST"; // synthetic: the shape of a setup code
+
 async function createAdmin(
   user: ReturnType<typeof renderWithProviders>["user"],
   container: HTMLElement,
 ) {
-  await user.type(screen.getByRole("textbox"), "admin@example.test");
+  await user.type(screen.getByLabelText("Setup code"), SETUP_CODE);
+  await user.type(screen.getByLabelText("Email"), "admin@example.test");
   await user.type(container.querySelector<HTMLInputElement>('input[type="password"]')!, "long-enough");
   await user.click(screen.getByRole("button", { name: "Create admin" }));
 }
@@ -56,7 +59,7 @@ describe("Wizard (first-run flow across the steps)", () => {
     // 1. Create admin
     await createAdmin(user, container);
     expect(apiMock.POST).toHaveBeenCalledWith("/auth/setup", {
-      body: { email: "admin@example.test", password: "long-enough" },
+      body: { email: "admin@example.test", password: "long-enough", setup_code: SETUP_CODE },
     });
 
     // 2. Record the encryption key

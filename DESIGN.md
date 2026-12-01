@@ -43,8 +43,8 @@ This document is ground truth for v1.0. Implementation tracking: issue #14.
    amount always wins; the variance is recorded and useful.
 6. **Optional AI, BYO provider.** The core is fully functional with AI disabled.
    Model output carries provenance and is attributed and reversible like any
-   agent write; what is the user's to decide (activating a rule, a memory, a
-   detected schedule) stays a draft or a suggestion.
+   agent write; what is the user's to decide (activating a rule, a detected
+   schedule) stays a draft or a suggestion.
 7. **Share the reporting data.** The SPA includes a forecast chart and MCP
    clients can render widgets. A stable read schema and shipped Grafana
    templates support broader reporting outside the app.
@@ -68,7 +68,9 @@ This document is ground truth for v1.0. Implementation tracking: issue #14.
   `docker compose up`. Release images are built natively for linux/amd64 and
   linux/arm64 (#426); the published arm64 image is verified on Apple Silicon
   (an Apple M1 with Colima and Docker, 2026-10-28). Native macOS installation is
-  not supported. The retained Helm chart is experimental.
+  not supported. The Helm chart (`charts/purser`) is a second supported
+  deployment, on Kubernetes: every release is tested on a cluster with it
+  (decision 155).
 - **Releases:** calendar versions `YYYY.M.PATCH` with no zero padding (also
   valid semver and PEP 440), starting at 2026.10.0, which follows 0.18.0. One
   version is carried by `pyproject.toml`, `purser.__version__`, the chart's
@@ -123,7 +125,8 @@ ledger (`accounts`, `payees`, `transactions`, `postings`, `schedules`,
 `matches`) · snapshots (`holdings_snapshots`, `valuations`; manually tracked
 holdings: `positions`, `position_events`, `security_prices`; their lots and
 awards: `lots`, `lot_dispositions`, `holdings_captures`, `awards`,
-`award_vests`) · budgets (`budgets`, `budget_lines`, §3.8) · platform
+`award_vests`) · budgets (`budgets`, `budget_lines`, §3.8) · AI
+categorization (`ai_category_asks`, §11.1) · platform
 (`events`, `webhook_subscriptions`, `event_subscriptions`, `audit_log`,
 `audit_receipts`).
 
@@ -167,6 +170,22 @@ CREATE TABLE api_tokens (
   authorization_enc BYTEA   -- encrypted original grant: actor, time, scopes, replaced token
 );
 
+CREATE TABLE password_resets (    -- one-time password reset codes (0077, #785)
+  user_id    UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,  -- one per user
+  code_hash  TEXT NOT NULL,       -- SHA-256 hex of the normalized code; the code is shown once
+  issued_via TEXT NOT NULL CHECK (issued_via IN ('admin', 'host')),
+  expires_at TIMESTAMPTZ NOT NULL, -- admin: 24 h; host (`purser reset-password`): 1 h
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Decision 164, section 9: issuing replaces the user's row (one INSERT ... ON
+-- CONFLICT DO UPDATE); redeeming (`POST /auth/password/reset`, one DELETE ...
+-- WHERE code_hash matches and unexpired RETURNING), another administrator's
+-- withdrawal of an admin-issued code, or `purser reset-password --cancel`
+-- deletes it (an unexpired host-issued row is immune to the API); a password
+-- change does not; an expired row is
+-- inert. Hashed, not encrypted like setup_code: nothing prints a reset code a
+-- second time, so nothing needs to read it back.
+
 CREATE TABLE app_settings (        -- admin-editable runtime config (issue #102)
   key        TEXT PRIMARY KEY,     -- curated registry: purser/appsettings.py
   value      JSONB,                -- non-secret values (JSON null = explicit null override)
@@ -190,11 +209,19 @@ CREATE TABLE ledger_clock (        -- the env time zone, for SQL (0044, #471, de
 
 CREATE TABLE connections (
   id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  provider       TEXT NOT NULL DEFAULT 'simplefin',
-  -- Encrypted at rest. Nullable since 0006/0008 for the retired
-  -- provider='direct' rows; 0010 purged those rows (decision 25), but the
-  -- column stays nullable to avoid schema churn.
-  access_url_enc BYTEA,
+  -- The bank-feed provider that fetches for this connection (issue #688,
+  -- migrations 0081 and 0084, decisions 169 and 179): the seam dispatches on
+  -- it (§7), and its fetches carry the same value in raw_fetches.source.
+  provider       TEXT NOT NULL DEFAULT 'simplefin'
+                 CONSTRAINT connections_provider_check
+                 CHECK (provider IN ('simplefin', 'plaid')),
+  -- The connection's credential, Fernet-encrypted (0084 renamed it from
+  -- access_url_enc; the ORM keeps that name as an alias): SimpleFIN's access
+  -- URL, or a Plaid Item's access token. Decrypted only by the connection's
+  -- provider at the moment of a call. Nullable: the retired provider='direct'
+  -- rows (0006/0008, purged by 0010, decision 25) and a removed Plaid link
+  -- (§7.7) hold none.
+  credential_enc BYTEA,
   status         TEXT NOT NULL DEFAULT 'active',
   last_fetch_at  TIMESTAMPTZ,
   -- Historical backfill (issue #126, migration 0014). raw_fetches archives the
@@ -230,12 +257,91 @@ CREATE TABLE raw_fetches (          -- APPEND-ONLY. Never UPDATE, never DELETE.
                                   -- verbatim file for QIF/CSV uploads
   -- Manual imports are raw-first too (issue #127, migration 0023, decision 53)
   source        TEXT NOT NULL DEFAULT 'simplefin'
-                CHECK (source IN ('simplefin', 'qif', 'csv', 'capture')),
+                CHECK (source IN ('simplefin', 'plaid', 'qif', 'csv', 'capture', 'quicken')),
+                -- 'plaid' (0084, decision 179): one Plaid sync of one Item,
+                -- a bundle {provider, schema, environment, fetched_at,
+                -- calls: [{endpoint, params, status, body}]} with every
+                -- response body verbatim and only non-secret parameters (§7.7).
                 -- 'capture' (0046, decision 107): a bulk lot or award capture,
                 -- archived verbatim (canonical JSON) before it is applied
+                -- 'quicken' (0080, decision 168): a Quicken for Mac data-file
+                -- import; the archive is the canonical JSON of what the reader
+                -- took from the file (§7.2), never the data file itself.
+                -- A feed fetch's source is its connection's provider, and
+                -- envelope.load reads it back through that provider (#688).
+  -- A feed fetch (either provider) names its connection; a manual upload
+  -- never does, so only feed fetches reach envelope.load (0084 widened it).
   CONSTRAINT raw_fetches_source_connection
-    CHECK ((source = 'simplefin') = (connection_id IS NOT NULL))
+    CHECK ((source IN ('simplefin', 'plaid')) = (connection_id IS NOT NULL))
 );
+
+-- One row per Plaid connection (issue #688 slice 1b, migration 0084,
+-- decision 179, §7.7). Kept when the link is removed (removed_at), so
+-- Purser's own count of the Items it created stays true: on a Trial plan a
+-- removed Item still counts. An estimate: only Plaid's Dashboard knows.
+CREATE TABLE plaid_items (
+  connection_id      UUID PRIMARY KEY REFERENCES connections(id),
+  item_id            TEXT NOT NULL UNIQUE,      -- Plaid's Item id (an external id)
+  institution_id     TEXT,
+  institution_name   TEXT,
+  environment        TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  products           TEXT[] NOT NULL,           -- what Purser calls for it: {investments}
+  billed_products    TEXT[],                    -- what Plaid bills, as /item/get last said
+  accounts           JSONB NOT NULL DEFAULT '[]', -- last known: account_id, name, mask,
+                                                -- type, subtype, currency, balance_date;
+                                                -- the duplicate check and a sync with
+                                                -- no account list from Plaid read them
+  consent_expires_at TIMESTAMPTZ,
+  linked_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  removed_at         TIMESTAMPTZ,
+  -- Slice 2 (migration 0087): every sync asks for the whole 24-month window
+  -- of investment transactions until this moment (seven days after linking,
+  -- or after an account of the Item is mapped), then the overlap behind
+  -- transactions_through, the bundle time of the last whole answer. A
+  -- polling policy, never a statement that the history is whole.
+  history_pull_until   TIMESTAMPTZ NOT NULL DEFAULT now() + interval '7 days',
+  transactions_through TIMESTAMPTZ,      -- NULL: the next sync asks for the whole window
+  -- Back-off after answers that were not whole: the next attempt waits until
+  -- history_retry_after (doubling from an hour, at most a week).
+  history_partial_count INTEGER NOT NULL DEFAULT 0,
+  history_retry_after   TIMESTAMPTZ
+);
+-- Migration 0087 also sets feed_start to the upgrade day on hand-tracked
+-- accounts a Plaid link already feeds (decision 183).
+
+-- Each Plaid Hosted Link session Purser started (§7.7): a new link or a
+-- repair (update mode), and how it ended. The link token and the hosted URL
+-- are bearer values, Fernet-encrypted and held only while the session waits.
+CREATE TABLE plaid_link_sessions (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  purpose          TEXT NOT NULL CHECK (purpose IN ('new', 'repair')),
+  connection_id    UUID REFERENCES connections(id),  -- repaired, linked or duplicated
+  environment      TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  state            TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN
+                   ('waiting', 'linked', 'repaired', 'exited', 'expired', 'duplicate', 'failed')),
+  link_token_enc   BYTEA,
+  hosted_url_enc   BYTEA,
+  expires_at       TIMESTAMPTZ NOT NULL,             -- the hosted URL's
+  institution_id   TEXT,                             -- when Plaid named it
+  institution_name TEXT,
+  accounts         INTEGER,                          -- accounts the person shared
+  outcome          TEXT,                             -- exit status or error code
+  created_by       UUID REFERENCES api_tokens(id) ON DELETE SET NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at      TIMESTAMPTZ,
+  CONSTRAINT plaid_link_sessions_repair_names_connection
+    CHECK (purpose <> 'repair' OR connection_id IS NOT NULL),
+  CONSTRAINT plaid_link_sessions_bearer_only_while_waiting
+    CHECK ((state = 'waiting') = (link_token_enc IS NOT NULL)
+           AND (hosted_url_enc IS NULL OR state = 'waiting'))
+);
+-- At most one new link waits at a time (start_link also takes an advisory
+-- lock before it asks Plaid, so a second request never creates a session).
+CREATE UNIQUE INDEX plaid_link_sessions_one_new_waiting ON plaid_link_sessions ((true))
+  WHERE purpose = 'new' AND state = 'waiting';
+-- Each connection's latest sync row, read by feed health and Needs attention.
+CREATE INDEX audit_log_connection_sync ON audit_log (entity_id, at DESC, id DESC)
+  WHERE action = 'connection.sync';
 
 CREATE TABLE encryption_canary (  -- single row: binds PURSER_ENCRYPTION_KEY
   id                  BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),
@@ -256,6 +362,18 @@ CREATE TABLE encryption_keys (    -- wrapped DEKs for the narrative layer (#137)
 -- payee_ref keys the references agents receive in place of payee names
 -- (`py_` + lowercase base32 of HMAC(payee_ref, payee id), first 10 chars;
 -- decision 91), so an agent's memory of a reference survives rotate-key.
+
+CREATE TABLE setup_code (         -- first-run setup's one-time code (0072, #657)
+  id         BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),  -- at most one row
+  code_enc   BYTEA NOT NULL,      -- Fernet over the code as printed
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Present only while no user exists (decision 157, §9): `purser serve` creates
+-- the row at start and prints the code; the transaction that creates the first
+-- user deletes it (`service.create_user`: the administrator setup creates, or
+-- a member SSO provisioning created first). Encrypted, not hashed, so every
+-- start and every API replica can print the same code. Rotated by `purser
+-- admin rotate-key` with every other Fernet column.
 
 CREATE TABLE accounts (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -393,6 +511,12 @@ CREATE TABLE transactions (
   reverses_id     UUID REFERENCES transactions(id),-- correction chains
   created_by      UUID REFERENCES api_tokens(id),
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  entered_on      DATE,          -- 0083 (#824 round 4): the ledger day a hand entry was
+                                 --   first entered, set only on the copy an undone match
+                                 --   leaves of one (and carried to a copy of that copy);
+                                 --   the late rule reads it in place of created_at's day.
+                                 --   created_at stays the real creation time, which the
+                                 --   search text cache's new-row scan reads (decision 135)
   split_account_id UUID REFERENCES accounts(id)
     -- the split marker (0057, decision 118): set on every split transaction
     --   (and on a split's reversal), naming its OWN account — the real leg
@@ -418,6 +542,60 @@ CREATE INDEX transactions_superseded_by ON transactions (superseded_by)
   WHERE superseded_by IS NOT NULL;
 -- (0021's transaction_reviews and its review-scope index were dropped by
 -- 0065: whether a row needs review is read from the row, decision 141.)
+
+-- Voids of pending and posted rows (0082, #637, decision 174, §4). A posted
+-- row is voided by a correction to zero (the reversal plus a replacement whose
+-- two legs are 0.0000); this records why, by whom, and how to bring it back.
+-- A side table because the posted guard makes any new transactions column
+-- immutable once posted. Live while restored_at IS NULL; purser.voids holds
+-- THE predicate every pool excludes (the zero head, or the original behind it).
+-- A restore keeps its record (restored_at set); 0082's downgrade is refused
+-- while a live record exists, and dropping the table loses every record.
+CREATE TABLE transaction_voids (
+  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  original_id   UUID REFERENCES transactions(id),  -- the row taken out of the books;
+                                                   --   NULL only after a guarded purge
+  head_id       UUID REFERENCES transactions(id),  -- the zero replacement (posted void);
+                                                   --   NULL for a pending (its status is void)
+  bank_row_id   UUID REFERENCES transactions(id),  -- the bank line's first row: where the
+                                                   --   voided row's correction chain starts
+                                                   --   (the import row bank-row pools read)
+  account_id    UUID NOT NULL REFERENCES accounts(id),
+  content_hash  TEXT,          -- the original's keyed hash: a replay re-applies the void
+  prior_status  TEXT NOT NULL CHECK (prior_status IN ('pending', 'posted')),
+  reason        TEXT CHECK (reason IN ('duplicate', 'information_only', 'other')),
+  duplicate_of  UUID REFERENCES transactions(id),  -- reason duplicate (NULLed by a purge)
+  duplicate_of_hash TEXT,      -- the kept copy's bank hash: the refusal to void it too
+                               --   survives a purge and replay
+  note_enc      BYTEA,         -- Fernet over the note (ORM attr: note); required for other
+  starting_given_posted  NUMERIC(20,4),  -- what the void took out of the starting
+  starting_given_pending NUMERIC(20,4),  --   balance's stored posted / pending-inclusive
+  starting_taken_posted  NUMERIC(20,4),  --   sums, and what its restore put back (§7.5,
+  starting_taken_pending NUMERIC(20,4),  --   counted_for_line reads them); NULL for none
+  created_by    UUID REFERENCES api_tokens(id),    -- NULL for a replay's re-application
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  restored_by   UUID REFERENCES api_tokens(id),
+  restored_at   TIMESTAMPTZ,
+  posted_id     UUID REFERENCES transactions(id),  -- a pending's void closed because the
+                                                   --   bank posted it under its identity
+  CONSTRAINT transaction_voids_posted_reason
+    CHECK (prior_status = 'pending' OR reason IS NOT NULL),
+  CONSTRAINT transaction_voids_other_note
+    CHECK (reason IS DISTINCT FROM 'other' OR note_enc IS NOT NULL),
+  CONSTRAINT transaction_voids_posted_head
+    CHECK (prior_status = 'pending' OR (head_id IS NULL) = (original_id IS NULL)),
+  CONSTRAINT transaction_voids_pending_no_head
+    CHECK (prior_status = 'posted' OR head_id IS NULL)
+);
+CREATE UNIQUE INDEX transaction_voids_live ON transaction_voids (original_id)
+  WHERE restored_at IS NULL AND original_id IS NOT NULL;
+CREATE INDEX transaction_voids_live_head ON transaction_voids (head_id)
+  WHERE restored_at IS NULL AND head_id IS NOT NULL;
+CREATE INDEX transaction_voids_live_bank_row ON transaction_voids (bank_row_id)
+  WHERE restored_at IS NULL AND bank_row_id IS NOT NULL;
+CREATE INDEX transaction_voids_hash ON transaction_voids (account_id, content_hash)
+  WHERE restored_at IS NULL;
+-- The downgrade refuses while any record exists.
 
 -- Card statement balances (0.18, #351, §6, decision 80): one per card-payment
 -- instance, recorded by a user or an agent (SimpleFIN carries no statement).
@@ -517,7 +695,7 @@ CREATE TABLE rules (              -- 0.14.0, #174, migration 0020, decision 46
   -- the person reading it, and a regex invites patterns written against raw
   -- bank bytes that normalize_payee / feed_invert / decision 44 move
   -- underneath. Text matching normalizes both sides and is token-boundary
-  -- aware, so "chase" cannot match inside "purchase return".
+  -- aware, so "ridge" cannot match inside "bridge toll".
   account_ids    UUID[],                          -- real leg's account must be in this set
   match_field    TEXT CHECK (match_field IN ('payee','description','payee_or_description')),
   match_mode     TEXT CHECK (match_mode IN ('equals','prefix','contains')),
@@ -559,7 +737,6 @@ CREATE TABLE rules (              -- 0.14.0, #174, migration 0020, decision 46
                  -- aliases the payee keeps it in scope. NULL = the whole pair.
                  -- Set by accepting a transfer_link suggestion (§6).
   note_enc       BYTEA,                           -- why this rule exists (ORM attr: note)
-  memory_id      UUID REFERENCES memories(id),    -- added by migration 0022 (#176); rationale
   applied_count  INTEGER NOT NULL DEFAULT 0,       -- times the rule FIRED (rules.mark_applied):
                  -- +1 per row a categorize/rename rule shaped at import or in a
                  -- categorize pass, +1 per apply-history run, +1 per link (merge
@@ -574,6 +751,10 @@ CREATE TABLE rules (              -- 0.14.0, #174, migration 0020, decision 46
   CONSTRAINT rules_match_shape CHECK (
     (match_field IS NULL) = (match_mode IS NULL)
     AND (match_mode IS NULL) = (match_text_enc IS NULL)),
+  -- The shape CHECKs below are the backstop: rules.validate_shape refuses a
+  -- wrong combination first, on create and on edit (422 over REST, an error
+  -- result from MCP propose_rule), naming which field belongs to which type
+  -- (#728). A database refusal would quote the INSERT and its parameters.
   CONSTRAINT rules_action_shape CHECK (
     (type='categorize'    AND category_id IS NOT NULL AND payee_name_enc IS NULL
                           AND pair_account_a IS NULL) OR
@@ -602,40 +783,6 @@ CREATE TABLE rules (              -- 0.14.0, #174, migration 0020, decision 46
 -- and "why did this rule win" must be answerable by pointing at one row.
 -- transfer_link rules are unordered (no conflicting action — set union).
 CREATE INDEX rules_eval_order ON rules (state, type, priority, created_at, id);
-
-CREATE TABLE memories (           -- 0.14.x, #176, migration 0022, §3.6
-  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  text_enc    BYTEA NOT NULL,     -- Fernet (ORM attr: text); ≤500 plaintext chars.
-                                  -- No blind index: nothing looks a memory up by
-                                  -- text equality — scoping is by FK.
-  state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('draft','active')),
-  pinned      BOOLEAN NOT NULL DEFAULT false,   -- rides along in describe()
-  archived_at TIMESTAMPTZ,                      -- soft archive; never served
-  created_by  UUID REFERENCES api_tokens(id),   -- NULL = a Purser-authored pass (§11.3)
-  updated_by  UUID REFERENCES api_tokens(id),
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT memories_draft_not_pinned   CHECK (state = 'active' OR NOT pinned),
-  CONSTRAINT memories_draft_not_archived CHECK (state = 'active' OR archived_at IS NULL)
-);
-CREATE INDEX memories_serving ON memories (pinned DESC, updated_at DESC)
-  WHERE state = 'active' AND archived_at IS NULL;
-
-CREATE TABLE memory_links (
-  id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  memory_id  UUID NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-  -- Exactly one target. accounts covers BOTH real accounts and categories
-  -- (categories are virtual accounts, §3.2) — no third column needed.
-  account_id UUID REFERENCES accounts(id),
-  payee_id   UUID REFERENCES payees(id),
-  CONSTRAINT memory_links_one_target CHECK ((account_id IS NULL) <> (payee_id IS NULL))
-);
-CREATE UNIQUE INDEX memory_links_uniq_account ON memory_links (memory_id, account_id)
-  WHERE account_id IS NOT NULL;
-CREATE UNIQUE INDEX memory_links_uniq_payee   ON memory_links (memory_id, payee_id)
-  WHERE payee_id IS NOT NULL;
-CREATE INDEX memory_links_account ON memory_links (account_id) WHERE account_id IS NOT NULL;
-CREATE INDEX memory_links_payee   ON memory_links (payee_id)   WHERE payee_id IS NOT NULL;
 
 CREATE TABLE schedules (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -703,6 +850,14 @@ CREATE TABLE suggestions (            -- the inbox (#233, decision 57)
                                                --   proposed by marking a row a securities
                                                --   trade) | price_change (0069, decision
                                                --   146: a fixed amount's new price)
+                                               --   | sign_change (0078, decision 165: a
+                                               --   bank re-sent rows with the opposite
+                                               --   sign; one card per episode, level
+                                               --   Problems; its evidence lists the
+                                               --   reported originals' identities)
+                                               --   | split_backing (0085, decision 180: a
+                                               --   row that may be the other side of a
+                                               --   split's unbacked [Account] line)
   status                  TEXT NOT NULL DEFAULT 'open',  -- open | accepted | rejected
                                                --   | withdrawn (0034: closed by the system —
                                                --   its match proposal was rescinded, carried,
@@ -722,10 +877,18 @@ CREATE TABLE suggestions (            -- the inbox (#233, decision 57)
                                                --   split: plain text, split:<first row of
                                                --   the bank row's correction chain>;
                                                --   trade_rule: sha256 of the account, the
-                                               --   text's blind index and the direction
+                                               --   text's blind index and the direction;
+                                               --   split_backing: plain text, split_backing:
+                                               --   <split's correction root>:<line account>:
+                                               --   <line amount>:<sorted bank identities of
+                                               --   the rows: each lineage's content hash,
+                                               --   so a purge and replay keep it> (a sha256
+                                               --   past 8 rows)
   source                  TEXT NOT NULL,       -- detected | agent | account_added |
                                                --   confirm (a manual transfer confirm, 0030)
                                                --   | mark (a securities-trade mark, 0058)
+                                               --   | automatic (0085, decision 180: an
+                                               --   automatic split attach, written accepted)
   detector                TEXT,
   detector_version        INTEGER,
   confidence              NUMERIC(4,3),        -- deterministic evidence score, 0..1;
@@ -741,7 +904,7 @@ CREATE TABLE suggestions (            -- the inbox (#233, decision 57)
   draft_enc               BYTEA NOT NULL,      -- Fernet over the kind's typed draft:
                                                --   ScheduleDraft | TransferLinkDraft | MatchDraft
                                                --   | TransferPairDraft | SplitDraft
-                                               --   | TradeRuleDraft
+                                               --   | TradeRuleDraft | SplitBackingDraft
   evidence_enc            BYTEA,               -- Fernet over {occurrences, cadence, ...};
                                                --   transfer_link: the confirmed pairs;
                                                --   transfer_pair: the pair;
@@ -883,11 +1046,19 @@ CREATE TABLE position_events (
   -- basis or cash.
   split_numerator   INTEGER,
   split_denominator INTEGER,
-  in_lieu_of        UUID REFERENCES position_events(id)
+  in_lieu_of        UUID REFERENCES position_events(id),
                                             -- a sell that is a split's cash in lieu of a
                                             -- fractional share (sells only, CHECK
                                             -- position_events_in_lieu_shape); recorded and
                                             -- reversed with the split
+  links_lot_id      UUID REFERENCES lots(id)
+                                            -- 0079, decision 167: a buy that is the purchase
+                                            -- of a lot adopted from a capture (no second lot).
+                                            -- On a buy that is not a reversal only (CHECK
+                                            -- position_events_link_is_buy); set at insert, the
+                                            -- table stays append-only; one STANDING link per
+                                            -- lot, checked by the service under the account
+                                            -- lock (a reversal of the buy releases it)
   -- + shape CHECKs: quantity >= 0 and > 0 off set_quantity and split; price > 0; fees,
   --   cost_basis >= 0; set_quantity carries no price/fees; buy/sell no cost_basis;
   --   proceeds_to on sells only, funded_from on buys only, settle_on and
@@ -907,6 +1078,9 @@ CREATE UNIQUE INDEX position_events_transaction_once
 -- check when a transaction is deleted, and the lookup of a row's trade.
 CREATE INDEX position_events_transaction
   ON position_events (transaction_id) WHERE transaction_id IS NOT NULL;
+-- A captured lot's buy (0079): the standing-link lookup and the foreign key.
+CREATE INDEX position_events_links_lot
+  ON position_events (links_lot_id) WHERE links_lot_id IS NOT NULL;
 
 -- Daily closes (0036, decision 89). Feed-implied prices are computed on read
 -- from feed snapshots and never stored, so there is no 'feed' source.
@@ -980,8 +1154,12 @@ CREATE UNIQUE INDEX holdings_captures_request_once
 -- A tax lot of one position: opened by exactly one event (a buy with a lot,
 -- a vest) or adopted from exactly one capture (lots_one_origin). Never
 -- deleted (trigger lots_guard): identity columns are immutable, the
--- reference may be set once, a void is final; basis changes only through
--- the audited service while no live disposition draws on the lot.
+-- reference may be set once and so may the plan (0079, decision 167: a
+-- capture meeting a buy's plan-less lot halfway gives it the broker's plan;
+-- plan_bidx set from NULL once, never changed or cleared, never on a voided
+-- lot; lots_natural_uniq guards the slot), a void is final; basis changes
+-- only through the audited service while no live disposition draws on the
+-- lot.
 CREATE TABLE lots (
   id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   position_id        UUID NOT NULL REFERENCES positions(id),
@@ -994,7 +1172,8 @@ CREATE TABLE lots (
   acquisition        TEXT NOT NULL,       -- buy | rsu_vest | plan_purchase | espp_purchase
                                           -- | transfer_in | drip | gift | unknown
   plan_enc           BYTEA,               -- Fernet plan / source label (narrative)
-  plan_bidx          TEXT,                -- HMAC(blind_index DEK, 'lot_plan' + normalized)
+  plan_bidx          TEXT,                -- HMAC(blind_index DEK, 'lot_plan' + normalized);
+                                          -- set once from NULL (0079)
   external_ref_enc   BYTEA,               -- Fernet broker lot reference (an account identifier)
   external_ref_bidx  TEXT,                -- HMAC(blind_index DEK, 'lot_ref' + ref)
   ordinal            INTEGER NOT NULL CHECK (ordinal >= 1),
@@ -1108,6 +1287,10 @@ CREATE TABLE events (              -- durable; subscribers can replay
                                 --   forecast shortfall key) filter on it, since a JSONB
                                 --   path over ciphertext can't. NULL when there is none.
 CREATE INDEX events_dedup_key ON events (dedup_key);
+CREATE INDEX events_entity ON events (entity_id, type) WHERE entity_id IS NOT NULL;
+  -- 0088 (decision 184): an admin webhook's "was I told about an earlier
+  -- version of this row" and a row's "did my predecessor announce a posting"
+  -- look events up by the row.
 
 CREATE TABLE webhook_subscriptions (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1118,7 +1301,24 @@ CREATE TABLE webhook_subscriptions (
   -- Fan-out watermark over events.at (issue #219, migration 0024, decision
   -- 54): scans start here; a new subscription (DEFAULT now()) receives no
   -- historical backlog — GET /events replay covers history.
-  cursor_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  cursor_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Filters, corrections, an authorization header and the OpenClaw preset
+  -- (#1014, migration 0088, decision 184). The *_enc values are Fernet bytes
+  -- the code opens itself, so one that does not decrypt never fails loading
+  -- the row; rotate-key re-encrypts them.
+  kind        TEXT NOT NULL DEFAULT 'generic' CHECK (kind IN ('generic', 'openclaw')),
+  filters_enc BYTEA,                 -- account, category, min/max amount, direction, text terms
+  include_corrections BOOLEAN NOT NULL DEFAULT false,  -- true on every row 0088 found
+  auth_header_name TEXT,             -- sent with every delivery, beside the signature
+  auth_header_value_enc BYTEA,       -- never returned, logged or audited
+  openclaw_enc BYTEA,                -- agent, deliver, channel, to, instruction (not the token)
+  cursor_id   UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+                                     -- with cursor_at, a judged subscription's (at, id) keyset
+  watching_since TIMESTAMPTZ NOT NULL DEFAULT now(),  -- created, or last turned back on
+  event_type_starts JSONB NOT NULL DEFAULT '{}',  -- {type: instant or null}: where a type an
+                                     --   edit added starts; "*" for every type not named
+  CHECK ((auth_header_name IS NULL) = (auth_header_value_enc IS NULL)),
+  CHECK ((kind = 'openclaw') = (openclaw_enc IS NOT NULL))
 );
 
 CREATE TABLE event_subscriptions (  -- MCP Events webhook subscriptions (#721, migration 0070, decision 150)
@@ -1145,14 +1345,34 @@ CREATE TABLE event_subscriptions (  -- MCP Events webhook subscriptions (#721, m
                                                 -- retired: its event type left the catalog or its
                                                 --   arguments no longer fit; faulted: unreadable row
   last_delivery_at      TIMESTAMPTZ,
-  last_error            TEXT,                   -- a category: timeout, http_4xx, ... (never a response body)
+  last_error            TEXT,                   -- a category: timeout, http_4xx, ... (never a response body);
+                                                --   internal_error when a database error of Purser's own
+                                                --   keeps the job from serving it (#735)
   failed_since          TIMESTAMPTZ,
+  unreadable_since      TIMESTAMPTZ,            -- when the delivery job first could not read or judge the
+                                                --   row (#735, migration 0073): held while set (nothing
+                                                --   fanned out or sent), cleared when it reads again,
+                                                --   ended 'faulted' 24 hours after it (decision 150)
   created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
   refreshed_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK ((status = 'active') = (ended_at IS NULL AND end_reason IS NULL))
 );
+-- Ended rows are pruned after delivery_retention_days (webhooks.prune_daily, decision 150).
 CREATE INDEX event_subscriptions_live ON event_subscriptions (status, expires_at);
 CREATE INDEX event_subscriptions_callback ON event_subscriptions (callback_key);
+
+CREATE TABLE event_callback_requests (  -- receivers agents asked for (#781, migration 0074, decision 159)
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_id       UUID NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+  origin         TEXT NOT NULL,           -- exact https origin, ASCII, as the allowlist compares it
+  status         TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'dismissed')),  -- an allowed request is deleted
+  asks           INTEGER NOT NULL DEFAULT 1 CHECK (asks >= 1),
+  first_asked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_asked_at  TIMESTAMPTZ NOT NULL DEFAULT now(),  -- lapses 30 days after this
+  UNIQUE (token_id, origin)
+);
+CREATE INDEX event_callback_requests_origin ON event_callback_requests (origin);
 
 CREATE TABLE webhook_deliveries (   -- per-subscription delivery log + retry state
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1165,11 +1385,30 @@ CREATE TABLE webhook_deliveries (   -- per-subscription delivery log + retry sta
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_attempt_at TIMESTAMPTZ,
   response_status INT,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),  -- when it was queued; a replay that queues an
+                                    -- MCP row again sets it again (#735)
+  unreadable_since TIMESTAMPTZ,     -- first attempt that could not build it because a stored value did not
+                                    -- decrypt under a key matching the database (0076, decision 162): passed
+                                    -- (failed) only after 24 h and 5 attempts; cleared when it reads again,
+                                    -- kept on a passed row (a skipped event, not a refused one)
+  match_pending   BOOLEAN NOT NULL DEFAULT false,  -- a row queued before its filters could be applied
+                                    -- (the event did not decrypt at fan-out, 0076; admin rows too since 0088):
+                                    -- applied on delivery; an MCP row whose event does not match is closed unsent
+                                    -- (failed, never deleted), an admin row is deleted (decision 184);
+                                    -- it rewrites only a failed row, never a delivered one; the downgrade
+                                    -- fails such rows still pending
+  skipped_at      TIMESTAMPTZ,      -- set only when the unreadable rule passed it (0076), with its audit row:
+                                    -- what skippedEvents and the admin list count; a replay clears it
   UNIQUE (subscription_id, event_id)
 );
+-- Finished rows (delivered | failed) are pruned after delivery_retention_days; a pending row
+-- never, and an admin webhook's rows only for events before its cursor_at (decision 150) and
+-- more than 7 days old by the database clock (decision 184: the row is what tells a webhook it
+-- was told about a row a correction restates).
 CREATE UNIQUE INDEX webhook_deliveries_event_subscription_event
   ON webhook_deliveries (event_subscription_id, event_id) WHERE event_subscription_id IS NOT NULL;
+CREATE INDEX webhook_deliveries_unreadable ON webhook_deliveries (event_subscription_id, status)
+  WHERE unreadable_since IS NOT NULL;  -- the admin list's counts and a renewal's skippedEvents (0076)
 
 CREATE TABLE net_worth_daily (      -- materialization of §8's formula (watermark-driven, §3.5)
   as_of       DATE NOT NULL,
@@ -1242,6 +1481,117 @@ CREATE TABLE brokerage_true_ups (  -- balance true-ups (§7.4, decision 119), 00
 -- The register labels a row of this table "Balance adjustment (invested
 -- cash)" (TransactionOut.balance_adjustment).
 
+-- The share movements a provider states (issue #688 slice 2, migration 0087,
+-- decision 183, §7.7): Plaid's investment transactions that move shares.
+-- APPEND-ONLY: a BEFORE UPDATE trigger (share_movements_immutable, the shape
+-- of position_events_immutable) refuses every edit; deleting the account
+-- deletes its movements. Not position_events: those are the hand-tracked
+-- accounts' (decision 88), which record none. Recorded for every mapped
+-- feed-holdings account as soon as a whole answer arrives, whether or not
+-- its cash rows can land. Read by slice 3's rebuilt history, not by any
+-- balance in slice 2.
+CREATE TABLE share_movements (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id       UUID NOT NULL REFERENCES accounts(id),
+  kind             TEXT NOT NULL CHECK (kind IN
+                   ('buy', 'sell', 'transfer_in', 'transfer_out', 'split', 'adjustment',
+                    'cancel')),
+  occurred_on      DATE NOT NULL,     -- the order's date (transaction_datetime) when
+  occurred_at      TIMESTAMPTZ,       -- stated, else posted_on; the instant as stated
+  posted_on        DATE NOT NULL,     -- Plaid's date: the posting (settlement) date
+  symbol           TEXT NOT NULL,     -- as the account's snapshots spell it
+  security_ref     TEXT,              -- the provider's security id (an external id):
+                                      -- what a reader keys on (the catalog changes)
+  quantity         NUMERIC(20,6) NOT NULL,  -- signed; half-even at this scale only here
+  price            NUMERIC(20,6),
+  amount           NUMERIC(20,4),     -- the provider's cash amount, ledger sign, as stated
+  fees             NUMERIC(20,4),     -- separate evidence: never folded into amount
+  currency         TEXT,
+  provider_type    TEXT,              -- Plaid's type and subtype, as stated
+  provider_subtype TEXT,
+  cash_identity    TEXT NOT NULL,     -- its cash row's transactions.content_hash (the
+                                      -- keyed hash of "plaid|<id>"): the link is read
+                                      -- through it, so a cash row that lands later, or
+                                      -- is purged and replayed, is still found
+  cancels_id       UUID REFERENCES share_movements(id), -- a cancellation names its movement
+  review           TEXT CHECK (review IN          -- held for a person (resolutions below)
+                   ('type_missing', 'type_unknown', 'no_security', 'unresolved_cancel',
+                    'amount_sign')),
+  source           TEXT NOT NULL CHECK (source IN ('plaid')),  -- widened for a file or a person
+  identity_hash    TEXT NOT NULL UNIQUE,  -- keyed hash of "plaid-movement|<Plaid's row id>"
+  raw_fetch_id     UUID NOT NULL REFERENCES raw_fetches(id),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  CONSTRAINT share_movements_sign CHECK (
+    (kind IN ('buy', 'transfer_in') AND quantity > 0)
+    OR (kind IN ('sell', 'transfer_out') AND quantity < 0)
+    OR (kind IN ('split', 'adjustment') AND quantity <> 0)
+    OR kind = 'cancel'),
+  -- A resolved cancellation names its movement and takes back its quantity
+  -- (the two sum to nothing); an unresolved one names none and moves nothing.
+  CONSTRAINT share_movements_cancel_shape CHECK (
+    (kind = 'cancel') = (cancels_id IS NOT NULL OR review IS NOT DISTINCT FROM 'unresolved_cancel')
+    AND (review IS DISTINCT FROM 'unresolved_cancel'
+         OR (kind = 'cancel' AND cancels_id IS NULL AND quantity = 0))),
+  CONSTRAINT share_movements_price_nonnegative CHECK (price IS NULL OR price >= 0)
+);
+CREATE UNIQUE INDEX share_movements_cancelled_once
+  ON share_movements (cancels_id) WHERE cancels_id IS NOT NULL;
+CREATE INDEX share_movements_account ON share_movements (account_id, occurred_on);
+CREATE INDEX share_movements_cash ON share_movements (cash_identity);
+CREATE INDEX share_movements_review ON share_movements (account_id) WHERE review IS NOT NULL;
+
+-- A person's resolution of a movement held for review (#688 slice 2): an
+-- unresolved cancellation names the movement it cancels ('cancels': neither
+-- counts, its cash row imports) or is accepted as cash only ('cash_only': its
+-- cash row imports as stated); anything else is 'acknowledged'. APPEND-ONLY
+-- (the same trigger function); slice 3 reads the head of each movement's
+-- chain, a 'cancels' head as it reads cancels_id.
+CREATE TABLE share_movement_resolutions (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  movement_id    UUID NOT NULL REFERENCES share_movements(id) ON DELETE CASCADE,
+  action         TEXT NOT NULL CHECK (action IN ('cancels', 'cash_only', 'acknowledged')),
+  cancels_id     UUID REFERENCES share_movements(id) ON DELETE CASCADE,
+  supersedes_id  UUID UNIQUE REFERENCES share_movement_resolutions(id) ON DELETE CASCADE,
+                                -- a later resolution replaces an earlier one; the
+                                -- current one is the head (nothing supersedes it)
+  note_enc       BYTEA,         -- Fernet, like every note a person writes
+  actor_token_id UUID REFERENCES api_tokens(id) ON DELETE SET NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  CONSTRAINT share_movement_resolutions_cancels
+    CHECK ((action = 'cancels') = (cancels_id IS NOT NULL)),
+  CONSTRAINT share_movement_resolutions_not_itself CHECK (supersedes_id IS DISTINCT FROM id)
+);
+CREATE UNIQUE INDEX share_movement_resolutions_first
+  ON share_movement_resolutions (movement_id) WHERE supersedes_id IS NULL;
+
+-- A feed-holdings brokerage account's opening cash (issue #688 slice 2,
+-- migration 0087, decision 183, §7.7): the cash it held before its first
+-- delivered row. One per account; set when its cash rows first land.
+CREATE TABLE brokerage_opening_cash (
+  account_id     UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  transaction_id UUID REFERENCES transactions(id) ON DELETE SET NULL,
+                                -- the entry as it stands (its chain's head): account vs
+                                -- equity.opening_balances, posted, origin system;
+                                -- NULL while amount is 0 and none was posted
+  raw_fetch_id   UUID NOT NULL REFERENCES raw_fetches(id),  -- the fetch it was derived from
+  anchor         TEXT NOT NULL CHECK (anchor IN ('broker', 'ledger')),
+  balance_date   DATE NOT NULL,           -- B: the day the anchor describes
+  reported       NUMERIC(20,4),           -- broker: the broker's balance that day
+  holdings_value NUMERIC(20,4),           -- broker: its holdings, as every reader values them
+  target_cash    NUMERIC(20,4) NOT NULL,  -- broker: reported - holdings_value (agreed with
+                                          -- Plaid's reported cash within the cent); ledger:
+                                          -- Purser's own cash on B before the rows landed
+  amount         NUMERIC(20,4) NOT NULL,  -- target_cash - every live row dated on or
+                                          -- before B, now
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT brokerage_opening_cash_target CHECK (
+    (anchor = 'broker' AND target_cash = reported - holdings_value)
+    OR (anchor = 'ledger' AND reported IS NULL AND holdings_value IS NULL))
+);
+-- The register labels the entry "Opening cash" (TransactionOut.opening_cash;
+-- starting_balance is true too: both book to equity.opening_balances).
+
 CREATE TABLE account_starting_balances (  -- a starting balance from the bank (§7.5,
                                           -- decision 123), 0059; one per account
   account_id     UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
@@ -1289,6 +1639,37 @@ CREATE TABLE account_reconciliations (  -- statement-balance claims (§3.7, deci
   CONSTRAINT account_reconciliations_adjustment_shape
     CHECK ((adjustment = 0) = (adjustment_tx_id IS NULL))
 );
+
+CREATE TABLE ai_category_asks (   -- one AI provider answer about one transaction's
+                                  -- category (§11.1, decision 161), 0075
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  transaction_id UUID NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+                                -- the row that was asked: a posted row the answer
+                                -- corrected keeps the ask, its replacement has none
+  asked_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ledger_day     DATE NOT NULL,           -- the ledger day (§2) the ask counts against
+  provider       TEXT NOT NULL,           -- ai_provider and ai_model when it was asked
+  model          TEXT NOT NULL,
+  trigger        TEXT NOT NULL CHECK (trigger IN ('auto', 'request')),
+                                -- auto: the categorization pass, which ai_daily_limit
+                                -- bounds; request: POST /categorize/ask, which it does not
+  outcome        TEXT NOT NULL
+                 CHECK (outcome IN ('applied', 'unchanged', 'below_confidence',
+                                    'no_answer', 'refused')),
+  suggested_path TEXT,                    -- the offered entry the model chose: a category
+                                          -- path, or [account.path]
+  confidence     DOUBLE PRECISION,        -- the model's own figure, as it gave it
+  CONSTRAINT ai_category_asks_answer_shape
+    CHECK ((suggested_path IS NULL) = (confidence IS NULL)
+           AND (suggested_path IS NULL) = (outcome = 'no_answer'))
+);
+-- + INDEX ai_category_asks_transaction (transaction_id, provider, model): "was
+--   this row already asked with the current provider and model?"
+-- + INDEX ai_category_asks_auto_day (ledger_day) WHERE trigger = 'auto': the
+--   day's count.
+-- No payee, description or amount is stored. A provider failure (transport,
+-- timeout, a non-200 answer, a malformed envelope) is not an answer and writes
+-- no row. Rows are never updated; they go with their transaction.
 
 CREATE TABLE budgets (            -- tracking budgets (§3.8, decision 143), 0067
   id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1351,6 +1732,12 @@ CREATE INDEX budget_lines_account ON budget_lines (account_id);  -- the category
 CREATE TABLE audit_log (
   id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- 0083 (#824 round 3): the order rows were written in. `at` is the writing
+  -- transaction's start (every row it writes shares it) and `id` is random,
+  -- so "the latest categorization" orders by (at, seq)
+  -- (`audit.latest_first`). NULL on rows written before 0083: the column was
+  -- added without a default so the table is not rewritten.
+  seq              BIGINT DEFAULT nextval('audit_log_seq'),
   actor_token_id   UUID REFERENCES api_tokens(id),
   action           TEXT NOT NULL,
   entity_type      TEXT NOT NULL,
@@ -1482,6 +1869,10 @@ Beyond ASCII, ltree defers to the database locale; text the validator admits
 but the locale refuses (any non-ASCII label under a C-locale database, a bare
 combining accent) meets a narrow ltree-refusal handler — 422 over REST, a
 clean tool error over MCP — which is a backstop, never the primary check.
+Any other database error a tool did not anticipate answers over MCP with the
+server's one-line reason only (`the database refused this request (...)`),
+never the statement, its parameters or the failing row (#728); over REST it
+stays a 500 with no detail.
 
 The set is **curated and finite** (issue #110): Purser ships a default
 hierarchy (`purser/core/categories.py`, 102 nodes whose structure is adapted
@@ -1536,16 +1927,40 @@ choice it can be changed back from when a person, an agent or a rule marked
 it (decision 119), and "Balance adjustment (invested cash)" for a true-up
 (`balance_adjustment`).
 
+**One balance-adjustments category, never spending (decision 182).** `expenses.reconciliation_adjustments`
+(`ledger.BALANCE_ADJUSTMENTS_PATH`) is where a reconcile posts its difference
+(§3.7) and where a file import books the lines its request names
+balance-only (§7.2): a loan's first balance and payoff, a reconcile plug, a
+cash plug. It stays an ordinary expense category (a person may choose it,
+rows in it are edited like any row, decision 141's review rule for a
+reconcile's own adjustment is unchanged, an imported line is never flagged),
+but it corrects the record of a balance, so it is never spending or income:
+`reporting.category_legs` and `spending_baseline` leave its subtree out
+unless the caller names that subtree itself, so the spending summary, its
+months and payees, category rollups, budgets' actuals, unbudgeted and
+income-against-spending figures (`budgets`, through `category_totals`), the
+Spending page, the Overview and the MCP tools never count it; the read
+model's `v1_spending_by_category_month` leaves it out (migration 0086). It
+is never silently dropped: the spending summary, a category rollup and a
+budget view carry `balance_adjustments` (`{category, total,
+transaction_count}`, in the report's sign) beside their totals, and a budget
+line on it is refused. Its rows stay in the ledger on their dates, so every
+balance is unchanged. Payee memory never learns it and the AI categorizer is
+never offered it (#1006): a payee whose adjustment lines (a loan's first
+balance and payoff under the lender's name) taught it would send that payee's
+next row there, out of spending and never asked about; only an import's
+request, a reconcile or a person puts a line there.
+
 ### 3.3 Hybrid ledger: flat outside, double-entry inside
 
 API/MCP clients submit the flat form:
 
 ```json
-{ "account": "citicard", "date": "2026-07-01", "amount": -14.00,
+{ "account": "card", "date": "2026-07-01", "amount": -14.00,
   "payee": "Chipotle", "category": "expenses.dining" }
 ```
 
-The server expands it to a balanced posting pair (`citicard −14.00`,
+The server expands it to a balanced posting pair (`card −14.00`,
 `expenses.dining +14.00`). Transfers are one transaction with two real-account
 postings (a split loan payment adds exactly one category posting — below).
 Reads return the flat view by default; a `postings` detail is available on
@@ -1668,8 +2083,100 @@ a row lock.
   backing candidates (`GET /transactions/{id}/split/candidates`) are the
   eligible rows on the account within `BACKING_WINDOW_DAYS` = 7 of the row
   (the reconciler's `PENDING_MATCH_WINDOW_DAYS`), nearest amount first.
-  Nothing backs a line automatically: a row that arrives after the split is
-  backed by editing the split (or a "split like last time?" card names it).
+- **A row that arrives later (decision 180, amending 118).** A row that is
+  the other side of an unbacked line is **attached**: merged into the split
+  without rewriting it (`splits.attach_rows`) — a backing row changes no
+  posting of the split, since the line's leg on that account is the same
+  backed or not, so it is just the void-with-lineage the posted guard
+  allows, with no correction pair. Each attached row writes a
+  `transaction.split_backing_added` event (line, row, prior status,
+  `automatic`), read by `_prior_statuses` and `_event_lines` like
+  `split_backing_posted`, so un-split restores it with its status and hash;
+  a **detach** (`splits.detach_rows`) is the exact mirror (decision 29's
+  resurrect, a `transaction.split_backing_removed` event, the split
+  untouched). A re-split whose lines equal the current lines (target,
+  amount, memo, in order) and differ only in `backing_ids` attaches and
+  detaches with no correction pair: the split keeps its id. *Who may back
+  what* (`split_backing`): a line of a live split head a person or an agent
+  made, dated within the last 30 days, still unbacked; a row that passes
+  `_check_backer` on the line's account, with a nonzero leg, within ±7 days
+  (`BACKING_WINDOW_DAYS`) of the split. A single row backs a line only when
+  its leg equals the line's exactly; partial amounts never do. Whether a
+  bank line is free to back is ONE rule, `splits.backer_refusals`, which
+  `_check_backer` (explicit `backing_ids`, a card's accept),
+  `backing_candidates` (the editor's list, the split card's exact row) and
+  `split_backing.eligible_rows` (the automatic step, the cards' offer,
+  re-check and withdrawal, so the true-up's hold) all read: the row carries
+  a bank line; no live match sits on ANY row of its correction chain
+  (`matching.rows_holding_a_match`: settling a hand entry or a bill corrects
+  the bank row and leaves the match on the corrected original, decision
+  177, so the live row alone looks unmatched); and the line's account's
+  starting balance (§7.5) can follow the attach — the split and the row
+  both dated before its horizon, or both on or after it with the split's
+  line not yet in the ledger when the starting balance was set
+  (`starting_balance.counted_for_line` on the split; cannot tell counts as
+  counted). Otherwise the starting balance, derived from sums taken when it
+  was set, would keep the line's amount once while the attach removed the
+  row, and the account would read the line's amount off the bank for good;
+  the explicit backing is refused naming the remedy (remove the starting
+  balance, back the line, set it again, which counts the ledger as it is
+  then) (#977, the release review of #627).
+  **Automatic attach is opt-in**: the household setting
+  `split_backing_auto_attach` (env `PURSER_SPLIT_BACKING_AUTO_ATTACH`,
+  runtime-editable, Settings -> General -> Split lines) is **off** by
+  default, and then every case — the exact, unique row included — is a
+  `split_backing` card (§6), one click to accept.
+  `split_backing.attach_arrivals` — in `import_fetch` after the per-account
+  imports, `reconcile_vanished_pendings` and `carry_posted_backers`, before
+  `auto_link_pass`, so before the caller's drift check and true-up too, and
+  first in the daily job (before `run_matching`) — first takes back recent
+  automatic attaches (below), then, only with the setting on, attaches a row
+  on its own only when it is **posted** (a pending that later posts for
+  another amount would leave the merged pending as the backer), the one
+  exact row for the line, the line is the only unbacked line it is exact
+  for (two equal lines are two lines), the transfer planner finds no
+  counterpart for it (any `candidate_pairs` row, pending included, and any
+  row `plan_auto_links` would absorb or merge), no other live, unsplit row
+  from the split's payer (the payee's alias group) on the split's own
+  account is as near in date to it as the split is (that paycheck probably
+  owns it: weekly pay whose earlier line still waits), and no rejected
+  `split_backing` card names that line and row (under the row's own bank
+  identity or an earlier one of its bank line: a pending rejected before it
+  posted stays rejected), and no voided row (`voids.voided_clause`). Every
+  backing writer — split and re-split, un-split, the pending carry, the
+  automatic step and its re-check, a card's accept and undo — locks the
+  split row first, its rows after, and then the `split_backing` card it
+  decides (`FOR UPDATE`, read afresh: a reject or an accept that committed
+  meanwhile stands, so a row is attached exactly when its card says
+  accepted; a person's reject locks only the card), the automatic step, the
+  re-check and the automatic passes' withdrawal taking each with
+  `skip_locked` (a held split, row or card is left for the next pass, so
+  they never wait for a person), and reads
+  the backing again under that lock (the LOCK ORDER comment in `splits`): the
+  automatic step re-reads the line (index, target, amount) and requires it
+  still unbacked, a card's accept resolves again, a re-split and an
+  un-split read `current_backers` after locking, an undo and the re-check
+  read the attached rows again; and `detach_rows` refuses a row that no
+  longer backs the split, so no row is restored twice and no line backed
+  twice now that a backing-only re-split keeps the split's id. The attach is recorded as a `split_backing` card written
+  accepted (`source = automatic`). For `RECHECK_DAYS` = 7 after it, every
+  sync and daily job asks whether the transfer planner would pair the
+  merged row if it were standalone (its transfer counterpart arrived a sync
+  later), with the candidate list's own pairing (`candidate_pairs(extra=…)`,
+  income credits and suppressed pairs ruled out as there); if so the row is
+  detached exactly, without a rejection, its card re-opens for the person
+  marked `taken_back` (never attached on its own again, only by the
+  person), and `transaction.split_backing_removed` carries reason
+  `transfer_counterpart` (`whats_new.splits_unattached`); this runs
+  whatever the setting says. A detach — Undo, a backing-only re-split that
+  drops the row, or a lines-changing re-split that drops it — marks the card
+  for that line and those rows rejected (created rejected when none
+  exists), so nothing attaches them again; an explicit re-split naming rows
+  accepts the open card for exactly them, and every write re-checks the
+  open cards (`withdraw_stale`). Memory is keyed on each row's bank
+  identity (the content hash its lineage holds), so a detach survives a
+  purge and replay of the row's account. A zero-amount row is never
+  eligible and never listed as a candidate.
 - **Pending backing rows.** A bank pending may back a line (one 401(k) feed
   sends pending-forever rows, one per fund). Merged, it is void, so the
   pending lifecycle never sees it. If the bank posts it under the same
@@ -1685,7 +2192,10 @@ a row lock.
   `splits.unsplit_transaction` removes one: explicit, write scope (never
   token-less), audited (`transaction.split` / `transaction.unsplit`, on the
   correction pair for a posted row) and evented (`transaction.split`,
-  `transaction.unsplit`, `transaction.split_backing_posted`; the split event
+  `transaction.unsplit`, `transaction.split_backing_posted`,
+  `transaction.split_backing_added`, `transaction.split_backing_removed`;
+  attach and detach audit `transaction.split_attach` / `transaction.split_detach`
+  on the row; the split event
   records each line's backing rows and their prior statuses, which un-split
   restores). A posted row is split, re-split and un-split through reversal +
   replacement (`reverse_and_replace_with_specs`): the content hash stays on
@@ -1709,7 +2219,12 @@ a row lock.
 - **Presentation.** `TransactionOut.category_path` is null, `split_lines` is
   the line count (category and account lines) and `split_account_path` the
   own account; seen from a line's account the row shows that leg. The detail
-  adds `split.lines` (target, kind, amount, memo, `backing_ids`); MCP
+  adds `split.lines` (target, kind, amount, memo, `backing_ids`, and on an
+  account line `unbacked`, `backed_automatically {at, suggestion_id}` and the
+  `suggestion_id` of an open `split_backing` card; decision 180), and the
+  register list's `split_unbacked` badges a person's or agent's split whose
+  line on a bank-connected account has no row more than 7 days after its
+  date ("no matching row yet"); MCP
   `search_transactions` rows carry `split: n` instead of `category`, and
   `get_transaction` the lines in the shape `split_transaction` takes;
   `readmodel.v2_transactions_flat` reports a split's own leg, `category_path`
@@ -1765,7 +2280,7 @@ path, and never a category's (§3.2).
   classifies each account by the sign of its value, behaviour keys off
   `type` — so `assets` ↔ `liabilities` or a new root is a pure relabel.
   Everything the ledger stores refers to accounts by id (postings,
-  schedules, rules, memories, reconciliations, valuations, holdings), so
+  schedules, rules, reconciliations, valuations, holdings), so
   history and balances follow untouched: a move marks no balances (§3.5).
   The one place a real account's path is stored as live input — an **open
   suggestion's typed draft** (decision 57) — is re-pointed in the same
@@ -1797,6 +2312,16 @@ path, and never a category's (§3.2).
   pools (transfer pairing/absorb, schedule materialization, shortfall scans,
   auto-categorization) skip closed accounts so no job crashes on the chokepoint.
   **Corrections to a closed account's history require reopening it first.**
+  `ledger.close_account(closed_on=…)` (issue #810, decision 168) closes as of
+  a past ledger day: `closed_at` is stamped at noon of that day in the
+  household zone (never later than now), so net worth stops counting the
+  account's valuations and holdings from then (§8). It is refused in the
+  future and before the account's last pending or posted transaction. The
+  Quicken import's `close_closed` passes it (§7.2), and so does
+  `POST /accounts/{id}/close` with `as_of` (decision 173); without it the
+  REST close and every other caller stamp now, as before. A closing
+  adjustment, or a hand-valued asset's closing value change, is dated
+  `closed_on` when one is given, so nothing is dated after the close.
 - **Reopen** — clears `closed_at`; the account accepts writes (and corrections)
   again, and can be remapped through the normal feed map path.
 
@@ -1837,7 +2362,10 @@ posted at its old date (demoted from chain head, never voided), so inside
 [old, new) a sum-over-all-rows figure (`net_worth_at`) still counts the
 original while the heads-only register does not — deliberate: the
 correction asserts what was always true. Virtual accounts are excluded (a
-category cumsum is meaningless).
+category cumsum is meaningless). A voided posted row (§4, decision 174) is a
+correction to zero: its zero head is the chain head and stores a delta of 0,
+so the register's running balance, every sum and net worth agree with no
+special code; restore is one more correction.
 
 **`balance_watermark`** is a singleton with two independent dirty cursors,
 LEAST-updated transactionally by every balance-affecting writer
@@ -1907,80 +2435,19 @@ decision 37's register semantics, **including** the documented heads-only
 divergence from `net_worth_at` inside a date-edited correction's
 `[old_date, new_date)` window.
 
-### 3.6 Memories (0.14.x, issue #176, decision 48)
+### 3.6 Memories (withdrawn, issue #744, decision 153)
 
-Short, user-owned notes of financial nuance — *"the monthly $750 to Fidelity
-the child is a 529 contribution"* — that Purser serves to connected agents as
-context. **Rules act, memories inform.** A memory that would
-change what lands in the ledger is a rule in the wrong table.
+Removed. Memories (issue #176, decision 48) were short user-written notes
+served to agents as context ("financial notes" in the docs). Migration 0071
+drops `memories`, `memory_links` and `rules.memory_id`; the MCP tools
+`list_memories`, `propose_memory` and `archive_memory`, the `/memories`
+routes, the `memories` key in `describe()` and in `review_batch` rows, the
+note context in the §11 classifier prompt and the Settings page are gone.
+What a note was for is expressed by a schedule (§5) or a rule, and an agent's
+own memory holds the rest.
 
-**Non-executable by construction.** No code path parses memory text. There is
-no evaluator, no import hook, no scheduler entry that reads one. If a nuance
-should *act*, it graduates into a rule (§5 / decision 46) via
-`rules.memory_id`, and the memory stays as the rationale. Graduation changes
-nothing about the memory: archiving it does not disable its rules, because
-rules are the executable layer and must not change behavior because a note was
-tidied.
-
-**Shape.** `memories.text` (encrypted, §9) plus zero or more `memory_links`
-rows to an account or a payee. Categories *are* accounts (§3.2), so one
-nullable pair covers all three link kinds the feature needs; the API labels a
-link `category` when the target is virtual. Unlinked memories are global. A
-link table rather than nullable FKs because the motivating example — "Amex
-Platinum is paid from example checking" — is about *two* accounts, so a single
-`account_id` column would be wrong on the first real memory.
-
-**Caps** (service-layer, test-pinned): 500 chars per memory, 100 active, 8
-pinned, 25 outstanding drafts. The draft cap is the anti-flood valve: an agent
-proposing drafts cannot fill the table, and neither can an optional authoring
-pass (§11.3).
-
-**Lifecycle.** A memory is created as a `draft` unless the caller passes
-`activate` (#436): `propose_memory` defaults to a draft, and its guidance
-tells the agent to activate only when the user explicitly asked it to
-remember something — an active memory is served as context to every future
-session, and an agent activating memories from untrusted text (bank
-descriptions are merchant-controlled) could persist an injection. A draft is visible in
-the Config UI and via `list_memories(include_drafts=true)` but is **never**
-served — not in `describe()`, not in the default listing, not in
-`review_batch`, not to the classifier. That is what stops an agent (or Purser) writing its own
-future context unasked. Every memory write needs `write`. Archive
-(`archived_at`) is the normal removal path and is reversible; hard `DELETE`
-requires `admin` and is recoverable only within `audit_retention_days`.
-
-**Relevance is exact.** A memory is relevant to a transaction iff one of its
-links is that transaction's real-account id, its category-leg account id, or
-its `payee_id`. FK equality — no substring, no name similarity, no embeddings
-(decisions 35/40). One consequence must be stated because it surprises people:
-**category-linked memories cannot reach the classifier**, since at
-categorization time the category is the unknown being decided. Account and
-payee links (and pinned/global memories) do reach it.
-
-**Serving is budgeted** (guardrail 6). 100 memories is roughly 12k tokens, so
-`describe()` carries a count plus the pinned few (≤8 rows, ≤1,000 chars) and a
-pointer to `list_memories`, which is itself capped (≤25 rows, ≤2,500 chars)
-and reports exact truncation. All-100 is unreachable through any single call.
-Ordering is deterministic — `pinned DESC, updated_at DESC, id` — so a
-truncated payload is stable between calls.
-
-**Staleness is a lint, never an action.** A link to a closed or hidden account
-marks the memory `stale: true` on read (a computed join, no column). Purser
-never edits or archives the user's prose on its own.
-
-**Scope.** Reads need `read` and writes `write`, like every surface (§9; #437
-retired the unredacted-read rule this surface used to carry).
-
-**Naming.** Unrelated to `categorize.payee_memory`, the deterministic
-payee→category history lookup. Neither is renamed; the collision is noted once
-here.
-
-**Authorship.** User- or agent-initiated by default; Purser detects
-deterministic triggers (e.g. "you have recategorized WHOLEFDS → Groceries four
-times") and offers them as *hints* with templated text, computed on demand
-from existing `audit_log` rows — no model, no new tables. When a provider is
-configured and the operator opts in, Purser may also author drafts itself
-(§11.3); the draft gate above is what makes that safe, and the connected-agent
-path remains primary because it has the conversation and is the better author.
+`categorize.payee_memory`, the deterministic payee→category history lookup
+(§11), is unrelated and stays.
 
 ### Home potential-value scenario (#517)
 
@@ -2049,7 +2516,9 @@ that can go stale silently.
   when nonzero, post ONE ordinary flat transaction dated D to the system
   category `expenses.reconciliation_adjustments` (auto-created along its path,
   like close's `expenses.adjustments`), payee "Balance reconciliation",
-  `origin = system`. A posted row on D moves both bases, so the target is
+  `origin = system`. That category is the one balance-adjustments category
+  and is never spending or income (decision 182, §3.2): reports leave it
+  out and show it on its own line. A posted row on D moves both bases, so the target is
   exact in either. The `account_reconciliations` row, the marker
   (`reconciled_through = D`), the `account.reconcile` audit row and the
   `account.reconciled` event commit atomically with it. A zero difference is
@@ -2089,6 +2558,24 @@ that can go stale silently.
   the marker is 409 `reconciliation_out_of_order` (the marker only moves
   forward, so a new adjustment never lands before a recorded claim); a future
   date is 422.
+- **Withdrawal (issue #847, decision 171).** `purser admin
+  withdraw-reconciliation <account> --as-of D` (guarded CLI, dry run by
+  default, `--apply`) removes the claim on D and its adjustment with the
+  adjustment's whole lineage (a recategorization, split or conversion that
+  explained it) through the removal engine of the import purge (§7): the
+  rows are hard-deleted, the claim row deleted first (its foreign key), and
+  `reconciled_through` moves back to the latest claim that remains, or NULL.
+  Refused while later claims of the account exist — each was computed on a
+  ledger holding this adjustment — unless `--include-later` (they are
+  withdrawn too, newest first) or `--keep-later` (they stay, and the dry run
+  shows the difference each will read); and refused while the adjustment was
+  accepted or explained by a person or an agent unless `--include-reviewed`.
+  Links from the lineage to outside rows follow the purge's rules
+  (`--unlink`). A starting balance the adjustment predates gives way (§7.5).
+  Audited `account.reconciliation_withdraw` (every claim's facts, its
+  difference before, the deleted rows, the marker before and after), evented
+  `account.reconciliation_withdrawn` per claim. Never an API: like every
+  hard delete it is an operator's deliberate, backed-up step (decision 34).
 - **Removal.** The guarded delete-account CLI (decision 33) deletes an
   account's reconciliations before its transactions (the adjustment FK), and
   every suggestion naming the account as subject or counterparty, open or
@@ -2179,7 +2666,9 @@ The maths is `purser/core/budgets.py` (mypy strict, no I/O); the service
   (`path <@ line path`), category types only, `pending` and `posted`, dated
   in the window: `ledger.reporting.category_legs`, the conditions
   `spending_summary` and `category_rollup` read, so the reports cannot
-  disagree. Expense lines read spending positive, income lines money received
+  disagree. Those conditions leave the balance-adjustments category out
+  (decision 182): a budget line on it is refused, and the view shows it as
+  `balance_adjustments`, in no line or total. Expense lines read spending positive, income lines money received
   positive (the category-leg sign flipped). Refunds reduce their category;
   transfers are not category postings and never count.
 - **Coverage rule.** A line's actual counts only on days it has a target in
@@ -2339,14 +2828,19 @@ The maths is `purser/core/budgets.py` (mypy strict, no I/O); the service
   (there `scheduled_remaining` is `0.00`: a closed period). No active budget:
   nothing. A status read never emits. Entity `budget`; payload `budget_id`,
   `category` (path), `period`, `level`, `budget`, `actual`,
-  `scheduled_remaining` (decimal strings); no budget name.
+  `scheduled_remaining` (decimal strings); no budget name. With
+  `withhold=amount` (`GET /events`, MCP events/poll, agent webhooks) the
+  line's own `budget` and `scheduled_remaining` are left out, as
+  `budget_status` leaves them out per line; `actual`, the category's
+  spending, is an aggregate and stays (#979).
 - **`whats_new.budget`**: from the window's `budget.threshold` events, one
   line per category and period (`over` wins over an earlier
   `projected_over`), `count` of them, up to three `lines` largest
   `overage` first (`actual` less `budget`, plus `scheduled_remaining` for a
   projected one), `truncated` beyond; each line carries `category`,
   `period`, `level`, `budget`, `actual`, `scheduled_remaining`, `overage`
-  and `budget_id`.
+  and `budget_id`; `withhold=amount` drops `budget`, `scheduled_remaining`
+  and `overage` (which with `actual` gives the target back) (#979).
 - **Read view.** `readmodel.v1_budget_month` (migration 0068, §3.1): the
   amount in effect per budget, category and month, for Grafana and direct
   SQL beside `v1_spending_by_category_month`.
@@ -2354,6 +2848,26 @@ The maths is `purser/core/budgets.py` (mypy strict, no I/O); the service
 ## 4. Transaction lifecycle & immutability
 
 `expected → pending → posted → void`
+
+**Dates** (#1013): one range, 1900-01-01 to 2100-12-31
+(`core.ledger.EARLIEST_DATE` / `LATEST_DATE`), bounds every date a caller
+or a source gives a ledger write; dates Purser computes (a schedule's
+instances, a forecast, an opening cash or a starting balance) and rows a
+SimpleFIN feed states are not checked against it. Refused with a 422 in
+Purser's words ("… must be between 1900-01-01 and 2100-12-31 (got …)"), on
+REST and MCP alike, since each check sits in the service both reach: a new
+row a person or an agent enters (any form: flat, transfer, split, a
+hand-valued asset's change in value), an edit that moves a row's date, a
+reconciliation's `as_of`, a loan valuation's `as_of`, an account close's
+`closed_on` and `on`, a schedule's `dtstart` (create and edit; an `UNTIL`
+inside the rule is not checked) and a card statement's `statement_date`.
+The file readers (Quicken, QIF, CSV: a QIF or CSV refusal names the file's
+line) and Plaid's investment transactions treat such a date as unreadable.
+A correction or a void keeps the date of the row it corrects, so a row
+stored before the bound existed can still be fixed. Date arithmetic on a stored row (the day before an
+account's earliest row, a window back from a row) is clamped at the first
+day Python represents (`core.ledger.days_before`), so no stored date can
+stop an import.
 
 - **expected** — future entries: manual or materialized schedule instances,
   and the rows a QIF/CSV file marks **uncleared** (§7.2, decision 60 — the
@@ -2388,7 +2902,168 @@ The maths is `purser/core/budgets.py` (mypy strict, no I/O); the service
   merge). A bare void of a posted row — no lineage link — is an error, at the
   API (422) and at the database.
 - **void** — dead rows kept for lineage: superseded expecteds, merged transfer
-  halves, vanished pendings, reversal legs.
+  halves, vanished pendings, reversal legs, and pendings a person or an agent
+  voided. (A posted row that should not count is never moved to `void`: it
+  is voided by a correction to zero, below.)
+
+**Void a row that should not count, and restore it (decision 174, issue
+#637).** One verb for pending and posted rows (`POST /transactions/{id}/void`,
+MCP `void_transaction`); an expected row keeps today's skip. A **posted** row
+— a charge the bank delivered twice in a shape the masked-reference and
+re-described-row guards (decisions 44, 74) cannot catch, or a row the bank
+lists only for information (interest itemized beside a loan payment that
+already includes it) — is voided by a **correction to zero**:
+`reverse_and_replace_with_specs` with a replacement whose two legs (the row's
+own account and its category) are `0.0000` in its currency, labelled
+"<description> (voided)", origin the actor (`system` for a replay) — the
+shape decision 103's trade undo writes. No trigger changes: the original
+stays posted and keeps its `content_hash`, so every sync, backfill, refetch
+and map re-import skips that bank line through the ordinary `skipped` path;
+the pair nets to zero in every balance, and the zero replacement is the
+chain head the register shows as VOID. The reason is required on a posted
+row and optional on a pending one: `duplicate` naming `duplicate_of` (a
+live, unvoided chain head on the same account for the same amount, dated
+within 7 days, not the row itself), `information_only`, or `other` with a
+note (encrypted, at most 500 characters). `transaction_voids` (§3.1) records
+it; a void dated on or before an account's `reconciled_through` is allowed
+and answers `reconciliation_affected` (the reconciliation reads stale, as
+any backdated correction makes it, decision 61).
+
+A void is refused, with the remedy in the message, on a row that a live
+match holds anywhere on its correction chain (reject the proposal or unmatch
+the confirmed match, decision 103's wording); a transfer (unlink it, or
+convert it back to a category); a split (remove the split); a recorded
+trade's cash (reverse the trade); a row marked a securities trade (change it
+back to a category first); a true-up, a starting balance, an asset value
+change or any other row with a system leg; a reconciliation adjustment
+(fix the rows, reconcile again); a row with any other shape than one real
+leg and one category leg; a closed account's row; a corrected original (the
+error names the head to void instead) and a reversal leg.
+
+**A void and a match of one bank line exclude each other** (#918). A void,
+a restore and every path that settles a bill against a bank row lock the
+line the same way, `matching.lock_bank_line` (§5's lock order, level 2):
+the correction chain's FIRST row (the bank's own row, which no correction
+changes), then every replacement since (the head among them) by id, after
+any account lock and after the match's expected row. Whichever takes the
+first row first holds the whole line; the other waits on that one row holding no other row
+of the line, so they cannot deadlock, and the waiter then sees what the
+first committed: a void waiting on a match is refused with the match remedy,
+a match waiting on a void is refused as voided. A correction, a merge or a
+split locks only the head and holds nothing else of the line, and the
+matcher's automatic pass takes the line with `SKIP LOCKED` and skips a line
+another writer holds, as it skips any held row, and a line a void took out
+after the pass read its candidates (`RowChanged`), going on with the next
+bill. The void's own checks
+("already voided") and the restore's ("already restored": the record is
+re-read `FOR UPDATE` after the account lock, and the original reloaded)
+run again under these locks, so two requests at once are refused in words,
+never a second copy of the row or a unique-index error.
+
+**Restore** takes the zero head, the original or the voided pending. A
+posted void is corrected back to the original's legs, payee and description
+(original ← reversal ← zero ← reversal ← restored); the restored row takes
+the original's origin (an import's becomes `system`) so every pool treats it
+as it treated the original. A voided pending comes back as a clone, pending,
+with the hash **moved** onto it (decision 29's unlink precedent,
+`transfers.resurrect_original`): the next fetch sees an open pending, and
+the bank posting it under the same identity takes the identity over
+(decision 70). A second restore is refused, also one sent while the first
+is still running; voiding again writes a new record. Both writes keep the
+account's starting balance in step (decision 123): a posted void takes out
+of the stored sums exactly what they hold for the bank line
+(`starting_balance.counted_for_line`, THE rule, §7.5) and the record keeps
+it (`starting_given_*`); a restore puts back exactly that, or the restored
+row when the starting balance was set while the line was
+voided (`starting_taken_*`); a replay's re-application carries it over
+untouched. Where Purser cannot tell what the sums hold for the line, the
+void is refused with the remedy (remove the starting balance and set it
+again) rather than adjusted by a guess. The entry is reseated in the same
+transaction, so a duplicate the starting balance absorbed — the first sync
+delivered it, or a refetch or backfill before the starting balance was set
+— leaves the account agreeing with the bank, whether it was categorized,
+corrected, restored or replayed before. A posted row is never voided as a
+duplicate of a pending (usually that charge posting; the pending lifecycle
+pairs them), nor a row a live void names as its `duplicate_of` (by id, or by
+the kept copy's bank hash after a purge and replay; neither would count).
+
+A voided pending is restored unless the bank has since posted its charge
+under another identity: a posted import row of the same amount within 7
+days written after the void, that no other pending claims (the pending
+lifecycle's own pick, `find_posted_replacement`), while the bank's latest
+fetch no longer lists the pending; restoring then could only double count
+until the next sync paired and voided it again. A row that posted before
+the void is another charge and never blocks it. **A voided pending never
+holds back its posted form**: a void of a pending says "this pending line
+should not count", nothing binding about the charge the bank later posts.
+When the bank delivers a POSTED row under the voided pending's own identity,
+the posted row lands through the pending-to-posted takeover (#282, decision
+70's identity move) exactly as if the pending had been open: the identity
+moves onto it, the pending points at it (`superseded_by`), and the void
+closes as posted (`posted_id`, `restored_at` when, no `restored_by`): nothing
+counts as voided any more, a restore answers that the bank posted it, and the
+vanished-pending pairing works for a kept pending (two pendings of one
+charge, one voided as a duplicate of the other: whichever identity the bank
+posts under, one charge counts). The person is told once:
+`transaction.void_posted` (the posted row, the voided pending) and its
+`whats_new` line `voided_pendings_posted`; if it really is a duplicate, they
+void the POSTED row as a duplicate of the other posted row. The bank's
+re-sends of the voided pending while it is still pending stay voided, and
+only those count in the sync's `skipped_voided`. The voided pending is
+listed with the voided rows (`include_voided`, the register's Show voided)
+and can be restored while the bank has not posted it. A posted void's line
+is unaffected: its posted original keeps its identity, so no copy comes
+back. The sign-change guard follows the same rule: a voided pending's
+flipped posted copy imports, as an open pending's does, reported with
+`voided`.
+
+**THE predicate.** `voids.voided_clause()` — the row is the zero head of a
+live void, the row it voided, the bank line's first row behind that (the
+import row a correction chain starts from: pools that read import rows
+rather than chain heads see that one), or a voided pending — is the one test
+every pool excludes: the matcher's candidates, the transfer pool and its
+counterparts (`bank_line_head_clause`), `list_unmatched(posted)`, schedule
+detection's history (#420), the categorize pass, rules' live rows
+(apply-history, previews, projections), split backing candidates and the
+split suggestion's rows, the pending-to-posted successor pick
+(`find_posted_replacement`, `lineage.open_pending_successors`), the trade
+double-count probe, `whats_new`'s notable lines, and `review.flagged_rows`
+— so a voided zero head never reads as an uncategorized transaction that
+needs review (Needs attention, `review_batch`, the counts), even when the
+original had no category. A new pool calls it too. Write paths meet the zero
+head at `ledger.refuse_corrected` (THE corrected-row check), which refuses it
+with the restore remedy; only the restore itself corrects it. The register
+and `GET /transactions` hide zero heads unless `include_voided=true` (or
+`include_collapsed`). The sign-change guard (§7.1, decision 165) asks the
+same predicate: the flipped copy of a line a person voided (its posted
+original behind the zero row, or a voided pending) is skipped and counted
+like a posted original's, its record and card pair carrying `voided` and
+naming the zero row; a restored pending is an open pending again, whose copy
+imports as the guard decides for any; `trueup.suspect_sign` never names a
+voided row. `voids.voided_ids(session, ids)` answers "is this bank
+line voided" for rows a caller holds (the zero head, the voided row and the
+line's first row; given the whole correction chain, as
+`matching.lock_bank_line` returns it, any row of the line: what every settling path asks, so a match,
+a confirm, a rule's auto-confirm or a proposal naming a middle row of a
+twice-corrected voided line is refused too), and
+`voids.voided_clause(column)` inside a query; every row a live void names carries `void` (reason,
+`duplicate_of`, note, the original's amount, who and when). Events
+`transaction.voided` and `transaction.restored`; audit `transaction.void`
+(the correction), `transaction.void_recorded` (the record),
+`transaction.restore` and `transaction.void_reapplied`.
+
+**Archive repair keeps a void.** `purge-feed-rows` refuses a posted void by
+default (a void is a correction; its dry run lists it under
+`person_corrected` and counts `voids_kept`). With `--include-corrections`
+the guarded delete removes the whole chain but keeps the record, its
+`original_id`, `head_id` and `duplicate_of` NULLed and its account and hash
+kept (a voided pending's record is kept the same way, purged without the
+flag); a record that cannot come back (restored, or no hash) goes. When a
+re-landed row's hash matches an orphaned live record on its account, the
+importer voids it again in the same transaction (`voids.reapply_on_import`:
+system actor, the record re-linked, counted `voids_reapplied` by the replay
+and the sync), so after purge + replay the register reads as before and
+restore still works. `delete-account` deletes the account's records with it.
 
 **Unlink (0.5.0).** Undoing a transfer merge/absorb resurrects each voided
 original as a fresh clone carrying its prior status — and its `content_hash`
@@ -2495,18 +3170,253 @@ term `is:needs-review` (§9); `GET /transactions/review-summary` (counts by
 reason, globally and per real account, plus the unrelated `agent_pending`);
 `review_batch` (REST `GET /transactions/review-batch` and MCP); `describe()`;
 `whats_new` and the digest ("N transactions need review (X with no category,
-Y reconciliation adjustments)", `review.headline`). No client derives the flag
-from origin or category.
+Y reconciliation adjustments)", `review.headline`); Needs attention, whose
+Uncategorized transactions and Reconciliation adjustments types count and
+list the two reasons, and count toward its total only the uncategorized rows
+dated within its look-back window (§10, decision 154: a count, never a mark;
+every row stays listed). No client derives the flag from origin or category.
 
 `review_batch` is lean: newest first, at most 25 rows, each with `id`,
 `date`, `account`, `payee`, `description`, `amount`, `status`, `reason`,
-`category` (null for a split) and the memories linked to its account or payee
-(§3.6), plus `total` and `remaining`. A fixed row leaves the batch by itself;
+`category` (null for a split), plus `total` and `remaining`. A fixed row leaves the batch by itself;
 there is no mark to write.
+
+**A transaction's history (decision 181, issue #981).** One read resource,
+REST `GET /transactions/{transaction_id}/history?cursor=&limit=` (`read`
+scope, `disclose(Emits(payee=True, narrative=True))` with people's and
+tokens' names exempt from the value scrub, `limit` 1–50, default 20) and MCP
+`get_transaction_history(transaction_id, cursor?, limit?)` (default 5, same
+body except that a change leaves out `detail`, `category_source`, `channel`
+and `request_id` when they are null), says who or what created a transaction, when, and
+every later change. It answers exactly when `GET /transactions/{id}` does
+(404 otherwise); the Purser UI's register popover renders only what it
+returns. `purser/history.py` holds it.
+
+- *What "this transaction" covers.* Its bank line's lineage
+  (`purser.lineage`): forward to the row that carries it now
+  (`current_rows`), then back through correction pairs and posted
+  successions to its first sighting (`ancestry`): a pending bank row the
+  bank posted, the original a correction replaced. Any row of that lineage
+  gives the same answer (`transaction_id` is the row asked); a reversal
+  stands for the row it corrected (a row an odd number of `reverses_id` hops
+  from its chain's root). A merge into a transfer, a split's backing rows and
+  a match end a lineage (as they do in `lineage`): a transfer merged from two
+  bank rows has its own history (created by Purser's transfer link or by
+  whoever confirmed it), and a bank row that settled a manual entry lists the
+  settlement as a change, not the entry's own history. Undoing a match
+  carries the expected on as a fresh copy (§5): the `match.unmatch` audit row
+  names the copy in its plaintext `replacement_id`, and its match names the
+  entry (`expected_id`), so the lineage walks from the copy back to the entry
+  (and from the entry forward to the copy): `created` is the entry's, and the
+  changes include the match and its undoing. The link is an audit row, so it
+  is pruned with retention (the copy then starts its own history again) and
+  copies made before it existed have none.
+- *`created`*, from the lineage's first row, never the head: `at` is its
+  `created_at`; `source` follows `origin`: `import` with a feed fetch is
+  `bank_feed` (`feed.provider` from the connection, `feed.connection` the
+  Plaid institution's name when known, else null; `synced_at` the fetch's
+  `fetched_at`); `import` without one is `file_import`, whose archive row and
+  own audit row share the import's database transaction and so its time
+  (`file.format` is the archive's `source`; the actor is the import's, from
+  `{fmt}.import`, or `quicken.investments_import` for a Quicken file's
+  investment import, which archives under `quicken` too); `human`/`agent` is `person`/`api_token` by the creating token's
+  kind; `system`/`rule` is `purser`, its `kind` read from the table that
+  records it (`account_reconciliations.adjustment_tx_id`,
+  `account_starting_balances`, `brokerage_true_ups`, `asset_value_changes`,
+  a schedule instance, a trade's cash, a merge target), with the token that
+  started it as the actor when the row has one. `channel` comes from the
+  creating `transaction.create` audit row: `ui` for a session token, else the
+  call row's `rest`/`mcp` by `request_id`; null once retention pruned it.
+  Everything else in `created` lives on the row and never expires. The
+  `lineage` walks stop after their hop cap (64), which the void and match
+  guards rely on: when a walk stopped with a row still beyond it
+  (`lineage.has_later_row` / `has_earlier_row`), the answer is
+  `may_be_incomplete`, and when that was the walk back, the row it stopped
+  on is not presented as the original: `created` is null (the maker is not
+  known), never a later row's maker (#1003).
+- *`changes`*, newest first by (`at`, `seq`, id), keyset-paged with an
+  opaque cursor: the `kind = 'change'` audit rows about any lineage row
+  (`entity_id`, or `replacement_id`), about a match naming one (`matches`),
+  and the `reconciliation.adjustment_accepted` row about its adjustment.
+  Bookkeeping is left out (the `transaction.create` rows a correction writes,
+  `match.propose`, `match.rescind`, `match.carry`, a merged transfer's own
+  link in the request that created it), and the rows one action writes twice
+  are folded (a void's record and its status change or correction; an
+  `[account]` answer's categorization and its conversion). Each row maps to
+  the contract's `action` with a server-rendered `label` and `detail`:
+  categorizations to `category_set` (from nothing or an uncategorized
+  placeholder) or `category_changed` ("Shopping → Dining", category display
+  names), with `category_source` from the payload's `source`; a correction or
+  in-place edit to the parts that changed (category, payee, amount, date,
+  description; a correction reads its two immutable rows, so payee changes
+  show, an in-place edit its audit shapes, which carry no payee); voids,
+  restores, splits, matches, transfer conversions and links, a pending the
+  bank posted (`transaction.void` with reason `pending_posted`), an accepted
+  adjustment (its note); an action the module does not know is `other` with
+  its name in words, never dropped. The scan reads plaintext columns only and
+  stops at 2,000 rows; only the page's rows are decrypted, and every lookup
+  is one batch per page. A lineage with more than 2,000 change rows reports
+  `may_be_incomplete` (its oldest rows were not read).
+- *Actors and access* (owner decisions 2026-11-30). `user` (display name,
+  else email) goes to every caller who may read the row; `token` (`id`,
+  `name`, `revoked_at` = `expires_at` once passed) only when
+  `admin.service.may_manage_token(caller, token)` (decision 75); a browser
+  sign-in is always `person`, and its `session:<method>:<email>` name is never
+  returned. `is_you` compares users for a person and tokens for an API token;
+  `user.is_you` says whether that person (a token's owner) is the caller's
+  own user, so a client can name another person's token with its owner
+  ("my-agent (Alex's)") without access rules of its own.
+  `can_open_audit_log` is the Audit log's own predicate (admin scope);
+  `request_id` is there for its link.
+- *Retention.* `retention_days` is `audit_retention_days`;
+  `may_be_incomplete` is true when the lineage's first row is older than
+  that (wall clock, as the prune cuts), when the scan cap cut the oldest
+  change rows off, or when a lineage walk stopped at its hop cap.
+- *Privacy.* Details are rendered withhold-aware: under `withhold` a payee
+  becomes its reference, an amount or a description is left out ("Amount
+  changed", "note withheld"), and free text a detail quotes (a description,
+  a void's note, an accepted adjustment's note) loses, when amounts are
+  withheld, the lineage's amounts in every `privacy.amount_forms` spelling
+  (`1200`, `1,200`, `1200.00`, `12.5`: each leg of every lineage row, the
+  rows a match paired with them, and the amounts in the page's edit
+  payloads; `privacy.KnownAmounts`, the scrub the value scrub gives the
+  amounts a call dropped) and every other amount-shaped number; the names a
+  detail quotes (categories, accounts, payees) lose the lineage's amounts
+  too (#1003). `amount` is named in `withheld` when anything was removed. What rendered text returned or left out is noted in
+  `privacy.CallNotes` for the call (`privacy.note`), which the MCP wrapper and
+  the REST middlewares open per call: the left-out fields join the answer's
+  `withheld`, and the returned ones the call row's `data_types` and
+  `identifiable` (§9), so the record of what was shared stays true for text
+  no declared path or key name covers.
 
 ## 5. Matching engine
 
 Expected transactions reconcile against imported posted/pending reality.
+
+**Hand entries (#824).** A row entered ahead of the bank — the register's "Add
+transaction" on an account with a bank feed, or any `expected` row an agent
+creates — is an `expected` row with no `schedule_id` and origin `human` or
+`agent` (`POST /transactions` or `POST /transactions/transfer` with
+`status: expected`; the transfer route also takes a `payee`). A manual
+import's uncleared rows (origin `import`, §7.2) are schedule-less expected
+rows too, but not hand entries. The clone an unmatch leaves of a hand entry
+keeps the entry's origin and `created_by` (its author), and carries the day
+the entry was first entered in `entered_on` (which the late rule reads; its
+own `created_at` is its real creation time, which the search text cache's
+new-row scan needs, decision 135), so it is a hand entry
+again — tagged, listed, waited for and settled as one; the clone of any other
+row is origin `system`. A hand entry moves no balance until the engine settles
+it against the bank's row, exactly as it settles a schedule instance; the
+matched entry is voided under that row. The register offers Mark paid and
+Delete on every schedule-less expected row (uncleared import rows too); Edit
+and the "Manual entry" tag are a hand entry's alone (#981). `GET /transactions?status=hand_entered` selects the open
+ones: with `pending` and `posted` it is the register with its hand entries,
+alone it is those entries. It is a filter value, not a stored status, and
+`status=expected` keeps returning every open expected row. One definition,
+`purser/hand_entries.py`, serves the filter and lateness below.
+
+A transfer waits for the bank (`expected`) only when **both** accounts have a
+bank feed: each bank's row arrives, the import's auto-link pass merges the
+pair, and the engine settles the entry against the merge (or against the
+first side, the settlement following it into the merge). With a feed on one
+side only the engine would settle the entry against that side's one-sided row
+and the other account would never get its side, so **the server refuses it**
+(`hand_entries.refuse_one_sided_transfer`, a `LedgerError`: 422 over REST, a
+tool error over MCP) and its message says what to do instead in the register
+form's words: wait for the fed account's bank row and give it the "Transfer
+to"/"Transfer from" category. One helper, called by `ledger.create_transfer`
+for a hand entry (`POST /transactions/transfer` with `status: expected`, from
+a person or an agent; a file import's uncleared transfer, origin `import`, is
+not refused, which would fail the import) and by `transfers.convert_to_transfer`
+for every schedule-less expected row (the register's category picker, MCP
+`update_transaction` with `category='[account]'`). Schedule instances are not
+this rule's (decision 65). The register's form checks the same thing before
+it sends; with no feed on either side it saves the transfer `posted`. *Known
+limit:* the check runs when the row is made. An expected transfer created
+while both accounts (or neither) had a feed becomes one-sided when a feed is
+connected to, or removed from, one of them later, and nothing re-checks it
+(#824 round 3: not built). The payee is required whenever the form saves
+an `expected` row: payee is the heaviest term of the score below, and without
+it a row the bank posts a day late reaches no tier at all.
+
+**Late.** An open expected row is a late bill (the `late_bills` attention
+type, `late_expected_count`, `list_unmatched`'s `late`, and `bill.late`) once
+its date has passed, with no grace. A hand entry dated on or before the ledger
+day it was created (a purchase entered after the fact) is late only once its
+date is more than `HAND_ENTRY_GRACE_DAYS` = the candidate date window
+(`DATE_WINDOW_DAYS`, 5 days) + `HAND_ENTRY_LAG_DAYS` (2) back: a bank posts a
+purchase a day or more after it was made, a bank row dated at the window's
+edge still matches but reaches the feed after its own date, and matching runs
+once a day. A hand entry dated after the day it was created (a one-off bill
+recorded ahead, as the bills-and-card-statements skill tells agents to do) is
+late from the day after its date, as before. "The day it was entered" is
+`entered_on` when set, else the ledger day of `created_at`
+(`hand_entries.entered_on`): the clone an unmatch leaves of a hand entry
+carries the entry's day there (#824 round 4; round 3 copied `created_at`,
+which hid the clone from search until the cache's ten-minute reconcile), so it
+is late, or waits, exactly as the entry did: an undone match never restarts
+the wait.
+
+**A settled hand entry gives the bank row its category (decision 177).** When
+a flat hand entry (one real leg, one category leg, not a split, not a
+transfer) settles against a bank row — by the auto tier, a confirmed proposal,
+or a person's match — the bank row takes the entry's category
+(`hand_entries.take_entry_category`, called by `_execute_match`), unless a
+person or an agent already chose the bank row's category
+(`hand_entries.category_chosen_by_person`: read newest first from the row's
+own history, by `audit_log.at` and then `seq`, the order rows were written in
+(rows one transaction writes share `at`) — a `transaction.categorize` audit is
+automation unless its source is a hand entry or a person; a person's in-place `transaction.update` or a correction whose
+replacement is the row counts when it changed the category leg, a description
+edit walks on to the row it replaced; with no record left, a row of origin
+`rule` is automation and any other keeps its category). A category from a
+rule, payee memory or the AI classifier is replaced; an uncategorized row is
+filled. When automation already gave the bank row the very category the
+person chose (the entry's, or their choice on the pending below), nothing in
+the ledger changes, but the same `transaction.categorize` audit row is
+written with `provenance_only: true` (#824 round 4): it is what makes the
+category the person's, so without it a rule's apply-history would replace
+it. The bank row keeps its amount, date, payee and description (posted is
+truth); a bank row with no payee takes the entry's. Through the ledger's own
+recategorization: a pending row is edited in place, a posted one corrected by
+reversal and replacement (`reverse_and_replace_with_specs`, replacement origin
+the entry's, `human` or `agent`), and the match stays on the corrected
+original, the matcher's bank row, as for every correction. Audited
+`transaction.categorize` with the entry's author (`created_by`) as the actor
+and `source: hand_entry`, `hand_entry_id`, `match_id` and a `reason` naming
+the entry — that audit row is the category's provenance, shown in the register
+as "manual" (`category_source = hand_entry`, #981). Apply-history counts a
+`hand_entry` or `person` category as the person's
+(`rules._automation_categorized`, latest categorization wins, by `at` then
+`seq`). **A category from a hand entry counts as a person's**, so a later hand
+entry naming another category does not change it: the first entry's is the
+person's statement about this bank row. When a confirmed match carries from a pending to its
+posted successor (decision 69) the successor takes the category the same way:
+the bank posts a pending row as a new, uncategorized row. **A person's choice
+on the pending counts as their choice on the posted row** (#824 round 3): when
+an audit shows a person or an agent chose the pending's category — before the
+match or after the entry gave it — the posted successor takes the pending's
+category instead of the entry's, audited `transaction.categorize` with that
+person as the actor and `source: person` (the register's "manual", the
+same tag as a hand entry's category, #981: a person or an API token chose it
+either way, and the row's history names which),
+`pending_id`, `hand_entry_id` and `match_id`; a pending category with no
+record behind it is not evidence of a person and the entry's applies. A
+category a person chose on the posted row itself still wins over both. **A
+proposal decided after its bank row was corrected** (the categorize pass, a
+person) carries the category to the chain's current row, the replacement
+that carries the line, while the match stays on the row it names. The match, its score
+and variance, events and the forecast are unchanged; nothing moves a real
+balance; an entry of no category of its own (`expenses.uncategorized`), a
+split, a transfer and a schedule instance move nothing. **Undoing the match
+leaves the bank row's category as it is**: the category is a decision about
+the bank row, and the reopened entry still names it. Two consequences follow
+from the correction's origin being the entry's (`human` or `agent`): after an
+undo the bank row carries a person's category, so it stays out of the
+transfer pool (`bank_line_head_clause` takes a person's replacement only while
+it is uncategorized) as a row a person recategorized does; and the
+retired-rows purge (decision 72) refuses it, as it refuses every corrected
+row.
 
 - **Candidates:** same account, date within window (default ±5 days),
   normalized-payee similarity, amount closeness. **Amount is weighted softly**
@@ -2521,6 +3431,114 @@ Expected transactions reconcile against imported posted/pending reality.
   against. Only the current correction-chain head is eligible: complete
   original/reversal/replacement pairs preserve bank lineage regardless of the
   replacement actor. Originals and reversal halves never settle bills (#419).
+  **One bank line settles one bill.** A correction leaves a match on the row
+  it was decided on, so every row of a correction chain — its root and each
+  replacement since (`lineage.correction_chains`) — carries the same bank
+  line, and one helper reads matches across it
+  (`matching._live_matches_on_lineage`, #824 rounds 2 and 3): a head whose
+  chain holds a live match (proposed or confirmed) is no candidate; a match
+  on any row of a chain (an auto tier, a rule, a confirmed proposal, a
+  person's match, a pending's carry to its posted successor) is refused when
+  a confirmed match already sits anywhere on the chain (`BankLineHeld`, 422
+  naming the expected it settles); and when one is confirmed, an open
+  proposal elsewhere on the chain is withdrawn as its sibling. Every
+  automatic path skips a refused pair as it skips a row another writer holds
+  (`RowBusy`), so one pair never stops a matching pass; a proposal's own row
+  is scored for a schedule's rule only while no other live match holds its
+  line — so two rule-confirmable proposals on one chain (each on a
+  different row of it, for two slots) block each other: neither is
+  rule-confirmed, both wait for a person, and confirming one withdraws the
+  other as its sibling (#824 round 4: known, by design — the rule settles
+  only a pair nothing else claims); and each pass — and setting a schedule's rule
+  (`apply_auto_confirm`), #824 round 4 — first withdraws an open proposal
+  whose line a confirmed match already settles (`withdraw_held_proposals`,
+  reason `line_settled`), so a card an earlier version left cannot wait for
+  a person, and one whose bank row is void (reason `bank_row_void`, #824
+  round 6: an automatic carry that met the match row held leaves the
+  proposal there when its holder rolls back), so the expected is decided
+  afresh. Putting a pair back in front of a person (`propose_pair`: an
+  undone rejection, a match sent back to review) is refused the same way
+  (`BankLineHeld`, 422) when a confirmed match sits anywhere on the chain,
+  so an undone rejection never reopens a card whose accept could only be
+  refused. **Under concurrent requests** (#824 rounds 4 and 5) every match
+  decision first locks every row of the bank row's chain
+  (`matching.lock_bank_line`, `FOR NO KEY UPDATE`: the chain's root first,
+  the one row every reading of the chain contains, then the others by id;
+  the chain is re-read once the root is held) and reads the chain's matches
+  only then, so two requests matching two rows of one chain serialize and the
+  second is refused. **One lock order** holds for every function that
+  confirms, proposes, rejects, withdraws, unmatches, carries or voids, and
+  each reads what it decides on only after the lock that protects it (written
+  once in code, at the head of `purser/matching.py`): (1) the expected row;
+  (2) the bank line — for a pending and its posted successor, the pending's
+  line first; (3) match rows, by id, `FOR UPDATE` and read afresh
+  (`matching._lock_matches`); (4) the balance watermark, last. A path may
+  leave a level out, never take an earlier level after a later one while
+  waiting. So a rejection, an unmatch and a send-back-to-review lock the
+  match row and re-read its state (a decision another request made meanwhile
+  is refused with "decided since" / "undone since", `MatchDecided`, 422,
+  never overwritten: a confirm is never turned into a rejection, and one
+  match is never undone twice into two open copies of its bill); a proposal
+  (the pass's or `propose_pair`'s) locks the expected and then the line
+  before it re-checks both rows' live matches (the pass skips an expected
+  another writer holds; two requests putting one pair back meet there and the
+  second gets a 422, not the unique index); a send-back-to-review takes the
+  line before the match row; voiding a pending — by the feed
+  (`reconcile.void_pending`) or by hand (`transition_status`, which also
+  locks an expected row before reading its status) — locks the pending's
+  line before it reads the live match, so it waits for a confirm on it and
+  carries or releases what was decided (the feed leaves a row voided by hand
+  meanwhile, but voids and supersedes one a person or an agent posted by
+  hand meanwhile: it is still that pending's line, and its posted successor
+  must not count beside it, #824 round 6); a carry locks the successor's line
+  and then the match; a merge's carry and an unlink's release change a match
+  only under its row lock. A sibling proposal (and every `match.rescind`) is
+  withdrawn only while it is still `proposed`, under its row lock.
+  Corrections, merges and conversions lock only the rows they change (a row
+  of a chain), so one of them and a match decision on that row serialize —
+  one waits for the other — and a correction then takes the watermark: a
+  cycle can form only through the watermark, when a writer that holds it
+  waits for a row. The automatic writers — the matching pass, the import's
+  settle path, the categorize pass, the auto-link pass — hold the watermark
+  after their first write, so they **never wait** for a transaction row: a
+  chain, an expected or a row to correct that another writer holds is
+  `RowBusy` and skipped for the next pass (a carry whose successor is busy
+  is released with reason `successor_busy`, and the next pass settles the
+  reopened bill against that successor whatever the pair scores, because
+  the match was a person's decision, not a question:
+  `matching._settle_busy_carries`, found from the released match and its
+  `match.unmatch` audit entry). The pass also locks an expected only on a
+  path that writes, so a person's decision on it never waits for the job to
+  commit (#824 round 6). The one exception is the feed voiding a pending
+  (`reconcile.void_pending`, from the reconcile step and from the import
+  when the bank posts a pending under its own identity): it must void the
+  row, so while it may hold the watermark it waits for the pending's line
+  and row and then for the match rows on it (the carry or release of
+  `settle_voided_pending`; a carry to a busy successor still never waits).
+  A person's decision on that line whose category write needs the watermark
+  (a categorized hand entry, decision 177), or any writer holding one of
+  those match rows that needs the watermark next, can deadlock with it — as
+  can rarer cycles through other rows a match decision touches (schedule
+  rows, inbox cards). A person's void of a pending (`transition_status`) is
+  no exception: it marks the watermark only after its settlement (#824
+  round 6). Postgres then aborts
+  one of the two and nothing is half-written: an interactive request answers
+  409 "try again" (REST, `api.app`; the same words as an MCP tool error), an
+  import or a pass rolls back and runs again at its next run. A person's
+  or an agent's void and restore (`voids.void`, `voids.restore`, decision
+  174) first lock the account rows of the row's real legs (`FOR NO KEY
+  UPDATE`, id order, before the watermark: decision 88), which no match
+  decision takes, and then keep the order: level 2, the whole bank line
+  (`lock_bank_line`, #918; a restore locks its void record between the
+  accounts and the line, which no match decision touches), then the
+  correction they write (the watermark last). They lock no expected and no
+  match row, because a live match anywhere on the bank line's chain refuses
+  the void; whichever of a void and a match decision takes the chain's root
+  first holds the line, and the other waits and then reads what it
+  committed, whichever row of the line each names (§4); a pending's void
+  goes through `transition_status` as above. The
+  pending-to-posted step is not part of a chain: a void pending
+  settles nothing, its match is carried or released (decision 69).
   Rows are scored **through the perspective leg** — the leg on the
   account being matched — so a one-leg import and a two-leg merge are
   comparable; a two-leg expected is tried from each of its accounts and the
@@ -2593,7 +3611,11 @@ Expected transactions reconcile against imported posted/pending reality.
   **proposal** is rescinded (`match.rescind`) and, when the pending posted,
   its expected is matched again at once. Otherwise the confirmed match is
   **released** through `release_settlement` (`match.unmatch` with `reason`
-  `pending_vanished` or `successor_matched`): the instance comes back as a
+  `pending_vanished`, `successor_matched` (another confirmed match holds
+  the successor) or `successor_busy` (another writer held the successor's
+  line, which the feed never waits for; the next pass settles the bill
+  against that successor, §5 "Under concurrent requests")): the instance
+  comes back as a
   fresh `expected` clone in its slot (void is terminal) and keeps its pin,
   so the bill is due again and the next matching pass can settle it against
   what the bank really posted. A carry keeps the variance: the successor
@@ -2657,7 +3679,17 @@ Expected transactions reconcile against imported posted/pending reality.
   account of the feed row's connection.
   Reading those sides open voided the next real same-amount row into the
   transfer (#386 review). A manual row converted the same way backs
-  nothing, so the bank's own row for it is still absorbed.
+  nothing, so the bank's own row for it is still absorbed. **A row is never
+  absorbed into a transfer its own file import booked** (#848, decision
+  172): a file import books the transfers its file pairs and the rows it
+  does not, and the file's balance counts every one, so a row of that
+  import beside a transfer of the same import is another register row.
+  "Same import" is structural, no marker column: both lineage roots (the
+  row's bank-line lineage, the transfer's correction chain) are file-import
+  rows (origin `import`, no source fetch) with one `created_at`, the start
+  of the database transaction the import ran in
+  (`transfers.SameFileImport`). Rows of another import, the feed's and a
+  person's are absorbed as before; merges are not affected.
   The old "never silent" rule is now **never unlogged**: every auto-merge
   and absorb writes an audit row, emits an event
   (`transfer.auto_linked` / `transfer.absorbed`, payloads carrying the
@@ -2671,7 +3703,7 @@ Expected transactions reconcile against imported posted/pending reality.
   confirm-first candidates until they post. Kill switch:
   `transfer_auto_link` (Config registry, default on). The name-signal test is
   `core.matching.has_transfer_signal`, token-boundary aware via space padding
-  so `chase` never matches inside `purchase return`.
+  so `ridge` never matches inside `bridge toll`.
 - **Confirm-first candidates (#386, decision 102).** The candidate list —
   `GET /matching/transfer-candidates`, the register's Link ⇄ flags — is the
   standard-window pairs of `matching.transfer_pool` (held legs with their
@@ -2688,6 +3720,10 @@ Expected transactions reconcile against imported posted/pending reality.
   pairs whose newer leg is at most that old; omitted = the whole history,
   which the register uses) and names each pair's open card, `suggestion_id`. After every
   `auto_link_pass` — the importer, the QIF/CSV import, the daily job —
+  (and after the split attach step, which runs before it so a person's
+  split line wins over the name-signal heuristic, decision 180: a row the
+  planner could also pair is never attached automatically, only offered as
+  a `split_backing` card, and the pass then treats it as before)
   `transfers.sync_candidate_suggestions` gives a candidate whose rows are
   both **posted** and whose newer leg is within `TRANSFER_PAIR_LOOKBACK_DAYS`
   = 60 days its one `transfer.candidate` event (`dedup_key` = the card's
@@ -2865,7 +3901,8 @@ Expected transactions reconcile against imported posted/pending reality.
   joins them, keeping both bank amounts exact and booking the difference to
   that interest/fee category; same lineage and unlink as any confirm.
 - **Unmatched reporting, both directions, with aging:** expected-but-missing
-  (late bills) and posted-but-unexpected (new-spend triage).
+  (late bills: the rows marked `late`, see "Late" above) and
+  posted-but-unexpected (new-spend triage).
 
 ## 6. Schedules & forecasting
 
@@ -3115,7 +4152,7 @@ Expected transactions reconcile against imported posted/pending reality.
   no account carries reads as its last label in words) and keeps amounts as
   plain decimal strings, the spellings the privacy scrubber removes (§9); a
   schedule draft whose `amount_type` is `estimated` reads "≈ −95.00" (U+2248,
-  a space, the amount with a real minus sign U+2212, #556), the mark the admin
+  a space, the amount with a real minus sign U+2212, #556), the mark the Purser
   UI and the widgets give an estimate (shown "≈ −$95.00", read to a screen
   reader as "estimated"), and `privacy.amount_forms` knows that spelling. A
   name, unlike a path, is not an identifier the scrubber leaves whole, so a
@@ -3202,6 +4239,36 @@ Expected transactions reconcile against imported posted/pending reality.
   snooze is a date. Never automatic. A card whose row was split, linked,
   corrected or voided is withdrawn — at once when the row is split by hand,
   else by the next sweep.
+- **Split backing cards (decision 180).** `split_backing` (source
+  `detected`, detector `split_backing`, no confidence) asks "is this row the
+  other side of that split line?". `split_backing.sync_cards` runs after
+  the transfer pass on every feed import and in the daily job: it withdraws
+  open cards whose line or rows stopped fitting (`resolve`: the live split
+  head followed through re-splits, its unbacked line of that target and
+  amount, the rows followed along their bank lines, each still eligible,
+  summing exactly), then offers one card per (line, exact row) the
+  automatic step left — every one while `split_backing_auto_attach` is off
+  (the default); with it on, several exact rows, a row exact for several
+  lines, a pending row, a row a nearer paycheck may own, a row that is also
+  a transfer candidate — and,
+  for a line with no exact row, one card for the whole set of a day's rows
+  delivered by one fetch (by lineage root) that sums exactly to the leg
+  (no subset search; at most 50 rows). Its `SplitBackingDraft` is the split
+  (`split_transaction_id`, `split_account`, `split_date`, `payee`), the line
+  (`line_target`, `line_amount` in the flat form's sign, `account`), the
+  `rows` ({id, date, amount, status}) and `automatic`. Subject account = the
+  line's account, counterparty = the split's own account. Accept attaches
+  (`DecisionOut.split_backing{transaction_id, backing_ids}`; a card whose
+  rows moved on is withdrawn with a 422); reject is exact and remembered,
+  also by the automatic step; snooze is a date; `edit_then_accept` is
+  refused (re-split with `backing_ids` instead). A withdrawn card whose
+  rows fit again re-opens. `POST /suggestions/{id}/undo` takes back an
+  accepted card (by a person or automatic) by detaching its rows, which
+  rejects it, and re-opens a rejected card that still fits. An automatic
+  attach's card (accepted, `source = automatic`) is what Needs attention
+  lists under Done for you (`split_backing.list_attached_automatically`,
+  REST `GET /suggestions/attached-automatically`), beside what schedules'
+  rules confirmed.
 - **Transfer pair cards (decision 102).** `transfer_pair` (source
   `detected`, detector `transfer_pairing`, no confidence: nothing scores a
   candidate) is a confirm-first transfer candidate (§5); the candidate list
@@ -3320,8 +4387,8 @@ Expected transactions reconcile against imported posted/pending reality.
   `optimistic_low`; MCP events carry `range` only when ranged, `low.range`
   is `{low, high, low_date}`, and when the pessimistic low crosses the floor
   the point low does not, the headline names the driver ("could dip to … if
-  Citi payment comes in high" — the ranged event on or before `low_date`
-  with the largest adverse spread; an inflow "comes in low"). Shortfall
+  Example Card payment comes in high" — the ranged event on or before
+  `low_date` with the largest adverse spread; an inflow "comes in low"). Shortfall
   alerts stay on the point series. The MCP payload lists the events that
   fit its character budget — the one that makes the low always, then the
   largest, optionally only those at or above `materiality` — and accounts
@@ -3348,7 +4415,9 @@ Expected transactions reconcile against imported posted/pending reality.
 Two feed paths land in the **same** raw-first pipeline (every payload archived
 verbatim in `raw_fetches`; the importer derives transactions by content-hash;
 ledger, matching, forecasting, net worth, and MCP are unchanged): Connect
-(SimpleFIN, background sync) and manual QIF import.
+(a bank-feed provider with background sync: SimpleFIN, the default, §7.1, or
+Plaid, which a person turns on with their own keys, §7.7) and manual QIF
+import.
 
 Manual QIF/CSV uploads are raw-first as of migration 0023 (issue #127,
 decision 53): `import_qif` archives the verbatim file to `raw_fetches`
@@ -3359,31 +4428,234 @@ creates keep `source_fetch_id` **NULL** — doubly load-bearing: PR-7's cutoff
 queries and the "no category" review reason (§4, decision 141) both read a
 non-NULL `source_fetch_id` as "feed row".
 
-**Retired-origin rows (issue #284, decision 72).** The rows the removed
-Direct-to-Bank ingest wrote carry `source_fetch_id` NULL too — migration 0010
-purged their captures (decision 25) — so decision 45's feed repair, which
-selects by fetch, cannot reach them, and nothing else may remove a posted
-row. `purser admin purge-retired-rows <account>` removes them by **creation
-batch**: the account's `origin='import'` rows with no source fetch whose
-`created_at` equals a named batch timestamp (every row one import commits
-shares its transaction's `now()`, and no other import does). Manual imports
-match the same predicate, so the command first lists the account's batches
-with the change-audit actions recorded at the same instant (`qif.import`,
-`connection.ingest_direct` — best-effort, the trail is pruned after
-`audit_retention_days`), and the operator names the batch. Removal follows
-the ledger's own rules: `expected`/`pending` rows take the normal void path
-(`transition_status`, system actor) and stay as lineage; `posted` rows go
-through the guarded delete the feed purge uses; `void` rows are left. A live
-match or a live transfer holding a batch row refuses unless `--unlink`, which
-rejects proposals, unmatches confirmed matches (the bill a row settled is
-expected again) and unlinks transfers (the counterpart's bank line survives on
-its own account; the batch row's resurrected clone, found by the content hash
-that moves to it, goes with the batch). A corrected row, a row posting to
-another real account and a corrected transfer always refuse. Dry run by
-default; the apply run recomputes the plan, refuses when it no longer equals
-the preview, and rolls back when what ran differs from it. Audited
-`account.purge_retired_rows`, evented `account.retired_rows_purged`;
+**Rows no feed can rebuild: retiring an import (issues #284, #846, #847;
+decisions 72 and 171).** The rows the removed Direct-to-Bank ingest wrote
+carry `source_fetch_id` NULL — migration 0010 purged their captures (decision
+25) — and so does every manual import's row (decision 53) and every row a
+person or an agent typed. Decision 45's feed repair selects by fetch and
+cannot reach them, and nothing else may remove a posted row. `purser admin
+purge-retired-rows` removes them by two selectors:
+
+- **A creation batch** (`--batch <created_at>`, repeatable): the
+  `origin='import'` rows with no source fetch whose `created_at` equals the
+  timestamp (every row one import commits shares its transaction's `now()`,
+  and no other import does), on the named account or, with `--all-accounts`,
+  on every account (a multi-account file is one batch). Manual imports match
+  the same predicate, so the command first lists the batches with the
+  change-audit actions recorded at the same instant (`qif.import`,
+  `quicken.import`, `connection.ingest_direct` — best-effort, the trail is
+  pruned after `audit_retention_days`) and, across accounts, the accounts
+  each touches; the operator names the batch.
+- **A row** (`--row <id>`, repeatable): a hand-entered row (`origin` human or
+  agent: an old-form opening balance under `income.opening_balances`, a patch
+  or counter-entry) or an import row with no fetch, named by the id of any
+  row of its correction chain (the chain's root is the seed; a reversal's id
+  is refused naming the row it corrects). Refused, naming the way that
+  applies: a feed row (`purge-feed-rows`, the archive rebuilds
+  it), a reconciliation adjustment (`withdraw-reconciliation`, §3.7), a
+  starting balance (its own remove, §7.5), any other row of Purser's own (a
+  trade's cash, a true-up, a close adjustment) and a schedule's instance.
+
+What goes is the selection **with everything derived from it**
+(`purser/admin/removal.py`, shared with the reconciliation withdrawal):
+
+- *Corrections*, with `--include-corrections`: each selected row's whole
+  correction chain (the reversal names the row, the replacement the
+  reversal; later corrections follow), whoever made it — a recategorization,
+  a rule's categorization, a split rewrite, a conversion to a transfer in
+  place (whose replacement posts to another real account: that account's leg
+  goes too, and the dry run says how much leaves it). Without the flag a
+  corrected row refuses; the dry run counts the chains and lists those a
+  person or an agent corrected, whose choice is lost.
+- *Transfers merged from a selected row*: the transfer a `transfer.confirmed`
+  or `transfer.auto_linked` event names the row as an original of exists only
+  as that merge, so it goes.
+- *Rows carrying a selected row's bank line on* that are no feed rows: an
+  unlinked original's clone, a posted successor. A clone an earlier purge
+  restored on another account is therefore found through its original when
+  that account's batch is purged: no second hunt per account.
+- *Transfers a selected row was absorbed into* (issue #890, decision 176):
+  the absorbed row backed one leg of a transfer made from other rows, and
+  that leg stands for the absorbed row's bank line — left standing, it is a
+  copy of the money the better import brings again. With `--unlink` the
+  transfer is **reverted to the rows it was made from** when those rows can
+  come back and carry every leg it has outside the absorbed rows' accounts
+  exactly: a merge's originals (the merge event names them) are restored as
+  clones, and a conversion's source — the row the transfer's reversal names —
+  is live again **in place**: the conversion's reversal and replacement join
+  the set, so that row is the head of its chain again, unchanged. A transfer
+  that is its other side's only record stays as it was before the absorb,
+  its leg unbacked again, and the dry run names it with the reason and the
+  way to remove it: entered as a transfer by a person or an agent (`--row`),
+  imported whole by another batch (name that batch), a pending bank row
+  converted in place (unlink, then recategorize), and any transfer whose rows
+  would not carry its other legs (a schedule instance, trade cash, a closed
+  account, corrected since, or rows that hold a different amount).
+- *Transfers with a leg no row ever backed* (issue #948): a live transfer
+  outside the set with a leg on an account of the selected rows, dated between
+  the first and last selected row on it, whose leg there no row backs (the
+  absorb pass's reading, `transfers._open_transfer_legs`): Purser made it
+  from the other account's row (a conversion, a transfer rule) or a person
+  typed it. It is not derived from the selection and stays, but the
+  replacement import brings that side again and would count it twice unless
+  the absorb pass claims it. The dry run names each with the account, date,
+  amount and remedy (unlink a merged one, give a converted one a category,
+  `--row` a typed one), and the apply's audit row lists them
+  (`unbacked_transfers`); the purge itself does not change them.
+- What a selected void row merely points at otherwise stays, and its going
+  moves no balance: a split it backs, a feed row that took it over, a bill a
+  confirmed match settled.
+
+Rows outside the selection linked to one inside have a defined outcome, never
+a silent loss, and need `--unlink` (refused without it): an outside row
+merged or absorbed into a transfer of the set, or backing a split of the set,
+is **restored** as a live clone on its own account with its prior status and
+its content hash (`transfers.resurrect_original`, decisions 29/118), so its
+account's balance does not move and its bank line survives (the row a
+reverted conversion replaced is restored in place instead, above); a bill a
+confirmed match of the set settled is released (expected again, a fresh
+clone in its slot); a proposal is rejected; an outside row a confirmed match
+of the set's expected row was settled by simply settles nothing. An outside
+row whose bank line lives on only in a row of the set (a clone whose
+original is not selected) refuses. Always refused: a row on a closed
+account, a securities trade's cash or a row a position event names
+(decision 103), a leg on an `equity` account that no import booked itself,
+a reconciliation adjustment, a starting balance, a true-up or an asset value
+change in the set, and a schedule instance.
+
+**An import's own entries on equity go with it** (issue #923). An opening
+balance a file import read books against `equity.opening_balances`
+(decisions 173 and 175), and the investment half books the other side of an
+account's cash and its handover against `equity.securities` (decision 170):
+rows the import wrote itself (origin `import`, no source fetch). Such a row
+in the set, selected or a correction Purser made of one
+(`move-opening-balances` writes its replacement as `import`), is removed
+with the import, and so is every later correction in its chain that stays on
+those accounts (its reversal; a person's amended amount, which as any
+correction needs `--include-corrections` and is listed as a person's
+choice); the dry run counts them. A batch's rows are taken back to the first
+row of their correction chains, as `--row` does: a batch whose rows correct
+rows outside the selection (the batch a `move-opening-balances` run writes,
+listed with its `transaction.opening_balance_moved` audit action) refuses
+and names the batch that holds those rows, since alone it would leave each
+corrected row and its reversal standing with no replacement. A starting balance gives way to a removed opening balance like to any
+removed row (the reseat below), and a reconciliation whose difference moves
+is listed. Every other `equity` leg stays protected: a starting balance, a
+row a person marked as a securities trade, trade cash a position event
+names (refused with "reverse the trade first"), a true-up, an asset's value.
+The holdings an investment import recorded (share counts, splits, closes)
+are not ledger rows and stay; the dry run says so.
+
+Every row of the set is **hard-deleted, whatever its status**, through the
+shared guarded delete (decision 34): a voided row would keep squatting its
+content hash, so a corrected re-import of the same file could never land.
+The guarded delete (shared with `delete-account` and `purge-feed-rows`) binds
+each id list as one array parameter (`= ANY(:ids)`), never an IN list, so a
+removal of any size runs in one transaction: an IN list binds one parameter
+per id and the driver refuses more than 65,535 in a statement (issue #924).
+Its statements are built from one set of clauses that the three dry runs
+read as counts (`account_delete.delete_preview`), so a dry run binds exactly
+what the apply will. The reads on the way bind the same way: `lineage`
+(`--row` seeds, the importers' current rows), `voids.voided_ids`/`describe`,
+and the QIF and Quicken importers' reads of the rows they hold.
+Payees only the deleted rows named go too (an alias, or a payee a schedule,
+a rule or a suggestion names, stays), and so do open inbox cards that name
+deleted rows and no surviving one (a rule proposed from a confirmed pair of
+them); a decided card is a person's decision and stays. The balance
+watermark is marked from the earliest removed date, except that stored
+net-worth days before the earliest date anything remains (a transaction, a
+valuation, a holdings snapshot) are deleted rather than re-materialized as
+zeros, and a pending net-worth mark inside that span starts at that date; every account with a
+starting balance is reseated afterwards (§7.5), so removing history from
+before its horizon leaves every balance from the horizon on — and so the
+bank comparison of the feed era (§7.3) — unchanged. Without a starting
+balance the balance from the earliest removed date on moves by the removed
+sum, which the dry run states, and the drift check reports it until the
+better history arrives.
+
+The dry run computes the plan the apply executes: the rows that go (by
+kind), every transfer that absorbed a selected row (reverted or staying, with
+the account, date and amount of the leg it backed), the outside rows that come
+back (with their own batch when they are import rows), the matches undone, and per account the rows, the balance
+change, the starting balance before and after, the bank comparison
+(unchanged or by how much) and every reconciliation whose difference moves,
+with the difference it will read. Every list prints its first ten entries and
+says how many it holds (`showing 10 of 33`), and `--full` prints each whole
+(issue #891), the `--row` ids and the rows a person corrected included (#952);
+the apply lists the restored rows the same way, by their new id.
+The apply run locks every account the plan
+touches (account before watermark, decision 88), then **shuts every other
+writer out of the ledger** (issue #922): `transactions` in EXCLUSIVE mode
+(plain reads go on; no other transaction may lock, insert, change or delete
+a row), the tables whose triggers the guarded delete disables in SHARE ROW
+EXCLUSIVE mode (the lock its ALTER TABLE takes anyway), and the balance
+watermark row. It asks for them NOWAIT, undoes a try that finds one held (a
+savepoint), pauses and asks again, and after 30 seconds refuses in words.
+It waits for the account locks as every account writer does (in id order,
+with no limit), but never for these: so no writer that holds a ledger row
+can be waiting on the apply while the apply waits on it, and no request of
+it queues in front of other writers. A writer that already holds a row
+outside the ledger the apply then removes (a payee, an inbox card) and
+then writes the ledger can still meet it in a deadlock; Postgres stops one
+side with an error and the other goes on. A correction locks only the
+row it corrects, so with the account locks alone one could commit between
+the plan and the delete, which then cut its reversal loose. Under these
+locks the apply recomputes the plan, which is now what it will execute,
+refuses when it no longer equals the preview, and rolls back when what it
+executed differs from it: the rows deleted, and the links from rows outside
+the set to rows of it that the delete cuts (`lineage_nulled`), which must be
+exactly the planned ones (a released bill's void instance) and are checked
+before the delete and after it. A writer that waited for the apply finds its
+row gone and is refused (`RowChanged`, "no longer exists"). A deadlock or
+lock error Postgres reports during the apply is refused in words. The
+preview it compares with is the one the same run printed, not an earlier
+dry run (issue #929). Audited `account.purge_retired_rows` on every
+account touched (with that account's deleted ids, the restored rows and the
+balance change), evented `account.retired_rows_purged` per account.
 `raw_fetches` is never touched.
+
+**The provider seam (issue #688, decision 169).** What differs between
+bank-feed services sits behind one small protocol, `purser/feed/providers/`,
+one module per provider: the credential, what one fetch asks the service
+for, and how the payload archived in `raw_fetches` reads as an **account
+set**. There are two providers: SimpleFIN (`providers/simplefin.py`; the
+wire protocol client stays `purser/feed/simplefin.py`) and, since #688
+slice 1b, Plaid (`providers/plaid.py`, client `purser/feed/plaid.py`, §7.7). The account set is
+SimpleFIN's v2 AccountSet, which `envelope` already reads for v1 and v2
+alike; a provider with another payload shape converts it with a pure function
+of the archived payload, so `replay-archive` re-derives its rows the same way.
+A typed account set waits for a third provider. `connections.provider` names
+a connection's provider and its fetches carry the same value in
+`raw_fetches.source`; `envelope.load(raw_fetch)` is the only way code reads
+an archived fetch: it decrypts it and asks that provider for the account set.
+The importer and every reader (snapshot, health, inventory, proposals,
+discovery, ignore, connection health, the map re-import, replay) call it; the
+drift check, the true-up and feed health take the account set the sync passes
+them. Everything after the account set is shared and provider-blind: archive
+first, content-hash idempotency, `feed_start`, `feed_invert`, rules, payee
+memory, the pending re-check and vanished-pending sweep, transfers, splits,
+holdings, the drift check, the true-up, the starting balance, feed health,
+discovery and mapping. A row's identity is the content recipe of §7.1
+(SimpleFIN's: its ids are never trusted), and so is its mirror identity, the
+recipe with the raw amount negated that the sign-change guard looks up
+(decision 165): both come from `providers/simplefin.py`, and a row with no
+mirror (a provider that identifies rows by id) is passed over by the guard.
+The importer asks the fetch's own provider for every row identity and
+mirror (`Provider.row_identities`, `mirror_identities`), so one provider's
+rows never take another's recipe; Plaid's account set carries no rows in
+slice 1b and its provider refuses any.
+Three row keys are reserved for a provider that states more, and nothing
+reads them yet: `identity` (a
+provider-stable row id in place of the recipe), `supersedes` (the pending row
+a posted row replaces) and `movement` (a share movement). The sync schedule
+around a fetch (45-day pages, the daily fetch budget, the outage repair,
+backfill) stays written against the Bridge's limits in `feed/service.py`;
+Plaid's sync has its own shape there (`_sync_plaid`: one bundle, no window,
+§7.7), and a refetch or backfill of a Plaid connection is refused.
+The seam changes no behaviour: a characterisation test compares a fixed set
+of synthetic fetches imported through it with the output main's code
+produced without it, stored hashes included
+(`tests/test_feed_seam_characterisation.py`).
 
 ### 7.1 Connect (SimpleFIN)
 
@@ -3474,10 +4746,18 @@ the preview, and rolls back when what ran differs from it. Audited
   transactions in that fetch, its `act.*` issue, `ambiguous`. For tokens that
   withhold external identifiers (`security.withholds_external_ids`, #437) the
   SimpleFIN ids, `conn_id` and `connection_id` are null and masked
-  account-number suffixes are stripped from bank names (`inventory.redact_name`).
+  account-number suffixes are stripped from bank names (`inventory.redact_name`,
+  a pattern for the digits SimpleFIN banks append). A provider that states the
+  mask apart from the name (Plaid, §7.7) never puts it in the name (#961), so
+  no pattern stands between it and an agent.
   No balances: read scope sees ledger balances elsewhere. `feed_status` returns
   one line per login and only the accounts that need attention
-  (`not_connected`, `stale Nd`, an `act.*` code, `ambiguous_id`).
+  (`not_connected`, `stale Nd`, an `act.*` code, `ambiguous_id`). Since #688
+  (decision 179) each connection carries its `provider`, each login with a
+  connection-level issue its `action` (`simplefin_bridge`, `repair`,
+  `link_again`), each account a `cash_difference` when Plaid's cash and the
+  balance less holdings disagreed (`cash_mismatch D` in `feed_status`), and
+  `feed_status` adds `plaid_links`, the number of Plaid links Purser holds.
 - **Agents map bank accounts from Purser's proposal** (issue #583, decision
   126; `feed/proposals.py`). A delivered account is not in Purser until it is
   mapped, which means choosing a name, a type and a ledger path, or ignoring
@@ -3546,7 +4826,7 @@ the preview, and rolls back when what ran differs from it. Audited
   marks an unmapped account of the latest sync as not tracked, or tracks it
   again. Only reporting changes: `/discovered` and the inventory carry
   `ignored`, `feed_status` leaves the account out of `not_connected`, and the
-  admin app stops asking for it to be mapped. Nothing is imported or removed,
+  Purser UI stops asking for it to be mapped. Nothing is imported or removed,
   and the archive keeps its rows, so mapping it later imports them as for any
   unmapped account (mapping clears the mark). Audited as `feed_account.ignore`
   / `feed_account.unignore` on the connection; a repeat records nothing. A
@@ -3721,10 +5001,94 @@ the preview, and rolls back when what ran differs from it. Audited
   `redescribed`: account, date, amount and the `original_id` it re-describes.
   Residual: a bank line the ledger holds only inside a merged transfer has
   void leg rows, which are no neighbour, so its re-described copy imports as
-  before.
+  before. Accepted ambiguity: when a re-described copy arrives together with
+  a genuine new row under the old description on the same day for the same
+  amount, the new row has the original's identity and is skipped as the
+  original, which is then listed, so the re-described copy lands as a new
+  row: the ledger has as many rows as the bank, with the bank's newer text
+  on one, and no money counted twice or lost; the two payloads cannot be
+  told apart by identity (`tests/test_sign_changes.py`).
+- **Sign-change guard** (issue #638, decision 165). A bank can change how it
+  signs an account's amounts partway through its history and re-send rows the
+  ledger holds with the new sign; the raw amount is part of the identity
+  (decision 43), so such a copy is a hash miss. On every hash miss the
+  importer computes the row's **mirror identity** with the same recipe,
+  `importer._mirror_hashes` (the provider's `simplefin.mirror_identities`,
+  #688): account, date, description and occurrence
+  ordinal, with the negated raw amount (negation maps identical rows onto
+  identical rows, so the ordinals agree). Only a **posted** incoming row is
+  checked: a bank that changed its convention re-sends what it posted, while
+  a pending is dated by when it was made, so a pending refund could mirror a
+  posted charge. The row is a re-sent line with its sign flipped when the
+  account holds that identity on an import row from an **earlier** fetch
+  (`source_fetch_id` set and not this one) and this payload does not list it
+  under its own identity. "Does not list" is the identity's absence: the
+  identity includes the date, so the original is dated the incoming row's
+  own date, which the payload covers, because the bridge returns rows inside
+  the requested window, the window's bounds are whole UTC days
+  (`simplefin.fetch_accounts`) and posted rows are dated by their UTC date
+  (decision 74 relies on the same): the original's absence from a payload
+  that carries its mirror is the evidence. No window is checked. An archived
+  fetch re-imported (map, replay) has no window, so a check only the live
+  import could make would let a purge and replay give another ledger; and a
+  bridge that sends rows outside its window is far likelier to be re-sending
+  an old row than delivering a same-day refund under the same description.
+  An exact identity
+  comparison (decision 40), on the raw amount before `feed_invert`; no
+  description is read for meaning and nothing is institution-specific
+  (#591). Where the holder stands: **posted** (corrected or not: the identity
+  stays on the original) → the copy is skipped; an **open pending** → the
+  copy imports as before, since skipping it would let the vanished-pending
+  sweep void the only copy; **void and merged on** (auto-linked or absorbed
+  into a transfer, merged by a confirmed pair, merged into a split as backing:
+  `superseded_by` a row with two real legs) → its lineage is walked to its
+  head through further merges and corrections (`schedules.chain_heads`), and
+  a posted head stands like a posted original, a pending head like an open
+  pending, a void head for nothing; void and superseded by a one-sided row (a
+  pending the bank posted under another identity: its identity left because
+  the line changed, not its sign) or void with no successor (a vanished
+  pending) → no evidence. A line a person or an agent voided (decision 174,
+  `voids.voided_ids`) is asked first: a posted original behind its zero row
+  is skipped, naming the zero row; a voided pending never holds back its
+  posted form, so its copy imports, as an open pending's does; either
+  record and card pair carries `voided`. The reported `original_id` is the
+  head, the row a person opens; `bank_row_id` the import row holding the
+  identity. The re-description guard counts an original whose mirror the
+  payload lists as still listed (the bank re-sends it), so a row beside it
+  is never taken for its re-description; a re-description beside an
+  unrelated flipped row is still one. Both count in
+  `sign_changed`, the skips also in `skipped_sign_changed` (`SyncOut`,
+  `BackfillOut`, `RefetchOut`, `GapRepairOut`, the replay summary), and each
+  is listed under `sign_changes` on the `connection.sync` audit row (account,
+  date, `original_id`, `outcome`, the raw amounts `was` and `now`, fetch). A
+  same-day purchase and refund of one amount at one merchant is not caught
+  (the payload still lists the purchase), nor are two opposite rows new in
+  one payload (neither is from an earlier fetch). Posted rows are immutable,
+  so the identity never moves onto the original: a copy the bank keeps
+  re-sending is skipped on every fetch, as decision 74's re-described rows
+  are. The guard reads only the ledger and the payload, so it answers the
+  same on every path (sync, gap windows, backfill, refetch, map re-import,
+  replay) and a purge and replay reproduces the ledger. **Telling the
+  person:** once per original (`feed/sign_changes.notify`), after a sync's
+  last page (summed over its pages), or per fetch for the other paths; never
+  on a replay. An original counts as reported when any `sign_change`
+  suggestion on the account lists its identity in its evidence, which a
+  replay re-derives; the new ones extend the account's open card (ending a
+  snooze) or open a new card (fingerprint `sign_change:<account>:<one new
+  identity>`: an id would not do, since two lines merged into one transfer
+  share their head), and one `feed.sign_changed` event per account carries
+  them (`dedup_key` the same `<account>:<identity>`). The card is a Needs attention
+  item at level Problems (§10). **Known and accepted:** a flip the bank
+  shows only on pending rows is never reported (only posted rows are
+  checked; the sweep still leaves one copy); a merged transfer a person later
+  corrects onto another account is still walked to, so a flipped copy on the
+  original account is skipped; a pending whose posted successor is a merged
+  transfer (`superseded_by` a row with two real legs) counts as evidence like
+  a merged original.
 - **Rules shape the row before it is created** (0.14.0, decision 46). The
   `_import_account` order is therefore: `feed_start` skip → zero-amount skip →
-  dedup lookup on the row's (occurrence-qualified) content hash →
+  dedup lookup on the row's (occurrence-qualified) content hash → on a miss,
+  the sign-change guard (mirror identity, decision 165) →
   `feed_invert` → masked-duplicate guard → re-description guard (posted tail
   rows) →
   **rename rules** (rewrite the payee) → **categorize rules** → payee memory
@@ -3780,16 +5144,20 @@ the preview, and rolls back when what ran differs from it. Audited
   rollout (set at the manual/feed boundary when mapping) never hits this.
 - **Per-account feed sign inversion — `accounts.feed_invert`** (issue #170,
   decision 43): some feeds deliver an account's transaction stream
-  sign-inverted (observed: Fidelity brokerage/HSA/401(k) accounts reporting
-  money received as negative — which breaks balances AND makes transfer
+  sign-inverted (observed: one institution's brokerage/HSA/401(k) accounts
+  reporting money received as negative — which breaks balances AND makes transfer
   legs same-signed, so §5's pair detection can never see them). With the
   flag set, `_import_account` negates the amount **strictly after**
   content-hashing and dedup: a row's identity stays the bytes the bank
   sent, so flipping the flag never re-imports history, and pending-hash
   reconciliation (raw-amount-based) keeps matching stored hashes. The
   income/expense classification sees the corrected sign. Admin-set via
-  `PATCH /accounts/{id}` like `feed_start`; the QIF importer's per-request
-  `invert` (decision 35) is this flag's manual-import mirror.
+  `PATCH /accounts/{id}` like `feed_start`, and in the Purser UI as the
+  account page's "The bank sends amounts with the opposite sign"; the QIF
+  importer's per-request `invert` (decision 35) is this flag's manual-import
+  mirror. The flag covers every fetch, so it cannot express a convention the
+  bank changed partway or for some row types; decision 165 detects such a
+  change and phase 2 of #638 replaces the flag with scoped sign rules.
 - **Per-account drift-basis pin — `accounts.drift_basis_override`** (issue
   #307, decision 83): pins the basis §7.3's drift check reports on
   (`posted_only` | `pending_inclusive`; NULL = learned from sync history).
@@ -3884,6 +5252,8 @@ the same history re-imported in either format dedups.
   transaction date (`source_fetch_id` set, any status incl. void) minus a
   **3-day margin** — QIF carries transaction dates while SimpleFIN posted dates
   run 1–3 business days later — or null when the feed hasn't touched the account.
+  A Quicken for Mac data file takes no margin (`qif_import.cutoff_margin`,
+  decision 173): its downloaded rows carry the bank's own date.
 - **Invert.** Some banks export a card/loan file with spending as positive. A
   per-account `invert` flips every row's amount at consumption time — before
   hashing, category-root selection (`amount > 0` → income), payee memory,
@@ -3910,8 +5280,27 @@ the same history re-imported in either format dedups.
     payee/memo preserved), counted `one_leg_transfers`; the post-import
     `auto_link_pass` (§5) absorbs/pairs it with the feed counterpart when the
     amount+window agreement is joined by a name signal. **Never** the 2-leg
-    form here.
+    form here. The file's link is that signal (decision 182, #985): the
+    commit hands the pass each posted one-leg row whose other account the
+    request maps, with that account, and the pass first pairs each with the
+    opposite posted one-sided row there (exact amount and currency, within
+    `TRANSFER_WINDOW_DAYS`, nearest date then the earlier row, never a pair
+    a person unlinked or rejected, never a row a match holds; signal
+    `import`), whatever the two rows' text says. What stays one-sided is
+    listed in the result (`transfers_unpaired`: `count`, and the first 100
+    with the nearest such row within `TRANSFER_WINDOW_MAX_DAYS` and the
+    `confirm_transfer` arguments that pair them). That row is one the ledger
+    holds, so a token without `read` gets neither (`candidates_withheld`
+    true; #1006): the commit needs only `write`, which may not see the
+    ledger. Both pairings look rows up by account, amount and day
+    (`core.nearest`), never by scanning the account's pool per row.
   - opening balances (Quicken self-transfers) respect cutoffs like any row.
+    They book against the system account `equity.opening_balances`
+    (`create_flat_transaction(system_leg=True)`, origin `import`), the one a
+    starting balance uses (§7.5), never a category: an opening balance is
+    neither income nor spending (decision 173; before it they booked to the
+    category `income.opening_balances`, and `purser admin
+    move-opening-balances` moves those rows through the reversal pair).
   - **zero-amount rows are structurally non-importable** (issue #144): the
     ledger rejects zero postings, so the planner filters them before
     hashing/grouping into `skipped_zero_amount` — a $0 Quicken marker row can
@@ -3990,6 +5379,220 @@ the same history re-imported in either format dedups.
     posted row when it arrives, and posting it here as well would count that
     bank line twice. A promoted row is `posted`, so the next re-import dedups
     it as before.
+- **Category overrides (issue #812, decision 166).** A request may carry an
+  ordered `category_overrides` list beside `category_map`, in the preview and
+  the commit alike: `{payee: {mode: equals | prefix | contains, text},
+  file_account?, direction?: debit | credit, file_categories?: [name | null],
+  amount_exact?, amount_min?, amount_max?, effective_from?, effective_to?,
+  category, within_days?, note?}`. An entry decides the Purser category of a **category
+  line** of the plan before the row is written: a flat row is one line, a
+  split row one per category line (decision 87).
+  - *Matching* is the rules engine's, not a second matcher
+    (`core/import_overrides.py`): the payee test is `core.rules.text_matches`
+    over `normalize_payee` text (token boundaries, decision 46) on the file's
+    payee; `file_account`, `direction`, the amount (`amount_exact`, or
+    `amount_min`/`amount_max`, signed, inclusive) and the dates
+    (`effective_from`, `effective_to`, both inclusive; decision 178) are a
+    rules `Predicate` evaluated by `core.rules.matches`, with the file's
+    account name in the account slot and the line's own signed amount after
+    `invert` (a paycheck's tax line is a debit) on the row's date.
+    `Predicate.effective_to` exists for this; no rule row stores one.
+    `file_categories` is the one condition a rule cannot have: the
+    line's own file category, spelled as the preview's `categories` list.
+    **First match in list order wins.** An index by each entry's first token
+    only leaves out entries that cannot match; a property test pins it equal
+    to a scan with `core.rules.matches`.
+  - *Out of reach:* transfer legs, the transfer lines carved out of a split
+    row, one-leg transfer rows and opening balances are never asked about. A
+    line the file left without a category (a flat row with none, a blank split
+    line, the placeholder line for an unexplained remainder) is decided only
+    by an entry whose `file_categories` contains `null`; otherwise it goes to
+    payee memory or the placeholder as before. Payee memory reads the rows of
+    the same run, so it follows what the entries decided for that payee.
+  - *Target:* a category path that exists (a category, never a real or a
+    system account) or is created exactly as a `category_map` target is, which
+    requires the `income` or `expenses` root. Or `[File account]` (decision
+    173): a file account the request knows (rows in the file, mapped, created
+    or left out; anything else is a 422). It acts **in `_collect`**, before
+    classification, on the lines no file link reaches: a flat row without a
+    transfer, or a split's line without one, whose first matching entry names
+    an account becomes a transfer leg to that file account, with no
+    `peer_date`, exactly as if the file had linked it. It then pairs by the
+    symmetric transfer hash with a leg of the same transfer, books both
+    sides when there is none, and degrades to a one-leg row when that account
+    is left out. *Pairing across days* (decision 178,
+    `qif_import._pair_across_days`): legs the file already pairs (same
+    identity on both sides, numbered as `_collect` numbers them) keep their
+    partner; of the rest, a leg an entry made pairs with a leg of the other
+    account carrying the opposite amount and naming this account back (one an
+    entry made, or one the file links without a `peer_date` and without a row
+    on this side) dated up to the entry's `within_days` away (default
+    `TRANSFER_WINDOW_DAYS`, the auto-link window, at most
+    `TRANSFER_WINDOW_MAX_DAYS`; the smaller of the two entries' when both
+    sides were sent). Nearest date first, then file order; each leg pairs at
+    most once. A pair is then what a linking source gives (decision 168):
+    booked and identified on the earlier date, each side answering to its
+    own cutoff with its own date, its later side listed in `booked_early`.
+    The earlier side keeps the transfer identity it had alone and both keep
+    their one-leg identities, so a run before the window existed dedups.
+    Its one-leg identity is the row's own flat hash (for a split
+    line, the whole-row guard), so a row an earlier import booked under a
+    category is never booked twice: the transfer is completed from it as
+    from a one-leg row (decision 172's completion absorbs it, once), and a
+    split line stays in its row through the whole-row guard; the
+    request without the entry keeps every identity it had. The entry's report
+    counts the legs whose transfer or one-leg row the run writes. Lines in
+    the target account's own register keep their category (an entry naming
+    the row's own account does nothing). A line sent to an account whose
+    register holds the other side as its own unlinked row is booked on both
+    sides unless that row is sent back too: the how-to says so.
+  - *Identity is untouched.* Content hashes stay on the file's raw content
+    (decision 43), so overrides are applied after hashing and classification:
+    the same file with other entries, or with none, dedups against the same
+    rows and never rewrites one. An override applies only to rows the run
+    creates.
+  - *Reported, by position.* Preview and commit build one report from the plan
+    they execute: `category_overrides` = per entry `{index, category, rows,
+    lines, amount, from_categories: [{file_category, lines, amount}],
+    already_imported, skipped_cutoff, left_out_by_amount, left_out_by_dates}`
+    plus, for an `[account]` target, `{within_days, paired_lines,
+    most_days_apart, unpaired_lines, unpaired_dates}` (`index` counts from 0;
+    `rows`, `lines`, `amount` and `from_categories` cover what the run writes;
+    `already_imported` the matching rows an earlier import holds, left as they
+    are; `skipped_cutoff` those a cutoff leaves out; `left_out_by_*` the
+    file's lines the entry's payee, account, direction and file categories
+    take but its amount or dates do not, whichever entry decides them
+    (`Matcher.misses`, the same predicates); `paired_lines` the lines sent
+    whose transfer the run writes with the other side's leg, `unpaired_lines`
+    those it writes alone, both sides, `unpaired_dates` the first 20 of
+    their dates; decision 178) and
+    `category_overrides_unmatched` = the positions that match no line of the
+    file, with `category_overrides_unmatched_detail` (decision 173): per such
+    entry, over the file's distinct normalized payees, `payees_matching_text`
+    (its text matches, so its other conditions left out every line),
+    `payees_starting_with` and `payees_containing` (plain characters),
+    `left_out_by_amount` and `left_out_by_dates`, and a `hint` that names the
+    amount or the dates when they left the lines out. Matching keeps stopping at token boundaries (decision 46); the
+    detail tells a text that stops inside a word from a typo. The preview
+    adds `category_summary`: per file category (`null` = no
+    category) the lines the run writes (`before`), those that keep the file's
+    category (`after`) and where the others go (`moved`, by category path); it
+    is there without entries too. No payee text is echoed, so the preview
+    still discloses none (§9).
+  - *Audited.* The batch audit row (`qif.import` / `csv.import`) keeps each
+    entry that decided a row, as the request gave it (payee, conditions, note)
+    with its counts, plus `category_overrides_given` and
+    `category_overrides_unmatched`. Each row an entry decided gets its own
+    `transaction.import_override` row: `{source: "import_override", stage:
+    "import", format, category, file_category, override: {index, payee, ...,
+    note}}`, or `lines: [{line, category, file_category, override}]` for a
+    split row. Not `transaction.categorize`: that action marks a category
+    automation chose, which a rule's apply-history replaces without being
+    asked (decision 46), and an override is the person's decision.
+  - *Limits:* at most 2,000 entries (422 beyond, naming both numbers); an
+    unknown field in an entry is a 422, never ignored; an entry whose text
+    normalizes to nothing, or whose `file_categories` is empty, is refused;
+    so is `amount_exact` beside `amount_min`/`amount_max`, a minimum above
+    the maximum, `effective_from` after `effective_to`, and `within_days`
+    outside 0..14 or on a category target. Before any matching, an import
+    whose lines could cost more than `PURSER_IMPORT_MAX_OVERRIDE_CHECKS`
+    (line, entry) checks (10,000,000; 0 turns it off) is a 422 naming the
+    lines, the entries and the ceiling (#970): per line, the entries whose
+    normalized text the line's normalized payee contains as characters,
+    which bounds the entries its decision and near misses consult (a text
+    match is a character match) and its share of the explanation of the
+    entries that match nothing. The matcher finds the entries whose text
+    matches a payee with token automata (equals by the whole payee, prefix
+    from its start, contains anywhere) and the character counts with a
+    character automaton, so its cost is the pairs, never lines times
+    entries.
+  - *Rows:* a file import (QIF, CSV, a Quicken data file's registers over
+    the accounts the request imports; preview and commit) takes at most
+    `PURSER_IMPORT_MAX_ROWS` rows (500,000; 0 turns it off), a split row
+    counting one per split line: a 422 as soon as the QIF or CSV reader
+    passes it (#970). A negative value of either setting stops startup.
+  - *Names:* a file names at most 2,000 accounts (`!Account` blocks, an
+    account column, `[Account]` transfer targets) and 20,000 categories (a
+    category with a class counts as its own), counted while the QIF or CSV
+    reader reads and before any per-account work for a file read beforehand;
+    `account_map` and `account_options` take at most 2,000 entries, and
+    `category_map` at most 20,000 (#1006: every route, previews included,
+    checks it before looking a target up, and the distinct targets are
+    looked up in one query; #975,
+    `core.qif.MAX_FILE_ACCOUNTS`, `MAX_FILE_CATEGORIES`; constants: the
+    preview builds about 6 KiB per account and 2 KiB per category, and real
+    files name dozens of accounts).
+  - *Not built:* `save_as_rules`. The entries match the file's payee and file
+    account names; a rule matches the bank's wording on a Purser account.
+- **Balance-only lines (issue #983, decision 182).** A register reconciled
+  by plugging, and every Quicken file, carries lines that only set or correct
+  a balance: a loan's first balance and its payoff, an investment account's
+  cash plug, a vehicle's change in value, a reconcile plug, an account zeroed
+  when it closed. The source files them under a category ("Adjustment" in
+  Quicken). Booked under that category they read as spending or income (a
+  mortgage's first balance as a year's spending, its payoff as negative
+  spending), so a request names those categories in
+  `balance_only_categories` (QIF, CSV, the data file and its investment half
+  alike; a name may not also be in `category_map`; at most
+  `MAX_FILE_CATEGORIES`): their lines go to the one balance-adjustments
+  category, `expenses.reconciliation_adjustments` (§3.2), never spending or
+  income. An override sends a single line there with `balance_only: true`
+  instead of a `category` (or by naming that category). It is exactly a
+  `category_map` entry to that category (`qif_import.balance_map`), so
+  nothing else about the plan changes: identities, classification, the
+  cleared flag, splits (a split's balance-only line is a line of the split
+  on that category), each line a row on its date, every balance the file's.
+  Opening balances the file marks as such keep going to
+  `equity.opening_balances` (decision 173).
+  - *Reported* by preview and commit alike (one plan): `balance_only`, per
+    file account, year and file category, the lines and their total this run
+    books there and `already_imported` for those an earlier import holds;
+    `balance_only_largest`, the 20 largest such lines; `balance_only_pairs`,
+    up to 20 pairs of lines on two accounts of opposite amounts dated at most
+    7 days apart, one balance-only and the other balance-only or without a
+    category (often a transfer the source never linked, better fixed at the
+    source or with `[Account]` overrides than left as two adjustments);
+    `balance_only_unused`, names no line of the file carries. The pairs are
+    found per amount through an index by day (`qif_import._balance_only_
+    pairs`, #1006), and only when the run books a balance-only line: lines
+    without a category alone never pair. `balance_only` lists at most
+    `MAX_BALANCE_ONLY_ROWS` (20,000) rows, one per file account, year and
+    category: a request over it is a 422 naming the count, before any row
+    is written (the investment half checks its plans before its archive).
+    Each half of a one-request Quicken import is checked by itself, so the
+    merged list of that answer can hold 40,000.
+    *Keys:* no dict or set in the import path is keyed by a number a file
+    or request chose (an amount, or a tuple holding one): Python hashes
+    numbers by their value modulo 2**61 - 1, so chosen amounts can share one
+    hash and make the structure quadratic. Such keys spell the amount with
+    `core.numkey.number_key` (text, randomized hash; equal exactly when the
+    amounts are), and the Quicken reader keeps a primary key past 64 bits,
+    which no reference can name, as text (#1006). Two exceptions key by
+    the number itself, and both are bounded: the investment reader
+    (`core.quicken_mac_investments`) keys by a raw `Z_PK`, an integer SQLite
+    holds in 64 bits, and transfer matching (`core.matching`) keys by ledger
+    amounts, which are `NUMERIC(20,4)`. Neither range is much wider than the
+    modulus, so at most a few dozen keys can share a hash. The data file's
+    `category_details` marks such a category `balance_only`;
+    `category_summary` moves its lines there. No payee is named (§9). The
+    investment half reports its cash rows the same way, merged into the
+    one-request answer.
+  - *An earlier import is never rewritten.* Rows it booked under another
+    category keep their content hash, so a later run dedups them and counts
+    them `already_imported`; they stay where they are. To move them: retire
+    that import (`purser admin purge-retired-rows --batch ...`, decision 171)
+    and import again with the option, or recategorize the rows (one by one,
+    or a rule applied to history). A person's own category that happens to
+    be called "Adjustment(s)" is untouched: only the category at
+    `expenses.reconciliation_adjustments` is left out of spending.
+  - *Every target is checked before any work* (#984): `category_map`
+    (`qif_import.category_map_errors`: a category that exists or one the
+    commit creates under `income`/`expenses`, never an account, an `[...]`
+    target or a path under `equity`), the overrides, `left_out_category` and
+    `balance_only_categories`, before the archive, account creation or the
+    data file's overlap read, in every commit; the data file's preview
+    reports a refused map target as its category's `error` (listed even
+    when no line uses it) and its investment half as `category_errors`.
 - **Preview is DB-aware but strictly read-only.** It resolves the mapping
   (unknown targets → 422, exactly like import), computes `default_cutoff` + the
   sign block, and returns REAL counts by batch-checking content hashes (chunked
@@ -3998,9 +5601,15 @@ the same history re-imported in either format dedups.
   skipped_dedup, skipped_cutoff, skipped_unmapped, skipped_zero_amount,
   skipped_scheduled, skipped_investment, transfers, opening_balances,
   one_leg_transfers, promoted, uncleared, split_transfers,
-  split_remainders}` — every file row lands in exactly one bucket (`in_file`
-  is their sum); `uncleared` counts the created rows that land `expected`, and
-  the two `split_*` counts are sub-counts of split rows (decision 87).
+  split_remainders, skipped_old_uncleared, old_uncleared_posted,
+  completed_transfers, transfers_left_one_leg, balance_only}` — every
+  file row lands in exactly one bucket (`in_file` is their sum); `uncleared`
+  counts the created rows that land `expected`, the two `split_*` counts are
+  sub-counts of split rows (decision 87), `skipped_old_uncleared` and
+  `old_uncleared_posted` are an uncleared rule's (decision 168; a bucket and
+  a sub-count, both zero for QIF and CSV, which take no such rule), and the
+  last two are a completed transfer's (decision 172: a bucket, and a
+  sub-count of `skipped_dedup`; see "A later import completes a transfer").
   **Contract:** the preview counts for a request equal the commit's
   per-account results for the *same* request — the preview is an exact
   dry-run (both share one planner; only commit writes). The import result adds
@@ -4051,6 +5660,503 @@ the same history re-imported in either format dedups.
 - *(History: a Direct-to-Bank path — OpenClaw running signed Bank Skills and
   POSTing envelopes to `/v1/ingest/direct` — shipped in 0.2.x and was removed
   in 0.3.0; see §12 and migration 0008.)*
+
+#### Quicken for Mac data file (issue #810, decision 168)
+
+A third front door to the same planner. Quicken for Mac keeps a file in one
+SQLite database, `data` inside the `.quicken` bundle (a Core Data store), and
+current versions have no QIF export: the register's CSV export is the only
+text form, and it drops split lines, transfer links, account types and closed
+accounts. `purser/core/quicken_mac.py` reads the database, read-only, into the
+`core.qif` dataclasses; `purser/quicken_import.py` runs them through
+`qif_import` (`fmt="quicken"`, audit action `quicken.import`) and adds what the
+file knows. Every rule above applies unchanged; only the following is new.
+
+- **Reading the store.** Entities are resolved by name through
+  `Z_PRIMARYKEY`, never by number (the numbers differ between Quicken
+  versions): `CashFlowTransaction` is a register row,
+  `SmartCashFlowTransaction` a reminder (no `ZACCOUNT`; `ZTARGETACCOUNT`),
+  `InvestmentTransaction` investment activity. A row's date is
+  `ZENTEREDDATE`, the register's date (a Core Data timestamp: seconds from
+  2001-01-01 UTC, stored at 12:00 UTC of the day, never null); `ZPOSTEDDATE`
+  is the bank's posting date, null on every hand-entered row, and is used
+  only when the entered date is missing. A timestamp at another time of day
+  than 12:00 UTC is not Quicken's convention (noon UTC reads as the same
+  day in every time zone, which is why it is used); its date is still taken
+  as the UTC calendar day, the one reading that needs no guess about the
+  writer's time zone, and such rows are counted (`off_noon_dates`) and
+  warned about, because that day can be one off the register's. A
+  timestamp before 1900-01-01 or after 2100-12-31 is no date (the row is
+  unreadable and counted, `unreadable_rows`), so a stray year cannot stretch
+  what is built per year. Amounts are
+  `DECIMAL` columns SQLite
+  returns as floats: each goes through its shortest decimal text to a
+  `Decimal` rounded half-even to cents, never through float arithmetic. Lines
+  are `ZCASHFLOWTRANSACTIONENTRY` rows (`ZPARENT`, ordered by
+  `ZSEQUENCENUMBER`): one for an ordinary row, several for a split. A
+  category is a `ZTAG` of entity `CategoryTag`; its `ZPARENTCATEGORY` chain is
+  the `Parent:Child` path, and Quicken's own `Uncategorized` reads as no
+  category. Cleared state is `ZRECONCILESTATUS` (null or 0 uncleared, 1
+  cleared, 2 reconciled). Rows and lines with `ZDELETIONCOUNT` above 0 are
+  tombstones: skipped and counted. The reader checks that the tables and
+  columns it uses exist rather than a schema version.
+- **Read-only, and nothing beside the file.** A rollback-journal database
+  (what Quicken writes) is opened `mode=ro`, which creates nothing and
+  honours another program's locks; a `-journal` beside it is refused. A
+  write-ahead-log database (header bytes 18 and 19) cannot be opened
+  read-only without SQLite creating `-shm`/`-wal` next to it, so with no
+  `-wal` beside it it is opened `immutable`, and with one, `data`, `-wal`
+  and `-shm` are copied to a private temporary directory and the copy is
+  read (warning `wal_copied`). An upload is the main file alone
+  (`read(standalone=True)`): in WAL mode its log is not there, so the
+  preview warns that recent changes may be missing (`wal_standalone`).
+- **The file is untrusted input; nothing it carries runs** (#878). Anyone
+  with an upload token chooses its schema, so `_open` hardens the connection
+  before the first read: views, triggers, extension loading and the FTS3
+  tokenizer hook are off (`setconfig`), `trusted_schema` is off, the
+  connection is defensive and query-only, no database may be attached,
+  a value is at most 16 MiB and a statement 1 MB, and a progress handler
+  stops the read after a time budget (every statement of one reader
+  together: a minute plus a second per MiB of the file, about 18 minutes at
+  the 1 GiB upload limit; reading is linear in the size, at a few MiB a
+  second for the densest synthetic file on a busy host).
+  Then, inside the read transaction and before any table is read or any of
+  the file's definitions compiled, the catalog's rows are read from the
+  catalog table itself (`SELECT type, name, tbl_name, sql FROM sqlite_master
+  NOT INDEXED`, which compiles nothing; SQLite would answer a plain read from
+  an index a file can carry on its own catalog, a b-tree the file's author
+  fills) and must be written exactly as SQLite writes them: `type` one of `table`,
+  `index`, `view`, `trigger` as lower-case text, `name` and `tbl_name`
+  text, `sql` text or NULL, no NUL in any of them, and each definition
+  starting as its type's does (SQLite compares `type` without case and reads
+  each cell up to a NUL, so a lenient check could miss a view SQLite loads);
+  no index or trigger on one of SQLite's own tables, and no other object
+  named `sqlite_*` than SQLite's own (its sequence and statistics tables,
+  the definition-less indexes it makes for constraints).
+  A file that defines a view, under any name (by `type` or by definition),
+  is refused (SQLite would compile a view's
+  body just to describe it, and a Quicken store has none), and so is one in
+  which a name the reader reads (`Z_METADATA` included, compared as SQLite
+  does, ASCII without case) is a virtual table, is held twice or is not
+  defined as a table. SQLite itself refuses a catalog whose row name or type
+  disagrees with its definition. Then a computed column in those plain
+  tables is refused (`PRAGMA table_xinfo`, which compiles nothing on a plain
+  table). SQLite is asked about, and the authorizer lets the readers read,
+  only the names this check found to be plain tables (the connection's
+  `plain_tables`; the metadata label too); no pragma that describes other objects (`table_list`) is
+  used, and a virtual table under another name is never opened. A refusal: the file
+  "is not a Quicken for Mac data file Purser can read" (`not_quicken`, a
+  422). A deny-by-default authorizer
+  allows only reads, from the reader's own statements, of the tables and
+  columns it names (`_READS`) and of the catalog's names and types, the
+  catalog pragmas it issues and its read transaction: no function, no other
+  table or column, no write, no attach, nothing from inside a view or
+  trigger. A refusal by any of these is the same `not_quicken` message.
+  Python's own work on file values is bounded too: the metadata label is
+  taken only when it is a string, from a property list of at most 256 KiB
+  (a shared nested list would otherwise print without bound); a stored
+  number is at most 100 characters and zero or from 10^-20 to below 10^13
+  in magnitude (what the ledger's `NUMERIC(20, 6)` columns hold), else it is
+  no number (a text column can hold `1E+20000000`, and a split's fraction of
+  it would never finish); a value of the wrong kind for a key or a number is
+  a `not_quicken` refusal; and a product or sum the ledger still cannot hold
+  (Postgres "numeric field overflow", a decimal overflow or a quantize past
+  the context's digits; not a division by zero) is a 422 in words on all
+  four routes and one `error:` line from the command, never a 500.
+- **The file is read in a child process under kernel limits** (#878,
+  `purser/quicken_reader.py`), the outer layer around the guards above: it
+  bounds what a read can cost if a hole in them is ever found. It is a
+  **resource limit, not a sandbox**: the child runs as the same user, on the
+  same network and filesystem, and code running in it could reach what that
+  user can; the reachability of SQLite's bugs rests on the guards above, not
+  on the process. Every route and command calls `read_register` /
+  `read_investments`, which run the reader in a fresh interpreter
+  (`subprocess`, fork then exec at once, in its own session and process
+  group: `-I`, cwd `/`, stdin closed, no inherited descriptor so no Postgres
+  connection, an environment of `PATH`, `LANG`/`LC_ALL`, `TMPDIR` only, so no
+  encryption key, database URL or other setting; arguments: the file's path
+  and the read's options; `-I -B`, so no compiled file is written).
+  `purser serve`, `purser worker` and `purser import-quicken` mark
+  themselves non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) as they start, and
+  every read again before its child starts (a warning is logged if it
+  fails), so their `/proc` entries (environment, memory) are closed to
+  processes of the same user, a child of the command beside a server
+  included; root can still read them. The child's first act, before it opens the
+  file, is `setrlimit`: address space `PURSER_QUICKEN_READER_MAX_MEMORY_BYTES`
+  (SQLite's scratch space is kept in memory, `temp_store = MEMORY`, so it
+  counts), CPU seconds equal to the deadline, file size 0 for an upload (the
+  command's private copy of a file with a log is the one thing a child
+  writes, bounded by those files' size), no new process (`RLIMIT_NPROC` 0;
+  root is exempt, the group kill still applies), 64 open files, no core
+  file. The parent reads the answer as it arrives, at most 8 MiB plus 12
+  times the file's size (and never more than the memory setting), kills
+  the whole process group at the cap or at a wall-clock deadline of a
+  minute plus two seconds per MiB (at most `PURSER_QUICKEN_READER_MAX_SECONDS`,
+  default 900), never waits on the pipe after the kill, and always reaps it.
+  The answer is JSON, parsed without floats or NaN and decoded strictly
+  against the parsed file's dataclasses with the reader's own bounds
+  re-applied (decimal size and magnitude, dates within 1900 to 2100, text
+  length and valid Unicode, array length; nothing nested deeper than the
+  form; the JSON parsed on a thread with an 8 MiB stack, so a deeply nested
+  text stops at once with little memory whatever the process's stack
+  limit; `purser/core/quicken_wire.py`): never pickle. A child that
+  dies, is killed at a limit, overruns the deadline or the cap, or answers
+  anything else is a `QuickenFileError` (`too_large` naming the setting, or
+  `damaged`): a 422 in words, one `error:` line from the command, nothing
+  written, the upload removed; a child that cannot be started is
+  `unavailable`, a 503. One read at a time per server process; another
+  waits up to 30 s, then `in_use`. The readers' in-process `read` serves
+  the child and unit tests only (`tests/test_quicken_reader.py` checks that
+  no route or command calls it). Names from the file in a refusal are shown
+  with control characters escaped.
+  **Cost and size** (measured in the image's base on dense synthetic
+  files, one read per process): reading runs at about 35,000 register rows
+  a second in process and about 17,000 to 20,000 through the child (the
+  interpreter's start, about 0.2 s, plus the JSON encoding and strict
+  decoding, about 30 µs a row). The child needs about 30 times the file's
+  size (a 19.1 MiB file of 400,000 rows: child 579 MiB, server 510 MiB at
+  its peak against 546 MiB reading in process); the server's copy of the
+  result is outside the child's limit and about as large. That is the
+  worst case, a file that is all rows: a file Quicken wrote is mostly
+  space that holds no rows, and one real file of 58.8 MiB was read in
+  1.3 s with the child peaking at 75 MiB (#1000). By the worst case the default
+  4 GiB reads a file of about 130 MiB and the host then needs about twice
+  that in memory for the child and the server together; the Helm chart
+  sets 448 MiB, which reads (previews) a file of about 14 MiB with the API
+  pod at about 885 to 965 MiB (server about 250 MiB at start, plus the
+  child, then the server's copy, 0.9 to 1.6 times the child's). These sizes
+  are for reading. Importing (the commit) holds more in the server than
+  the read, outside the reader's limit (#930): the commit of a dense 14 MiB
+  file exceeds a 1 GiB pod, with or without the separate process, so an
+  operator who imports a file that size on the chart raises the API pod's
+  memory limit well above 1 GiB.
+  Core Data creates none of what is refused for the tables the reader
+  uses; a genuine file reads exactly as before.
+- **Accounts.** A Quicken type the reader does not know gets no suggested
+  type (`suggested_type` null, `type` `unknown`): creating an account for it
+  needs an explicit type, so nothing is imported as a cash register by
+  default. An account that holds investment transactions is an investment
+  account whatever its type is called. Two accounts of one name: the first
+  keeps it, a later one gets ` (<its number>)` appended, and rows a text
+  import filed under the shared name do not dedup against the numbered one
+  (warning `duplicate_account_names`).
+- **Transfers.** A line's `ZTRANSFER` is text holding the `ZQUICKENID` of the
+  other account's line (not its primary key), which names this one back.
+  Ids are compared as text, whatever they look like. A link is followed only
+  when it is mutual, the two lines sit in different accounts' register rows
+  and their amounts are opposite: then each side is
+  a transfer leg naming the other account and carrying the other side's date
+  (`QifTransaction.peer_date`, per split line `QifSplit.peer_date`).
+  Anything else — a `ZTRANSFER` holding an account name with no row behind
+  it, a link to a missing line, a one-way or unequal link, a line only
+  categorized `Transfer` — stays an ordinary row in its own register with its
+  category: the other account has no such row in Quicken, so it gets none
+  here. The reader counts linked lines, lines that link nothing and lines
+  categorized Transfer separately. A row with one transfer line whose amount
+  is not the row's (`amount_mismatches`) is emitted as a split of that one
+  line: the transfer is the line's amount on both sides, one transfer, and
+  the planner's remainder rule keeps the register's total.
+- **Two sides, two dates, one transfer.** Quicken keeps each side on its own
+  bank's date, and the two commonly differ by a few days (a downloaded card
+  payment posts later than it leaves checking). QIF and CSV name only the
+  other account, so two sides
+  with different dates hash to two transfers and the planner books both: that
+  remains so for those formats. With `peer_date` the planner identifies and
+  books the transfer on the **earlier** of the two dates (earlier, not the
+  outgoing side's, so the choice survives `invert`), each leg answers to its
+  own cutoff with its own date and the other side's cutoff with the other
+  side's date, and the one-leg form keeps the leg's own date and flat hash.
+  A pair dated alike hashes exactly as it does from a text export.
+  **Repeats** (decision 68: the k-th leg an account carries for one transfer
+  identity joins transfer k) are numbered after the whole file is read, with
+  the legs of one identity first put in the order of both sides' dates, which
+  is the same order in both registers; within equal dates, file order. Each
+  leg therefore joins its own other side, and a group's two legs see the two
+  cutoffs alike. Numbered in each register's own order, two equal transfers
+  on one day whose other sides are dated apart joined the wrong twins, and a
+  cutoff between those dates booked one side twice. QIF and CSV legs of one
+  identity all share one date, so their numbering is file order as before.
+- **Opening balances** are register rows whose payee has Quicken's internal
+  name `Opening Balance` or `Live Opening Balance`, or whose `ZDATASOURCE` is
+  `OPENING`, with one line and no transfer: never recognized by their
+  category, `Adjustment`, which reconcile and balance adjustments share. The
+  reader flags them (`QifTransaction.opening`): booked like QIF's
+  self-transfer (against `equity.opening_balances`, always posted, decision
+  173) but identified
+  by the row's flat hash, which is what a CSV export of the row hashes to. A
+  line that names its own account (older files) is QIF's convention and takes
+  that path unchanged. The two spellings are one row **by rule**: an opening
+  row of either form carries the other form's hash as an alias
+  (`_RowItem.alias_hash`: the flat hash for a QIF self-transfer, the
+  payee-less opening hash for a flagged row), and dedups when the ledger
+  holds either, in both import orders, whatever the payee and memo are.
+- **Investment accounts** (`ZTYPENAME` beginning `BROKERAGE`, `RETIREMENT` or
+  `DEFERREDCOMP`, or any account holding an `InvestmentTransaction`): every
+  row is flagged `investment`, cash rows included, as
+  a QIF `!Type:Invst` section is, so decision 84 applies as it stands.
+  Reminders are flagged `scheduled`, attributed to their target account.
+- **Same identities as the text export.** A row hashes as the same row in
+  Quicken's CSV export does: the `qif:{account name}` namespace, the
+  register date, the amount in cents, payee and memo, and CSV's fallback
+  description for a row with neither. Importing the CSV form and then the
+  data file creates nothing, including for a split, which CSV carries as one
+  row: the split's category part has that row's flat hash, and **a transfer
+  line of a split whose whole row the ledger already holds is never booked**
+  (`_Leg.row_hash`; its money is inside that row), its counterpart landing as
+  a one-leg flat when the ledger lacks it. That guard is the planner's, so it
+  holds for QIF too. A QIF form of the same history dedups as well, except a
+  row with neither payee nor memo (the two formats' fallback texts differ).
+  What does not dedup against an earlier CSV import is stated in the how-to:
+  a CSV imported without its `Account` column or without its memo column.
+- **Mapping.** `account_map` values are an existing account (id or path),
+  `{"create": {name?, type?, path?}}` or null (leave out). A `create` entry
+  whose path holds an account is refused, unless an earlier Quicken import
+  created that account for the same file account (decision 173): the batch
+  audit row `quicken.import` records `accounts_created_for` (file account ->
+  path; a run before that recorded only `accounts_created`, which then
+  counts for any file account), and the account must be real and of the
+  type the entry would create. The entry then finds it (preview
+  `found_created`, result `accounts_found`), so the same request runs again
+  and creates nothing. A created account
+  defaults to the file account's name, the type suggested for its Quicken
+  type and `assets.<label>` / `liabilities.<label>`; the commit creates it
+  after the archive and before any row (`import_qif(new_accounts=…)`,
+  audited `account.create`), and the preview treats it as mapped without
+  creating it. An investment account may be omitted (decision 84); any other
+  file account with rows must be in the map, or the commit names all that are
+  missing.
+- **Three planner corrections a whole file brought out** (for every format):
+  - *A split that nets to zero around transfer lines is booked.* The
+    zero-amount filter (#144) took a split row of 0.00 for a marker row even
+    when its lines move money (a deposit passed straight on to two accounts,
+    money in from one account and out to another), so each counterpart's row
+    booked a transfer alone against the account. Such a row now goes through
+    the split decomposition: its transfer lines pair, and a category part, if
+    any, is identified by the flat hash over the row's 0.00. A zero row with
+    no non-zero transfer line is still `skipped_zero_amount`.
+  - *Two one-leg forms with one flat hash are two rows.* A leg's flat hash is
+    numbered only among its own transfer's legs (decision 68), so two
+    transfers out of one account to two different accounts that agree on
+    date, amount and description carry the same one, and when both degrade
+    (two equal contributions on one day to two investment accounts left out)
+    the second was dropped as a duplicate. In the one-leg path a leg whose
+    flat hash another leg of the same run has just claimed, for a row the
+    ledger does not hold, takes the next occurrence (`_one_leg_hash`).
+    Nothing stored is renumbered: once the ledger holds the hash every leg
+    carrying it dedups as before, and the twins' identities are among the
+    hashes looked up.
+  - *The two-leg guard asks the ledger, not the plan.* The guard that skips a
+    two-leg transfer when a leg's flat hash "already exists" is for a one-leg
+    row an earlier import left. It also fired on a row the same run had only
+    just planned under that hash (an ordinary row that agrees with the leg on
+    date, amount and description), and the transfer was dropped from both
+    accounts. It now reads the ledger only; a re-import still finds the
+    transfer by its own hash.
+- **A later import completes a transfer an earlier one booked one-legged**
+  (#849, decision 172; every format). With the other side's account left
+  out (`null`, an unmapped investment account) a transfer lands as a one-leg
+  row on the imported side. A later request that imports both sides finds
+  that row by its flat hash in the two-leg guard; where the ledger lacks one
+  side (no stored row for it) and every side it holds is a one-leg row that
+  can be completed (`_stored_one_legs`: the row carrying its bank line now,
+  through corrections, is posted, one-sided, not a split, held by no live
+  match and on an open account), the planner books the transfer as a fresh
+  import of that request would (same transfer hash, booked date, posted:
+  the stored row's bank has seen it, decision 60) and absorbs each stored
+  row into it through the auto-link pass's own `_absorb_row`
+  (`transfer.absorb` audit, `transfer.absorbed` event, signal `import`), so
+  unlink resurrects it like any absorb. Counts: the stored row's leg
+  `completed_transfers` (a bucket), the other leg `transfers`. A stored row
+  that is live but cannot be completed (expected, matched, on a closed
+  account) leaves the missing side unbooked, counted
+  `transfers_left_one_leg` (a sub-count of `skipped_dedup`) on its leg; a
+  stored row merged, absorbed or converted since is no longer one-sided and
+  dedups as before. Nothing stored is rehashed: the one-leg row keeps its
+  hash (void) and the transfer takes the hash a first import would have
+  given it, so every later run, with or without the other account, creates
+  nothing.
+- **Category overrides** (decision 166) are the planner's and pass through
+  unchanged: the request's `category_overrides` decide a row or a split line
+  read from the data file exactly as from QIF or CSV, and `category_summary`,
+  `category_overrides` and `category_overrides_unmatched` are the shared
+  preview's and result's.
+- **Preview additions.** Per account: `quicken_type`, `suggested_type`,
+  `suggested_path`, `investment`, `closed`, `closed_on`, `currency`,
+  `first_date`, `last_date`, `skipped`, `will_create`, `found_created`,
+  `existing_account` (`{id, path, match, closed, review}`: the real account
+  at the suggested path, else the only real account of the same name, case
+  and surrounding space ignored; `review` is a sentence when the file
+  account is closed and that account open, or the other way round
+  (decision 178). `--write-request` maps to it only when `review` is null;
+  otherwise it writes the `create` entry a missing match gets (a `name`
+  match) or `null` (a `path` match, whose path is taken) and a note in the
+  request's `review` list, which the import ignores) and
+  `cutoff_check` (decision 173; a mapped account with a feed:
+  `first_feed_date`, `file_balance` = the file's balance on the day before
+  it, `ledger_balance` = the ledger's live balance that day before the
+  import, and per candidate cutoff (the suggestion; the first feed row's
+  date; three days earlier, QIF's margin; the request's own) the file's
+  balance before it,
+  `left_out` = the rows between it and the first feed row that neither the
+  import nor the feed books, `overlap` = the rows from the first feed row up
+  to it that the import books beside the feed's). The suggestion
+  (`default_cutoff`, `suggested`; decision 175) is the first row Purser holds
+  on the account from any source but a file import
+  (`quicken_import.first_held_row`: a feed row of any status, a pending or
+  posted row whose origin is not `import`, the starting balance's chain
+  aside), never later than the first feed row; the investment half suggests
+  the same date for an investment account's cash. `file`: the reader's
+  counts. `warnings` (`{code, count, message}`, in the commit result too):
+  what the reader met that a person should know before trusting the import —
+  unreadable rows (no usable date, amount or account; they cannot be put in
+  an account, so the import goes ahead and the warning says where to look),
+  deleted rows, off-noon dates, lines that do not add up, unknown account
+  types, shared account names, lines that link nothing, the two WAL
+  notes, and `overlapping_import` (below). `category_details`: per file category its lines, total, Quicken
+  `kind`, the path each resolves to under the request with `exists`, and
+  `suggested_path`, the one path its kind implies (the planner's root is the
+  row's sign, so a category used both ways resolves to two paths unless
+  mapped), and `error` when a name yields no path, which the commit refuses
+  until it is mapped. It describes the file's own categorization under
+  `category_map`, over every line; what overrides move is in
+  `category_summary`.
+- **Overlap with what the ledger holds** (`overlaps`, preview and commit;
+  #851, decision 172). Content hashes cannot recognise the same history in
+  another shape: a CSV export writes a split one row per line, and the data
+  file's split row is then new beside those rows. Per Purser account (the
+  file accounts mapped into it together) and per month in which the plan
+  adds something (`PlanEffects.created`: each row, split category part and
+  transfer leg, on its own date), the ledger's live and expected rows there
+  (chain heads, the starting balance from the bank aside, before any cutoff)
+  plus what the plan adds are compared with the file's total for the month
+  (the rows the request imports, a transfer on the date it is booked, rows
+  an uncleared rule leaves out not counted). A month that already holds rows
+  and would come out different is listed with `rows` (added), `held_rows`
+  and `difference`, and the warning `overlapping_import` carries the totals.
+  The commit computes it before writing and returns it as the preview did;
+  it does not refuse. The per-line rows are not matched to the split
+  automatically: nothing in them says which rows are one split's lines, and
+  matching by amounts on a day would drop a real row when two unrelated rows
+  happen to agree.
+- **Reconciliation report** (`reconciliation`, preview and commit). Per
+  mapped non-investment account: the file's running balance (every history
+  row, cleared or not, `invert` applied) at each 31 December and at the last
+  row the request imports (`kind` `year_end`, `last_row`), on the day before
+  the account's cutoff (`day_before_cutoff`: the last day the ledger holds
+  the file's rows and nothing the feed owns) and, for an account with a
+  starting balance from the bank (§7.5), on the day before its horizon
+  (`day_before_feed`), where the file's balance counts the rows at or after
+  the cutoff too (#858). The year ends are bounded before they are built:
+  20,000 across the report, shared evenly, each account keeping its latest
+  (never fewer than 10). After commit each date adds `ledger_balance`
+  (pending + posted chain heads, as the ledger's balances count them; a
+  correction that moves a row's date counts on the new date only),
+  `difference` (ledger − file), `uncleared` (the ledger's
+  expected rows to that date: uncleared file rows wait outside the balance,
+  decision 60), `transfer_timing` (rows the ledger holds on another date
+  than the register's: two-leg transfers booked by that date whose row in
+  this register is dated later, and one-sided rows of the request that the
+  auto-link pass merged or absorbed into a transfer dated otherwise, signed
+  by direction), `skipped_uncleared` (old uncleared
+  rows the request's rule left out, to that date), `starting_balance` (the
+  account's starting balance from the bank dated on or before that date:
+  the entry the import's older history reseats to the day before its first
+  row, which then holds what the file's rows from the cutoff to the feed
+  hold; an opening balance the import booked on the same system account,
+  origin `import` (decision 173), is one of the file's rows and never this
+  term) and `unexplained` (difference + uncleared − transfer_timing +
+  skipped_uncleared − starting_balance). On `day_before_feed` the ledger is
+  the bank's balance by construction, so the entry is not taken out there
+  (`starting_balance` 0): a difference on that date is one between the file
+  and the bank. `status` is `matches`, `explained` or `differs`. `left_out` counts the rows not booked,
+  with their totals, by reason: zero amount, reminders, at or after the
+  cutoff, old uncleared. Rows Quicken deleted have lost their account and
+  are counted for the file only. The timing and the left-out rows come from
+  classifying the request against the ledger as it is
+  (`qif_import.plan_effects`), never from the file alone: a leg that lands,
+  or already sits, as a one-leg row on its own date (the whole-row guard, a
+  dedup against an earlier one-leg row) has no timing, and a transfer the
+  ledger already holds as two legs keeps it on a re-import. A difference is
+  reported and nothing is posted to remove it.
+- **Old uncleared rows** (`uncleared_older_than: {days | before, action}`
+  per request, and `account_options[name].uncleared` per account;
+  `UnclearedRule`, `UnclearedRules`). By decision 60 a row the file marks uncleared
+  lands `expected`, however old: right for last week's uncashed check, and in
+  a ten-year file hundreds of forecast items that also keep `close_closed`
+  from closing anything. The rule decides the rows that would land
+  `expected` and are dated more than `days` before the ledger day: `post`
+  lands them posted, as Quicken's own balance counts them (and posts, like a
+  mark, an expected row an earlier import left for them: `promoted`);
+  `leave_out` does not import them (`skipped_old_uncleared`, and the report
+  says how much). It acts on the classification's outcome, so a transfer is
+  decided as one, on its booked date, and never half-imported; opening
+  balances always post. Default: no rule, behaviour unchanged. Offered on the
+  Quicken surfaces only. The threshold (decision 173) is `days` before the
+  ledger day, or `before`: a date (the request means the same thing whenever
+  it runs), or `"cutoff"`, the account's own cutoff (every row of an account
+  without one). `action: expected` is no rule. An account's own entry
+  replaces the request-wide rule for it, so one request can post a loan's
+  never-reconciled rows before its cutoff and keep a checking account's
+  recent uncleared rows waiting. `quicken_import` resolves both to a date
+  per file account; the planner sees `UnclearedRules` (one rule or none per
+  account). A transfer is decided as one, on its booked date: posted when
+  any leg's account rule posts it, left out only when every leg's rule
+  leaves it out, else `expected`. `--write-request` gives an account closed
+  in the file whose uncleared rows would land `expected` its own rule:
+  `post` before the day after its closing date or last row, whichever is
+  later.
+- **Transfers into an account left out** (decision 173): the one-leg row a
+  transfer into a skipped or omitted account leaves on the imported side
+  takes that account's `account_options[name].left_out_category` when the
+  request gives one (a category that exists or that the commit creates under
+  `income` or `expenses`, checked like an override target), instead of the
+  uncategorized placeholder. Category only: identity and counts are
+  unchanged. Offered on the Quicken surface; the planner takes it for any
+  format (`QifAccountOptions.left_out_category`).
+- **`close_closed`.** After the rows are in, each mapped account whose file
+  account is closed and that is still open is closed through
+  `close_account(closed_on=…)` (§3.4) on the file's closing date, or its last
+  transaction's when that is later, when its balance is zero and it has no
+  expected row; otherwise it stays open and is reported (`left_open`:
+  `balance`, `uncleared_rows`, `shared_account` when several file accounts
+  were mapped into it, or `refused`). No adjustment is posted. In a request
+  with `investments`, the investment accounts it maps
+  (`quicken_investments.investment_accounts`) are left to the investment
+  half (`commit(closed_elsewhere=)`, decision 175), which closes them after
+  both halves have written; they still count when another file account
+  shares their Purser account.
+- **Raw-first.** The archive (`raw_fetches.source = 'quicken'`) is the
+  canonical JSON of what the reader took from the file (accounts, rows,
+  lines), not the database, which also holds bank logins and account numbers
+  the import never reads.
+- **Surfaces.** `POST /import/quicken/preview` and `POST /import/quicken`
+  take `multipart/form-data`: `file` and the options as JSON text in
+  `request`. Both need **read and write** scope. Write, the preview too,
+  though it changes nothing in the ledger (its audit row is a read): an
+  upload spends the server's disk, the file being on it twice while it is
+  read, which a read-only token should not be able to do. Read, as the QIF
+  and CSV previews: both answer with what the ledger holds (mapped accounts,
+  existing categories, rows already imported, the ledger's balances), which a
+  write-only token may not see. Neither declares a body, so nothing is read
+  before authentication; the upload spools to disk, is copied into a private
+  directory (`<tmp>/purser-quicken-uploads`, mode 0700) and is deleted before
+  the response. Each running app holds a shared `flock` on `.in-use` there;
+  at start an app that can take it exclusively (no other app uses the
+  directory) deletes every file left there, whatever its age, and otherwise
+  only files older than ten minutes (an in-flight upload only has to last
+  until the reader opens it). `BodyLimitMiddleware` gives those two paths, for multipart bodies
+  only, the limit `PURSER_QUICKEN_MAX_FILE_BYTES` (1 GiB) instead of
+  `PURSER_MAX_REQUEST_BYTES`. `purser import-quicken` reads the file from
+  disk through the same service (dry run by default; an operator command,
+  audited with no actor). A file that cannot be used is a
+  `QuickenFileError` with a `code` and a message that says what to do, a 422
+  over REST and one `error:` line from the command: not a SQLite database
+  (which an encrypted file is not either), not a Quicken store, a schema
+  missing what the reader needs, a locked file or one with a journal beside
+  it, a damaged file.
+- **Not imported:** check numbers (read, archived, not stored), the bank's
+  original payee text, attachments, tags, budgets, and investment holdings
+  and prices (the follow-up to #810).
 
 ### 7.3 Post-sync balance-drift check (0.9.0, issue #149, decision 39)
 
@@ -4245,7 +6351,36 @@ that amount.
   import it made (its gap windows and outage repair included), beside the
   drift check (§7.3), exception-guarded per account in a savepoint like it: a
   bug never fails a sync (`feed/trueup.py`). Backfills, refetches, map
-  re-imports and archive replays never run it.
+  re-imports and archive replays never run it. With automatic attach on, the
+  import attaches a contribution to the split line it is the other side of
+  before the true-up reads the postings (decision 180), so an exact, unique
+  contribution never shows as the double count that would post −X now and
+  +X once someone fixed the split. With it off (the default) the card waits
+  for the person, so the true-up **holds back** what is counted twice: a
+  split line's money, once, when a row an open (or snoozed) `split_backing`
+  card offers for it is that same money. Per line: for each split line on
+  the account that open cards offer rows for, and only when the split is
+  dated on or before the balance date (otherwise the line is not in the
+  compared postings and nothing is held), H_line is the smaller of the
+  line's leg and the sum of the distinct rows its cards name that count in
+  the postings at the balance date (live, dated on or before it). H is the
+  sum over lines. The true-up adjusts `difference + H` by the usual rules
+  and threshold and records H and the number of cards
+  (`held_for_split_cards`, `split_cards`) on the sync's audit row and the
+  adjustment's audit and event; when nothing is left it skips with
+  `split_card_open`. Not held: any other gap (a fee, a buy with no row),
+  adjusted even while a card waits; two exact rows offered for one line
+  hold the line once; a row dated before the split with the balance date
+  between them holds nothing. Accepted, the row leaves the postings and the
+  account is in step; rejected, the line's money posts once at the next
+  sync. Known and accepted: when two identical lines are both offered the
+  same single row, both lines hold; that only delays the adjustment for the
+  line whose money has not arrived, which posts once a card is decided. Known,
+  not changed: when the
+  row is dated before the split and the broker's balance date falls between
+  the two, attaching moves the money to the split's date and the true-up
+  books +X, then −X once the balance date passes the split (the same churn
+  happens without attaching).
 - **Who.** A mapped, open brokerage account with `holdings_source = 'feed'`
   and `balance_true_up` on (the default there, CHECK
   `accounts_balance_true_up_feed_brokerage`), in `equity.securities`'
@@ -4267,6 +6402,18 @@ that amount.
   Afterwards postings + holdings at the snapshot date equal R, so every
   balance surface and net worth agree with the broker. A sub-cent gap is a
   fund price's rounding, not missing cash.
+- **A hint, never a gate** (#638, decision 165). A row imported with the
+  wrong sign leaves the postings twice its amount away from the broker, so
+  when twice the ledger amount of one row the fetch imported on the account
+  (posted or pending), or twice the sum of the fetch's rows sharing one
+  `normalize_payee` description, equals −d exactly (never d halved, which
+  would round an odd last place), the audit row and
+  `account.balance_adjusted` carry `suspect_sign` (those rows' ids) and
+  `whats_new` lists the adjustment under `suspect_true_ups`. Exact Decimal
+  comparison; the adjustment posts either way. A missing buy row gives
+  −1 ×, the true-up's ordinary job, and is not flagged. Repeated adjustments
+  in one direction are no signal: a broker that never sends buy rows
+  produces exactly that.
 - **Never on data it cannot trust** (each skip is recorded with its reason
   in the sync's `connection.sync` audit row under `balance_true_up`): no
   balance or no balance date; B after the snapshot's date (the fetch's UTC
@@ -4288,6 +6435,31 @@ that amount.
   An account the feed reports with no holdings is not adjusted: with nothing
   to subtract, the balance is a cash figure the drift check's opt-in
   (decision 103) is for.
+- **A provider that states the cash** (Plaid, #688 slice 1b, decision 179).
+  Plaid lists the account's currency position (a security of type `cash` in
+  the account's currency) beside its holdings; the account set leaves it out
+  of the holdings and states its total as `x-reported-cash`. The true-up then
+  posts only when R − H agrees with that reported cash within the cent;
+  otherwise it posts nothing (`cash_mismatch`, recorded with
+  `reported_cash`, `balance_less_holdings` and their difference), the
+  provider's snapshot stays authoritative, and the account's feed status
+  shows the difference (`cash_difference` in the inventory, `cash_mismatch D`
+  in `feed_status`). In the Sandbox one account reconciled to the cent and
+  another differed by about 1,494 (design amendment 5), so agreement is the
+  evidence the gap is cash, not a reporting difference. A holding that
+  reports fewer vested units than it holds is stored at its vested figures
+  (decision 107) and the account is skipped (`unvested_holdings`): the
+  balance may count the unvested ones. The inventory marks such an account
+  `unvested` and `feed_status` lists `unvested_holdings` for it, since it
+  reads below the broker's balance (the Sandbox's 401(k) fixture does). SimpleFIN states no cash, so nothing
+  changes for it.
+- **When history arrives** (Plaid, #688 slice 2, decision 183): the first
+  import of an account's investment transactions reverses its standing
+  true-ups to zero and sets its opening cash from the same trusted figure
+  (§7.7), so the true-up finds it in step; later true-ups keep adjusting
+  after that day. Until a fetch gives that figure the cash rows wait; with
+  the switch off they land on Purser's own cash (the ledger anchor) instead,
+  so switching it off never moves today's balance.
 - **It is Purser's bookkeeping, not a trade.** The row carries a system leg,
   so the matcher, the transfer pool, rules, schedule detection and the
   classifier leave it alone (the decision-103 machinery); it is no copy of a
@@ -4349,11 +6521,16 @@ row Purser holds (`purser/starting_balance.py`).
   was derived from. When the ledger already agrees, the row is stored with
   amount 0 and nothing is posted.
 - **Equity, not income.** A category would put the whole balance of every
-  account into income (QIF's own opening balances book to
-  `income.opening_balances`, a file's statement that an import preserves);
-  the system account keeps it out of every spending and income report, and
-  the decision-103 machinery keeps the matcher, the transfer pool, rules,
-  schedule detection, splits and the classifier away from the row.
+  account into income; the system account keeps it out of every spending and
+  income report, and the decision-103 machinery keeps the matcher, the
+  transfer pool, rules, schedule detection, splits and the classifier away
+  from the row. A file import's opening balances book there too (§7.2,
+  decision 173), origin `import`: they are history like any imported row, so
+  `_history` counts them (only the entry's own chain, origin not `import`, is
+  left out) and the starting balance gives way to them as to any row dated
+  before the horizon. The register labels them "Opening balance"
+  (`TransactionOut.opening_balance`, beside `starting_balance`), and an edit
+  is refused with its own message (reconcile to a statement).
 - **It gives way to older history.** A row that arrives dated before the
   horizon (a QIF or CSV import, a feed backfill, an archive replay, a
   transfer's other leg, a backdated entry) is part of what the entry stood
@@ -4365,6 +6542,11 @@ row Purser holds (`purser/starting_balance.py`).
   history: the entry stays and the drift check reports the difference, as for
   any account. History that reaches back to the account's opening leaves the
   entry at zero.
+  Removing older history works the same way in reverse: after the guarded
+  purges (`purge-retired-rows`, `withdraw-reconciliation`, decision 171) the
+  entry is reseated, grows back by the removed rows' sum and moves to the day
+  before the new earliest row, so again no balance on or after the horizon
+  changes.
 - **It follows the basis the sync history shows.** Whether a bank's balance
   counts pendings is learned from an account's sync history (§7.3). A new
   account has none, and the per-sync rule (the smaller of two deltas that both
@@ -4383,6 +6565,95 @@ row Purser holds (`purser/starting_balance.py`).
   that writer needs next: `SKIP LOCKED`, and the next pass has the account).
   Like the drift check, a failure never fails the import. A changed entry is
   listed on the caller's audit row under `starting_balances`.
+- **A void or restore (decision 174).** Voiding a posted row reseats the
+  account at once, under the account lock the void takes first, after
+  taking out of `posted_before` and `pending_before` exactly what they hold
+  for the voided bank line. **What the stored sums hold for a bank line**
+  (`counted_for_line`, decided before anything is written):
+  1. They are the account's live sums at the moment the starting balance
+     was set (its `created_at`), plus every amount a void took out of them
+     or a restore put back since.
+  2. The line was in the ledger then when its first sighting — walking back
+     from the voided row through each correction and from a posted row to
+     the pending it superseded (`lineage.ancestry`) — reached Purser at or
+     before that moment: a feed row by the `fetched_at` of the fetch that
+     delivered it (a sync, a refetch, a backfill alike; a purge and a replay
+     keep it, the replay re-landing the row from that same fetch), a typed
+     or file-imported row by its `created_at`. Otherwise they hold nothing
+     for it: it moved the balance itself when it arrived, and its void
+     moves it back.
+  3. Its share then is the row of the line current at that moment: the
+     newest row of that walk written at or before it. Its amount on the
+     account counts in both sums when it is posted, in `pending_before`
+     only when it was a pending (a pending, or the void pending a posted
+     row superseded); a zero row or a voided pending counts nothing. A
+     person's later amount correction does not change what was counted.
+  4. Plus, for each void record of the line on the account (matched by the
+     line's bank hash, or its first row when it has none): minus what it
+     gave up when it was created after that moment, plus what it took back
+     when it was restored after it. A restore takes back what its void
+     gave up when the starting balance was set before the void; set while
+     the line was voided, the sums never counted it, so they take the
+     restored row's amount. A replay that voids a re-landed row again moves
+     nothing.
+
+  **Fails closed** — the void is refused with the remedy, ONE call that sets
+  the starting balance again in place and counts the ledger as it is now
+  (`reset_from_bank`: `POST /accounts/{id}/starting-balance` with `reset:
+  true`, MCP `set_starting_balance(reset=true)`), then void — when rule 3
+  cannot be answered: the line was in the ledger then but no row of it
+  written at or before that moment survives (a purge and a replay re-landed
+  it), or the row current then was a pending whose amount was edited in
+  place since (only its audit row tells). **Known limit:** after a purge and
+  a replay, every void of a line that existed when the starting balance was
+  set is refused until it is set again; a rule that survives a replay
+  (matching re-landed rows to the archived fetch's rows) would lift this
+  and is left for later. The reset is checked first and refused, changing
+  nothing, on a reconciled account whenever the new figure differs from the
+  current one (it would move the balance that reconciliation recorded; the
+  message says to make the ledger agree with it again, then reset). After a
+  replay of the same rows the figure is the same, so the reset only records
+  the new moment, reconciled or not. A plain `DELETE` of the starting
+  balance is refused by default on a reconciled account (a new one could
+  not be set afterwards) and names the reset and `force`: `DELETE ...?force=true`
+  (MCP `set_starting_balance(remove=true, force=true)`) removes it anyway, as
+  any backdated change in a reconciled period may (decision 61), and answers
+  `reconciliation_affected: true`, that reconciliation now reading stale.
+  The reset refusal says the figure would change without printing either
+  figure (a refusal is not scrubbed by `withhold`). **Also known:** a voided
+  pending never moves the starting balance, so on a pending-inclusive basis
+  a duplicate pending absorbed at the first sync and then voided leaves the
+  account off the bank by its amount until the bank posts it (the drift
+  check shows it); and a purge plus a replay drops a closed "the bank posted
+  it" record (`posted_id`): balances and the event count are unchanged, that
+  void's history is gone. A duplicate
+  the starting balance absorbed — the first sync, or a refetch or backfill
+  before it was set, brought it — keeps the account agreeing with the bank
+  once voided. A row dated before the horizon is older history, which
+  `older` follows.
+- **A brokerage account's opening cash** (#688 slice 2, decision 183, §7.7)
+  is this entry's counterpart for a feed-holdings brokerage account whose
+  investment transactions arrive from Plaid: derived from the broker's cash
+  less every row dated on or before that figure's day, booked to the same
+  system account, and reseated by `reseat` and `reseat_all` beside it. A
+  brokerage account never has a starting balance, so the two never meet;
+  `counted_for_line` and `reset_from_bank` do not apply to it (a void or a
+  purge is simply absorbed by the re-derivation).
+- **A bank row attached to a split line (decision 180, #977).** An attach
+  takes the row out of the ledger and keeps the split line's leg, and
+  nothing moves the stored sums for it, so it is right only when the
+  starting balance treats the two alike: both dated before the horizon
+  (both `older`), or both on or after it with the split's line not yet in
+  the ledger when the starting balance was set (then the line's leg is the
+  new money the row was). A split and a row on either side of the horizon,
+  or a line the starting balance already counted beside the row, would
+  leave the account the line's amount off the bank for good, so
+  `splits.backer_refusals` keeps such a row from backing the line: no
+  automatic attach, no card, and an explicit `backing_ids` refused with the
+  remedy (remove the starting balance, back the line, set it again). Moving
+  the stored sums at attach and detach, as a void does, would let them
+  attach; it is not done (the un-split, re-split, pending carry and purge
+  paths would each need the counterpart move).
 - **Not a reconciliation (§3.7).** It records no claim and moves no marker,
   and it is refused where it would contradict one: a reconciled account that
   does not already agree with the bank (`reconciled`). "The statement said X
@@ -4398,6 +6669,841 @@ row Purser holds (`purser/starting_balance.py`).
   after, the entry's date, the basis, the bank's figure and the fetch; the
   correction pair audits as `account.starting_balance_replace`;
   `account.starting_balance_set` is emitted with the same facts.
+
+### 7.6 Investment accounts from a Quicken for Mac data file (issues #811 and #841, decision 170)
+
+A Quicken for Mac file is one SQLite database (a Core Data store, the file
+`data` inside the `.quicken` bundle). Its investment side is read by
+`purser/core/quicken_mac_investments.py`, apart from any register reader, and
+recorded by `purser/quicken_investments.py`: holdings and prices through the
+manual-holdings model of §8, cash as ordinary posted rows. No trade is
+recorded as a trade, and no lot or realized gain (cost basis comes from the
+broker's own list, decision 107).
+
+- **What the reader derives.** Entities are found by name in `Z_PRIMARYKEY`,
+  never by number. A position (`ZPOSITION`) is one security in one account.
+  An `InvestmentTransaction` row's `ZUNITS` is its signed share change and
+  counts for the share-moving actions only (`ZTYPE`: buy, sell, add shares,
+  remove shares, the reinvestments); an income row's units are information;
+  an action code the reader does not know moves shares only when the file's
+  own lot table (`ZLOTMOD`) records a modification for the row. A row whose
+  `ZNUMERATOR` and `ZDENOMINATOR` differ is a split (new shares per old
+  share, either term possibly a decimal). Rows apply in `ZORDERID` order
+  within a day; the result is the count at the end of every day it changed
+  (`holdings_over_time`), to six places. `ZSECURITYSPLIT` (splits downloaded
+  with the quotes) is not applied: Quicken's own share accounting does not
+  apply it. Closes are `ZSECURITYQUOTE.ZCLOSINGPRICE`, one per security and
+  day, above zero, as traded. Cash is read line by line
+  (`ZCASHFLOWTRANSACTIONENTRY`): a line is a transfer when its `ZTRANSFER`
+  names another account's line that names it back, else it carries a
+  category (`ZTAG`, `Parent:Child`); a reinvestment's line is zero and its
+  amount is the row's `ZCOSTBASIS`. An account's cash by day is the sum of
+  its lines (a register account's, of its rows' `ZAMOUNT`, the same number).
+  Dates are seconds from 2001-01-01
+  at 12:00 UTC. Every `DECIMAL` column arrives from SQLite as a float and is
+  converted through its shortest decimal text, never used as a float.
+- **The reader checks itself.** A position's derived count must equal the sum
+  of the file's own lots (`ZLOT.ZLATESTUNITS`, within one millionth).
+  One that does not is `unverified`: reported and left out, never recorded
+  from share counts the file itself contradicts.
+- **Share counts.** For each mapped account and symbol the steps are the
+  count at the end of every change day, a count below zero recorded as zero
+  (`negative_days`; a position never holds fewer than zero shares), days
+  after today left out. A count is a `set_quantity` event, what
+  `record_position` writes. A split is a `split` event (decision 127) when
+  the file records it as a split of whole-number terms within the column's
+  range, the position held shares the day before and no other split stands
+  that day, so a close dated before it is read in the shares of its day and
+  value is continuous across the effective date; any other split is folded
+  into that day's count (`splits_folded`). Two file securities given one
+  symbol are one position, their counts summed, their splits folded.
+- **One pass per position** (`purser/holdings/history.py`). `plan` simulates
+  the steps against the position's stored events with `core.quantity_timeline`
+  and keeps only the ones the position does not already show, so the same
+  file again plans nothing and a count a person recorded for a later day
+  stands. `apply` inserts a position's events together (`origin` `import`,
+  `source_note` naming the file), then runs once the checks every position
+  write runs after it (`_check_timeline` with its lots, `_check_no_overlap`),
+  writes one `position.import` audit row and emits one `position.updated`
+  (`change` `imported`). A symbol whose only positions are closed, a history
+  a later event would push below zero, and a closed account are conflicts:
+  reported, left out.
+- **Closes.** The file's closes are manual closes (decision 89), written by
+  `prices.record_closes`: an upsert per symbol and date, one `price.import`
+  audit row per symbol that changed, the symbols locked first (#415). Manual
+  wins over a provider on the same date and a provider completes the other
+  dates, so a listed symbol is completed without the file's close being
+  replaced, and a security no provider knows keeps the file's. Recorded: every
+  close dated while a mapped account holds the symbol and the close in effect
+  on the first such day; `price_dates` `month_end` keeps each month's last
+  close, the close in effect on every change day and the newest. Securities
+  sharing a symbol merge their closes, the longer history winning a
+  disagreement (`close_disagreements`).
+- **Cash** (issue #841). Each line of each row of a mapped investment
+  account is one of: `securities` (the cash side of a share-moving row),
+  `income` (a dividend or interest row; a reinvestment is income of its cost
+  and `securities` of the opposite), `cash` (any other row, with the file's
+  category), `opening`, a transfer with another investment account, or a
+  transfer with a register account. Booked as posted rows, `origin`
+  `import`:
+  - the `securities` lines of a day net to ONE flat row against the system
+    account `equity.securities` (`system_leg`, as a trade's cash is, decision
+    103): outside spending, income, the matcher, the transfer pool and
+    schedule detection by construction, and nothing when the day nets to
+    zero;
+  - an `income` or `cash` line is a flat row under the category its file
+    category resolves to: the request's `category_map`, else `income.dividends`
+    / `income.interest` for Quicken's own dividend and interest categories,
+    else its own name under `income` (money in) or `expenses`, created like
+    any import's; no category is the uncategorized placeholder; the
+    request's `category_overrides` decide a row the file gives a payee
+    first (decision 175: a category target books it there; an `[Account]`
+    target marks it the other side of a transfer, below); an opening balance
+    books against `equity.opening_balances` (`system_leg`), as the register
+    half books one (decision 173, 175);
+  - a transfer between two mapped investment accounts whose two sides both
+    fall inside their histories is one two-leg transfer, written from the
+    sending side and dated its day; between two file accounts mapped to one
+    Purser account it is nothing; otherwise one uncategorized row on the side
+    that is imported;
+  - **a transfer with a register account is never written here.** The
+    register import of the same file (issue #810) writes it, both legs, from
+    the register side when the investment account is mapped there. Each
+    import writes only its own lines, so the two add up to the file's cash
+    exactly, in either order, and neither can double the other. Alone, this
+    import leaves the account short by those transfers and the report says by
+    how much (`file_register_transfers`).
+  Identity is a content hash in this import's own namespace
+  (`quicken-investments:{file account}`, apart from the register import's
+  `qif:`): date, amount, description and an ordinal among identical rows, so
+  a second run writes nothing. A day's securities row is identified by its
+  day alone: when the file's trades for a booked day change, the day is
+  reported (`changed_days`) and left as booked, never doubled. Cash rows
+  dated on or after the account's `cash_cutoff` (default: its `cutoff`) are
+  the feed's; for an account with a feed-sourced transaction the preview
+  suggests the first row Purser holds on it from any source but a file
+  import (`default_cash_cutoff`, the register half's suggestion too, §7.2)
+  and gives a `cutoff_check` like the register half's, each candidate also
+  counting the rows Purser held before it (`held`, decision 175).
+- **Overrides and transfers Quicken did not link** (decisions 175, 178). An
+  income or cash row an override sends to `[File account]` is the other
+  side of a transfer: when the register half books, from an unlinked line of
+  that account sent here by an override, a leg on this account of the same
+  amount dated up to the smaller of the two entries' `within_days` away
+  (`quicken_import.override_legs`: both sides inside their histories; the
+  choice `_pair_with_register`, nearest date, then file order, each row and
+  leg once, as the register half pairs two registers), the row is that
+  transfer and is not booked here (`paired`; the transfer stays on the
+  register leg's date, where that half books it); otherwise it keeps the
+  file's category (`unpaired`). The investment half never writes a transfer
+  with a register. An entry's amount and date conditions decide these rows
+  as register rows. The preview and the result report per override the rows
+  decided (`category_overrides`, with `left_out_by_amount`,
+  `left_out_by_dates` and, for an `[account]` target, `within_days`,
+  `most_days_apart`, `unpaired_dates`; an entry listed only for its
+  left-out counts decided nothing), and in one request an override that
+  decided an investment row leaves the register half's
+  `category_overrides_unmatched` (`merge_override_report`), while one that
+  still matched nothing gets the investment rows its amount or dates left
+  out added to its detail and hint.
+- **The handover.** On an account whose feed keeps its balance true
+  (`balance_true_up`, decision 119) the feed's days were made right against
+  the rows Purser held, so the file's cash carried past the cutoff would
+  count twice until the next sync. The commit therefore books, ON the cash
+  cutoff, one row against `equity.securities` ("Cash before the feed") equal
+  to minus what file imports' rows (origin `import` with no source fetch:
+  both halves, this run and earlier ones) dated before the cutoff sum to,
+  less any handover already booked for that cutoff (decision 175). Rows
+  Purser held (the feed's, a row entered by hand, by an agent or a rule, a
+  true-up, a starting balance) stay as they are: before the cutoff the cash
+  is the file's beside them, from it on exactly what it was. Run again after
+  a separate register import brought its transfers, it books the
+  difference; with nothing new, nothing. In a one-request preview it counts
+  the rows the register half adds (below).
+- **What else the plan says** (decision 175). `later_counts`: on an account
+  with holdings entered in Purser, a `set_quantity` Purser holds for a day
+  after the file's last count of a symbol that differs from it (the series
+  steps there). `cash.carries`: an account without a handover that holds
+  rows Purser held after the file's cash ends; the file's cash on that day
+  carries into every later balance. `revalued_holdings` (preview and
+  result): each open feed account's newest set dated on or before today
+  whose zero-valued row of a symbol the import records closes for is valued
+  differently with them (decision 92's overlay), with the value before,
+  after and the change. Each is said, never changed.
+- **Several file accounts, one Purser account.** `account_map` may send two
+  file accounts to one Purser account: their positions are planned together
+  (one position per symbol, counts summed), their cash rows land on the one
+  account under their own namespaces, the earlier cutoff is the account's,
+  and the report compares their sum. The account closes when all of them are
+  closed.
+- **Downloaded splits.** `ZSECURITYSPLIT` rows dated while an account held
+  the security, with no split row in the file within a week, are listed in
+  the preview (`downloaded_splits`: account, security, date, ratio, shares
+  the day before). Nothing is applied: the person decides.
+- **Whose history.** One source per date (decision 88). A hand-tracked
+  account takes the whole history. An account whose holdings come from the
+  feed takes only the days strictly before its `cutoff`, which the request
+  must set at the feed's first snapshot date or earlier (`default_cutoff` in
+  the preview; refused otherwise): its events stay read-only history and
+  `project_account(before_feed=True)` writes the manual rows of the days
+  before the feed's first snapshot, the state a manual account switched to
+  the feed is left in (§8). A feed-holdings account with no feed mapping and
+  no feed snapshot is switched to manual by the commit (`account.update`),
+  and an account the request creates is a brokerage account created
+  hand-tracked; either makes the commit need the admin scope (403 otherwise,
+  naming the accounts), as the source switch does everywhere (decision 88).
+  A feed-holdings account with a mapping and no snapshot yet is refused.
+- **One file, one way in.** The file is opened and validated by the
+  register reader's helpers (`purser.core.quicken_mac`, the Quicken section
+  of §7.2): nothing is created beside it whatever its journal mode, and
+  nothing the file carries runs (#878): it is opened through the same
+  hardened `_open` with this reader's own allowlist (`_READS`: every table
+  and column it reads, the lot tables included, since the lot check must not
+  be computable), so each of those names must be a plain table without
+  computed columns, the authorizer allows no other read and no function but
+  `coalesce` (its ORDER BY), and the same value and time bounds apply (one
+  budget per reader's connection); tables are listed through the shared
+  `table_columns`. A row whose time of day
+  is not 12:00 UTC is read as its UTC day and counted (`off_noon_dates`, a
+  warning in the register import's words). The upload handling is that
+  import's too (`purser.api.quicken`): a private upload directory swept at
+  startup, `PURSER_QUICKEN_MAX_FILE_BYTES` as the limit of both routes, the
+  file read as arriving alone (`wal_standalone`). Raw first (decision 53):
+  the commit archives the reader's canonical dump
+  (`quicken_mac_investments.dump`: accounts, cash lines, positions, closes,
+  downloaded splits; nothing else of the file) to `raw_fetches` under the
+  register import's source `quicken` before it writes; the same file again
+  archives nothing.
+- **One request for the whole file.** The register import's request
+  (`POST /import/quicken[/preview]`, `purser import-quicken`) takes
+  `investments` (`security_map`, `account_options`, `price_dates`): the
+  investment accounts its `account_map` names then get this import in the
+  same call, after the register half and in its transaction
+  (`quicken_investments.commit_whole_file`, hooked from `api.quicken._commit`
+  and the command). The register half writes both legs of every transfer
+  between a register and an investment account, this half everything else,
+  so their cash is the file's in that one run and nothing depends on a later
+  run completing a transfer. The preview of this half counts, per
+  investment account, what the register half adds in the same commit
+  (`quicken_import.planned_rows`: the register plan's own actions, with the
+  ledger's rows it promotes or absorbs; `cash.register_planned`), so its
+  handover and its `closing` are the commit's (decision 175). With
+  `close_closed` the register half leaves the investment accounts to this
+  half, which closes them after both halves have written. An investment
+  account the request creates is
+  created by the register half (as `brokerage`; another type is refused) and
+  switched to manual holdings by this one; the request's `category_map` and
+  each account's `cutoff` (its cash cutoff here) apply; without the admin
+  scope a request that switches an account is refused 403 and neither half
+  is committed (the command is an operator's and has no such refusal). The
+  response carries this half under `investments`: its plans, and the
+  reconciliation of every investment account and of the file's net worth,
+  beside the register half's own. `--write-request` writes a starting
+  request with the investment accounts mapped and the block filled in. The
+  routes of this import alone remain, for a later run without the registers.
+- **Preview and commit.** `POST /import/quicken/investments/preview` and
+  `POST /import/quicken/investments`, both **read and write** scope (write:
+  an upload spends the server's disk; read: both answer with what Purser
+  holds, #878; the preview is audited as a read), `multipart/form-data`
+  with the file and the options as JSON text. The
+  commit refuses the whole request before writing (an unknown name, a held
+  security with no symbol, a feed account without its cutoff), locks the
+  accounts in id order, plans again under the lock, writes the events, the
+  closes, then projects each account once from its earliest change and marks
+  net worth dirty once (the manual accounts holding a changed symbol are
+  re-projected too). With `close_closed`, a mapped account the file marks
+  closed is closed on the file's closing date, or its last row's or last
+  share change's when later, never after today (`close_account(closed_on=)`),
+  inside a savepoint, as `_closing` decides on the ledger the commit has
+  written: left open (`left_open`) for a `cutoff`, a cash `balance` that is
+  not zero (with the amount), rows still `expected` (`uncleared_rows`: the
+  close would void them, a register's side of a transfer among them) or an
+  active schedule or pending row (`refused`, as is a close `close_account`
+  refuses). The preview's `closing` is the same decision on the ledger plus
+  the rows the commit adds (decision 175). A liquidated account run alone
+  reaches zero once the register import has brought the money moved out;
+  the next run then closes it. The cash
+  rows are written after the projection, through the ledger's own funnel
+  (each audited, each marking the balances it moves). Audited
+  `quicken.investments_import`.
+- **Reconciliation.** Per mapped Purser account, at every year end from its
+  first activity and today: the file's securities value (shares times the
+  close in effect), its cash and their total beside Purser's (what
+  `net_worth_on` counts, split into the account's postings and the rest),
+  the part of the file's cash its register transfers make up, and the file's
+  net worth beside Purser's, also without the file accounts the request
+  leaves out (`left_out_file_accounts`: mapped to null, or investment
+  accounts it does not name; `file_left_out`,
+  `file_net_worth_without_left_out`, `difference_without_left_out`,
+  decision 175). `booked_by_overrides` is the running total of the legs the
+  register half books on the account from lines a category override sends
+  there (`[Account]`) that no row of the file's own account pairs (#949):
+  booked on both sides, as documented, they are cash Purser holds that the
+  file's account does not, so the report explains them (`cash_unexplained` =
+  `cash_difference` less them). On a day outside the cash history of an
+  account whose feed keeps its cash true, the handover on the cash cutoff
+  took those legs out with the file's other rows, so they are 0 there and
+  `cash_unexplained` is `cash_difference` (#986). `cash_reproduced` is true
+  when the cash agrees, those legs counted, on every reported day of the
+  account's cash history. A cash row in a category the request names
+  balance-only, or one an override sends there, goes to the
+  balance-adjustments category like the register half's lines (decision
+  182): an investment account's cash plug is no income and no expense, and
+  the half's `balance_only` and `balance_only_largest` report it (merged
+  into the one-request answer's).
+
+### 7.7 Connect (Plaid) (issue #688 slice 1b, decision 179)
+
+Plaid is a second bank-feed provider a person turns on with **their own**
+Plaid team's keys; SimpleFIN stays the default. Slice 1b reads the holdings
+and balances of **investment accounts**; slice 2 their investment
+transactions (below). Later slices, each reviewed on its own: history
+rebuilt from them (3), bank and card accounts (4), moving an account from
+SimpleFIN (5), liabilities (6), a repair link an agent may request (7).
+
+**Switched off until it is released (#1030).** 2026.12.0 ships Plaid built
+but off: `PURSER_PLAID_ENABLED` (default false), read per request, answers
+404 ("Plaid is not available in this version of Purser.") on every `/plaid`
+route from one router dependency that runs before authentication (that a
+version leaves Plaid out is no secret), refuses `purser admin
+rotate-plaid-tokens`, and is `plaid_enabled` in `GET /config`, which hides
+the Plaid card and the Repair button in Settings, Connections. Nothing else
+reads it: the provider, sync, scheduler and migrations are unchanged, so a
+link made with the switch on keeps syncing and reaches Needs attention with
+it off. The release that ships Plaid is expected to remove the switch.
+
+- **Keys and environment.** `PUT /plaid/keys` stores `plaid_client_id` and
+  `plaid_secret` (secret `app_settings` keys: Fernet, write-only, audited
+  in `config.update` as set or unset) and `plaid_environment` (`sandbox` or
+  `production`), standalone keys with no `PURSER_*` default that `PUT
+  /config` and `DELETE /config/{key}` refuse. `POST /plaid/keys/test` makes
+  one free call (`/institutions/get`). One installation talks to one
+  environment: every call goes to that environment's host
+  (`sandbox.plaid.com` or `production.plaid.com`), a fixed endpoint path,
+  redirects not followed, proxies from the environment ignored; no request
+  parameter can choose the host, and the environment cannot change while a
+  Plaid link exists (409). `purser admin rotate-key` re-encrypts the keys
+  with every `app_settings` row.
+- **Who.** Every Plaid route except the status read (`GET /plaid`, admin)
+  needs an **administrator's own browser sign-in** (`AdminSessionToken`),
+  the rule decision 164 set for making an administrator and #809 proposes
+  for the SSO settings: the keys reach a person's bank data, a new link can
+  spend a Trial Item for good, and a hosted URL is a bearer value. An API
+  token of any scope gets 403. An agent reads how links stand
+  (`feed_status`, `needs_attention`) and tells the person; it never links,
+  repairs or removes, and never handles a bank credential (none passes
+  through Purser).
+- **Linking: Hosted Link and polling** (no public address, no redirect
+  address, no webhook). The administrator confirms first (`confirm`), after
+  seeing the links Purser already holds with a Repair button each: a link
+  started can create an Item before it finishes (the Sandbox dated the Item
+  during the bank sign-in, before the exchange, amendment 1), so the
+  confirmation and the duplicate check come before the session exists. One
+  new-link session at a time (409): `start_link` takes a transaction-scoped
+  advisory lock before it asks Plaid anything, so a second request (a double
+  click) waits for the first one's commit, sees its session and never
+  creates a second hosted session; a unique partial index on new, waiting
+  sessions backs it up. `/link/token/create` with a
+  `hosted_link` object (URL lifetime 30 minutes), `products: [investments]`,
+  `additional_consented_products: [transactions, liabilities]` and
+  `transactions.days_requested: 730` (amendment 3: later slices never spend
+  another Item, and Transactions' depth is fixed at its first use),
+  `country_codes: [US, CA]`, and a `client_user_id` that is an HMAC under the
+  instance's key. The hosted URL goes back to the administrator, who opens it
+  in their own browser; the person signs in on Plaid's or the bank's page.
+  Purser polls `/link/token/get` from the admin page while it is open
+  (`POST /plaid/links/{id}/poll`, at most every few seconds, also while the
+  tab is in the background; a `GET` of a session is read-only) and from the
+  scheduler's minute job `plaid.link_poll`, under a row lock so one session
+  is never exchanged twice. Any administrator's own browser sign-in sees a
+  waiting session's hosted URL and can continue it, so a link never waits
+  out its expiry because the person who started it signed out. A finished
+  session that added an Item is exchanged at once
+  (`/item/public_token/exchange`, inside the public token's 30 minutes)
+  unless it is the same login as a link Purser holds: the same institution
+  and an account both list by name, last digits, type and subtype, compared
+  with the accounts stored with each link (`plaid_items.accounts`, from the
+  Link result at the exchange and from every sync whose holdings came), so a
+  held link whose latest sync got no account list still compares by what it
+  had; nothing known on either side is never a match (an unknown login is
+  linked). A duplicate is recorded (`duplicate`) and not exchanged. A
+  transport error, a rate limit or a 5xx on the exchange keeps the session
+  waiting for the next poll; only a definite refusal (or the public token's
+  30 minutes passing) ends it. The access token, the connection and the
+  `plaid_items` row are committed at once in their own transaction, before
+  anything else; the first sync runs afterwards in another, so a failed or
+  crashed first sync leaves a stored link the next sync picks up. If the
+  write after a successful exchange fails, Purser never exchanges again: it
+  logs the Item id and the institution (never a token) at error level with
+  "remove this Item in the Plaid Dashboard", and records the session as
+  `failed` with that outcome, which the admin page shows. In the Sandbox on
+  2026-11-29 a second exchange of one public token answered 200 with the
+  same Item id (so the Sandbox does not invalidate a public token on its
+  first exchange; Production is unverified, and Purser does not rely on
+  either). A session that ends without an
+  exchange (exited, expired, duplicate, failed) is recorded with its
+  institution when Plaid names it, the time and the outcome, because an Item
+  may already exist.
+- **The count.** `GET /plaid` reports Purser's own count, labelled an
+  estimate: the Items it created in the current environment (removed ones
+  included) and the sessions that ended without an exchange after the person
+  reached the bank. It never claims to know how many are left; the Plaid
+  Dashboard is named as the authority (no Plaid API reports it).
+- **Repair** is update mode: a Hosted Link session created with the Item's
+  access token and no products. Purser dispatches by the purpose it stored
+  and never exchanges on a repair, though the finished update session still
+  returns a public token (amendment 2): the Item, its token and its account
+  ids stay the same. `connection.repair` is audited and a sync runs.
+- **Remove.** `POST /plaid/connections/{id}/remove` (`confirm`) calls
+  `/item/remove` (an Item Plaid no longer has, `ITEM_NOT_FOUND`, is removed
+  in Purser too; any other refusal leaves everything as it was), clears the
+  token, unmaps the Item's accounts (each audited `account.unmap`, a manual
+  holdings period ended as for any unmapped account; their history,
+  holdings sets and the archive stay, as closing an account unmaps it,
+  §3.4), sets the connection `disabled` and `plaid_items.removed_at`, and
+  audits `connection.remove`. On a paid plan this is the only way to stop the
+  Item's subscriptions; on a Trial it does not give the Item back. SimpleFIN
+  connections have no removal; Plaid's exists because the person acts in
+  Purser and Plaid bills per Item.
+- **Token rotation.** `POST /plaid/connections/{id}/rotate-token` and
+  `purser admin rotate-plaid-tokens` (every link) call
+  `/item/access_token/invalidate`; the old token stops working at once, so
+  the new one is stored and committed at once; if that write fails, Purser
+  logs the Item id (never a token) at error level with what to do (remove
+  the Item in the Plaid Dashboard and link again: Repair needs a working
+  token) and the route says the same.
+- **One sync** (`feed/service._sync_plaid`, from `feed.sync_daily` like any
+  connection, `POST /connections/{id}/sync`): `/item/get` once (Plaid rate
+  limits it per Item), then `/investments/holdings/get` unless the Item
+  already reports an error the holdings call cannot pass. When the holdings
+  do not come, the accounts still do: `/accounts/get` (not billed; skipped
+  when the Item needs the person, since it fails the same way, which the
+  Sandbox showed for `ITEM_LOGIN_REQUIRED`) and the accounts Purser last knew
+  (`plaid_items.accounts`, archived in the bundle as a Purser entry,
+  `purser/known_accounts`, marked `"source": "purser"`). The calls are
+  archived as ONE `raw_fetches` row (`source = 'plaid'`) before anything
+  reads them: `{provider, schema, environment, fetched_at, calls: [{endpoint,
+  params, status, body}]}`, each body verbatim except that any echoed access
+  token, client id or secret is replaced by `[redacted by Purser]` (Plaid's
+  error text can echo request fields; the scrub matches the exact values
+  only, so a truncated or re-encoded echo of one would pass: the stated
+  limit), `params` holding only non-secret
+  parameters (none in slice 1b; never a token or a key). Then the
+  import (`window_start=None`: no rows to reconcile), the drift check, feed
+  health, the true-up and the starting-balance reseat, and the
+  `connection.sync` audit row, as for SimpleFIN. Holdings are called on every
+  sync (a subscription product on a paid plan, not billed per call), so every
+  sync's fetch lists every account, as discovery and the map re-import need;
+  the draft's "only when `last_successful_update` moved" is left out. A
+  refusal that says nothing about the Item archives nothing: rejected keys or
+  a transport failure fail the sync (`sync.failed`, status `error`); a rate
+  limit backs off to the next sync (`sync.failed` with `deferred:
+  rate_limited`, status unchanged). An answer Purser cannot read fails it the
+  same way (#961), checked where it arrives, before anything is archived: a
+  2xx body that is no JSON object, an `error_code` that is no string, an
+  `item` or `item.error` that is no object, a number at or above 10^13
+  in magnitude (the narrowest column a Plaid number reaches is
+  `NUMERIC(20, 6)`), or text Postgres cannot store anywhere in the Item or
+  holdings answer (a NUL or a lone surrogate, in a ticker or an account name
+  as anywhere else: `TEXT_NOT_STORABLE`, #1013) is a `PlaidError`
+  `INVALID_RESPONSE` (`/accounts/get`'s fallback answer, unreadable, is
+  dropped and the known accounts stand in). Every body is parsed with its
+  nesting bounded (32 levels, `plaid.MAX_DEPTH`): a deeper one is no JSON
+  Purser reads. Every code Plaid states that Purser keeps (`error_type`,
+  `error_code`, `request_id`) passes the same text check or is dropped. Under
+  all of it, an exception nothing words while the answer is archived, read
+  or imported fails the sync the same way (#1013): the savepoint holding the
+  archive and the import is rolled back (nothing of the answer is kept),
+  the status is `error`, `sync.failed` carries Purser's own sentence, the
+  history is backed off as for an answer that was not whole, and the
+  exception is logged at error level with its traceback (a database
+  integrity error under a message of its own: it is a bug). A database
+  error is logged by its class, SQLSTATE, constraint, table, column and
+  statement (`purser.logging.database_error_text`, on every structlog
+  and stdlib log line), and the engine hides bound values
+  (`hide_parameters`). PostgreSQL's DETAIL, HINT and CONTEXT can quote the
+  refused row and are always left out. Its primary message is kept only
+  for the SQLSTATE classes whose primary message names objects and never
+  values (`_MESSAGE_CLASSES`: 08 connection, 23 integrity, 28
+  authorization, 3D invalid catalog, 40 rollback, 42 syntax and access, 53
+  to 58 resources, limits, operator intervention and system errors), and,
+  for a connection the driver could not make (no SQLSTATE), the driver's
+  first line (host, port, user, database; never the password). The
+  message of a data exception (class 22, which quotes the refused value)
+  and of any class not listed (a trigger's own `RAISE` among them) is left
+  out.
+  Keys that are not printable ASCII are refused when saved (422) and, if
+  stored before that, before any call (`PURSER/KEYS_NOT_PRINTABLE_ASCII`):
+  a request header cannot carry them. A Plaid link has the same daily limit
+  as a SimpleFIN connection, checked before the dispatch: 24 syncs (archived
+  fetches, and the link's `sync.failed` events, since a failed sync archives
+  nothing but called Plaid all the same, #996) in 24 hours, then `Plaid sync
+  limit reached` (422) without a call
+  (#961: every sync appends a `raw_fetches` row, and Plaid rate-limits
+  `/item/get` per Item). Refetch and backfill are refused.
+- **The account set** (`providers/plaid.account_set`, pure, `Decimal` from
+  the wire: `json.loads(parse_float=Decimal)`, written back as decimal
+  strings) is SimpleFIN's v2 shape: one `connections` entry for the Item
+  (`conn_id` = the Item id, its institution), and per **investment** account
+  (bank and card accounts are slice 4) `id` = Plaid's `account_id`, `name`
+  (Plaid's `name`, else `official_name`; never the mask), `currency`,
+  `balance` (`balances.current`), `balance-date`
+  (`last_updated_datetime`, else `/item/get`'s
+  `status.investments.last_successful_update`, else the bundle's time), no
+  transactions, `holdings` (symbol = ticker, else the security's name, else
+  `UNKNOWN #<tag>`; a symbol two holdings of one account share gets ` #<tag>`;
+  the tag is a short HMAC of the security id, `crypto.security_tag`, under
+  the payee-ref key, so it survives a key rotation and never discloses
+  Plaid's id, which is withheld from agents like every provider identifier,
+  #1013; `shares`, `market_value`, `cost_basis`), and `x-provider-type`
+  (`brokerage`), `x-reported-cash` (§7.4), `x-unvested` and `x-mask`. Cash
+  (amendment 4): only a currency position (type `cash` with the account's
+  currency code) is cash; a money-market fund, a cryptocurrency or anything
+  else `is_cash_equivalent` flags stays a holding, and so does anything
+  ambiguous. Proposals take the stated type (`type_basis: provider`,
+  confident). The securities catalog is keyed by `security_id` only (it
+  changes between calls, amendment 7). The connections entry counts the
+  Item's other accounts (`x-other-accounts`): bank and card accounts are not
+  read in this version, and the inventory (`other_accounts`), `feed_status`
+  (`not_read`) and the Connections page say so.
+- **The mask** (#961). Plaid states an account's mask (the last 2 to 4
+  alphanumeric characters of its account number) apart from its name, and
+  the account set keeps it apart: `x-mask`, never part of `name`. Only the
+  admin discovery (`GET /connections/{id}/discovered`, `mask`) returns it,
+  and only to an administrator's own browser sign-in (null for an API token
+  of any scope), so the person mapping accounts can tell two accounts with
+  one name apart. Every other reader of the account set gets the name alone:
+  the inventory and `feed_status`, the mapping plan (its `bank_name`, `name`
+  and `path`, so no ledger account is named or pathed after it), the twin
+  check (which compares the mask and shows nothing), audit rows, events and
+  log lines. It is not redacted from the name by pattern, as SimpleFIN's
+  appended digits are (`redact_name`): a two-character or letter-bearing
+  mask passed that pattern. `plaid_items.accounts` stores it for the
+  duplicate-link check. Both privacy canaries seed a link with awkward masks
+  (two digits, a letter, empty, very long, two accounts sharing a name) and
+  fail if a mask, a Plaid account id or the Item id reaches a token.
+- **Without holdings** (the holdings call failed or was skipped): the
+  accounts are listed from `/accounts/get` or from the known accounts,
+  with no holdings and marked `x-holdings-missing`, a balance only from
+  `/accounts/get` (none from the known accounts) and a balance date from
+  when holdings last came (Plaid's own date when it states one). So
+  discovery and the mapping form keep the link's accounts; the importer
+  stores no holdings set and records no valuation from them; the true-up
+  skips them (`holdings_missing`: a balance without holdings is no
+  reconciled figure); the inventory marks them `holdings_missing`,
+  `feed_status` lists them `not_updated`, and they go stale by the usual
+  `feed_stale_days` rule during a long outage. The login shows its issue
+  (`gen.not_ready`: "history still arriving"; `gen.unavailable`: the
+  institution unavailable) instead of reading healthy with no accounts.
+- **Errors** become `errlist` entries the existing readers understand
+  (decision 97), keyed by the Item id, with Purser's own message (Plaid's
+  `error_message` can echo request fields and is never stored or shown):
+  `ITEM_LOGIN_REQUIRED`, `INVALID_CREDENTIALS`, `INVALID_MFA`,
+  `INSUFFICIENT_CREDENTIALS` → `con.auth` (Repair); `ITEM_LOCKED`,
+  `PASSWORD_RESET_REQUIRED`, `USER_SETUP_REQUIRED` → `con.auth.bank` (act at
+  the bank, then Repair); `ACCESS_NOT_GRANTED`, `NO_ACCOUNTS`,
+  `NO_INVESTMENT_ACCOUNTS` → `con.accounts` (Repair and share them);
+  `ITEM_NOT_FOUND` → `con.removed` (cannot be repaired; a new link spends an
+  Item); a consent ending within 14 days → `con.auth.consent`;
+  `PRODUCT_NOT_READY` → `gen.not_ready` and anything else → `gen.unavailable`
+  (never flagging the connection). So `feed.auth_required` /
+  `feed.recovered`, the status `warning` and Needs attention work unchanged
+  for `con.*`. The SimpleFIN inventory leaves `gen.*` issues off a login
+  (decision 97); for a Plaid link the inventory and `feed_status` show the
+  `gen.*` issue on its login (status `error`), since the link is one login
+  and its holdings did not come. A login's `action` says what the person
+  does: `simplefin_bridge`, `repair` or `link_again`.
+- **Needs attention** gains the Problems-level type **Bank connections**
+  (`bank_connections`, after `sign_changes`): every bank login whose
+  connection's latest sync recorded a `con.*` issue, SimpleFIN and Plaid in
+  one type, and a Plaid link with a `gen.*` issue whose mapped accounts have
+  gone stale (a long outage: `action: wait`, nothing to do in Purser yet; a
+  link whose history is still arriving shortly after linking is not
+  listed). Each item carries institution, provider, code and `action`, and
+  no MCP actions (no tool repairs a link or signs in at a bank: `url`). Its
+  `id` (and the `card` in its `url`) is an opaque reference, `bl_` plus an
+  HMAC of the connection and the provider's login id: neither the
+  connection's id nor Plaid's Item id nor SimpleFIN's connection id, which
+  agents never see (decision 100). Counted from one query (a partial index
+  on each connection's `connection.sync` audit rows, built without
+  `CONCURRENTLY`: every revision runs inside the one migration transaction
+  that holds the migration lock, so the build blocks audit writes while it
+  runs on a large audit log). `needs_attention`'s
+  budget rises to 13,000 characters: with every type busy and the bank items
+  carrying no message, the first round measures about 12,200 on the busiest
+  test world, so 12,000 would leave a type without its first item (decision
+  148's rule).
+- **Secrets, all of them** (§9): the client secret and id, every access
+  token, every public token (never stored), every link token and hosted URL
+  (encrypted while waiting, cleared at the end, the URL returned only to an
+  administrator's own browser sign-in while the session waits). None is in a
+  log line, a response other than those, an audit value, an event, the
+  archive (bodies are scrubbed of echoed secrets) or an error's text
+  (`PlaidError` carries endpoint, status, `error_type`, `error_code`,
+  `request_id`). `PUT /plaid/keys` validates in the service, so a refusal
+  never echoes the request body. A test drives link, sync (an echoing error
+  included), repair, rotation, removal and the 409 and 422 refusals, and
+  scans every response, every column of every audit row, every event, every
+  archived fetch (decrypted) and the captured stdout, stderr and log
+  records for each.
+
+#### Investment transactions (#688 slice 2, decision 183)
+
+A Plaid investment transaction becomes a cash row, a share movement, or
+both. Cash rows go through the shared importer as flat transactions; share
+movements go to the append-only `share_movements` (§3.1), facts slice 3's
+rebuilt history reads. Nothing here rebuilds past holdings.
+
+- **The call.** A sync whose holdings came also reads every page of
+  `/investments/transactions/get` (500 a page, at most 40 pages) for its
+  window, each page archived in the same ONE bundle with its non-secret
+  parameters (`start_date`, `end_date`, `count`, `offset`) and its body
+  scrubbed like every other. The window is the whole 24 months while
+  `plaid_items.history_pull_until` lasts (seven days after linking, or after
+  an account of the Item is mapped) or until a whole answer has ever come;
+  afterwards 30 days behind `transactions_through`, the last whole answer.
+  Plaid signals late history only by webhook, which a home install cannot
+  receive: this is a polling policy, and nothing Purser says calls a history
+  complete. Holdings are a subscription product and so is this call on a
+  paid plan (Investments Transactions, per Plaid's docs; the Plaid Dashboard
+  is the authority on what a plan bills); it is never billed per call.
+- **Whole or nothing.** The answer is `listed` when every page succeeded,
+  Plaid stated one total throughout and that many distinct rows came;
+  `not_ready` (PRODUCT_NOT_READY: the history is still being gathered,
+  `history_pending`, never a failure and never a `gen.*` issue on the
+  login), `partial` (a rate limit, a transport failure or a changing total
+  stopped the paging) or `failed`. Only a `listed` answer is imported: which
+  rows a partial answer lacks cannot be known, and the opening cash below
+  must stand for exactly the rows that came. The next sync asks again. After an answer that is not whole (more rows
+  than the 40 pages one sync reads, a rate limit or a refusal part way) the
+  next attempt waits (`history_retry_after`: an hour, doubling, at most a
+  week), so a window that never completes is not pulled on every sync; the
+  link reads `history_pending` meanwhile, and until a whole answer comes
+  (`history_partial_count` above zero, #1013). After three such answers in a
+  row, or answers the import could not take (the outer net, §7.7 above),
+  the link is a Needs attention item (`check_history`, code
+  `history.attention`, `plaid_link.HISTORY_FAILURES_ATTENTION`) until a whole
+  answer comes: past the first week a lasting failure is tried about once a
+  week, and the link otherwise reads healthy.
+- **An unreadable answer costs the history of one sync, never the link.**
+  The transactions call follows the holdings and nothing in it fails the
+  sync: the holdings, balances and true-up of the same sync are archived
+  and imported as in slice 1b whatever it answers. A page Purser cannot
+  read as a whole (no JSON object, `investment_transactions` or
+  `securities` not a list of objects, a total that is no integer, an
+  `item` of the wrong shape, a number outside the lists the columns cannot
+  hold, or an error answer whose code is no string) ends the paging and
+  makes that sync's history `failed` with the `INVALID_RESPONSE` code that
+  says which; the back-off counts it like a refusal. The page itself is not
+  archived (#961's rule: an answer Purser cannot read is not kept); a
+  Purser entry for the endpoint (`"source": "purser"`, the window's
+  parameters, Plaid's HTTP status, `INVALID_RESPONSE`, the code and Purser's
+  own words) stands in for it, so the archive still holds only what Plaid
+  said plus Purser's marked notes, and a replay reads the same `failed`. A
+  single row with an unreadable field (text longer than 1,000 characters or
+  holding what Postgres cannot store, a NUL or a lone surrogate; a field of
+  the wrong type, NaN, a number the columns cannot hold; a `date` outside
+  1900 to 2100 or a `transaction_datetime` whose UTC day is, #1013) is the
+  row's problem only: it is skipped and counted (`unreadable_field`), a row
+  without a usable id still counts towards Plaid's total, the answer stays
+  `listed`, the other rows land, and the account shows
+  `rows_unreadable N`. A security with an unreadable field is left out of
+  the catalog (a movement naming it takes `UNKNOWN #<tag>`, as one naming a
+  security with no ticker and no name does, never the id).
+- **Row identity.** `plaid|` + Plaid's `investment_transaction_id` under the
+  keyed hash (stable across repeated pulls, both refresh endpoints and a
+  repair: the spike), so overlapping windows, repeated full pulls and
+  replays add nothing. A row without an id is skipped (`no_id`). Movements
+  are keyed by `plaid-movement|` + the same id. The content heuristics
+  (decision 44's masked references, decision 74's re-description) and the
+  sign-change guard (decision 165) pass over a row with a stated id; decision
+  104's take-over of a recorded trade's cash and #639's link run unchanged.
+- **The mapping** (the draft's table; numbers parsed with
+  `parse_float=Decimal`, rounded half-even to the column's scale only where
+  stored): the cash row's amount is Plaid's `amount` exactly as stated,
+  negated once into the ledger's sign; `fees` are never added or taken away
+  (the spike's trade amount excluded its fee) and are kept on the movement.
+  `buy` and `sell` are cash rows marked a securities trade (below) and a
+  `buy` or `sell` movement whose sign comes from the type; `cash` and `fee`
+  rows are cash only, whatever quantity or fee they carry (uncategorized
+  income or spending by their sign; rules and the transfer pass as usual);
+  `transfer` moves shares by the row's own sign (`transfer_in` or
+  `transfer_out`; subtype `split` is a `split` delta), with a cash row when
+  it carries cash; a missing or unknown type is uncategorized cash and, when
+  it carries shares, an `adjustment` with `review` set. Shares with no
+  security are an `adjustment` (`no_security`, symbol `UNKNOWN`). A `buy` or
+  `sell` with no quantity imports its cash and reports
+  `trade_without_shares`; cash in another currency is not booked as the
+  account's (`other_currency`; its shares still move); a row with neither
+  cash nor shares is skipped (`nothing_to_record`), and so is a row with an
+  unreadable field (`unreadable_field`, above). Every skip is counted by
+  reason in the sync result. A movement is dated by `transaction_datetime`
+  when Plaid sends one, else by `date`; both are stored.
+- **The trade mark at import** (amends decision 119). On an account whose
+  holdings come from the feed, a `buy` or `sell` cash row is born booked to
+  `equity.securities`: Plaid states a structured type, so nothing is read
+  from wording. It is a mark, not a recorded trade: a person changes it like
+  any category. A person's categorize rule still comes first; payee memory
+  does not. An account whose holdings are entered in Purser refuses the mark
+  as today, and decision 104 and #639 behave unchanged there.
+- **Cancellations** (unverified: the Sandbox could not produce one; the
+  spike's 1,171 rows all had a null `cancel_transaction_id`). A `cancel` row
+  is applied only when the movement its `cancel_transaction_id` names is on
+  the same account, not cancelled already, and agrees (the cancel's cash the
+  opposite of the movement's, its quantity, when stated, the same size, the
+  same security): then it is a new `cancel` row (`cancels_id`, the negated
+  quantity, so the two sum to nothing) and its cash an ordinary row of the
+  opposite sign, marked as its trade was. Otherwise it is recorded
+  **unresolved** (`review = 'unresolved_cancel'`, quantity 0), its cash is
+  held, and the link shows on Needs attention: nothing is guessed. A person
+  resolves it (`POST /accounts/{id}/share-movements/{movement}/resolve`,
+  write scope, audited `share_movement.resolve`; the Connections page lists
+  them with `GET .../share-movements/review`): `cancels` names the movement
+  it takes back (the same rule then applies: neither counts, its cash row
+  imports as the opposite-sign row), `cash_only` imports its cash as stated
+  and cancels nothing. A movement with no type, no security or a cash sign
+  that disagrees with its type (`amount_sign`: booked as stated) is
+  `acknowledged`. Each resolution is a new row in the append-only
+  `share_movement_resolutions`, never an edit, its note encrypted; a person
+  changes one with `change: true` (a new row superseding the current one,
+  the same refusals; nothing in the ledger moves: the cash row is the same
+  row whichever way a cancellation is resolved, keeping the category it was
+  imported with); the current resolution is the head of the chain. A held
+  cash row lands, when the account's opening cash is set, from the fetch its
+  movement came in. The item clears when nothing is left to resolve. No MCP tool resolves: agents see counts and reasons.
+  On a hand-tracked account a cancel's cash is an ordinary row.
+- **Opening cash** (extends decision 123 to these accounts). A feed-holdings
+  brokerage account linked for holdings carries true-ups and no rows. When
+  its cash rows first land, in the same transaction:
+  - every row Plaid ever delivered for it lands first: the account's rows
+    from every earlier archived Plaid fetch whose answer was whole (newest
+    first), through the ordinary idempotent import, so rows that waited and
+    rows older than the window Purser still asks for are not lost; no answer
+    stands for another, so a row an older answer listed and a later one no
+    longer lists lands too (Purser never removes a row its feed stops
+    listing); and the next sync asks Plaid for the whole window once more
+    (`transactions_through` cleared);
+  - every standing true-up is reversed to zero (the correction pair,
+    `account.balance_true_up_reverse`; one a person recategorized is theirs
+    and stays), its rows locked without waiting (below);
+  - one entry against `equity.opening_balances` is set
+    (`brokerage_opening_cash`, audited `account.opening_cash`, event
+    `account.opening_cash_set`) at `target_cash − Σ live rows dated on or
+    before B`. The **anchor** is recorded on the row: `broker` when the
+    fetch gives a figure the true-up trusts (`trueup.target_cash`: balance
+    less holdings agreeing with Plaid's reported cash, the stored set
+    matching the fetch, nothing stale or unvested; B its balance date), or
+    `ledger` when no figure is trusted and the true-up is off: Purser's own
+    cash on B as it stood before the landing, B the ledger day of the
+    landing fetch (never later: a posting dated after it, a hand entry dated
+    ahead included, is not part of the anchored cash). With a trusted figure
+    the two agree (the true-up keeps the ledger at the broker's cash), so the
+    ledger anchor is the general rule and the broker anchor its special case.
+    Either way, the balance on every day from B on does not move when the
+    rows land.
+  A **ledger** anchor is computed once, at landing, after that landing's
+  archive import, and never re-derived: Purser's cash on B did not count
+  rows that had not arrived, so afterwards a late row, a void or a restore
+  moves the balance as on any plain account, and the balance is the frozen
+  entry plus every live row (property-tested); a purge takes rows out and
+  the replay puts them back, and between the two the balance is short by the
+  purged rows. A **broker** anchor is re-derived after every import (again at its end, after the split
+  backing's attach step and the transfer pass, before the true-up reads the
+  postings), void, restore, purge (right after `purge-feed-rows`), replay
+  (`reseat`, beside the starting balance's) and every write that moves a
+  split's backing rows or the split itself (#627: an attach, an accept, a
+  detach or undo, a split made or undone; `opening_cash.follow`, which never
+  waits for an account another writer holds), and replaced through the
+  correction pair when its amount or date changes,
+  dated the day before the earliest row (clamped, §4) and never after B. So, whatever
+  order history arrives in, the cash on every day from B on is the anchor
+  plus the rows dated after B, and the entry plus the rows on or before B is
+  always the cash it was derived from. The rows counted are every live chain
+  head on the account except the entry's own chain and a standing true-up
+  (later true-ups keep doing their job after B); a row a person enters by
+  hand dated on or before B is absorbed the same way at the next reseat. The
+  register labels it "Opening cash"; it is never edited, voided or matched.
+  **On a reconciled account** a reseat (or a void absorbed by it) that moves
+  the balance on `reconciled_through` says so, as decision 174's voids do:
+  `reconciliation_affected` on the opening-cash audit row and event, in the
+  sync's `investment_history` and on the account's feed status; a void
+  reports exactly whether it moved that day (with an opening cash, a row on
+  or before B moves only the days from the entry to the day before the row).
+  The reconciliation then reads stale. **Split backing (#627):** the
+  true-up's per-line hold (`held_for_split_cards`), on an account with a
+  broker-anchored opening cash, is what the pending attach would change in
+  the balance once the opening cash is re-derived: a backing row dated on or
+  before B changes nothing (the opening cash takes it back), a row dated
+  after B changes it by its amount, so only rows after B hold, up to the
+  line's amount, whatever the line's date; elsewhere #627's rule is
+  unchanged. On a ledger-anchored account an attach moves the balance as on
+  any account (the line, and the row taken out). A split line dated on or before B and a
+  bank row dated after B (a paycheck split around the landing day) fail
+  closed: the row never backs that line (`split_backing.eligible_rows` does
+  not offer it, `splits._check_backer` refuses it), since the opening cash
+  already counts the line and attaching the row would take real cash out of
+  the balance from B on; the row stays an ordinary row. **Lock order:** the landing takes the
+  standing true-up rows with `skip_locked` while the import may already hold
+  the balance watermark; a busy one makes the cash rows wait (`busy`) for
+  the next sync, which lands them all from the archive (LOCK ORDER,
+  `purser/matching.py`).
+- **Failing closed.** Share movements never wait: they are recorded for
+  every mapped feed-holdings account as soon as a whole answer arrives, so
+  slice 3 has them for an account whose cash waits. Cash rows wait (none
+  imported) on an account with no opening cash, its true-up on, whose fetch
+  gives no trusted figure (a true-up skip reason: `cash_mismatch`,
+  `holdings_mismatch`, `stale_balance`, `unvested_holdings`, ...; or
+  `reconciled`, a person's statement history would reshape; `currency`; or
+  `busy`). They are reported in the sync result's
+  `investment_history.waiting`; a reason only the institution can change
+  (`unvested_holdings`, `currency`, `standing: true`) is a standing note on
+  the account (Connections, `feed_status`'s `history_waiting <reason>`), and
+  a reason a person can act on (`cash_mismatch`, `reconciled`,
+  `unpriced_holdings`) is also a Needs attention item that clears when the
+  rows land; transient ones are a note until the next sync. Turning the
+  account's true-up off lands them on the ledger anchor without moving
+  today's balance. **Hand-tracked accounts** record no share movements
+  (their trades are position events) and take Plaid's cash rows only from
+  `feed_start`, set to the ledger day when the feed first reaches them (at
+  mapping, or the first sync after the account switches; audited
+  `account.update`. Migration 0087 sets it to the upgrade day for those
+  already mapped without an audit row, so that date reads as one a person
+  chose: switched back to feed holdings, such an account keeps it and lands
+  from the upgrade day, and the person moves it earlier on purpose),
+  so no row a person entered is counted twice; the person moves it earlier
+  on purpose through the account's feed start, which imports the account's
+  rows from the archive back to the new date at once and asks for the whole
+  window once more (a later feed start removes nothing, decision 40).
+  Decision 104 and #639 behave unchanged from it on. Switched back to feed
+  holdings, a feed start Purser set automatically is cleared (audited
+  `plaid_feed_holdings`; one a person chose stays) and the account lands
+  like any feed-holdings account, its whole history from the archive, the
+  rows it took while hand-tracked not counted twice.
+- **Where it shows.** The sync result and its `connection.sync` audit row
+  carry `investment_history` (status, window, total, pages, counts, skips,
+  waiting accounts, opening cash) and `history_pending`; the inventory gives
+  a Plaid login `history_pending` and each account `history_waiting`,
+  `movements_to_review` (unresolved only), `cash_other_currency` (cash in
+  another currency, never booked as the account's), `rows_unreadable` (rows
+  skipped for an unreadable field) and
+  `reconciliation_affected`; `feed_status` adds `history_pending: true` to the
+  login line and `history_waiting <reason>` / `<review reason> N` to an
+  account's problems. A healthy Plaid link with accounts waiting for a
+  reason a person can act on, or movements to review, is a Problems-level
+  **Bank connections** item, code
+  `history.attention`, action `check_history` (look in Settings ->
+  Connections), counted from the same latest sync row and one count of
+  movements to review. No new MCP tool and no new secret.
+- **What slice 3 reads.** Per account: every movement's kind, signed
+  quantity, `security_ref` (the key) and `symbol`, `occurred_on` and
+  `posted_on`, price (a lowest-ranked price point) and fees; cancellations
+  by `cancels_id` or a `cancels` resolution (a cancelled movement and its
+  cancellation count nothing; an unresolved one is not applied); `review`
+  with its current resolution (the head of its chain), if any; its cash row
+  through `cash_identity` (`movements.cash_row_id`: the live head of that
+  bank line, none when the line is voided or no cash row was imported).
+  Movements are recorded for every mapped feed-holdings account whose
+  fetch's answer is whole, waiting or not; hand-tracked accounts have none.
 
 ## 8. Investments, property, loans, net worth
 
@@ -4540,9 +7646,10 @@ row Purser holds (`purser/starting_balance.py`).
     REST `/accounts/{id}/positions`, `/positions/{id}[/events]`,
     `/position-events/{id}/reverse`; MCP `record_position` ("I hold N as of
     D": opens the position if needed, then a `set_quantity`),
-    `record_sale` (a `sell` with its cash, decision 103) and
+    `record_sale` (a `sell` with its cash, decision 103), `record_buy` (a
+    `buy` with its cash and its lot or captured lot, decision 167) and
     `reverse_position_event` (the reverse route: an agent undoes a wrong
-    `record_sale` or `record_position`), and `reopen_position` (the reopen,
+    `record_sale`, `record_buy` or `record_position`), and `reopen_position` (the reopen,
     its rules unchanged; both answers and the "position is closed" refusal
     carry the `position_id`).
   - *The projection* (`purser.holdings.projection`). Manual rows are a pure
@@ -4566,6 +7673,12 @@ row Purser holds (`purser/starting_balance.py`).
     (a trade's cash still in transit rides in the rows: decision 104):
     net worth heals through `consume_watermark` (decision 38) with no manual
     rematerialization. Readers are unchanged (decision 50's overlay).
+    One more period (decision 170): `project_account(before_feed=True)`
+    writes the days before the account's first FEED snapshot, also on an
+    account whose holdings come from the feed, for a history imported from a
+    file (§7.6). It leaves what a manual account switched to the feed leaves
+    (manual rows, then the feed's), and once those rows exist `manual_spans`
+    keeps the gap as a manual period.
     A write projects only its window (#404): the rows from its date to
     today are computed (`core.projection_rows(start=…)`, exactly the full
     computation's rows from that date: what the set before the window
@@ -4879,7 +7992,23 @@ row Purser holds (`purser/starting_balance.py`).
       (acquired_on, plan, ordinal). Reference-less rows of one date and plan
       must carry distinct ordinals (422 otherwise); a referenced row meeting
       exactly one reference-less lot of its date and plan assigns the
-      reference, several is `ambiguous_identity`.
+      reference, several is `ambiguous_identity`. *Halfway to a buy*
+      (decision 167): a row that matches nothing that way takes the ONE lot
+      opened by an event with no reference and no plan, acquired on its
+      date, whose remaining quantity on as_of is the row's — quantity a
+      guard on a unique date match, never identity alone — assigning the
+      row's reference (`assign_ref`) and plan (`assign_plan`, audited
+      `lot.plan`); a plan whose (date, plan, ordinal) slot another live lot
+      holds is `identity_collision`, several such lots `ambiguous_identity`.
+      A row naming a lot by reference that has no plan gives it the row's
+      plan the same way. Plans a capture sets never change which lot a later
+      row of the same capture matches by key.
+      A partial capture never adopts a new lot while an unmatched lot an
+      event opened on the row's date could be that row's (no reference on
+      both sides, no differing plans, shares left on as_of):
+      `possible_duplicate`. A complete capture's `missing_from_capture` on
+      an event-opened lot names the recipe (reverse the buy, capture again,
+      link it).
     - *Never inferred, always a conflict:* fewer shares left in a lot
       (`quantity_decrease`: record the sale or transfer out naming it), more
       (`quantity_increase`), a lot a complete capture leaves out
@@ -4900,14 +8029,117 @@ row Purser holds (`purser/starting_balance.py`).
       `capture`, `GET /positions/{id}/lots` `summary.capture`,
       `GET /accounts/{id}/captures`) are reported apart from `price_as_of`
       (quote freshness).
+  - *Purchases* (decision 167; REST `POST /positions/{id}/events` `kind`
+    `buy`, MCP `record_buy`, the Positions tab's "Record buy"). A buy on a
+    position that tracks lots opens its lot, or LINKS one the position
+    already holds (`link_lot`, MCP `lot`: an id or the broker reference):
+    live, adopted from a capture (an event-opened lot is its event's own
+    purchase), linked by no standing buy and no vest, acquired on the buy's
+    date (or the `acquired_on` given, never after it), holding the bought
+    shares or fewer (sold before the capture). No lot opens; the cash moves
+    exactly as for any buy (decisions 103/104: the probe, the link, the in
+    transit value, the undo), so it moves once. Basis: the price paid with
+    fees (Purser computes no tax); a known lot basis must agree with it per
+    share within `basis_tolerance` (409 `basis_differs`), an unknown one is
+    filled from it (`basis_source` `event`, audited `lot.basis` change
+    `buy_link`; the total pro rata when the lot holds fewer shares), refused
+    while a disposal drew on the lot (422 `basis_locked`). The link is
+    `position_events.links_lot_id`; the lot row is unchanged
+    (`lots_one_origin`).
+    - *Shares counted once, from the buy's date.* The linked buy adds its
+      shares on its own date; the capture's count already holds them, so it
+      must be ABSORBED: a `set_quantity` ordered after the buy and dated on
+      or before the lot's `effective_on` (or the buy's own date when later),
+      which is exactly when the share count from that day on is the same
+      with and without the buy (`core.holdings.unabsorbed`, property-tested
+      against that comparison). `service._check_timeline` checks it after
+      EVERY write, so a buy no recount absorbs is refused and so is the
+      reversal of the recount one needs: 409 `link_not_absorbed` with the
+      first day the count would differ (remedy: `record_position` the
+      broker's count for a day from the buy to the capture day, recorded
+      after the buy, or record the buy without linking). Net worth so never
+      dips between the purchase and the capture, nor counts the shares twice
+      after it.
+    - *The lot counts as the purchase.* While a standing buy links it, the
+      lots timeline counts the captured lot from the buy's date, as a lot that
+      event opened would — drawable that day, in the basis of every day from
+      it — derived at read time (`core.lots.as_purchase`, from the buy's
+      `links_lot` in `lotbook.book`), never stored: the lot row keeps its
+      capture day, quantity and single origin. From the buy's date it holds
+      what the capture counted plus what disposals dated on or before the
+      capture day drew on it (the capture's figure already left those out),
+      never more than was bought (`overdrawn` otherwise); before the capture
+      day a disposal may take what was bought and not drawn yet. Its total
+      basis is the buy's cost when that count is every share bought and the
+      cost is the lot's per-share basis, else the capture's total scaled to
+      the count. So whichever of the buy and the capture is recorded first,
+      every day from the buy's date shows the same shares, basis, unknown
+      and unallocated shares, a sale between the buy and the capture day
+      draws on the lot with the same basis, gain and term, and a re-capture
+      of the same list changes nothing (property-tested). Captures compare
+      their rows with the lots as counted. Every write that changes such a
+      lot re-projects the stored holdings history from the buy's date, not
+      the capture day (`lots.counted_start`: a basis corrected or replaced by
+      a capture, a void; `service._project_from` and `reverse_event`: a
+      disposal before the capture day, recorded or reversed; the link and
+      its reversal are dated on the buy), so the stored history always
+      equals a full re-projection (property-tested after every write). Reversing the buy puts the lot
+      back to counting from its capture day; the reversal is refused while a
+      disposal before that day draws on it (`before_lot`), as reversing a
+      buy that opened its lot is refused.
+    - *What stays order-dependent.* A sell or transfer out between the buy
+      and the capture day recorded BEFORE the link drew on no lot and is
+      never re-allocated by itself: on a position that tracked no lots then,
+      it named none, and once the lot counts from the buy's date it must,
+      so the link is refused (422 `unallocated_disposal`) naming it; on a
+      position that tracked lots, it was explicitly unallocated, and the link
+      is recorded and names it (REST `unallocated_before_capture`, MCP the
+      same key and the headline, dry run included). Reversing that disposal
+      and recording it again draws on the lot, which makes the two orders
+      agree.
+    - *Same-day order.* A linked buy dated on the day the capture counted
+      its lot goes first in that day, after a split
+      (`core.holdings.first_in_day`): every count of that day — the
+      capture's own recount and one recorded before the capture alike —
+      already holds its shares (#401's case).
+    - *Duplicates.* A buy that would open a lot while the position holds a
+      live lot acquired that day — a captured one no purchase links yet, or
+      one a purchase or vest already is (opened by a standing event, or
+      linked by a standing buy) — is 409 `possible_duplicate` with the lot
+      ids, unless `force_new_lot` (two genuine purchases of one day). An
+      agent's retry of a purchase is so refused whichever of the buy and the
+      capture came first. `unallocated` buys open no lot and are not
+      guarded.
+    - *Starting lot tracking.* A buy that opens the first lot of a position
+      starts lot tracking: its earlier shares sit outside every lot, its
+      basis becomes unknown and every later sale names lots. REST says so
+      (`lot_tracking_started`); MCP `record_buy` refuses lot arguments
+      (`lot_ref`, `plan`, `acquisition`, `acquired_on`) on a position that
+      tracks no lots unless `start_lot_tracking=true`, and says so.
+    - *Reversal.* Reversing a linked buy undoes its cash (decision 103) and
+      its shares, and releases the link (audited `link_released`); the
+      adopted lot stays. When the buy filled the lot's basis (`basis_source`
+      `event` on an adopted lot comes only from that fill), the basis goes
+      back to unknown (audited `lot.basis` change `buy_link_reversed`,
+      `basis_released`), so the corrected buy fills it again at its own
+      price; refused (422 `basis_locked`) while a disposal draws on the lot.
+      `void_lot` is refused (422 `lot_linked_to_buy`) while a standing buy
+      links the lot, and a vest cannot link it. Reversing a buy that opened
+      its lot voids that lot, as before.
+    - *Reads.* `PositionEventOut.links_lot_id`; a lot's `linked_by` (the
+      standing buy's event, date and cash row) on `GET /positions/{id}/lots`
+      and `GET /lots/{id}`; MCP `list_lots` `linked_by`. `position.record`
+      audits `links_lot_id`, `basis_filled` and `absorbed_through` (the lot's
+      first day); `position.updated` carries `linked_lot_id`.
   - *Corrections* (audited, under the account lock). A lot an event opened
     goes with that event's reversal, refused while a disposal still draws on
     it (reverse that first); the reversal voids the lot (`lot.void`, status
     `reversed`), so its reference and (date, plan, ordinal) are free for the
     corrected event recorded next. An adopted lot is voided (`void_lot`,
     `POST /lots/{id}/void`, audited `lot.void`), refused while a live
-    disposal draws on it or a vest is linked to it; then a new capture (a
-    new captured_at) records the right lot. A basis is corrected in place
+    disposal draws on it, a vest is linked to it or a standing buy records
+    its purchase; then a new capture (a new captured_at) records the right
+    lot. A basis is corrected in place
     (`correct_lot_basis`, `PATCH /lots/{id}`, audited `lot.basis`) only while
     no live disposition drew on the lot. Dispositions and captures are never
     edited.
@@ -5149,7 +8381,7 @@ row Purser holds (`purser/starting_balance.py`).
   reported balances of the open loans it secures (ledger sign) and
   `secured_loan_ids` on the account surfaces with balances, and MCP
   `list_accounts` shows `asset_kind`, `equity`, `secured_loans`,
-  `secured_by`. The admin UI calls the type "Asset", lets a person add one
+  `secured_by`. The Purser UI calls the type "Asset", lets a person add one
   (the purchase price becomes money put in on the purchase date), record a
   value or a change, edit its details, link loans and undo an entry, and
   shows an icon for every account type and asset kind (lucide-react,
@@ -5261,8 +8493,136 @@ row Purser holds (`purser/starting_balance.py`).
 
 First-admin bootstrap is serialized by a PostgreSQL transaction advisory lock
 (namespace 1347773011, key 1) before checking whether users exist. This prevents
-concurrent unauthenticated setup requests from creating multiple administrators;
-operators must still complete setup before exposing a fresh instance (#429).
+concurrent unauthenticated setup requests from creating multiple administrators
+(#429). The request also needs the one-time setup code below, so a fresh
+instance may be reachable before setup is done (#657, decision 157).
+
+- **First-run setup needs a one-time setup code** (issue #657, decision 157;
+  `purser/admin/setup_code.py`). `POST /auth/setup` is the only write that
+  needs no credential: whoever makes it becomes the administrator and
+  `GET /auth/encryption-key` then shows that session the key. Two callers can
+  reach it before the owner: another device on the home network (the setup
+  guide opens Purser to the network before the wizard, decision 117), and a
+  page in the owner's own browser through DNS rebinding (the REST API has no
+  Host guard, decision 132), even on an install bound to `127.0.0.1`. Neither
+  can read Purser's log, so setup requires a code printed only there.
+  - **Where it lives.** One row in `setup_code` (§3.1), present only while no
+    user exists. `purser serve` calls `setup_code.announce()` after the
+    migrations, at every start: under the bootstrap advisory lock it creates
+    the row if no user and no row exist (`auth.setup_code_issued`), and prints
+    the code. The row is created once, so every start, and every API replica
+    (the Helm chart, or `serve` beside a `worker`), prints the **same** code:
+    any of those log lines is authoritative. It is stored Fernet-encrypted
+    (`code_enc`), not hashed and not in memory: a per-process code is wrong
+    with several API processes, and a hash can be printed only once, so a
+    restart before setup (the guide's home-network step recreates the
+    container and discards its log) would strand the person or change the
+    code under them. Encryption at rest protects it exactly as it protects the
+    other secrets; someone who holds the database and the key needs no setup
+    code. `purser worker` and `purser migrate` neither issue nor print one.
+  - **The log line.** One JSON line on stdout in the shape of the structured
+    log, `{"setup_code": "XXXX-XXXX-XXXX-XXXX", "event": "first-run setup code:
+    ...", "level": "info", "timestamp": ...}`, written directly and not
+    through the logger so that `PURSER_LOG_LEVEL` cannot hide it. The guides
+    read it with `docker compose logs purser | grep setup_code`. It is the
+    only place the code is ever written: no API response, no audit row, no
+    other log line carries it, and the code a caller tried is never stored.
+  - **Strength and format.** 16 symbols drawn with `secrets.choice` from
+    Crockford's base32 alphabet (no `I`, `L`, `O`, `U`): 80 bits, printed as
+    four groups of four. Comparison is `hmac.compare_digest` over a normalized
+    form: upper case, everything but letters and digits dropped, and the
+    look-alikes `O`→`0`, `I`/`L`→`1` folded, so case, spaces and hyphens are
+    not part of the code. 80 bits is what limits guessing: the code can only
+    be tried online, against this one route, for as long as setup is open.
+  - **The route.** In order, inside the bootstrap lock: a user exists →
+    `409 setup already completed`, whatever code was sent, uncounted and
+    unaudited (it says what the public status probe says); the per-address
+    throttle → `429` + `Retry-After` without comparing the code
+    (`auth.setup_throttled`, written for the first refusal of each lockout
+    only); no code issued → `403` naming the fix (restart
+    `purser serve`), wrong code → `403` naming where the code is (both
+    `auth.setup_failed`, with `reason` `no_code_issued` or `wrong_code`); the
+    right code → the administrator is created, the `setup_code` row is deleted
+    (by `service.create_user`, for any first user) and `auth.setup` is written
+    in the same transaction. The request body
+    requires `setup_code` (`422` without it, before any of the above). The
+    three audit actions are unattributed change rows (entity `system`, or the
+    new user for `auth.setup`) carrying the client address and a reason,
+    never a code. A spent code cannot reopen setup even on a database whose
+    users were removed by hand: no row exists until the next start issues a
+    new code.
+  - **Throttle.** `LoginThrottle.for_setup`, one per app
+    (`app.state.setup_throttle`), in memory per process like the sign-in
+    throttle (decision 59) and with its backoff settings, but counting per
+    client address only (no account exists to count by) and with a fixed
+    limit of 5 (`SETUP_MAX_FAILURES`) that `PURSER_LOGIN_*_MAX_FAILURES=0`
+    does not switch off. It bounds the rate of guesses from one address, and
+    with it the audit rows an unauthenticated caller can write: each admitted
+    wrong code is one `auth.setup_failed`, and of the refusals a lockout
+    makes only the first is audited (`LoginThrottled.first_refusal`; a
+    throttled sign-in still audits every one, decision 59). 40 wrong posts
+    write 5 failed rows and 1 throttled row.
+    **Shared addresses.** The key is the ASGI peer as uvicorn reports it.
+    Where every client shares one (Docker Desktop and Colima on a Mac show
+    every device as the gateway; a proxy uvicorn does not trust; a rebinding
+    page in the owner's own browser), the throttle acts instance-wide: a
+    guesser cannot complete setup, but it can keep setup locked out for as
+    long as it keeps guessing. After it stops the wait is at most
+    `PURSER_LOGIN_BACKOFF_MAX_SECONDS` (15 minutes), and a restart clears it,
+    the state being in memory. The docs name the remedy: close the tab, or
+    bind to `127.0.0.1` again, then restart.
+    **Forwarding headers.** The routes parse none; the app's outermost
+    middleware rewrites the peer from `X-Forwarded-For` only for a proxy
+    `FORWARDED_ALLOW_IPS` lists, for none while it is unset, and `purser
+    serve` keeps uvicorn's own proxy handling off (decision 163). So a caller on loopback (a `purser serve` run outside
+    Docker and reached on the same machine, where a rebinding page could set
+    the header, or a process inside the container) is keyed by its own
+    address like any other, five wrong codes lock it out, and only the first
+    refusal of the lockout is an audit row. Before 163, uvicorn's default
+    trust of `127.0.0.1` and `::1` let such a caller choose its key with
+    each request. An operator who lists `127.0.0.1` for a proxy on the same
+    machine gives that choice back to every local process; the docs say so.
+  - **What else is open before the first administrator, by design.**
+    `GET /auth/setup/status` and `GET /auth/methods` (booleans; the status
+    never reflects a guess), `POST /auth/login` (no account exists),
+    `POST /auth/password/reset` (no account, so no reset code, exists: every
+    attempt is the same `403`, decision 164),
+    `/healthz` (which names the build: version, commit, build time and
+    schema revision, #951), `/llms.txt`, `/source`, `/openapi.json`, `/docs`, `/redoc` and
+    the static admin bundle (the same for every caller), and `/mcp` (a bearer
+    token only an administrator can mint). `GET /auth/encryption-key` and its
+    acknowledgment need the admin session that only setup grants.
+    `tests/test_setup_code.py` pins the set of routes that resolve no token.
+    The SSO routes are open too: with OIDC configured through `PURSER_OIDC_*`
+    and `PURSER_OIDC_AUTO_PROVISION=true` before setup, an identity the
+    operator's provider vouches for is provisioned as a **member**, never an
+    administrator, and setup then answers 409; creating that user deletes the
+    `setup_code` row like any first user. The provisioning itself is unchanged
+    by this decision and needs the provider's signed assertion, not network
+    position.
+  - **No other first-admin path exists.** No CLI command, environment
+    variable, Helm job or seed creates a user; nothing lets an operator choose
+    the code. Automation that sets an instance up (the e2e harnesses, the
+    setup drill, the agent following the setup guide) reads the code from the
+    log like a person does; in-process tests seed the row directly.
+  - **Recovery.** A fresh instance that shows a sign-in form to an owner who
+    never created the administrator was set up by someone who had the code.
+    The install is discarded and replaced with a new key (the setup guide's
+    "Start over" section and `how-to/docker-compose`, drilled by
+    `tests/e2e/run_setup_drill.py`). Because "I never created an account" can
+    also be a forgotten password on an installation in use, the instructions
+    do not rest on what the person remembers: a neutral question first; a
+    read-only query that must show no non-virtual account, no transaction, no
+    bank connection and an admin created within the hour; then one command
+    that refuses outside the Purser directory, repeats that check, saves a
+    `pg_dump` and a copy of `.env` outside the directory, and only then runs
+    `docker compose down -v` and `rm .env`. A forgotten password is sent
+    to `purser reset-password` instead (decision 164): both pages say so
+    where they stop.
+  - **Upgrades.** Migration 0072 creates the table empty. An instance with a
+    user never gets a row or a log line and is unaffected. An instance that
+    was started but not set up gets its code at the first start on the new
+    version; its wizard then asks for it.
 
 - **Scopes:** `read` · `write` · `admin`. Recommended agent default:
   `read` + `write` (#436, decision 90). `write` is every write — what
@@ -5270,9 +8630,8 @@ operators must still complete setup before exposing a fresh instance (#429).
   0037 converted every token holding either to `write`, one
   `token.scopes_migrate` audit row each. Minting a token with a retired
   scope is refused with a message naming `write`. Proposing is not a scope:
-  the agent chooses it per call (`activate` false on `propose_rule` /
-  `propose_memory`, `propose=true` on `create_schedule`, or the suggestions
-  inbox), and the safety net for direct writes is undo — immutable posted
+  the agent chooses it per call (`activate` false on `propose_rule`,
+  `propose=true` on `create_schedule`, or the suggestions inbox), and the safety net for direct writes is undo — immutable posted
   rows corrected by reversal pairs (§4) and the attributed audit below.
   `read:redacted` is retired too (#437, decision 91): migration 0038
   converted it to `read`, because its only effect — external account
@@ -5310,6 +8669,11 @@ operators must still complete setup before exposing a fresh instance (#429).
     with an error that names `withhold`; elsewhere `include` is an unknown
     argument); REST omits them for every
     non-session token without `admin` (feed configuration needs them).
+    An account number's last characters are stricter still: a SimpleFIN
+    bank's appended digits are stripped from names for those same tokens, and
+    Plaid's mask, which Plaid states apart from the name, is never put in a
+    name at all and reaches only an administrator's own browser sign-in, in
+    the account discovery, never an API token of any scope (§7.7, #961).
   - **The purser:// series** follow the surrounding call's choice when read
     through `read_series` (which takes `withhold` and `include`); a direct
     resource read withholds only external identifiers. The forecast's daily
@@ -5380,7 +8744,50 @@ operators must still complete setup before exposing a fresh instance (#429).
     seeded data reaches it, which is why the REST seed carries
     evidence-bearing suggestions (a detected schedule and match cards) and
     their events (#648), and a hand-tracked position with a buy, a vest, a
-    sale and a split paid partly in cash, its lots and the award (#667); a
+    sale and a split paid partly in cash, its lots and the award (#667),
+    a sign-change episode whose `feed.sign_changed` pairs carry one
+    row's amounts (#864), and, through a real sync, an automatic split
+    backing attach, a detach and a true-up holding an open card's line back
+    (#977; both canaries), and a budget line gone over (#979). **Events are
+    declared, key by key** (#979): `purser/event_registry.py` lists every
+    event type Purser emits and classifies each payload key as a single
+    amount (withheld with `amount`), a payee name, private text (a
+    description, a name, a note, a bank's message or error: withheld with
+    `description`), or kept on purpose, a kept decimal only with its reason
+    written down (a balance or another aggregate, or a figure that is not
+    money: shares, a score, a period label). `GET /events`' declaration is
+    built from it. What enforces it, exactly: `tests/test_event_registry.py`
+    (in the fast gate's `SMOKE`, so every PR runs it) reads every `emit` and
+    `emit_once` call in the source, resolves its type (a literal, a module
+    constant, or a parameter through every call of its function) and fails
+    on an emitted type missing from the registry, a registered type nothing
+    emits, a type it cannot resolve, a top-level key of a payload written as
+    a dict literal that its type does not declare, and any module that
+    reaches an emitter under another name (`emit as fire`, `fire =
+    events.emit`), which would hide its calls from the scan; and in every
+    test (`events.STRICT`, turned on by `tests/conftest.py`, which fails a
+    test that left a violation even inside a savepoint that never fails a
+    sync) emission refuses an unregistered type, a payload key its type does
+    not declare, and a decimal under a key not declared an amount or a
+    reasoned kept decimal. So a new event TYPE cannot be emitted
+    undeclared, and a new KEY cannot go out undeclared on any path the test
+    suite emits it on or written as a dict literal; a key added by a spread
+    (`**facts`) on a path no test reaches is the one case left to review.
+    **A running instance never fails a write over an event:** an
+    unregistered type, or an undeclared key of a registered one, is recorded
+    as emitted and logged once per process at error level naming the type
+    and the key, and the sync, import, true-up or request that emitted it
+    proceeds. Privacy fails safe: `GET /events` gives a token without admin
+    scope only the keys the registry declares for the type (an unregistered
+    type's payload is left out whole) and names what it left out in the
+    item's `undeclared`; declared keys then follow `withhold` as usual. MCP
+    events/poll and agent webhooks serve only the catalog's closed
+    projections of registered types, so they never carry an undeclared key;
+    admin webhooks carry the stored payload, as they always have, and beside
+    it `data`: the catalog projection plus the transaction's payee and
+    description (decision 184), for a destination an admin chose. The MCP Events
+    catalog is checked apart: every decimal key of its schemas is one of its
+    type's `amounts` or `kept`, and each real projected payload agrees; a
     withholdable route that answers empty fails the REST canary unless it is
     listed as unseeded. A structural test fails a declared path that names
     a field the route's response schema lacks, since such a path drops
@@ -5391,7 +8798,9 @@ operators must still complete setup before exposing a fresh instance (#429).
     fields the answer left out, and the payee/description/amount fields it
     returned with real values (from the sharing inventory's field names,
     prefixed names such as `expected_payee` included, plus the declared
-    paths). `requested` and `identifiable` are also plain columns
+    paths, plus what a tool's or route's own rendered text noted in
+    `privacy.CallNotes`: a transaction history's change details, decision
+    181, whose left-out fields also join the answer's `withheld`). `requested` and `identifiable` are also plain columns
     (`audit_log.privacy_requested`, `identifiable`, migration 0060), so the
     Data shared view filters on "privacy used" and "identifiable"
     (`/audit/activity?privacy=requested|identifiable`,
@@ -5406,10 +8815,6 @@ operators must still complete setup before exposing a fresh instance (#429).
     `memo:` or `payee:` by counts — and `preview_rule`), per-group
     totals of a single row, a forecast's `omitted.net` when one event is left
     out, and balances by subtraction in the aggregate series.
-- **Memories** (0.14.x, decision 48; #437). Reads need `read`, writes
-  `write`, like every surface. A call that withholds payees gets payee names
-  inside a memory's text as references. `propose_memory` stays a
-  draft unless the user asked the agent to remember something (#436).
 - **MCP tools declare their scope and what they emit** (0.14.0, issue #188;
   #437). `audited_tool` takes a required `scope`, enforced before the tool
   body runs, and a required `emits` (above), so a tool that omits either
@@ -5418,14 +8823,14 @@ operators must still complete setup before exposing a fresh instance (#429).
   surface.
 - **Ask me before** (#722, decision 151). One admin setting, `ask_before`
   (`never` default · `when_supported` · `always`; an `app_settings` key with no
-  `PURSER_*` default, Settings -> Agents & API, `PUT /config`, audited as
+  `PURSER_*` default, the last tab of Settings -> Agents & API (#779), `PUT /config`, audited as
   `config.update`), decides whether Purser asks the person, through MCP form
   elicitation, before a consequential write. The writes that ask are declared
   on their registration, `audited_tool(ask=asking.Ask(...))` (the
   `_registry.ASKS` table): `dispose_asset`; `reconcile_account` when it would
   post an adjustment on a date not yet reconciled; `set_starting_balance`
   when it would set or remove one; `save_budget` when `activate` replaces the
-  active budget. Purser builds the question from the call in the admin UI's
+  active budget. Purser builds the question from the call in the Purser UI's
   words, from a dry run in a session that is always rolled back; a dry-run
   call never asks. `purser/mcp/asking.py` runs before the tool body: accept
   proceeds; decline or cancel returns `{"declined": true, "answer", "message"}`
@@ -5457,13 +8862,13 @@ operators must still complete setup before exposing a fresh instance (#429).
   MCP client reports, and on 2026-07-28 a confirmation's key is computable
   from the question, so a script holding the token or a compromised agent
   runtime can answer yes itself; the same writes are open to a `write` token
-  over REST without asking. The setting's own text in the admin UI, the
+  over REST without asking. The setting's own text in the Purser UI, the
   how-to and the configuration reference say so; scope, attribution and
   reversal remain what protects the ledger.
 - Structural guarantee: token minting is admin-only (`POST /tokens` requires
   the `admin` scope, decision 52) — an agent can never create tokens, so it
   can never grant itself more access or clone its own. Agents receive
-  their tokens from the admin UI or the wizard's connect-agent step.
+  their tokens from the Purser UI or the wizard's connect-agent step.
 - **Who sees and revokes a token** (issue #355, decision 75). Any token may
   revoke itself. A `session` token (a person's sign-in) lists and revokes
   every token of its own user, so the Tokens page works for every user,
@@ -5483,7 +8888,7 @@ operators must still complete setup before exposing a fresh instance (#429).
   outbound requests to agent-supplied URLs only for MCP Events webhooks, and
   only to `https` URLs whose origin (scheme, host, port; compared exactly) an
   admin listed in `PURSER_EVENT_CALLBACK_ORIGINS` (env and runtime setting,
-  **Settings -> Agents & API**). Empty by default: webhook delivery is off
+  **Settings -> Agents & API -> Events**). Empty by default: webhook delivery is off
   until an origin is named; poll needs nothing. The allowlist is the
   destination check, instead of the specification's "globally routable
   addresses only": the person's own agent gateway usually sits on a private
@@ -5495,7 +8900,22 @@ operators must still complete setup before exposing a fresh instance (#429).
   `read` token can have the signed challenge POSTed to any path and query on
   it, and the error category it gets back can tell paths apart, so the
   configuration reference and the how-to tell admins to list only an origin
-  that does nothing but receive events (#740). Handshakes are limited per
+  that does nothing but receive events (#740). **A refused origin is kept
+  for approval, never allowed by asking** (#781, decision 159): a subscribe
+  to an origin off the list records one `event_callback_requests` row per
+  (token, origin) in its own transaction (repeats count; at most 5 rows per
+  token; only a printable ASCII origin of at most 300 characters; a row
+  lapses 30 days after it was last asked for) and sends nothing. The error's
+  `data.approval` is `requested`, `dismissed` or `not_recorded`, with the
+  request id and a hint for the person. An admin allows it under Settings ->
+  Agents & API -> Events or over REST (`GET /events/callback-requests`,
+  `POST .../{id}/approve`, `DELETE .../{id}`; `admin` scope, so a token with
+  that scope can too): approve reads the stored allowlist behind a
+  transaction lock, writes the override with the origin added
+  (`config.update` plus `event_callback_request.approve` in the audit log)
+  and deletes every request for that origin; dismiss keeps the row as
+  `dismissed`, so a repeat is answered as dismissed and not shown again. A
+  `read` or `write` token cannot decide its own request. Handshakes are limited per
   token (5 a minute, one in flight, failed ones counted; over the limit
   `ResourceExhausted` and no request) and run on a capacity limiter of their
   own (4 threads), never on the worker threads REST routes and MCP tools
@@ -5511,7 +8931,42 @@ operators must still complete setup before exposing a fresh instance (#429).
   own bounded pass after the admin webhooks (§10, decision 150), taken in turn
   per token and then per subscription, so a slow or hostile endpoint can
   neither hold a worker, delay the admin webhooks, nor hold up another
-  agent's deliveries by more than a turn.
+  agent's deliveries by more than a turn. A subscription the delivery job
+  cannot decrypt is held and retried, and ends as `faulted` only after 24
+  hours; while the job's own key fails the canary (`rotate-key` ran and the
+  worker was not restarted) nothing ends at all (#735, decision 150). The
+  rotation procedure therefore restarts every process with both keys first.
+- **Admin webhooks** (#1014, decision 184). An admin's own webhooks go
+  where the admin said, with no origin allowlist: only `admin` scope adds,
+  edits, tests or turns one off, each audited (`webhook.create`,
+  `webhook.update`, `webhook.deactivate`, `webhook.test`) without the
+  secret, header value or hook token. The body carries bank text (payee,
+  description) on purpose. An optional authorization header is stored
+  encrypted, rotated with the key, never returned, logged or audited; its
+  name may not be one Purser sets or one that changes the request's framing
+  or routing, and name and value are refused with a line break, a control
+  character or non-ASCII. A header (or an OpenClaw hook token) goes over
+  `http` only to an address whose text names a private destination (RFC
+  1918, 100.64/10, loopback, link-local, ULA, `localhost`, a single-label
+  name, `.local`, `.internal`, `.home.arpa`, `.localhost`), judged from that text alone:
+  Purser does not check where a name resolves or where the connection goes,
+  and the docs say to use https where a resolver answers for such names from
+  outside. Redirects are never followed. The OpenClaw preset requires named event
+  types (each delivered event starts a paid agent turn) and puts the event's
+  facts after the instruction with a line that their text is untrusted.
+  A host written only in digits is read as the resolver reads it
+  (`inet_aton`: decimal, octal, hex, short forms) and judged by the address;
+  one it cannot read is not private; a single label is local because no
+  public TLD answers on its own name. A URL with userinfo is refused (stored
+  in clear, and sent as Basic auth in place of the header). An edit that
+  moves the URL to another (scheme, host, port) must re-enter the header
+  value or hook token, or clear it, in the same request. Each request has a
+  total deadline (10 s, 20 s for OpenClaw; a worker thread joined with the
+  deadline, its client closed past it), reads only the status line and
+  headers, never the body; the admin pass starts no request after 30 s; a
+  webhook is tested at most 3 times in 10 minutes (counted from the audit
+  rows); a 422 on `/webhooks` drops the rejected `input` from FastAPI's
+  error list. `GET /events` and the MCP Events disclosure are unchanged.
 - **Where Purser is reached from** (#581, decision 117). Supported: the
   machine it runs on (`http://localhost:8000`, the Compose default, published
   on `127.0.0.1` only) and other machines on the home network over plain HTTP
@@ -5528,7 +8983,9 @@ operators must still complete setup before exposing a fresh instance (#429).
   only a token holder is told the instance's addresses. `PURSER_PUBLIC_URL`
   stays the one address Purser gives out (links, the OIDC callback); the
   cross-site check treats the allowed names as Purser's own origin too.
-  **Settings -> Agents & API shows how Purser is reached** (#632):
+  **Settings -> General shows how Purser is reached** (#632; first on the
+  page since #771, with a short card of the agent address left beside the
+  tokens under Agents & API):
   `GET /config/network` (admin) and `reach` in MCP `describe` report
   `this_machine` (port published on loopback), `home_network` (any other
   address), `reverse_proxy` (an `https://` public URL: Purser terminates no
@@ -5537,9 +8994,26 @@ operators must still complete setup before exposing a fresh instance (#429).
   Compose passes `PURSER_BIND_ADDRESS` (same default as its `ports:` line);
   the Helm chart's ingress yields the https public URL and otherwise reports
   nothing. Nothing reported reads `unknown`, never a guess. The route also
-  says whether the Host the admin UI is open at is one agents can use
+  says whether the Host the Purser UI is open at is one agents can use
   (`purser.network.accepts`, the guard's own comparison), which drives the
-  page's mismatch hint. A newly
+  page's mismatch hint. **A reverse proxy is noticed, not configured, in the
+  app** (#771): the card lists the three arrangements with the lines to
+  change, and the route reports what the request itself shows of a proxy:
+  `port_reach` (where the port is published whatever the public URL says, so
+  an https public URL beside a port open on the home network is said),
+  `via_proxy` (forwarded headers arrived), `forwarded_trusted` (the server
+  applied them: uvicorn replaces the client address from `X-Forwarded-For`
+  only for a peer in `FORWARDED_ALLOW_IPS`, so a client address found in the
+  header was trusted and one that is not is the proxy itself; with the
+  variable unset nothing is applied at all, decision 163),
+  `forwarded_allow_ips` (the variable as set, null when unset) and
+  `proxy_address` (that untrusted peer, the value `FORWARDED_ALLOW_IPS`
+  needs). A loopback `proxy_address` is a proxy beside a `purser serve`
+  outside Docker (under Compose the peer is never loopback), so the page
+  gives the plain variable instead of the Compose override and says that
+  earlier versions trusted such a proxy by default. A page opened over https at an address other than
+  `PURSER_PUBLIC_URL` gets the `PURSER_PUBLIC_URL` line to finish with. The
+  address itself stays environment-only (decisions 117, 132). A newly
   minted token is shown once together with connection steps for each
   supported client (`frontend/src/pages/wizard/ClientInstructions.tsx`), so
   the person can carry it from Purser's page to the client's configuration.
@@ -5596,6 +9070,20 @@ operators must still complete setup before exposing a fresh instance (#429).
   hard-deletes them — self-healing, no cleanup change. The `events` table is
   unaffected and remains the durable "never unlogged" record for transfer
   automation.
+- **The delivery log has its own retention** (#735, decision 150):
+  `delivery_retention_days` (env-only `PURSER_DELIVERY_RETENTION_DAYS`,
+  default 30, floor 7) — `webhooks.prune_daily` (08:30 UTC) deletes finished
+  `webhook_deliveries` rows of both kinds and ended `event_subscriptions`
+  older than it, in batches, and writes one audit row per run that deleted
+  anything. Never a pending delivery; an admin webhook's rows only for
+  events before its fan-out cursor; a subscription only once ended for the
+  whole retention with no delivery row left and its verified-callback window
+  (seven days) over.
+- **A webhook delivery of an event is audited like a poll of it** (#735): the
+  delivery a receiver accepts writes one `read` call row (`mcp.events/deliver`)
+  under the subscription's token with the privacy record a poll writes
+  (`mcp.events/poll`), in the transaction that marks it delivered, with its
+  completion record; never one per retry.
 - **Token kinds & session lifecycle.** `api_tokens.kind` (`session` | `api`)
   is server-controlled — only the login paths mint `session` — and origin
   attribution (HUMAN vs AGENT) plus schedule source key off it, never off the
@@ -5634,11 +9122,15 @@ operators must still complete setup before exposing a fresh instance (#429).
   count, never the address's; a count is forgotten after
   `PURSER_LOGIN_FAILURE_RESET_SECONDS` (3600) with no failure and no lockout in
   force (measured from the lockout's end). All five are env-only; `0` turns a
-  limit off. The app parses no forwarding header: uvicorn's own
-  `FORWARDED_ALLOW_IPS` (default `127.0.0.1`) decides whether a proxy's
-  `X-Forwarded-For` rewrites the peer, and behind a proxy it does not trust,
-  every client shares the proxy's address — the per-address limit then acts
-  instance-wide. Failed and throttled attempts resolve no principal, so the
+  limit off. The routes parse no forwarding header: `FORWARDED_ALLOW_IPS`
+  (uvicorn's variable and syntax) lists the proxies whose `X-Forwarded-For`
+  rewrites the peer, applied by the app's `ForwardedHeaders` middleware with
+  uvicorn's own proxy handling off, so no address is trusted by default
+  (decision 163); a list that trusts every address (`*`, `0.0.0.0/0`,
+  `::/0`) is a warning at start and on Settings -> General. Behind a proxy
+  it does not trust, every client shares the proxy's address — the
+  per-address limit then acts instance-wide; the first such request of a
+  process logs `forwarded headers ignored` once, without any address. Failed and throttled attempts resolve no principal, so the
   middleware writes no call row for them; the route audits them itself as an
   unattributed change row (`auth.login_failed` / `auth.login_throttled`,
   entity `user`, no entity id) carrying the email as entered and the client
@@ -5657,6 +9149,199 @@ operators must still complete setup before exposing a fresh instance (#429).
   up, so a `429` says nothing either. Skipping the hash for an unknown email
   would answer roughly ten times faster than a wrong password, a probe the
   throttle only slows down.
+- **Passwords can be changed and reset; nobody but the person ever knows
+  the new one** (issue #785, decision 164; `purser/admin/password.py`).
+  Before, a password was set once, at user creation, and a sole
+  administrator who forgot it was locked out with the data intact.
+  - **Change** (`POST /auth/password`, `require_session`: a person's own
+    sign-in, any scope; an API token gets `403` whatever its scopes, so an
+    agent acting for the person cannot change their sign-in). Body:
+    `current_password`, `new_password` (the creation rule,
+    `password.MIN_LENGTH` = 8). The current password is checked under the
+    **sign-in throttle** for the user's email and the address (decision 59;
+    a wrong one counts toward sign-in's lockout of that email, since it is a
+    guess at the same password), one argon2 verification either way: wrong
+    is `403` (`auth.password_change_failed`, attributed to the session, the
+    address only), throttled is `429` + `Retry-After`
+    (`auth.password_change_throttled`). An SSO-only account is `409`. On
+    success the password hash is replaced, every live session of the user is
+    stamped expired **including the one making the request**, and a fresh
+    session replaces it (a new cookie on the response), so a copy of this
+    browser's old cookie dies with the others; `user.password_change`
+    records `sessions_ended` (the other sessions) and `session_replaced`. An
+    outstanding reset code is **not** touched: the current password keeps
+    working until a code is redeemed (below), so whoever knows it must not
+    be able to kill a reset an administrator or the host command started by
+    signing in and changing it. The code stays valid until it is used,
+    withdrawn or expires.
+  - **Serialized with requests in flight** (#870). argon2 is slow, so a
+    sign-in or a change can have verified the old password when a change, a
+    redemption or an issued code commits. Every path that creates a session
+    from a password or writes a hash locks the user's row
+    (`service.lock_password_hash`), always before any other row of the user,
+    so the paths cannot deadlock, and **never across an argon2
+    verification** (the writers hash the new password before they lock):
+    verify, then lock, then re-check. Sign-in verifies unlocked, then takes
+    `FOR SHARE` and mints the session only if the stored hash is still the
+    one it verified; otherwise it is refused exactly like a wrong password
+    (`401`, `auth.login_failed`, the throttle's charge stands, no oracle).
+    Change, redemption and issuing take `FOR NO KEY UPDATE` (the lock the
+    `UPDATE users` takes anyway) before writing the hash or ending sessions;
+    a change then also refuses when its own session has ended meanwhile
+    (`401`, nothing written: an issued code, a redemption or another change
+    got there first) or the stored hash is no longer the one it verified
+    (`403` as a wrong current password, `auth.password_change_failed`). The
+    two locks conflict, so a sign-in either commits before the writer locks
+    and the writer's `end_sessions` (a later statement, a later snapshot
+    under READ COMMITTED) ends it, or it waits, reads the new hash and is
+    refused. Inserting a session takes only `FOR KEY SHARE` on the user
+    through its foreign key, which does not conflict with an update of the
+    hash: that was the gap. Shared locks do not conflict, so sign-ins never
+    wait for each other, and a sign-in waits for a writer only for the few
+    statements after its lock. A sign-in that verified the old password
+    while a code was issued still gets a session, as one a moment later
+    would: the password works until redemption by design. OIDC sign-in and
+    first-run setup need no lock: an SSO sign-in is not made with the
+    password a change replaces, and setup creates the user and its first
+    session in one transaction under the bootstrap lock, invisible to anyone
+    until it commits (it calls the same sign-in, so it takes the lock
+    anyway). `purser reset-password` goes through `issue_reset`. No
+    `lock_timeout` is set on the writers' wait: a share lock is held only
+    for the statements between a sign-in's re-check and its commit (no
+    argon2, no network), the number in flight is bounded by argon2's cost
+    per sign-in, and the review measured a redemption delayed at most about
+    a second under a twelve-thread sign-in flood with the throttle off. A
+    timeout would add a failure in the middle of a person's recovery to
+    guard against a stall the review could not produce.
+  - **Reset codes.** One table, `password_resets` (§3.1), one row per user.
+    A code is `setup_code.generate()` (16 Crockford base32 symbols, 80 bits,
+    four groups of four) and is compared in `setup_code.normalize`d form, so
+    case, spaces, hyphens and look-alikes do not matter, like the setup code.
+    Unlike the setup code it is stored as SHA-256 of the normalized form:
+    it is shown exactly once, at issue, and nothing prints it again (the
+    setup code is encrypted only because every start must reprint it), so a
+    copy of the database with the key yields no live code. Issuing
+    (`password.issue_reset`) refuses an account without a password, replaces
+    any earlier code in one `INSERT ... ON CONFLICT (user_id) DO UPDATE` (two
+    issues racing for one user both succeed, the later commit wins),
+    **stamps every live session of the user expired**, and
+    writes `user.password_reset_issued` (`via`, `expires_at`,
+    `sessions_ended`; never the code). The current password keeps working
+    until redemption, so a reset issued by mistake locks no one out.
+    - **An administrator** issues one with `POST /users/{id}/password-reset`
+      (`require_admin_session`: the admin scope on a person's own sign-in;
+      an admin-scoped API token gets `403`) for another user (`409` for oneself, who uses
+      Change; `409` for SSO-only; `409` while a host-issued code is
+      outstanding for the user, below; `404` unknown). The response carries
+      `reset_code`, `expires_at` (24 h), `reset_url`
+      (`PURSER_PUBLIC_URL/reset-password`) and `sessions_ended`; the code
+      appears in no other response (`reset_code` is a credential key in the
+      sharing inventory, which never stores values). `DELETE` on the same path
+      withdraws it (`user.password_reset_cancelled`), for another user only:
+      `409` for one's own account, as for issuing (#870), since the current
+      password keeps working until redemption and whoever knows it must not
+      be able to withdraw a code an administrator or the host command issued
+      for the account; another administrator withdraws it, or it lapses.
+      `GET /users` gives each user's `password_reset_expires_at` (null when
+      none is outstanding), always null on the caller's own row. That hides
+      the code from the account's own Users page only: the audit log
+      (admin scope) records every `user.password_reset_issued`, so an
+      administrator's account can still learn that a reset is under way,
+      and the ended sessions say as much. The docs say so.
+    - **A host-issued code is immune to the API** (#870). While a code with
+      `issued_via = 'host'` is outstanding (unexpired) for a user, an
+      administrator, whoever it is, can neither replace it
+      (`POST .../password-reset`, `issue_reset` refuses under the user's row
+      lock) nor withdraw it (`DELETE`: one `DELETE ... WHERE issued_via <>
+      'host' OR expires_at <= now`, so a host code issued while it waits is
+      re-checked and stays): both are `409` (`password.HOST_CODE`, naming
+      the command). Only the host ends it early: the command run again
+      replaces it, and `purser reset-password EMAIL --cancel` withdraws any
+      code (`user.password_reset_cancelled` with `via: host` and `command`).
+      An expired host code is inert and blocks nothing. Codes administrators
+      issue stay mutually replaceable and withdrawable, the documented trust
+      between administrators. Without this, whoever knows an administrator's
+      old password (it works until redemption) could make a second
+      administrator from that session and use it to withdraw the owner's
+      host code, or replace it with one it redeems itself: the review's R1.
+    - **The host command** `purser reset-password EMAIL` issues one for 1 h
+      with `via: host` and `command: "purser reset-password"` in the audit
+      row (no actor: whoever controls the host controls the installation,
+      the stance of the guarded admin commands and of decision 157). It
+      prints the code and the reset page's address with `typer.echo` to its
+      own stdout, never through the logger: `docker compose exec` /
+      `kubectl exec` return that to the operator's terminal and the
+      container log never sees it. It reads no password from an argument or
+      a prompt, so none reaches shell history or an agent's transcript; the
+      person types it into Purser's page. It needs the key and runs pending
+      migrations like the other admin commands, and neither shows nor changes
+      the key. An unknown email exits 1 and lists the emails that have a
+      password (the host is trusted); an SSO-only account exits 1 and changes
+      nothing. It replaces any outstanding code, and `--cancel` withdraws
+      one instead of issuing (exit 0 either way, saying whether there was
+      one).
+  - **Redemption** (`POST /auth/password/reset`, no credential; pinned in
+    `tests/test_setup_code.py`'s open-route set). Body `email`, `code`,
+    `new_password`. In order: the reset throttle
+    (`LoginThrottle.for_password_reset`, `app.state.reset_throttle`: **per
+    client address only**, 20, sign-in's backoff, the limit fixed so
+    `PURSER_LOGIN_*=0` does not open it, an instance of its own so a person
+    who locked sign-in out with old passwords can still redeem and failed
+    codes never lock sign-in) → `429` + `Retry-After` before any comparison,
+    auditing the first refusal of each lockout only
+    (`auth.password_reset_throttled`). There is no per-email count: with an
+    80-bit code it adds almost nothing against guessing, and it would let
+    anyone who knows an email hold that person's recovery locked (five wrong
+    codes, then one more every 15 minutes keeps the lockout at its cap). The
+    state is in memory, so `docker compose restart purser` clears a lockout.
+    Then **one** query for the email's outstanding code and one
+    `hmac.compare_digest` against its digest or a fixed stand-in, so an
+    unknown email, an email without a code and a wrong code take the same
+    steps; the code is then **spent atomically** by one `DELETE ... WHERE
+    user_id = ? AND code_hash = ? AND expires_at > now RETURNING issued_via`,
+    and nothing changes unless it returns a row. The statement locks the row,
+    so of two redemptions racing with one code the second waits and is
+    refused, and a code withdrawn or replaced while a redemption runs cannot
+    set the password. Expired, spent, withdrawn and replaced codes get the
+    same `403` body as the rest (`auth.password_reset_failed`, unattributed,
+    email as entered and address, never the code). The right code sets the
+    password, stamps every session of the user expired, writes
+    `user.password_reset` (`issued_via`, `sessions_ended`) and mints a
+    session for the browser (`auth.login`). The user's row is locked before
+    the `DELETE` (the order issuing takes them in; see "Serialized with
+    requests in flight" above).
+  - **Making someone an administrator needs an administrator's own browser
+    sign-in.** `POST /users` with `role: admin` from any API token, whatever
+    its scopes, is `403`; a token with the admin scope may still create
+    members. It is the only place a role is set (setup creates the first
+    admin; SSO provisioning creates members only; there is no role-changing
+    route). Without it, an admin token could create an administrator with a
+    password it chose, sign in as that person and issue itself a reset code
+    for any account. What an admin-scoped API token still can do, and so how
+    far it must be trusted: everything the admin scope grants over data and
+    settings, create members (whose sessions cannot issue reset codes),
+    mint further tokens for its own user, and change the SSO settings; the
+    last means that a token pointing SSO at an identity provider it controls
+    could sign in as an existing account whose email that provider asserts
+    as verified (decision 95's linking, pre-existing and not changed here).
+    What it cannot do: create an administrator, issue, read or withdraw a
+    reset code, change a password, read the encryption key once it has
+    been acknowledged, or touch Plaid (#688, §7.7): set, test or remove the
+    Plaid keys, start a link or a repair, remove a link or rotate its token
+    (it may read `GET /plaid`, which holds no secret, and trigger a sync).
+  - **API tokens survive every path.** They are separate credentials with
+    their own listing and revoke (decision 75); a changed or forgotten
+    password is not evidence one leaked, and ending them would cut off the
+    person's agents. The Change card, the reset page, the admin's confirm
+    and the command's output say so and point at Settings, Agents & API.
+  - **SSO-only accounts** (no `password_hash`) are refused by every path and
+    never given a password: an account an admin set up for SSO is meant to be
+    ended at the identity provider, and a Purser password would outlive that
+    off-boarding. The first administrator always has a password (setup
+    requires one, and nothing removes a password), so the host command can
+    always recover the installation.
+  - No MCP tool, no event (the event stream is ledger-domain; account
+    security belongs in the audit trail), no setting.
 - **OIDC sign-in validates per OIDC Core 3.1.3.7** (#416, #429;
   `purser/admin/oidc.py`). Code flow with state, nonce and PKCE S256, all
   three in one HttpOnly cookie: `__Host-purser_oidc_state` (`Secure`,
@@ -5695,16 +9380,48 @@ operators must still complete setup before exposing a fresh instance (#429).
   the database — a wrong key fails closed at startup with both fingerprints
   named. The first-run wizard reveals the key exactly once for recording (410
   after acknowledgment; ack audited).
+- **Secrets from files** (#760, decision 156). `PURSER_ENCRYPTION_KEY`,
+  `PURSER_DATABASE_URL`, `PURSER_OIDC_CLIENT_SECRET` and `PURSER_AI_API_KEY`
+  each have a `_FILE` variable naming a file whose content, stripped of
+  surrounding whitespace, is the value (`new,old` for a key rotation). An
+  empty variable is unset; both forms set, or a file that is missing, not a
+  regular file, unreadable, empty, not UTF-8 or over 64 KiB, stops every role
+  command pre-bind with one `error:` line naming the variable and the path
+  (and the uid for a permission error), never the content; a `_FILE` value
+  that cannot be opened is quoted only when it is an absolute path whose
+  parent directory exists and is not the root (#870), since anything else may
+  be the secret itself and base64 secrets often contain `/`. The file is read once, in `Settings`'s model
+  validator (`purser/config_secrets.py`): opened non-blocking and
+  non-inheritable, then `fstat`-checked, following symlinks. Nothing is
+  written to `os.environ` or passed to a child process. Leak containment:
+  the read raises `SecretFileError`, deliberately not a `ValueError`, so
+  pydantic does not wrap it in a `ValidationError` carrying the whole
+  settings dict as its input; `Settings` sets `hide_input_in_errors`, the
+  four secrets are `repr=False`, `_require_settings` prints only error
+  messages, and the CLI's typer apps never print traceback locals. No
+  permission-mode check: Kubernetes and Swarm mount secrets world-readable by
+  default, so the docs recommend owner UID 999, mode 0400 instead. The file
+  keeps a secret out of `docker inspect` and the Docker API, not away from
+  whoever administers the host. The shipped compose files pass both forms,
+  empty when unset (`${PURSER_ENCRYPTION_KEY:-}`,
+  `${PURSER_ENCRYPTION_KEY_FILE:-}`), and Purser's own startup error is the
+  guard for a missing key, so a key file needs only an override file that
+  mounts it and the `_FILE` line in `.env`, never an edit to the shipped file
+  (decision 158).
 - **Narrative / skeleton split** (#137, decision 36 — supersedes 22's
   ledger-plaintext stance). The *narrative* layer — the identifying words —
   is encrypted at rest via the `EncryptedText`/`EncryptedJSON` ORM
   TypeDecorators (transparent bind=encrypt / result=decrypt on `*_enc` BYTEA):
   `payees.name`, `transactions.description`, `postings.memo`, `schedules.name`,
-  `audit_log.before_after`, `audit_log.detail`, `events.payload`,
-  `memories.text` (§3.6) and the narrative fields
+  `audit_log.before_after`, `audit_log.detail`, `events.payload`
+  and the narrative fields
   on `rules` (`match_text`, `payee_name`, `note`) — joining the
-  raw bank envelopes (`raw_fetches.payload_enc`), SimpleFIN access URLs, webhook
-  secrets, and config secrets already encrypted. The *numeric skeleton* —
+  raw bank envelopes (`raw_fetches.payload_enc`), bank-feed credentials
+  (`connections.credential_enc`: SimpleFIN access URLs and Plaid access
+  tokens), Plaid link tokens and hosted URLs while a session waits
+  (`plaid_link_sessions.link_token_enc`, `hosted_url_enc`), webhook secrets,
+  and config secrets (the Plaid client id and secret among them) already
+  encrypted. The *numeric skeleton* —
   amounts, dates, statuses, ltree paths, ids, `content_hash` — stays plaintext
   because every SQL invariant, aggregate, and readmodel view computes on it, and
   app-side Fernet cannot be decrypted in-database.
@@ -5792,7 +9509,8 @@ operators must still complete setup before exposing a fresh instance (#429).
   storage/deployment concern outside the app's ability to attest.
 - **Runtime config is admin-scope, curated, and audited** (#102, #105).
   `/config` (GET/PUT/DELETE) edits the `app_settings` overrides for a fixed
-  registry: sync schedule, AI provider settings, session lifetimes, Grafana
+  registry: sync schedule, AI provider settings (with the confidence floor
+  and `ai_daily_limit`, decisions 141 and 161), session lifetimes, Grafana
   URL, OIDC (issuer / client id / client secret), and the household time zone
   (`timezone`, decision 105: validated against Python's IANA zones and the
   database's `pg_timezone_names`, 422 otherwise). Env vars stay the
@@ -5805,8 +9523,8 @@ operators must still complete setup before exposing a fresh instance (#429).
   independent, so a bad value cannot lock the admin out; an explicit null
   override on issuer/client id disables SSO even when env configures it.
   Infrastructure settings (database URL, encryption key, bind host/port,
-  public URL, `log_level`) are deliberately env-only: they are deployment
-  concerns, and a DB override that only takes effect at restart would be a
+  public URL, `log_level`) are deliberately env-only (the environment, or a
+  `_FILE` file for the secrets, decision 156): they are deployment concerns, and a DB override that only takes effect at restart would be a
   trap.
 
 ## 10. MCP toolset (v1)
@@ -5822,7 +9540,12 @@ basis, movers; 0.15.0, decisions 51/63/129) · `search_transactions` (rows carry
 `balance` under a real-account perspective, 0.15.0; `q` is the search grammar of decision
 135, the same as REST `GET /transactions?q=` and the register's search box) · `spending_summary`
 (server-side group-by category|payee|month; baseline mode vs the user's own
-history, 0.2.0) · `net_worth` (point/series + attribution, 0.2.0) ·
+history, 0.2.0; its classic mode is also REST `GET /spending/summary`, read
+scope, `disclose(Emits(payee=True))`, #819: the same `ledger.spending_summary`
+call, so the same arguments give the same groups, `grand_total` and `truncated`,
+plus each category group's `name`, `path` and `has_children`, `group_count`,
+and `rollup` to group by the subtree's direct children for a drill; income is
+the same route with `category=income`, negative for money received) · `net_worth` (point/series + attribution, 0.2.0) ·
 `forecast_balance` (events fitted to the response budget with `omitted` /
 `end_balance`, optional `materiality`, decision 77; `basis` on a supplied
 amount, decision 80; `range` on an estimated event and `low.range`,
@@ -5835,7 +9558,10 @@ extension, decision 152) ·
 schedules with monthly-normalized totals + price-change history, 0.2.0;
 `source` is provenance, never a status, and `suggestions_open` counts the
 schedule suggestions awaiting a decision, #347) · `whats_new`
-(cursor-chained agent digest over the events stream, 0.2.0) ·
+(cursor-chained agent digest over the events stream, 0.2.0; `splits_backed`:
+the rows the import attached on its own to a split line, a count and the
+three largest with the split's id, and `splits_unattached`: attaches taken
+back because the row turned out to be one side of a transfer, decision 180) ·
 `list_lots` (a position's lots, paged, with its lot summary and capture
 freshness; decision 107) · `list_awards` (unvested units per symbol, awards,
 one award's schedule; never net worth; decision 107) · `realized_gains` (by
@@ -5850,7 +9576,9 @@ row with its `cost_basis`, `totals` that account's own (a named closed
 account is marked `closed`, `totals` 0.00); three tiers, so an empty answer
 still carries its headline; decisions 88/89) · `list_schedules` ·
 `get_transaction` (postings +
-provenance) · `list_categories` · `list_unmatched` (a row with an open
+provenance) · `get_transaction_history` (who or what created a transaction
+and every later change across its correction chain, newest first, a cursor
+for more; names under decision 75's access; §4, decision 181) · `list_categories` · `list_unmatched` (a row with an open
 proposal names its bank row, `proposed_posted_id`, decision 76, and the
 proposal, `proposal_id`, decision 86) · `search_docs`
 (documentation search over the bundled build-time index, 0.11.0) ·
@@ -5860,13 +9588,13 @@ count of a `transfer_link` rule with its `window_days`, decision 66;
 `list_rules` shows a pair rule's `payee_scope`, decision 67, and every
 rule's `applied` count, §3.1) · `review_batch` (the transactions that need
 review with their reason and what it takes to fix them, decision 141) ·
-`list_memories`
-(recorded financial context, 0.14.x) · `list_suggestions` (the inbox: open
+`list_suggestions` (the inbox: open
 suggestions with headline, draft, evidence summary, confidence; 0.16.0,
 decision 57; `kind` = schedule | transfer_link, decision 67 | match, decision
 86 | transfer_pair, decision 102; `sort` = confidence | oldest |
-difference, as REST) · `needs_attention` (the Dashboard card's picture with
-a link and the allowed actions on every item; three tiers, decision 148) ·
+difference, as REST) · `needs_attention` (everything waiting for the person,
+by type and level, with a link and the allowed actions on every item; three
+tiers, decisions 148 and 154) ·
 `list_budgets` (unarchived budgets,
 the active one first, with monthly-equivalent income, expense and net;
 §3.8, decision 143) · `budget_status` (budget against actual for a month, a
@@ -5905,7 +9633,9 @@ reject decides the proposal and returns `match{id,state,variance}`, decision
 86; a `transfer_pair` accept merges the pair and returns
 `transfer{merged_transaction_id, suggestion_id}`, its reject is "not a
 transfer", decision 102; a `split` accept or `edit_then_accept` with
-`lines` splits the row and returns `split{transaction_id}`, decision 118) ·
+`lines` splits the row and returns `split{transaction_id}`, decision 118; a
+`split_backing` accept attaches its rows without rewriting the split and
+returns `split_backing{transaction_id, backing_ids}`, decision 180) ·
 `match` (confirms an existing proposal of the same pair, decision 76;
 can pair a rejected one, decision 86) / `confirm_transfer` (optional
 `remainder_category`: a split loan payment, decision 62; an ordinary confirm
@@ -5913,7 +9643,18 @@ proposes a payee-scoped `transfer_link` suggestion and returns its id,
 decision 67; it accepts the pair's `transfer_pair` card and can link a
 rejected pair, decision 102) · `split_transaction` / `unsplit_transaction`
 (category and `[Account]` lines with optional `backing_ids`, `dry_run`;
-write scope, decision 118) · `record_value_change` / `reverse_value_change` / `dispose_asset`
+write scope, decision 118; the same lines with changed `backing_ids` attach
+or detach with no correction pair, decision 180) · `recategorize_with_ai` (asks the configured AI
+provider about 1 to 100 chosen transactions, categorized or not, and applies
+its answers under §11.1's bars; `dry_run`; write scope; the REST twin is
+`POST /categorize/ask`; decision 161. Its answer is one compact entry per
+transaction, because a caller needs every row's outcome: a few rows sit
+inside the target, and the bound is the 100 entries a call may name, with
+`counts` as the summary so no caller tallies them) · `void_transaction` (a pending or posted row that
+should not count: a duplicate, an information-only row, another reason with
+a note; a posted row is corrected to zero; `restore=true` undoes it,
+`dry_run`; one line of ids back; write scope, decision 174) ·
+`record_value_change` / `reverse_value_change` / `dispose_asset`
 (a hand-valued asset's change in value against `equity.revaluation`, or money
 put in against `equity.capital` with `kind="capital"`, with an optional retry
 `reference`, its reversal, and its sale or write-off; write scope,
@@ -5931,8 +9672,13 @@ scope, decision 88) / `record_price` (a manual close of a symbol on a date;
 write scope, decision 89) / `record_sale` (a sale and its cash through the
 REST `sell` path: `cash_already_recorded` refusal, `transaction_id` link,
 `dry_run` that writes nothing, `force_cash` past a coincidence; write scope,
-decision 103) / `reverse_position_event` (reverses an event and undoes its
-cash, the REST reverse route; write scope, decision 103) / `reopen_position`
+decision 103) / `record_buy` (a purchase through the REST `buy` path: its
+cash as `record_sale`'s, its lot, or `lot` linking the captured lot it is;
+`possible_duplicate`, `lot_linked`, `basis_differs` and `link_not_absorbed`
+refusals led by their code; opens the position on a first buy; `dry_run`
+that writes nothing; write scope, decision 167) / `reverse_position_event`
+(reverses an event and undoes its cash, the REST reverse route; write scope,
+decision 103) / `reopen_position`
 (reopens a closed position, the REST reopen; write scope, decision 103) ·
 `upsert_lots` / `upsert_awards` (bulk captures of a broker's lots or awards:
 dry run by default, commit with the preview's `plan_hash` as `expect_hash`,
@@ -5940,7 +9686,9 @@ exact retries no-ops, conflicts never applied; write scope, decision 107) /
 `record_vest` (a vest as an event plus its lot, or a link to a lot already
 held; idempotent; write scope) / `record_transfer_out` / `void_lot` /
 `correct_lot_basis` / `update_award_vest` (write scope, decision 107);
-`record_sale` takes `lots` / `lot_method` on a lot-tracked position ·
+`record_sale` takes `lots` / `lot_method` on a lot-tracked position;
+`list_lots` names a captured lot's buy (`linked_by`) and `upsert_lots` meets a
+buy's bare lot halfway (decision 167) ·
 `update_account` (rename / re-describe / hide a
 real account or set its floor, `min_balance`; no `path`, categories refused,
 write scope, §3.4, issues #353/#466)
@@ -5948,9 +9696,7 @@ write scope, §3.4, issues #353/#466)
 `propose_rule` (lands a draft rule that never executes until activated, or
 an active one with `activate=true`, #436; 0.14.0; `window_days` on a
 `transfer_link`, decision 66) · `accept_reconciliation_adjustment`
-(idempotent, write scope, decision 141) · `propose_memory` (a draft, or
-active with `activate=true` when the user asked, #436) /
-`archive_memory` (0.14.x) · `save_budget` (creates when `budget` is
+(idempotent, write scope, decision 141) · `save_budget` (creates when `budget` is
 omitted, blank or `copy_from`, otherwise edits: rename, notes, an atomic
 line batch that names a refused line, `activate` (default not active: a new
 budget is a scenario; activating replaces the previous active budget, which
@@ -5968,36 +9714,126 @@ scheduled and suggested amounts; actuals, history facts and totals are
 aggregates and stay (the REST budget reads declare the same fields, §3.8); `present`
 (`transaction_ids`, `note`) returns a link that shows the user rows in full
 detail without the values passing through the model.
-Needs attention (decision 148): `needs_attention(account, kind, limit)`
-returns what the Dashboard's "Needs attention" card shows, assembled by
-`purser/attention.py` from the reads the card makes — late bills (expected
-rows past their date with no proposed match), the suggestions inbox by kind
-oldest first, what schedules' rules confirmed automatically this week, and
-the transactions that need review — in the card's order, with its titles,
-its exact counts and its item order; nothing new is detected. Each group
-names the existing call that pages the rest (`more`). Every item carries
-`url`, an absolute `PURSER_PUBLIC_URL` link carrying ids only
-(`/?attention=<group>&card=<id>` opens the Dashboard with the group
-expanded and the card in view; `/?attention=review&account=<id>&transaction=<id>`
-forwards to that register filtered to the rows that need review, because a
-browser loading `/accounts/<id>` directly reaches the REST route of that
-path), and `actions`: `{label, tool, arguments,
-needs?}`, each a complete call of an existing tool, decided by one function
-(`attention.actions_for`). Labels are a fixed set, the admin UI's button
-words, and the actions sit under an `Emits.skip` path, so `withhold`
-changes neither a label nor an argument. A decision no MCP tool can carry
-out (undo, activating a draft rule, sending an automatic confirm back to
-review, editing a draft first) is left to `url`; a suggestion kind with no
-entry lists its items with headline and `url` and no actions.
-`structuredContent` is fitted to 6,000 characters of compact JSON a round at
-a time (every group's first item before any group's second), `truncated`
-when an item `limit` would list was left out, counts always exact.
+Needs attention (decisions 148 and 154): everything Purser asks a person
+to look at is sorted into **types** (the heading a person reads) and
+**levels** (order, colour and whether a type counts), from one table,
+`attention.TYPES` in `purser/attention.py`; nothing else restates it. In
+order — `problem` (Problems, counted): `late_bills` "Late bills" (late
+expected rows, §5 "Late", with no proposed match), `reconciliation_adjustments`
+(the review reason of that name), `sign_changes` "Bank sign changes" (kind
+`sign_change`, decision 165: its items add the mirrored pairs' dates and
+signs, `rows`, `skipped`, a fixed `advice` and the account's
+`settings_url`, `/?attention=feed&account=<id>`; Acknowledge accepts it);
+`decide` (To decide, counted):
+`payment_variations` (suggestion kinds `match`, then `price_change`),
+`possible_transfers` (`transfer_pair`, then `split_backing`, decision 180),
+`uncategorized` "Uncategorized transactions" (the review reason `uncategorized`), `agent_proposals` (an
+agent's pending rows); `recommended` (Recommendations, optional, never counted):
+`recommended_schedules` (`schedule`), `category_rules` (`split`, then
+`transfer_link`, then `trade_rule`); `done` (Done for you, never counted):
+`confirmed_automatically` (what schedules' rules confirmed and the rows the
+split attach step attached in the last 7 days, newest first, one list; a
+split attach item carries `kind: split_backing` and, like a rule-confirmed
+match, no MCP action — the web app's Undo is `POST /suggestions/{id}/undo`).
+Each type has a title (sentence case) and one help line; so does
+each level (`attention.LEVELS`, #770: the level `recommended` is titled
+Recommendations, a heading for what it holds, while its key stays). The
+Dashboard's preview shows one type at a time behind tabs, with items the
+page already offers (the uncategorized type's Open in register links per
+account among them), listing accounts with the most rows first. A
+suggestion kind no type holds (one added later) is its own type at
+`decide`, titled from the kind, after the named decide types, so it is
+counted until someone classifies it. **`counted`** adds the problem and
+decide types: the number on the web app's Needs attention link, in the
+Dashboard card's header and in `needs_attention`'s `total` and headline.
+Uncategorized transactions have two numbers: every flagged row (`count`)
+and the rows whose transaction date is the ledger day or one of the
+`attention_uncategorized_days` days before it (env
+`PURSER_ATTENTION_UNCATEGORIZED_DAYS`, runtime override, 1 to 3650, default
+90: today and the 90 days before, so the day N days ago is inside); only the
+recent ones add to `counted`, by transaction date and never by arrival, so
+a first sync bringing months of history does not flood it. Nothing is
+hidden or marked (decision 141 stands); every row stays listed.
+
+`GET /attention/summary` (read scope, `disclose(NOTHING)`; `account` id or
+path) returns counts only — `counted`, `uncategorized_days`, every level
+with its title, help line, `count` and `counted`, and every type in order (zero counts
+included) with key, title, help, level, `count`, `counted`, `kinds` (the
+suggestion kinds it holds in its order, each `{kind, count}`; empty for a
+type that holds none) and `legacy_keys` (the old `/?attention=<key>` link
+keys that land on it, `attention.LEGACY_KEYS` read per type) — from count
+queries (suggestions by kind, late bills, the review reasons with the
+recent uncategorized rows in one statement over `review.flagged_rows()`,
+agent proposals, rule confirmations), a fixed number of statements however
+long the history, so it can back a number on every page. Its path is no
+page path: the page is `/needs-attention`.
+
+`needs_attention(account, kind, limit)` returns the same types as `groups`
+(only those with something in them), each with `level`, `title`, `help`,
+`count`, `counted` and `url`, plus `total` (= `counted`) and `levels` (each
+with its title and help line);
+recommended and done types report their own counts and never add to
+`total`, and the headline says them after what counts ("N items need
+attention (P problems, D to decide): …. Recommendations: …. N confirmed
+automatically in the last 7 days."). `uncategorized` carries `days`; the
+review types and agent proposals carry their accounts with register links
+(agent proposals list no items). `kind` takes a type key and keeps that
+type's group only; `total` and `levels` still cover every type (of the
+account, when given), so the headline of a narrowed call leads with the type,
+its level and its counts and then gives the whole picture as context
+("Uncategorized transactions (to decide): 1. Everything together: 8 items
+need attention (3 problems, 5 to decide)."). Items come in the
+card's order: a type of several kinds lists them in its order (`kinds`:
+kind → count), each oldest first, and every suggestion item names its
+`kind`. Each group names the existing call that pages the rest (`more`):
+`list_suggestions` with `sort=oldest` and `offset` for the first kind with
+items left (every later kind pages from offset 0), `list_unmatched`,
+`review_batch` with the type's `reason` and `offset` (page on with `offset`,
+at most 25 a call; `review_batch` and `GET /transactions/review-batch` take
+both). Every item carries `url`, an absolute `PURSER_PUBLIC_URL`
+link carrying ids only: `/needs-attention?type=<type>&card=<id>` opens the
+Needs attention page with that type selected and the card in view (no REST
+route has the path, so the server answers with the app, which moves it into
+its hash route); a row to review keeps
+`/?attention=review&account=<id>&transaction=<id>`, which forwards to that
+register filtered to the rows that need review, because a browser loading
+`/accounts/<id>` directly reaches the REST route of that path. Links issued
+before decision 154 (`/?attention=<group>&card=<id>`) still resolve:
+`attention.LEGACY_KEYS` maps each old group to the type that holds it, and
+`kind` accepts the same old keys; `review` became three types
+(`attention.SPLIT_LEGACY_KEYS`), so its link opens the page unfiltered (with
+`account` it forwards to the register) and `kind="review"` is refused naming
+the three. Items also carry `actions`: `{label, tool,
+arguments, needs?}`, each a complete call of an existing tool, decided by
+one function (`attention.actions_for`, keyed by where the item comes from).
+Labels are a fixed set, the Purser UI's button words, and the actions sit
+under an `Emits.skip` path, so `withhold` changes neither a label nor an
+argument. A decision no MCP tool can carry out (undo, activating a draft
+rule, sending an automatic confirm back to review, editing a draft first)
+is left to `url`; a suggestion kind with no entry lists its items with
+headline and `url` and no actions. `structuredContent` is fitted to 13,000
+(12,000 until decision 179 added the eleventh type)
+characters of compact JSON a round at a time (every group's first item
+before any group's second, measured with the `more` each group would carry),
+`truncated` when an item `limit` would list was left out, counts always
+exact. The bound is sized so that rule holds when every type is busy: with
+all nine types non-empty and three full review account lists, the fixed part
+(each type's title, help line, level, counts, link and paging call, and the
+account lists) is about 4,750 characters and the first items of the eight
+types that list items about 5,200 more (a suggestion card with four ready
+calls is about 900), roughly 10,000 in all, so the 6,000 of decision 148 left
+most types without an item (`test_every_busy_type_shows_its_first_item_at_
+the_default_limit` pins it). Nothing in the fixed part could go for free:
+the help lines and titles are what the widget and the agent show, the links
+and paging calls are what they act on, and the account lists replace a read
+per account. An answer with a few busy types stays at a few thousand
+characters; the test world with every type but one busy and all thirteen
+items listed is about 10,700.
 Meta: `describe` — data model, conventions, category tree, account list in one
 compact call; a fresh agent session orients in one round-trip. From 0.14.x it
-also carries three small keys pointing at the surfaces above: `rules`
-(active/draft counts), `review` (how many transactions need review, by
-reason, decision 141), and `memories` (active
-count plus the pinned few, §3.6). From #723 it lists the served skills
+also carries two small keys pointing at the surfaces above: `rules`
+(active/draft counts) and `review` (how many transactions need review, by
+reason, decision 141). From #723 it lists the served skills
 (`skills`: name and description) and states the sync limit.
 
 Skills (decision 152): step-by-step how-tos for whole jobs are agent
@@ -6044,7 +9880,7 @@ what). Every tool response shape gets a token-budget review; target < 500
 tokens for typical answers. That figure is a target, not a ceiling: a tool
 whose complete answer is a short table of computed rows may exceed it up to
 a bound this section names for that tool (`budget_status`, 3400 characters;
-`needs_attention`, 6,000), and still truncates honestly beyond it. The docs *site* (`docs/`, issue #156) is the
+`needs_attention`, 13,000), and still truncates honestly beyond it. The docs *site* (`docs/`, issue #156) is the
 user/agent-facing layer above this: Starlight, with its own llms.txt /
 llms-full.txt, per-page raw markdown (`.md.txt`), and the OpenAPI spec
 published at `/openapi.json`; the MCP catalog page is generated from the live
@@ -6067,7 +9903,8 @@ amounts), never names, descriptions or bank messages; the stored payload and
 `GET /events` are unchanged. Every method needs the read scope. Poll is
 stateless over an opaque `(at, id)` cursor, bounded by `maxAgeMs` and a 30-day
 replay ceiling (`truncated`), and reads only behind a **barrier**: the start
-of the oldest transaction still open on the database, so an event whose
+of the oldest client session's transaction still open on the database (an
+autovacuum worker's does not count: it never writes an event), so an event whose
 transaction began earlier but commits later is never skipped. Webhook
 subscriptions (`event_subscriptions`) follow the Final specification's
 webhook mode: the client's `whsec_` secret, Standard Webhooks signatures,
@@ -6083,7 +9920,14 @@ off until an admin allows one; §9). The webhook profile some platforms ship
 `webhook_deliveries` and the `webhooks.delivery` job with admin webhooks, in
 a bounded pass of their own that runs after the admin work has committed and
 cannot fail it, taking deliveries in turn across tokens and their
-subscriptions (decision 150).
+subscriptions (decision 150). The admin pass commits each delivery on its own
+and holds no transaction across its HTTP calls, so it does not hold back the
+barrier; a subscription that cannot be read is held, not ended, an event
+that cannot be read holds up nothing behind it and is passed only after a
+day, with an audit row, and a database error stays with the subscription it
+happened in (decision 162); finished
+deliveries and ended subscriptions are pruned after
+`PURSER_DELIVERY_RETENTION_DAYS` (#735, decision 150).
 
 **Every tool result carries at least one text block** (issue #391). A
 bare-list tool that finds nothing answers with the text `[]` beside
@@ -6115,14 +9959,14 @@ a yearly line paced on its year; drawn from the compact inline rows, and
 when they were truncated the complete table behind `status_uri` is read in
 the background and redrawn ("Show all lines" stays as the fallback); a month
 stepper re-calls `budget_status`; reads only), `attention` (#720, decision
-149 — the first widget that acts: the `needs_attention` groups and cards,
+149 — the first widget that acts: the `needs_attention` types and cards,
 one button per entry in an item's `actions`, a click calling exactly that
 tool with those arguments through `callServerTool`; a `category` in `needs`
 opens a picker fed by `list_categories`, any other need opens the item's
 `url` through `ui/open-link`; a decided card stays in place, marked, with
 Undo only where an existing tool undoes it (a category set in the widget,
 by `update_transaction` back to the row's category); after each decision
-`ui/update-model-context` tells the model the group, id and label of every
+`ui/update-model-context` tells the model the type, id and label of every
 decision so far, never a payee, description or amount; full screen through
 `ui/request-display-mode` when the host offers it; when the tool was
 called with `withhold`, the withheld fields are read for the person through
@@ -6206,13 +10050,22 @@ provider on grants nothing by itself.
   settings card and pinned to the prompt builders by a test. The one gate
   governs every capability below, so `local` is chosen once.
 
+- Requests on the OpenAI-compatible path ask for `temperature: 0`, so the
+  same row gets the same answer. A model that takes only its default answers
+  HTTP 400 with an OpenAI-style error naming `param: "temperature"`: Purser
+  asks once more without the parameter and remembers that base URL and model
+  for the life of the process, so later requests send none (one request per
+  row; #782). Only `error.param` is read from that reply, so no provider text
+  reaches a message or a log; any other 400 stays an ordinary provider error.
+  The connection test passes for such a model and says its answers can vary
+  between runs. Anthropic requests send no temperature.
+
 **Shared rules — every capability obeys all five** (decision 49):
 
 1. **Off by default**, twice over: the provider gate plus the capability's own
    switch.
-2. **Model output is always auditable.** Provenance — source, model, provider,
-   confidence, and the memory ids that informed it (§3.6) — lands in the audit
-   row for the action it produced.
+2. **Model output is always auditable.** Provenance — source, model, provider
+   and confidence — lands in the audit row for the action it produced.
 3. **Every action is reversible**, because model output travels the same paths
    a human correction does: pending rows edit in place, posted rows get the
    standard reversal + replacement pair.
@@ -6242,17 +10095,15 @@ granted is the one Purser can already find a mistake in.
 - Deterministic pass first (payee→category memory learned from accepted
   history); model only for misses. The deterministic pass also runs **at
   import time** (0.5.0): rows are *born* categorized when history knows the
-  payee — no correction ever needed.
+  payee — no correction ever needed. Only uncategorized rows go to the model
+  automatically, and only so many a day, each once per model; a categorized
+  row reaches it only when a person or an agent asks (decision 161, below).
 - The prompt lists the allowed categories as `path — description` lines
   (§3.2's curated descriptions are written for exactly this consumer), plus
   **real accounts rendered as `[path]`** — the transfer sugar of §3.3, minus
   the row's own account, hidden and closed accounts. The reply is constrained
   to that list: a category from the tree, or a bracket account. Never a new
   category.
-- Relevant **memories** ride along as prompt context (§3.6): pinned/global
-  memories plus those linked to the row's account or payee. Category-linked
-  memories cannot reach this consumer — at categorization time the category is
-  the unknown being decided.
 - **A confidence floor (decision 141).** `ai_min_confidence` (env
   `PURSER_AI_MIN_CONFIDENCE`, runtime override, 0..1, default 0.7): a model
   answer below it is not applied — the row stays uncategorized, counts
@@ -6266,6 +10117,26 @@ granted is the one Purser can already find a mistake in.
   ordinary category error is one field and one inline edit. Below the bar the
   row stays uncategorized and needs review (§4). This threshold is what rule
   5's reconciliation leans on.
+- **A confidence is a finite number from 0 to 1 (#799).** The reply's
+  `confidence` must be a number in 0..1, bounds included: a JSON number, or
+  a string whose trimmed text is one (`"0.9"`; small local models often
+  quote their numbers, and the rule is about the value, not its JSON type).
+  `NaN`, `Infinity`, a negative number, a number above 1 (a model answering
+  90 for 90 %), the same as strings (`"NaN"`, `"95"`), any other string
+  (`"high"`, `"95%"`, `""`), a boolean or `null` is not a confidence: the
+  reply is **no answer** — outcome `no_answer`, nothing
+  applied, the row keeps what it had and, in the automatic pass, counts
+  `unresolved` — never an answer that passes or misses a bar. It is not
+  clamped and a percent is not divided by 100: a model that ignored the scale
+  it was asked for has given no figure the floor can trust, `1` would be
+  ambiguous between 1 % and 100 %, and clamping 95 to 1 would hand a garbled
+  figure the highest confidence there is, clearing the bracket bar too. A
+  reply without the field keeps the 0.5 the parser assigns (below the
+  default floor). The parser is the one place a confidence enters, and a
+  `Suggestion` refuses any value outside 0..1, so the bars, the audit
+  provenance and `ai_category_asks.confidence` only ever see 0..1 or null;
+  no CHECK constraint backs the column, since that would add a migration
+  for a value only this code path writes.
 - **Auto-apply (0.5.0, owner decision):** categorization applies directly —
   pending rows edit in place; POSTED rows get the standard
   reversal+replacement correction with replacement `origin = rule`
@@ -6273,7 +10144,7 @@ granted is the one Purser can already find a mistake in.
   runs). A bracket answer routes through
   the `[account]` transfer sugar rather than swapping the virtual leg — a
   transfer conversion has no virtual leg to swap. Provenance (source, model,
-  provider, confidence, memory ids) lands in the audit row; the register
+  provider, confidence) lands in the audit row; the register
   surfaces it via `?with_category_provenance=true` → `category_source`, and
   every value is one inline edit away from correction. Accept/correct history
   accumulates in the audit log (future local-model fine-tuning corpus).
@@ -6281,6 +10152,78 @@ granted is the one Purser can already find a mistake in.
   are category types only. "Securities trade" reaches a row only through a
   person's mark or a rule scoped to feed-holdings brokerage accounts
   (decision 119).
+- **A daily limit on the automatic pass (decision 161).** `ai_daily_limit`
+  (env `PURSER_AI_DAILY_LIMIT`, runtime override, integer 0..10000, default
+  200): the most rows the automatic pass sends to the provider in one ledger
+  day (§2), across every route that runs it (the post-sync pass and
+  `POST /categorize/run`) and any number of passes. Rows are taken **newest
+  first** (transaction date, then creation time), so current bank rows are
+  served before imported history. When the day's budget is spent the
+  remaining rows stay uncategorized and count `deferred` (beside `rule`,
+  `deterministic`, `ai`, `unresolved`); they are asked on a later day. `0`
+  sends nothing. Rules and payee memory are not limited: they cost nothing
+  and run over every uncategorized row in each pass. The budget is read
+  under a transaction-scoped advisory lock, so two passes that overlap cannot
+  both spend it: the one that does not get the lock asks nothing and reports
+  its rows `deferred`. A row another writer holds when its answer would be
+  applied (the pass never waits for a row, §5 "Under concurrent requests")
+  is `deferred` too: nothing is recorded or spent, and a later pass asks
+  again (#824 round 6).
+- **One ask per row and model (decision 161).** Every provider answer is a
+  row of `ai_category_asks` (§3.1) against the transaction that was asked:
+  provider, model, `trigger` (`auto` | `request`), outcome (`applied`,
+  `unchanged`, `below_confidence`, `no_answer`, `refused`) and the offered
+  entry the model chose with its confidence. The automatic pass does not send
+  a row that has an answer from the **current provider and model**, whatever
+  asked for it (the row counts `unresolved`); changing either makes those
+  rows eligible again, within the daily limit. A changed `ai_min_confidence`
+  does not: the answer would be the same, and asking on request is the way
+  to apply it. The day's count is the `auto` rows of the ledger day. A
+  provider failure is not an answer: nothing is recorded or counted, and the
+  `provider_down` latch ends the model part of the pass as before. A posted
+  row the model categorizes becomes a reversal + replacement as always; the
+  ask stays with the row that was asked. A pass that asked anything writes
+  one `categorize.ask` audit row (trigger, provider, model, how many were
+  asked, the outcomes, `deferred`, the limit).
+- **Asking on request (decision 161).** `categorize.ask` is the one service
+  function behind REST `POST /categorize/ask` (`{"transaction_ids": [...],
+  "dry_run": false}`, 1 to 100 ids, write scope) and MCP
+  `recategorize_with_ai`, and behind the web app's "Ask AI to categorize" on
+  a transaction and on a selection (shown only when a provider is
+  configured). It asks the model directly, about a row with or without a
+  category: rules and payee memory are not consulted, because the caller
+  asked for the model's answer, and `ai_daily_limit` does not apply. The
+  answer meets the same bars (`ai_min_confidence`; `max(0.85,
+  ai_min_confidence)` for a bracket answer) and the same refusals (currency,
+  the "not a transfer" memory) and is applied through the same paths
+  (pending in place, posted as reversal + replacement, a bracket through the
+  `[account]` sugar); its audit provenance adds `requested: true`. Each
+  transaction answers with one outcome: `changed` (old and new category,
+  confidence, and `current_id`, the row that carries the category now),
+  `unchanged` (the model chose the category it has), `below_confidence`
+  (suggested category, confidence, the threshold; nothing written),
+  `no_answer`, `refused` (an answer the row cannot take, with the reason),
+  `skipped` with a reason for a row that is never sent (a split, a transfer,
+  a securities trade, a balance adjustment, a starting balance, an asset's
+  value change, a row on a closed account, a row that is not pending or
+  posted or not a chain head, an unknown id) or `not_asked`. `dry_run` asks
+  and answers and writes nothing, the ask record included. Without a
+  provider and a model the call is refused (422) saying so. A provider
+  failure ends the asking: the rows already handled keep their outcome and
+  the rest are `not_asked`, with the sanitized failure in `provider_error`.
+  A call that asked anything writes one `categorize.ask` audit row (the
+  transaction ids asked and the outcomes), beside the `transaction.categorize`
+  row of each applied answer.
+- **What a person is shown (decision 161).** `GET /categorize/status` (read)
+  adds `daily_limit`, `asked_today`, `remaining_today`, `waiting`
+  (uncategorized rows the current provider and model have not been asked
+  about) and `unplaced` (rows they were asked about that are still
+  uncategorized), all from count queries over the pass's own predicate. The
+  settings card shows the limit, "N of M asked today", the rows waiting and
+  about how many days that is at the limit, and with a hosted provider
+  selected and rows waiting it says how many transactions will be sent
+  before the person saves. `ai_providers.DISCLOSURES` names both occasions
+  (the automatic pass and a request for chosen transactions).
 - Precedence, with deterministic rules (decision 46) ahead of everything:
   **rule > payee memory > AI classifier > uncategorized.** A rule must be able
   to beat a wrong payee memory — that is the "I keep correcting this, graduate
@@ -6291,33 +10234,9 @@ granted is the one Purser can already find a mistake in.
 The server-side review pass (`ai_review`, 0.14.0) was removed by decision
 141: with nothing left to mark, there is nothing for a model to clear.
 
-### 11.3 Memory curate / suggest / dream (0.14.x, issue #176)
+### 11.3 Memory curate / suggest / dream (withdrawn, issue #744)
 
-`ai_memory_assist: off | curate | suggest | dream` — one escalating tier
-rather than three booleans, because the capabilities nest by how much autonomy
-they take and there is no coherent combination the ladder cannot express.
-
-- **curate** — tidy what exists: propose merges for semantic near-duplicates,
-  propose archiving memories whose links are all stale. Always a proposal,
-  never a direct edit to an active memory.
-- **suggest** — the deterministic hint triggers of §3.6 with the model writing
-  the prose. The trigger stays SQL and countable ("recategorized WHOLEFDS →
-  Groceries 4 times"), so every AI-suggested memory still carries a reason you
-  can inspect.
-- **dream** — open-ended synthesis over recent activity, no deterministic
-  trigger. Highest risk, top of the ladder, opt-in on its own.
-
-Containment is structural, not policy: an AI-authored memory lands
-`state='draft'`, and **a draft is never served as context**. For AI-written
-text to influence a later pass a human must activate it, so the
-self-reinforcement loop requires human approval at every hop. A per-run
-proposal cap keeps a single pass from consuming the 25-draft budget and
-starving the agent path.
-
-The agent path stays **primary**. A server-side pass sees only rows; a
-connected agent has the conversation and is the better author of the same
-text. The two are not competitors — the server pass is the fallback for a user
-with no connected agent, or for nuances that surface between sessions.
+Never built, and withdrawn with Memories (§3.6, decision 153).
 
 ## 12. Decision log
 
@@ -6330,7 +10249,7 @@ with no connected agent, or for nuances that surface between sessions.
 | 5 | Posted = reversal-only | Strongest agent-trust guarantee: information can be added, never destroyed. API absorbs the ergonomics (atomic reversal pairs). |
 | 6 | Matching engine is central; posted amount wins; variance recorded | Reconciliation is the job. Variance is signal (estimates improve, alerts fire). |
 | 7 | Categories as virtual accounts (ltree) | One hierarchy mechanism; rollups are one indexed query. |
-| 8 | Investments as snapshots; lots deferred (nullable lot_id hedge) — *amended by decision 107: hand-tracked positions may track lots in `lots`; the `holdings_snapshots.lot_id` hedge stays NULL* | SimpleFIN provides snapshots, not lots; lot import is where migrations die; agent questions are answerable from snapshots. |
+| 8 | Investments as snapshots; lots deferred (nullable lot_id hedge) — *amended by decision 107: hand-tracked positions may track lots in `lots`; the `holdings_snapshots.lot_id` hedge stays NULL* — *amended by decision 179: a feed account's snapshots come from SimpleFIN or Plaid; Plaid's tax lots are not stored, and its trade history (a later slice of #688) rebuilds past snapshots, never replacing a provider's* | SimpleFIN provides snapshots, not lots; lot import is where migrations die; agent questions are answerable from snapshots. |
 | 9 | Bills: no provider exists for self-hosters (FDX/1033 enjoined & aggregator-gated) → manual + detected + agent-parsed email via MCP | The agent stack IS the bill provider; server stays clean of email parsing. Provider plugin seam reserved. |
 | 10 | Python / FastAPI; one image, role commands (serve/worker/migrate) | Single-process simplicity for Mac self-hosters; 12-factor seam for compose/k8s splits without image proliferation. |
 | 11 | React (Vite/TS/shadcn/Tailwind) static SPA served by FastAPI; same public API as agents | Design potential + agent-assisted development velocity; no Node at runtime; UI dogfoods the API. |
@@ -6365,23 +10284,23 @@ with no connected agent, or for nuances that surface between sessions.
 | 40 | **Per-account feed source scoping** (issue #154, migration 0018, 0.10.0, §7.1): nullable `accounts.feed_start` — the importer skips feed rows dated *strictly before* it at the `_import_account` chokepoint (before `auto_link_pass`), counted as `skipped_before_feed_start` in sync AND backfill results; admin-set/cleared via the existing `PATCH /accounts/{id}` (field-conditional scope check); plus account-focused backfill (`BackfillRequest.accounts` → repeatable SimpleFIN `account` params, advisory; filtered empty streaks never latch `backfill_complete`). Import-time only — never deletes existing rows. | The 2026-07-14 incident: a latch-reset re-page re-fetched ranges whose feed rows had been purged after manual import, content-hash idempotency had nothing to match (`qif:` vs feed identities), 121 duplicates landed, and `auto_link_pass` — which runs inside every import — consumed some into `origin='system'` merges that are invisible to feed-row predicates. The guard therefore sits at the one chokepoint all three feed paths share (sync, backfill, map re-import), not on the backfill request: it covers every path including future ones, and acts before a duplicate can half-form a transfer. One persistent per-account date is the mirror of decision 35's per-request cutoff (`manual < boundary ≤ feed` — "strictly older" there, "on-or-after" here; gap-free, overlap-free); manual cutoffs stay caller-supplied per decision 35, while the feed side is persistent because the feed fetches unattended. Best-effort cross-source dedup was re-considered and re-rejected (owner, 2026-07-15): cross-source rows share no stable identity (source-namespaced hashes, posted/transacted skew; even same-source twins needed `dup N of M` memo disambiguation), and a fuzzy skip converts visible, cleanable duplicates into silent data loss — fuzzy signals stay warnings (decision 32's `qif_overlap`), deterministic rules decide what lands. Scope: `feed_start` is feed configuration, so it requires admin like connect/discovered/map even though it rides the write-scope account-update route. |
 | 41 | **Docs system: Starlight site + bundled search index** (issue #156, 0.11.0): user/agent docs live in `docs/` (Astro Starlight; llms.txt/llms-full.txt, per-page `.md.txt`, Pagefind, REST reference rendered from the checked-in `frontend/openapi.json`, MCP catalog page generated by `scripts/export_mcp_catalog.py` — whose `--format json` mode also regenerates the tool-schema snapshot). `search_docs` answers from a **checked-in build-time index** (`purser/mcp/docs_index.json`, generated by `scripts/export_docs_index.py` from the docs markdown; ASCII-only headings enforced so Python anchors equal Starlight's). `PURSER_DOCS_URL` (env-only, like `public_url`) decorates result links; unset = site-relative. | Offline-first: package data ships in wheel AND image with zero build plumbing, so uvx and air-gapped installs get doc search; deterministic + CI-drift-gated exactly like `frontend/openapi.json`. Runtime fetch rejected (network dependency in a read tool, untestable); Docker-stage generation rejected (wheel installs would lack the index). The docs site and the app's runtime `/llms.txt` stay separate artifacts: one documents the product, the other orients a connected session. |
 | 42 | **Valuation-aware account balances** (issue #169, 0.13.0; extended to brokerage by decision 50): every account surface — REST `GET /accounts` / single GET / PATCH / reopen responses / `GET /accounts/{id}/balance`, MCP `describe`/`list_accounts`/`account_balance`, and the UI headline — reports an open loan/property account's latest valuation ≤ as_of as its `balance` (`balance_method="valuation"`, `balance_as_of`), postings fallback when none; `postings_balance` rides alongside; overlay lives in `networth.valuation_balances`, and `ledger.account_balances()` / the running-balance store stay strictly postings-sums | Only the net-worth engine honored §8's valuation model, so a SimpleFIN-synced mortgage with a balance-only feed showed $0 and a loan with only payment-split postings showed a positive "balance" on every account surface while `/networth` disagreed — the observed mortgage/auto-loan confusion. Overlaying at the presentation chokepoints keeps the postings invariants (running-balance parity probe, close's balancing adjustment) byte-identical while making every surface agree with net worth. Closed accounts keep their postings answer: the close adjustment zeroed them, and a stale valuation must not resurrect the account (same cutoff as `net_worth_at`). |
-| 43 | **Per-account feed sign inversion** (issue #170, migration 0019, 0.13.0, §7.1): `accounts.feed_invert` bool — `_import_account` negates the feed amount strictly AFTER content-hashing and dedup lookup; income/expense classification uses the corrected sign; admin-set via the same field-conditional `PATCH /accounts/{id}` gate as `feed_start`; real-accounts-only CHECK | Fidelity's SimpleFIN stream reports deposits negative on all three transaction-bearing accounts, corrupting postings balances and making both transfer legs same-signed — invisible to §5's outgoing↔incoming pairing. Hash-on-raw is the crux: identity is what the bank sent, so a flag flip (or purge+replay repair) never duplicates history, and `_current_pending_hashes` stays consistent with stored hashes. A persistent per-account flag mirrors decision 35's per-request QIF `invert` exactly as decision 40's `feed_start` mirrors its cutoffs: the feed fetches unattended, so its config is persistent. |
-| 44 | **Masked-reference duplicate guard at feed import** (issue #171, 0.13.0, §7): on a content-hash miss, skip the incoming row when a same-account, same-date, same-amount feed-origin row (any status) has a description that is the incoming one under digit-masking — `core.masked_variant`: equal length, every position equal or mask-char (X/x/*) over digit, ≥1 masked position; counted `skipped_masked_duplicate` | Fidelity re-delivered the 2026-08-03 $750 transfer twice ~12h apart, once with the reference visible and once masked — different hash, duplicate row; with 6-hourly syncs and monthly recurring transfers the class recurs. Positional mask-equality is deterministic identity, not fuzzy matching, so decision 40's re-rejection of fuzzy dedup stands: distinct visible digits never match, length must agree, and the guard stays same-source/same-account. Skipping (not warning) is correct here because the row's identity is provably already in the ledger. |
-| 45 | **Feed repair is a guarded CLI pair: `purge-feed-rows` + `replay-archive`** (issue #172, 0.13.0): purge hard-deletes an account's feed-origin rows (`origin='import' AND source_fetch_id IS NOT NULL`, any status, optional `--since`, merge-transfers unlinked first, dry-run default, one transaction with the posted-guard triggers disabled inside it, audited `account.purge_feed_rows`); replay re-imports a connection's `raw_fetches` oldest-first via `import_fetch(window_start=None, replay=True)`, committing per fetch, audited `connection.replay_archive`; `replay=True` re-derives ledger rows only — no balance valuation and no holdings snapshot, which describe the fetch moment the live sync already recorded (#328) | Extends decision 34's stance: destructive remediation is a deliberate, backed-up CLI, never an API. §7's "the ledger is a projection of the archive" becomes operational — `map_account` re-imports only the latest fetch and `backfill` re-fetches from the bridge, but a wrong-imported history (the Fidelity sign inversion, #170) needs the ARCHIVE re-derived: purge frees the squatted hashes, and because hashes are computed on the raw feed bytes (decision 43), replay re-lands the same identities with corrected signs — no SimpleFIN retention risk, no duplicate risk, safe to re-run. Feed-origin-only scoping protects QIF/manual/agent rows, whose identities the archive cannot re-derive. Valuations and holdings are not part of that projection: purge never removes them, and the valuation step compares a fetch's balance with the account's LATEST valuation, so replaying an old fetch inserted its old balance again as a redundant valuation dated that fetch's day, one per fetch per loan, which no path can delete (#328). |
+| 43 | *(amended by 165: a bank that changes its convention partway is detected by mirror identity, and the flag gets an admin checkbox)* **Per-account feed sign inversion** (issue #170, migration 0019, 0.13.0, §7.1): `accounts.feed_invert` bool — `_import_account` negates the feed amount strictly AFTER content-hashing and dedup lookup; income/expense classification uses the corrected sign; admin-set via the same field-conditional `PATCH /accounts/{id}` gate as `feed_start`; real-accounts-only CHECK | One institution's SimpleFIN stream reports deposits negative on every transaction-bearing account, corrupting postings balances and making both transfer legs same-signed — invisible to §5's outgoing↔incoming pairing. Hash-on-raw is the crux: identity is what the bank sent, so a flag flip (or purge+replay repair) never duplicates history, and `_current_pending_hashes` stays consistent with stored hashes. A persistent per-account flag mirrors decision 35's per-request QIF `invert` exactly as decision 40's `feed_start` mirrors its cutoffs: the feed fetches unattended, so its config is persistent. |
+| 44 | **Masked-reference duplicate guard at feed import** (issue #171, 0.13.0, §7): on a content-hash miss, skip the incoming row when a same-account, same-date, same-amount feed-origin row (any status) has a description that is the incoming one under digit-masking — `core.masked_variant`: equal length, every position equal or mask-char (X/x/*) over digit, ≥1 masked position; counted `skipped_masked_duplicate` | One institution's feed re-delivered a transfer twice ~12h apart, once with the reference visible and once masked — different hash, duplicate row; with 6-hourly syncs and monthly recurring transfers the class recurs. Positional mask-equality is deterministic identity, not fuzzy matching, so decision 40's re-rejection of fuzzy dedup stands: distinct visible digits never match, length must agree, and the guard stays same-source/same-account. Skipping (not warning) is correct here because the row's identity is provably already in the ledger. |
+| 45 | *(amended by 160: the purge refuses rows an earlier feed delivered, which the replay cannot rebuild, unless `--keep-earlier-feeds` or `--include-earlier-feeds`)* *(amended by 174: a void survives a purge with `--include-corrections` by its account and hash, and the replay voids the re-landed row again, counted `voids_reapplied`)* **Feed repair is a guarded CLI pair: `purge-feed-rows` + `replay-archive`** (issue #172, 0.13.0): purge hard-deletes an account's feed-origin rows (`origin='import' AND source_fetch_id IS NOT NULL`, any status, optional `--since`, merge-transfers unlinked first, dry-run default, one transaction with the posted-guard triggers disabled inside it, audited `account.purge_feed_rows`); replay re-imports a connection's `raw_fetches` oldest-first via `import_fetch(window_start=None, replay=True)`, committing per fetch, audited `connection.replay_archive`; `replay=True` re-derives ledger rows only — no balance valuation and no holdings snapshot, which describe the fetch moment the live sync already recorded (#328) | Extends decision 34's stance: destructive remediation is a deliberate, backed-up CLI, never an API. §7's "the ledger is a projection of the archive" becomes operational — `map_account` re-imports only the latest fetch and `backfill` re-fetches from the bridge, but a wrong-imported history (the feed sign inversion, #170) needs the ARCHIVE re-derived: purge frees the squatted hashes, and because hashes are computed on the raw feed bytes (decision 43), replay re-lands the same identities with corrected signs — no SimpleFIN retention risk, no duplicate risk, safe to re-run. Feed-origin-only scoping protects QIF/manual/agent rows, whose identities the archive cannot re-derive. Valuations and holdings are not part of that projection: purge never removes them, and the valuation step compares a fetch's balance with the account's LATEST valuation, so replaying an old fetch inserted its old balance again as a redundant valuation dated that fetch's day, one per fetch per loan, which no path can delete (#328). |
 | 46 | **Deterministic server-side rules** (issue #174, migration 0020, 0.14.0; a declared pair's date window is per rule since decision 66, and it may be payee-scoped since decision 67): `rules` with three types (`categorize` \| `rename` \| `transfer_link`), a **structured, regex-free** predicate (account scope · token-boundary match over `normalize_payee` · amount · direction · `effective_from`) ANDed over set fields, first match by `(priority, created_at, id)`; executed at `_import_account` (rename → categorize, after the masked-dup guard, before payee memory) and in the nightly `categorize.run` / `auto_link_pass`; precedence **rule > payee memory > AI > uncategorized** (§11); a `categorize` rule may name a **real** account and routes through the same `[account]` sugar decision 49 wires for the classifier; retroactive application is an explicit dry-run-first `apply-history`, except `transfer_link`, which is retroactive for free via the existing sweep and therefore requires an explicit confirm of the projected link count before activating. Retroactive `rename` **aliases the payee entity** (`payees.merged_into_id`), never re-points `transactions.payee_id` | The product needs automation that *decides*, and decisions 35/40 say only deterministic, user-declared boundaries may decide — so the predicate is structured rather than regex: it is explainable in an audit row and in §4's reviewer guidance, has no backtracking DoS at the import chokepoint, and cannot be written against raw bank bytes that `normalize_payee`/`feed_invert`/decision 44 move underneath. Priority beats most-specific-wins because a rule's effect must be explainable by pointing at one row, not at a hidden ranking function. Rules run **after** content hashing, so decision 43's hash-on-raw guarantee extends unchanged — activating, editing or deleting a rule can never re-import history. Rename targets the payee, never the description, because three deterministic identities read that string (`content_hash`, `masked_variant`, decision 45's replay). Payee aliasing is the only retroactive rename that works at all: migration 0005's allow-list makes `transactions.payee_id` immutable on posted rows, so re-pointing is structurally impossible on exactly the rows it targets; skipping guts the feature's own rationale (consolidation is what strengthens `payee_memory`, which counts posted rows per payee); and a reversal+replacement pair per row to change a label is register noise for zero ledger benefit. Aliasing touches no transaction, engages no guard, needs no reinterpretation of §4, and is reversible. The retroactive asymmetry restates the immutability rule: linking is additive, lineage-preserving and reversible (`unlink_transfer`), while recategorizing posted rows is a correction and corrections stay explicit. The activation confirm exists because a merge is balance-neutral — §7.3 cannot detect a bad one (decision 49). |
 | 47 | *(superseded by 141: a row needs review only for a reason read from the row; marks, `transaction_reviews`, the aged sweep, the AI review pass, escalation and the checklist are gone)* **Review flags are an unreviewed *set* over the registers, stored in a side table** (issue #175, migration 0021, 0.14.0): `transaction_reviews(transaction_id PK, reviewed_at, reviewed_by, via, note_enc, escalated_at)`; scope = live (`pending`/`posted`, unsuperseded) chain heads with `origin IN ('system','rule')` or `origin='import' AND source_fetch_id IS NOT NULL` — so no `expected` row, schedule instances included, is ever in it — defined once in `purser/review.py` (`scope_clause` + `unreviewed_clause`) and evaluated, never restated, by every surface below; any token-bearing write marks a row reviewed (`update_transaction`, `transition_status`→posted, `confirm_transfer`, `confirm_match`/`manual_match` (the bank row), unlink); corrections inherit review state only from a system/rule actor; unlink copies it onto the clone with the content hash (both copies are whole and a pending's mark follows it to its posted successor — decision 82); migration backfills every existing row so the feature starts silent and only ever concerns rows arriving after it ships; an aged sweep auto-marks past `review_max_age_days` (default 90) as `via='aged'`, counted in `whats_new` because the sweep firing is itself the signal that review has lapsed; served as `GET /transactions?reviewed=false`, a server-computed `needs_review` on every `/transactions` row, list and detail (what the register badge renders, #248), `POST /transactions/mark-reviewed` (commit), and MCP `review_batch` / `mark_reviewed` | 0.5.0 replaced the queue with registers, so review must be a filter over them, not a second row source. Membership ships per row because the obvious client test — no `reviewed_at` — is wrong for every row outside the scope: it flagged schedule instances, manual, agent and QIF/CSV rows that no surface counted (#248). A `reviewed_at` **column is impossible**: `transactions_posted_guard` (0005) allow-lists only `status`/`superseded_by` via `to_jsonb`, so every future column is immutable on posted rows — exactly the rows needing marks — and carving out the guard would spend the property migration 0005 deliberately bought for an annotation that moves no money. `source_fetch_id` scoping reuses decision 45's feed-row definition so a 6,000-row manual Quicken import isn't 6,000 review items, and excluding `origin='agent'` avoids double-counting rows the propose/commit lifecycle already gates. The requirement is not *human* review but review **with the relevant context present** — so an AI mark clears a row fully (a second mandatory tier recreates the deleted queue), `review_batch` declares which context was actually available rather than degrading silently, and `escalated_at` lets a reviewer hand a row back without becoming that second tier. Automation that merely *touches* a row never marks it reviewed; automation that *reviews* it does, via `via='ai_review'` and only when the operator enabled the backend reviewer (decision 49) — `via` keeps the two distinguishable forever in the audit trail. |
-| 48 | **Memories are non-executable, user-owned context under a hard serving budget** (issue #176, migration 0022, 0.14.x, §3.6): encrypted `memories.text` (≤500 chars, ≤100 active, ≤8 pinned, ≤25 drafts) with `memory_links` rows to accounts (categories included, §3.2) or payees; served as pinned-only in `describe()` (≤8 rows / 1,000 chars), on demand via `list_memories` (≤25 rows / 2,500 chars), to §4's reviewer and to the §11 classifier by **exact FK match**; the whole surface requires unredacted `read`; `propose` lands `draft` and a draft is never served; graduation to behavior is a #174 rule carrying `rules.memory_id` | The user's nuances are the context an agent can't derive from the ledger, but free-form text that *acts* would defeat the deterministic stance (35/40) — so memories inform and rules decide, and no code path ever parses the text. Serving is the real risk: 100 memories is ~12k tokens, so `describe()` carries only a count plus the pinned few and every wider read is budgeted and truncation-accounted (guardrail 6). The propose/commit gate is what keeps an agent — or Purser's own optional authoring tiers (decision 49) — from writing its own future context: a draft is never served, so the loop needs human approval at every hop. Requiring unredacted `read` for the whole surface rather than withholding only the text is the one option that decouples this from #14: serving links without bodies leaks the association (that two accounts are related) while losing the useful part, and a redacted principal is by definition one not trusted to reason over private context. Links go in a table because the motivating example spans two accounts, and categories are accounts, so one nullable pair covers all three link kinds. Archive-not-delete because user prose is not derivable from anything else in the system. |
-| 49 | *(amended by 141: the review capability is removed; categorize applies no answer below `ai_min_confidence`, and a bracket answer needs `max(0.85, ai_min_confidence)`)* **Optional AI is a tier under one gate, with five shared rules** (issue #183, 0.14.0, §11): §11 widens from "AI categorization" to "Optional AI capabilities (BYO)" — one gate (`ai_provider != "none"`) with per-capability switches beneath it, all off by default (categorize · review · memory curate/suggest/dream). Shared rules: off by default; output always auditable with provenance; every action reversible; a failing provider degrades to the deterministic path and never breaks a sync; **model output never calls `confirm_transfer`**. The classifier's option list gains real accounts as `[path]`, `_parse_reply` accepts the bracket form, and `_apply_category` delegates to the `[account]` transfer sugar instead of swapping the virtual leg — with a **higher confidence bar for bracket answers** than for ordinary categories | Three capabilities behind one switch were about to restate the same posture three times, so it is stated once here and referenced by 46/47/48. The bullet this replaces ("model output never merges transfers — LLM transfer identification is suggest-only") conflated two operations and left the classifier structurally unable to give a right answer: §3.2 deliberately excludes transfer categories *because* the category field handles them via `[account]`, and the option list is virtual-accounts-only — so a transfer row's only legal outputs were wrong ones, and #176's memories ("the monthly $750 to Fidelity the child is a 529 contribution") could never pay off. Identifying a transfer is **one-sided** — name a counterparty account, produce an unbacked leg; merging is dedup across two feeds. A bracket conversion may still be reconciled against a live counterpart, but only by `auto_link_pass`'s own rules (posted-only, exact opposite amount, in-window, unlink-suppression respected), so the model names the account and the deterministic machinery picks the rows; `confirm_transfer`, which names two specific rows, is not granted. The split is a detectability argument, not caution about model judgment: a wrong transfer categorization moves the counterparty account's balance and §7.3's drift check finds it, whereas a wrong merge is balance-neutral and invisible — which is why the confidence bar on bracket answers is load-bearing rather than decorative, and why ambiguous pairs are escalated (§4) instead of guessed. |
+| 48 | *(withdrawn by 153: Memories are removed)* **Memories are non-executable, user-owned context under a hard serving budget** (issue #176, migration 0022, 0.14.x, §3.6): encrypted `memories.text` (≤500 chars, ≤100 active, ≤8 pinned, ≤25 drafts) with `memory_links` rows to accounts (categories included, §3.2) or payees; served as pinned-only in `describe()` (≤8 rows / 1,000 chars), on demand via `list_memories` (≤25 rows / 2,500 chars), to §4's reviewer and to the §11 classifier by **exact FK match**; the whole surface requires unredacted `read`; `propose` lands `draft` and a draft is never served; graduation to behavior is a #174 rule carrying `rules.memory_id` | The user's nuances are the context an agent can't derive from the ledger, but free-form text that *acts* would defeat the deterministic stance (35/40) — so memories inform and rules decide, and no code path ever parses the text. Serving is the real risk: 100 memories is ~12k tokens, so `describe()` carries only a count plus the pinned few and every wider read is budgeted and truncation-accounted (guardrail 6). The propose/commit gate is what keeps an agent — or Purser's own optional authoring tiers (decision 49) — from writing its own future context: a draft is never served, so the loop needs human approval at every hop. Requiring unredacted `read` for the whole surface rather than withholding only the text is the one option that decouples this from #14: serving links without bodies leaks the association (that two accounts are related) while losing the useful part, and a redacted principal is by definition one not trusted to reason over private context. Links go in a table because the motivating example spans two accounts, and categories are accounts, so one nullable pair covers all three link kinds. Archive-not-delete because user prose is not derivable from anything else in the system. |
+| 49 | *(amended by 161: the automatic pass sends at most `ai_daily_limit` rows a day and asks each row once per provider and model; a person or an agent can ask the model about chosen rows)* *(amended by 153: no memory capability, and no memory ids in provenance)* *(amended by 141: the review capability is removed; categorize applies no answer below `ai_min_confidence`, and a bracket answer needs `max(0.85, ai_min_confidence)`)* **Optional AI is a tier under one gate, with five shared rules** (issue #183, 0.14.0, §11): §11 widens from "AI categorization" to "Optional AI capabilities (BYO)" — one gate (`ai_provider != "none"`) with per-capability switches beneath it, all off by default (categorize · review · memory curate/suggest/dream). Shared rules: off by default; output always auditable with provenance; every action reversible; a failing provider degrades to the deterministic path and never breaks a sync; **model output never calls `confirm_transfer`**. The classifier's option list gains real accounts as `[path]`, `_parse_reply` accepts the bracket form, and `_apply_category` delegates to the `[account]` transfer sugar instead of swapping the virtual leg — with a **higher confidence bar for bracket answers** than for ordinary categories | Three capabilities behind one switch were about to restate the same posture three times, so it is stated once here and referenced by 46/47/48. The bullet this replaces ("model output never merges transfers — LLM transfer identification is suggest-only") conflated two operations and left the classifier structurally unable to give a right answer: §3.2 deliberately excludes transfer categories *because* the category field handles them via `[account]`, and the option list is virtual-accounts-only — so a transfer row's only legal outputs were wrong ones, and #176's memories ("the monthly transfer to the college account is a 529 contribution") could never pay off. Identifying a transfer is **one-sided** — name a counterparty account, produce an unbacked leg; merging is dedup across two feeds. A bracket conversion may still be reconciled against a live counterpart, but only by `auto_link_pass`'s own rules (posted-only, exact opposite amount, in-window, unlink-suppression respected), so the model names the account and the deterministic machinery picks the rows; `confirm_transfer`, which names two specific rows, is not granted. The split is a detectability argument, not caution about model judgment: a wrong transfer categorization moves the counterparty account's balance and §7.3's drift check finds it, whereas a wrong merge is balance-neutral and invisible — which is why the confidence bar on bracket answers is load-bearing rather than decorative, and why ambiguous pairs are escalated (§4) instead of guessed. |
 | 50 | **Account surfaces value a brokerage account at market** (issue #196, 0.15.0, §8; amends 42): open brokerage accounts add their latest holdings market value ≤ as_of on top of the postings basis (`balance_method="postings+holdings"`, `balance_as_of` = snapshot date) on every account surface — `GET /accounts`, single GET, `/accounts/{id}/balance`, MCP `describe`/`list_accounts`/`account_balance`, and the forecast's opening balance. The overlay returns an **addend** (`networth.holdings_addends`), not a total, and `net_worth_at` delegates to it. Same closed-account cutoff as decision 42. | Decision 42 fixed loan/property and left brokerage reporting a bare postings sum, so `account_balance` under-reported the very same account `net_worth` valued correctly — the identical confusion 42 was written to end, one account type over. An addend rather than a total because the postings basis differs per surface: the listings and the register headline overlay the LIVE sum, the point-in-time surfaces overlay the STORED running balance at a date, and forcing one basis on both would silently change the other's answer. `net_worth_at` delegating to the same function is what makes "brokerage market value at T" have one implementation instead of two that drift. The forecast moves onto the overlay but KEEPS the live basis: a future-dated pending row is not an `expected` row, so the event loop never sees it, and taking it out of the opening balance too would erase it from the projection — the reason the opening balance matches the register headline rather than `/balance`. |
 | 51 | **Per-account balance history is a sampled read over the stored running balances; no new storage** (issue #198, 0.15.0, §3.5; extremes made end-of-day by decision 63): `core.sampling.sample_dates` (shared with `networth.series_sampled`) picks dates at the coarsest density that fits, then `balances.balance_series` resolves each with one `unnest` + `LATERAL` last-row-≤-d seek on the existing index; `networth.account_balance_series` branches ONCE on account type (valuation / postings+holdings / postings) and applies the close cutoff per DATE; `change_points` is the full per-CHANGE resolution behind `GET /accounts/{id}/balance/series`, capped at 5,000 with an explicit `truncated`. | Decision 37 already records the whole series — the gap was a read shape, not a data gap, which is the strongest argument 37 was right. §3.5's deferral of a per-account daily rollup is untouched: this adds no table and no second watermark, and the cost is O(points × log n) on an index that already exists. Extremes are computed over ALL rows rather than the sampled subset, which is what makes publishing a downsampled series honest — "low 1,842.10 on Jul 19" stays true in a 31-point series that never contains the 19th. Full resolution is per-transaction, not per-day, because that is the stored grain, it is what the register shows, and each point carries a `transaction_id` drill target (`purser://forecast/…` is daily only because the forecaster is a day-loop). The type branch is once-per-series rather than per-date because an account does not change how it is valued mid-window; the close cutoff is per-date because history before a close keeps its overlay. |
-| 52 | **Token minting is admin-only** (issue #207, 0.15.x, §9): `POST /tokens` requires the `admin` scope; the scope-subset rule ("never grant beyond your own") is retired as the minting gate, and unknown-scope validation lives solely in `admin/service.create_token` (422). Agents receive tokens from the admin UI or the wizard's connect-agent step; the OpenClaw-skill self-bootstrap flow is retired with it. | The subset rule alone made a leaked token's blast radius unbounded in time: any live token — including read-only service credentials — could mint unlimited non-expiring clones at its own scope, and revoking the parent left the clones alive with nothing tying them back for cleanup (no lineage column; audit rows are a record, not a revocation tree). With multiple service tokens now deployed, admin-only minting closes the hole at the chokepoint instead of adding lineage machinery: the Tokens UI already runs as an admin session, so the human flow is unchanged, and cascade revocation becomes unnecessary because non-admin tokens can no longer have descendants. |
+| 52 | **Token minting is admin-only** (issue #207, 0.15.x, §9): `POST /tokens` requires the `admin` scope; the scope-subset rule ("never grant beyond your own") is retired as the minting gate, and unknown-scope validation lives solely in `admin/service.create_token` (422). Agents receive tokens from the Purser UI or the wizard's connect-agent step; the OpenClaw-skill self-bootstrap flow is retired with it. | The subset rule alone made a leaked token's blast radius unbounded in time: any live token — including read-only service credentials — could mint unlimited non-expiring clones at its own scope, and revoking the parent left the clones alive with nothing tying them back for cleanup (no lineage column; audit rows are a record, not a revocation tree). With multiple service tokens now deployed, admin-only minting closes the hole at the chokepoint instead of adding lineage machinery: the Tokens UI already runs as an admin session, so the human flow is unchanged, and cascade revocation becomes unnecessary because non-admin tokens can no longer have descendants. |
 | 53 | **Manual imports are raw-first** (issue #127, migration 0023, §7): `raw_fetches` becomes the archive for every payload — `connection_id` nullable, `source` discriminator (`simplefin`\|`qif`\|`csv`), CHECK tying the two; `import_qif` archives the verbatim upload before any ledger write, skipping when an identical prior archive exists; the `{fmt}.import` audit row carries the `raw_fetch_id`. Ledger rows from manual imports keep `source_fetch_id` NULL. | §7's preamble promised raw-first "for both paths" and the QIF path silently didn't deliver (the honest-drift note this decision retires) — and guardrail 3 already stated the rule this codifies. Keeping `source_fetch_id` NULL is the load-bearing half of the design: PR-7's cutoff queries and the #175 review scope both read a non-NULL `source_fetch_id` as "feed row", so a 6,081-row Quicken import must not become 6,081 review items nor flip cutoff semantics — the archive link is content hash + audit trail, never a transactions FK. The archive dedups on content hash so re-running an import stays a no-op end to end, mirroring the ledger's idempotency rather than inventing a second convention. |
 | 54 | **Fan-out is cursor-driven** (issue #219, migration 0024): `webhook_subscriptions.cursor_at` is a watermark over `events.at` — each `fan_out` pass scans only `at >= cursor_at` per subscription, advances the cursor to the newest event scanned, and inserts deliveries with ON CONFLICT DO NOTHING on the `(subscription_id, event_id)` unique; a new subscription's cursor defaults to now(), so it receives no historical backlog; the migration backfills existing subscriptions to their newest delivered event's `at`. | The anti-join over the full events table grew without bound and re-ran per subscription per pass, and a fresh subscription drowned in the entire event history as deliveries — replay is what `GET /events` (decision 12) exists for, so fan-out re-serving history was duplicated responsibility. The `>=` boundary plus DO NOTHING is deliberate: `events.at` is transaction time, so same-timestamp ties on the boundary are re-scanned next pass and deduped by the constraint — which simultaneously closes the IntegrityError race between concurrent passes without any locking. |
-| 55 | **Schedule instances belong to the user; the rule owns only what the user has not touched** (issue #231, migration 0025, §4/§6): `schedules.dtstart` is persisted and anchors every expansion (`FREQ` allow-listed to DAILY or coarser; RFC `UNTIL=…Z` accepted); `transactions.occurrence_date` is the rule slot and the idempotency key across every status; `transactions.schedule_pinned_at` marks a token-bearing edit; a user skip (void) keeps its slot, a rule resync (edit/pause/end) voids-and-releases it; estimated schedules refresh live un-pinned instances; `next_due` is a cache refreshed from the instance write paths; `status` gains terminal `ended` + `ended_at` | `dtstart` was validated then dropped (#221), so anchor-sensitive rules silently anchored to row creation and the phase drifted; persisting it (rather than deleting the parameter, the other way #221 could go) is what detection v2 needs to propose "every other Friday from the last observed payday". Idempotency keyed on `date` made an instance date edit free the slot for a duplicate, so the slot needed its own column — and once slots exist, skip vs resync is the crux: both are voids, but a skip must never come back while a rule edit undone must be able to re-fill exactly the slots it released, hence a released slot is `NULL` rather than a second status. Pinning is the invariant that lets estimate refresh exist at all without a rule silently overwriting "this Citi payment is 8,067.37"; it is a timestamp, not a flag, so the audit trail says when the user took the row. `next_due` stays a column because three list surfaces order by it; deriving it on read would put a subquery under each. |
+| 55 | **Schedule instances belong to the user; the rule owns only what the user has not touched** (issue #231, migration 0025, §4/§6): `schedules.dtstart` is persisted and anchors every expansion (`FREQ` allow-listed to DAILY or coarser; RFC `UNTIL=…Z` accepted); `transactions.occurrence_date` is the rule slot and the idempotency key across every status; `transactions.schedule_pinned_at` marks a token-bearing edit; a user skip (void) keeps its slot, a rule resync (edit/pause/end) voids-and-releases it; estimated schedules refresh live un-pinned instances; `next_due` is a cache refreshed from the instance write paths; `status` gains terminal `ended` + `ended_at` | `dtstart` was validated then dropped (#221), so anchor-sensitive rules silently anchored to row creation and the phase drifted; persisting it (rather than deleting the parameter, the other way #221 could go) is what detection v2 needs to propose "every other Friday from the last observed payday". Idempotency keyed on `date` made an instance date edit free the slot for a duplicate, so the slot needed its own column — and once slots exist, skip vs resync is the crux: both are voids, but a skip must never come back while a rule edit undone must be able to re-fill exactly the slots it released, hence a released slot is `NULL` rather than a second status. Pinning is the invariant that lets estimate refresh exist at all without a rule silently overwriting "this card payment is 8,067.37"; it is a timestamp, not a flag, so the audit trail says when the user took the row. `next_due` stays a column because three list surfaces order by it; deriving it on read would put a subquery under each. |
 | 56 | **Recurring transfers are schedules with a counterparty, and matching sees every row through the perspective leg** (issue #232, migration 0026, §5/§6): `schedules.counterparty_account_id` (CHECK-exclusive with `category_path`); instances are two-leg expected transfers created through `ledger.create_transfer`; `estimate_basis=counterparty_balance` reads the counterparty's reported balance; the matcher's candidate pool is `origin IN (import, system)` OR any live two-leg row, `MatchInput` carries the leg on the account being matched plus the other real account, a shared counterparty scores as payee agreement, a two-leg expected is tried from each side, `unmatch` clones any posting shape, and `manual_match` views both rows through their shared account; MCP `search_transactions` shows a transfer's perspective leg and `counterparty` instead of nulls | The 30-day drivers on a checking account are transfers — card payments, loan payments, 529/IRA contributions — and they were invisible twice: detection and matching both filtered to `origin='import'` with exactly one real leg, so a card-payment schedule could never be detected and, once the bank rows auto-linked into a merge, could never be matched: the expected stayed "overdue", landed today in the forecast on top of the posted outflow already in the opening balance, and the projection double-counted every card. Modelling the transfer as a two-leg expected (not a flat outflow to a `transfers` category, which §3.2 deliberately does not have) keeps §3.3's invariant that a transfer is two real legs everywhere, makes the instance show up on both accounts' forecasts for free, and lets the matcher supersede it with the merge exactly as it supersedes a flat expected with an import row. "Perspective leg" is the one idea that makes one-leg imports and two-leg merges comparable without special cases: an amount only means something from an account's point of view, which is also why `search_transactions` returned nulls for transfers — it had no perspective. Origin cannot define the pool because a human-confirmed merge carries the human's origin; two real legs can, and it is the same structural test `is_transfer_shaped` already uses. `counterparty_balance` is deliberately the *reported* balance, not a statement balance Purser does not have: it is honest as an estimate, refreshes nightly, and the user overrides (pins) the instance when the statement says otherwise. |
 | 57 | **Suggestions are a first-class entity, and "proposed" is a suggestion, not a schedule status** (issue #233, migration 0027, §3.1/§6/§10; the first further kind, `transfer_link`, is decision 67): `suggestions(kind, status open\|accepted\|rejected, fingerprint UNIQUE, source, detector, confidence, subject/counterparty ids, encrypted typed draft + evidence, snooze_until, seen_count, decision fields, reject_scope, result entity)`; detection and propose-scoped `create_schedule` upsert by fingerprint; `decide(accept\|edit_then_accept\|reject\|snooze)` is write scope and accept applies the draft through `create_schedule`; legacy `proposed`/`rejected` schedule rows migrate into suggestions and `schedules.status` is CHECKed to `active\|paused\|ended`; `schedule.detected` retired for `suggestion.created`/`suggestion.decided` | Purser already ran four bespoke confirm paths and a "proposed" schedule was a row with no evidence, no confidence, no snooze, and rejection memory only by accident (the rejected row happened to block re-detection by payee). Each detector added would have grown that linearly. A suggestion carries state the target object must not: what convinced Purser, how sure it is, when to ask again, and what the user said last time — and the fingerprint is what makes "never re-propose what I rejected" a property rather than a hope. The draft is typed and accept is a pure apply so the audit trail says exactly what was created from exactly what was shown; a re-derivation at accept time could silently create something else. Snooze is a date on purpose: expiry that auto-accepted would be a second, hidden auto-activation path, and the whole design rests on nothing that moves the forecast activating without a commit decision. The universal-`status=proposed` alternative (no table, a cross-entity read view) was weighed and loses exactly the four things — evidence, confidence, snooze, rejection memory — that keep an inbox from becoming spam. Scope this round is schedules only; transfer candidates and proposed matches keep their paths and fold in as later kinds (proposed matches did in decision 86 and transfer candidates in decision 102, as cards — their paths stay). |
 | 58 | **The MCP server is built on standalone FastMCP 4, not the SDK-bundled class** (issue #255, §10): `purser.mcp._registry` imports `fastmcp.FastMCP`; `audited_tool` derives each widget tool's `outputSchema` from its `Annotated[CallToolResult, <TypedDict>]` return and validates `structuredContent` against it server-side before the result leaves the tool; `mount.py` builds `mcp.http_app(path="/", stateless_http=True)` behind the Bearer wrapper with FastMCP's Host/Origin request guard carrying the same allowlist as before; the FastAPI lifespan enters the MCP app's lifespan. The wire surface is unchanged: `/mcp/`, stateless, 38 tools with the same names/parameters/defaults, `ui://` and `purser://` resources, three-tier results. Tests drive the server with the SDK v2 client (`streamable_http_client` over `httpx2`) so interop with a plain SDK client stays proven. | MCP Python SDK v2 removed `mcp.server.fastmcp` (the FastMCP 1.0 class bundled in v1), and `mcp>=1.28.1` had no upper bound — the first lock refresh would have broken the server at import. Standalone FastMCP is where that class's features live and are maintained; it serves the handshake-era protocol ContextForge speaks and the sessionless 2026-07-28 era from one process. The SDK's own `MCPServer` would have been a second rewrite of the same layer; a `<2` cap alone only deferred the break. Standalone FastMCP infers no outputSchema from `Annotated[CallToolResult, X]` and does not validate `structuredContent` server-side (SDK v2 clients validate it client-side), so both moved into `audited_tool` to keep decision 41's "drift fails loudly" guarantee at the server. Known wire deltas: tool `meta` gains a `fastmcp` namespace; input schemas drop property titles and declare `additionalProperties: false` (ContextForge now rejects unknown arguments it used to pass). |
-| 59 | **Password sign-in throttling is in-memory and per process — no DB table** (issue #212, §9): `admin.throttle.LoginThrottle`, one per app on `app.state`, counts failed `POST /auth/login` attempts per casefolded email and per client address (the ASGI peer, IPv6 grouped by /64); at 5 / 20 failures the next attempt is refused with `429` and `Retry-After` (integer delta-seconds) **before any password check**, for 30 s doubling per further failure to a 900 s cap; a refused attempt neither counts nor extends the lockout; attempts are charged on admission and refunded when the password verifies; success clears the email's count, never the address's; a count is forgotten after 3600 s with no failure and no lockout in force (measured from the lockout's end); five env-only `PURSER_LOGIN_*` knobs, `0` switching a limit off; the app parses no forwarding header, so uvicorn's `FORWARDED_ALLOW_IPS` is the only proxy trust list; failed and throttled attempts write unattributed `auth.login_failed` / `auth.login_throttled` change rows carrying the email as entered and the address, never the password. | A throttle only has to take an online guesser's throughput away, and that survives losing its state: a restart hands back at most one fresh budget (5 guesses per email), and a restart loop is its own alarm. A DB table would make every failure — and, under a flood, every refused attempt — a counter write on the hottest unauthenticated path, and add a migration, a cleanup job and row-lock contention, all for state whose loss is harmless. The price is per-replica counts: under Helm with `api.replicas` > 1 each replica allows its own budget, so N replicas allow N times the guesses; the documented deployments run one API process, and a multi-replica default is the trigger to move the counts into shared storage. Charging on admission closes the check-then-act race: argon2 verification is slow by design, so counting only completed failures would let a burst as wide as the threadpool (40 by default) through at every lockout expiry — 40 times the cap's rate. Refusing before the password check is what makes a lockout real (no oracle while blocked) and sheds the argon2 cost of a flood; `Retry-After` in whole seconds is the RFC 9110 form browsers and agents honour directly. Success leaves the address count alone so one valid credential cannot launder a spray across other accounts, and the quiet period runs from the lockout's end so a capped lockout is never forgotten the moment it lapses. The app trusts no forwarding header of its own: uvicorn's proxy-header middleware already rewrites the ASGI client for trusted peers only, and a second parser would either duplicate that list or believe a header any client can forge — so behind a proxy uvicorn does not trust, the per-address limit degrades to instance-wide (documented) instead of becoming bypassable. The audit rows are change rows beside the existing `auth.login` rather than call rows, so the middleware's no-principal-no-row rule stays exact and the rows age out with the rest of the trail. |
+| 59 | *(amended by 163: forwarded headers are applied only from the proxies `FORWARDED_ALLOW_IPS` lists, none while it is unset)* **Password sign-in throttling is in-memory and per process — no DB table** (issue #212, §9): `admin.throttle.LoginThrottle`, one per app on `app.state`, counts failed `POST /auth/login` attempts per casefolded email and per client address (the ASGI peer, IPv6 grouped by /64); at 5 / 20 failures the next attempt is refused with `429` and `Retry-After` (integer delta-seconds) **before any password check**, for 30 s doubling per further failure to a 900 s cap; a refused attempt neither counts nor extends the lockout; attempts are charged on admission and refunded when the password verifies; success clears the email's count, never the address's; a count is forgotten after 3600 s with no failure and no lockout in force (measured from the lockout's end); five env-only `PURSER_LOGIN_*` knobs, `0` switching a limit off; the app parses no forwarding header, so uvicorn's `FORWARDED_ALLOW_IPS` is the only proxy trust list; failed and throttled attempts write unattributed `auth.login_failed` / `auth.login_throttled` change rows carrying the email as entered and the address, never the password. | A throttle only has to take an online guesser's throughput away, and that survives losing its state: a restart hands back at most one fresh budget (5 guesses per email), and a restart loop is its own alarm. A DB table would make every failure — and, under a flood, every refused attempt — a counter write on the hottest unauthenticated path, and add a migration, a cleanup job and row-lock contention, all for state whose loss is harmless. The price is per-replica counts: under Helm with `api.replicas` > 1 each replica allows its own budget, so N replicas allow N times the guesses; the documented deployments run one API process, and a multi-replica default is the trigger to move the counts into shared storage. Charging on admission closes the check-then-act race: argon2 verification is slow by design, so counting only completed failures would let a burst as wide as the threadpool (40 by default) through at every lockout expiry — 40 times the cap's rate. Refusing before the password check is what makes a lockout real (no oracle while blocked) and sheds the argon2 cost of a flood; `Retry-After` in whole seconds is the RFC 9110 form browsers and agents honour directly. Success leaves the address count alone so one valid credential cannot launder a spray across other accounts, and the quiet period runs from the lockout's end so a capped lockout is never forgotten the moment it lapses. The app trusts no forwarding header of its own: uvicorn's proxy-header middleware already rewrites the ASGI client for trusted peers only, and a second parser would either duplicate that list or believe a header any client can forge — so behind a proxy uvicorn does not trust, the per-address limit degrades to instance-wide (documented) instead of becoming bypassable. The audit rows are change rows beside the existing `auth.login` rather than call rows, so the middleware's no-principal-no-row rule stays exact and the rows age out with the rest of the trail. |
 | 60 | **Manual imports honour the file's cleared flag, and Quicken reminders are not history** (issue #249, §4/§7.2): a Quicken CSV row whose `Scheduled` column is marked is filtered before hashing into `skipped_scheduled` — never imported, never half a transfer, outside the dedup identity, counted identically by preview and commit; the cleared flag (QIF `C`: `*`/`c` cleared, `X`/`R` reconciled; the CSV `Clr`/`Cleared` column) is honoured **per file account**, an account with no marks at all reading as all-cleared; cleared rows land `posted`, uncleared rows land **`expected`** (origin `import`, no schedule, counted `uncleared`); a two-leg transfer is expected only when no leg the file carries is cleared, a split one-leg flat follows its own leg, and opening balances always post; status stays out of the content hash, so re-import remains a no-op; a later file that **marks** such a row cleared posts it in place (#310: audited `transaction.posted` with reason `cleared_in_file`, counted `promoted` in preview and commit — a bucket, per leg for a transfer, creation's transfer rule) unless it is a schedule instance or a feed row or touches a closed or feed-connected account; a CSV without a cleared column carries no marks. No migration and no matcher, reconcile, review-scope or balance change. | A Quicken register import landed future reminder rows and never-cleared rows as `posted`, and the post-sync drift check (§7.3) — posted/pending ledger vs the bank's reported balance — could only report the difference after the fact. Reminders are the register's view of the future, not history; turning them into suggestions (§6) is a separate decision, so this round skips them and keeps the count visible in the preview. `expected` is the only status that is true for an uncleared row: `posted` claims the bank has it (the bug), and `pending` collides with the feed's vanished-pending sweep (`feed/reconcile.py`), which voids every `origin='import'` pending dated in a sync window that the fetch no longer lists without asking which source the row came from — the next sync of a connected account would void every uncleared file row. As `expected` the row behaves exactly like a schedule instance: outside the balances (so drift compares like with like), in the forecast (an outstanding check is money already committed; overdue lands on day 0), aged by `bill.late`, and superseded by the matcher when the posted bank row arrives — and manual expected rows without a schedule were already a supported shape, which is why no consumer had to change. The per-account no-marks rule exists because an absent mark is ambiguous: bank-generated files never mark rows and Quicken leaves never-reconciled accounts (cash) unmarked, so reading blank literally would turn those accounts' whole history into forecast items. A transfer posts when any leg is cleared because the alternative strands the cleared side — before the feed's start there is no bank row to match, so that balance would stay short for good — whereas a posted transfer only runs ahead on the uncleared side until its bank row is absorbed (§5). Promotion (#310) closes what the first cut left as a residual: status is not identity, so a later export in which a row had since cleared deduped against the expected row, and on an account without a feed nothing ever settled it — the user had to post or void it by hand. The identity match is exact and the newer file is the evidence, so the row is posted in place, never duplicated. Only an explicit mark counts: an unmarked account is cleared by convention, and a narrow export holding only an account's still-uncleared rows reads as unmarked, so taking the convention as evidence would post the very rows #249 kept out of the balance. Feed-connected accounts are left to the matcher because the bank's own row arrives there: the matcher supersedes the expected row with it, and a promoted row would sit beside it as a second posted copy of one bank line. |
 | 61 | *(amended by 141: the adjustment needs review until it is recategorized or split away from `expenses.reconciliation_adjustments`, or accepted — `adjustment_accepted_at`/`_by`, migration 0065)* **Account reconciliation is an audited claim whose marker is re-checked on every read** (issue #268, migration 0028, §3.7): `account_reconciliations(account_id, as_of, basis posted\|pending_inclusive, target_balance, adjustment, adjustment_tx_id NULL iff adjustment = 0)`, UNIQUE `(account_id, as_of)`, plus `accounts.reconciled_through`; input `statement_balance` in statement convention (liabilities negated into ledger sign); one system-origin adjustment to `expenses.reconciliation_adjustments` (none when the ledger already matches — the clean reconcile is recorded too), in the review set and excluded from the matcher's pool; `dry_run` is the same code path stopping before writes; future dates 422; the account row is locked `FOR NO KEY UPDATE`; every read that serves the marker re-checks the latest claim live (`in_balance`, `difference`); repeating a claim is `created: false` while it holds and 409 `reconciliation_moved` once the ledger has moved; `account.reconciled` event | The first cut (#252, PR #253) posted the plug and advanced a marker that nothing read again, so a backdated import, edit or purge-and-replay moved a reconciled balance with no trace, and an exact retry answered 200 — the one moment the drift was in front of the caller, it was hidden. Storing the target and recomputing on read is what makes the marker honest without a trigger on every ledger write: the check is one batched sum over the same chain heads the register uses, so it cannot disagree with the balance a person sees, and nothing is rewritten behind their back. The first cut also refused the most common case — a statement that already matches — only because `adjustment_tx_id` was `NOT NULL UNIQUE`; a nullable column with a shape CHECK records it. It compared a pending-inclusive balance against statements that usually report posted (a −30 hold plus a 100.00 statement posted a +30 plug), hence an explicit basis per claim, the two bases §7.3 already distinguishes. It took a ledger-signed figure, so a card statement's positive amount owed committed a ~2x plug outside the review set, hence statement convention, a dry run and a system origin. One claim per date rather than per (date, basis): a second basis's adjustment is a posted row that moves the first claim's balance too, and "the latest reconciliation" must be unambiguous for the read check. The lock is `FOR NO KEY UPDATE` because a `FOR UPDATE` row lock conflicts with the `KEY SHARE` lock every posting insert's FK check takes, which deadlocks a sync holding the balance watermark against a reconcile waiting for it. Future dates are refused because the marker only moves forward: a far-future claim would block every real statement date before it. |
 | 62 | **A split loan payment is one transaction: the exact cash leg, the exact principal leg, and one balancing interest/fee posting — and a row is a transfer only when its postings are a shape Purser creates** (issue #269, §3.3/§5): `confirm_transfer` (REST + MCP, write scope) takes an optional `remainder_category`; with it, unequal bank legs merge through `ledger.create_split_transfer` / `core.expand_split_transfer` into three postings whose category leg is `−(cash + principal)`; bounds `0 < principal < \|cash\|` are strict (equal → ordinary transfer, larger → refused, both 422); the category must be a `category_expense` other than the uncategorized placeholder; explicit-only (a token-less caller is refused, no automatic path produces one); audit and `transfer.confirmed` carry `remainder` / `remainder_category` on splits only; unlink restores both originals and the account purge unlinks splits first; `core.transfer_shape` (PLAIN \| SPLIT \| none) is the one classifier behind `is_transfer`, MCP `counterparty`, unlink, conversions and the purge; the flat view adds `remainder_amount`, MCP rows `remainder`, and the register shows the remainder under the counterparty | A loan payment's bank legs never cancel — checking pays principal plus interest, the loan shows principal — so an opposite-amounts-only confirm left both rows unlinkable, and the obvious repair (post the full payment to the loan, then book interest out of it) writes a liability number no bank reported, so the loan register stops mirroring its bank line for line. Keeping both bank legs exact and letting the category absorb the difference is the only shape where every real-account posting is something a bank said, and zero-sum then holds by construction rather than by a check. Bounds are the whole safety story: without them a −50.00 leg against +650.12 booked −600.12 of "interest", and because a merge is balance-neutral on the bank accounts, §7.3's drift check cannot catch a wrong one — hence explicit-only and write scope, as for every merge a human names (decision 49). Classification moves from leg counts to shapes because #245's multi-posting templates will write rows with two real accounts and several categories: "two real legs" would call a paycheck a transfer and hide its deductions behind `[account]`, so only the shapes Purser itself writes qualify, and everything else is shown as what it is. The matcher keeps its structural "two real legs" pool (decision 56) on purpose: a loan-payment schedule must settle against the split through the cash leg. |
@@ -6391,10 +10310,10 @@ with no connected agent, or for nuances that surface between sessions.
 | 66 | **A `transfer_link` rule sets the date window of the pair it declares — and only that pair — and a widened window acts in a second stage that never changes what the standard window decides** (issue #210, migration 0029, §3.1/§5/§10; amends 46): `rules.window_days` (INTEGER; NULL = the global ±3-day `TRANSFER_WINDOW_DAYS`, else 0–14 = `TRANSFER_WINDOW_MAX_DAYS`; `transfer_link` only — the service refuses anything else with a `RuleError`, 422 at REST (a strict integer) and an error at MCP, and the `rules_window_shape` CHECK stands behind both) is the most days apart the declared pair's two legs may post and still link; it composes with `amount_exact`/`effective_from`, and overlapping rules on one pair take the widest window. `auto_link_pass` executes one planner, `transfers.plan_auto_links`: the absorb and pair phases first run over ±3 days exactly as before (a declared pair links there without a name signal only when its rule's window covers the gap, so 0–2 narrows the pair), then a widened rule pairs its accounts farther apart among the rows the standard stage left without any partner, and absorbs only into open legs it left unclaimed; the pool is ordered (date, created_at, id). The activation confirm counts that same plan with the rule declared first — every merge and absorb it justifies — so the projected count is the linked count; `preview_rule` (`pair_accounts`) and `POST /rules/preview` (`pair_account_a`/`pair_account_b`) return that count and a sample before a rule exists. An active `transfer_link` rule's pairing scope (pair, `amount_exact`, `effective_from`, `window_days`) is frozen: an edit is refused until the rule is disabled, and re-activating re-confirms. The rule's audit rows carry its `window_days`. | Option 1 of #210, the preference of #174's implementation-input comment: a declared pair is a user-declared boundary — the argument that already dropped the signal requirement — and a window on it is as deterministic and auditable as the pair itself; the motivating monthly card autopay posted its legs four days apart, and a declaration that still leaves it unlinked reads as a broken rule. Option 2 (state the fixed window) kept the window as the bound on a false pairing, but that bound belongs with the declaration, which the activation confirm already guards. The cap is 14 days: two calendar weeks covers slow ACH and holiday settlement, and it is at most half the shortest month, so a monthly pair's leg can be in window of only one occurrence of its counterpart; past that, an exact-amount pairing no longer identifies a transfer and becomes a judgement call, which belongs to an explicit `confirm_transfer`. Two stages rather than one wider greedy pass: in a single pass a declared row up to 14 days away could take an out-row that the standard window links by name signal to a same-day counterpart, so the global window would no longer be unchanged for everything else; restricted to the rows a pass leaves without any partner, a widened window only adds links to that pass. Counting through the pass's own plan rather than a parallel re-implementation keeps preview = commit as the selection grows — decision 46's projection counted merges only, while a declared pair also absorbs. Freezing an active rule closes the route around the confirm (activate at 3 days, then widen to 14). |
 | 67 | **A manual transfer confirm proposes a payee-scoped `transfer_link` rule in the suggestions inbox; Purser keeps no hidden memory of confirmed transfers** (issue #271, migration 0030, §3.1/§5/§6/§10; amends 46 and 57): an ordinary `confirm_transfer` (REST and MCP — a split proposes nothing) upserts ONE suggestion of the new kind `transfer_link` (`source = confirm`, no confidence), fingerprinted on the unordered account pair plus the scope payee — the outgoing row's payee, else the incoming one's, resolved through its aliases; no payee, no suggestion — so repeat confirms refresh one open row (`seen_count`; evidence = the confirmed pairs) and the confirm response carries its `suggestion_id`. Its typed `TransferLinkDraft` is the rule: the pair, `payee_id`, and `amount_exact`/`window_days`/`effective_from` unset unless edited (the only editable fields). `rules.payee_scope_id` (`transfer_link` only, CHECK `rules_payee_scope_shape`) narrows a declared pair to rows where either leg's payee is in the scope payee's **alias group**, resolved when the rule loads; it is part of the frozen pairing scope, the activation projection and the rule's audit shape, and `RuleOut`/`list_rules` show it as `payee_scope`. `suggestions.decide` dispatches on `kind` with a typed draft per kind (`ScheduleDraft`, `TransferLinkDraft`): a `transfer_link` accept creates the rule as a **draft** through `rules.create` and returns `project_links` for it — it activates only through `rules.set_state` with that count confirmed. Rejection is remembered (`exact` = the pair and payee group, `counterparty` = the pair, any payee), compared by alias group so a later rename cannot reopen it; a `transfer_link` rule on the pair covering that payee group (draft, active or disabled; archived is deleted) suppresses a proposal; snooze is a date. Unlink touches neither suggestion nor rule. The deprecated schedule wrappers decide schedule suggestions only; forecast coverage and `list_recurring` count schedule suggestions only. | Review D of #253: the hidden `transfer_payee_memory` learned from one confirm, applied retroactively through the nightly sweep without decision 46's projected-count gate (which exists because a merge is balance-neutral and §7.3 cannot see a bad one), was never unlearned on unlink, and stopped matching once a rename changed the payee. A suggestion is visible, reversible and gated: nothing links until a human accepts the draft and confirms its projected count, a rejection is durable, and an unlink has nothing to unlearn. Rules stay the only automatic mapping (decision 46) — the inbox only proposes one. The scope is a payee id matched by alias group, not a text predicate: payee identity is already the blind-indexed entity that rename aliasing consolidates, and a predicate on the raw descriptor stops matching rows a rename rewrote. Its reach is aliasing's: a payee is merged only by a rename's apply-history, which sees live rows, so a payee found only on merged transfer originals, or renamed only going forward, keeps its own group — a confirm under the new name then proposes a rule for it (§14). One payee rather than both legs' keeps the fingerprint a single identity, and either leg may carry it. A whole-pair rule from one confirm would be the broad claim the review objected to, so a payee-less pair proposes nothing; an unordered fingerprint follows the unordered rule it drafts. `amount_exact` starts unset because one confirm says who a transfer is with, not how much it will be. Proposed matches are cards since decision 86, and transfer candidates since decision 102 (#246 phase 2). |
 | 68 | **Identical rows in one payload are distinct identities: an occurrence ordinal joins the content hash** (issue #275, §7.1/§7.2): within one payload — one account's rows in a SimpleFIN fetch, one QIF/CSV file — the n-th row whose occurrence-1 hash equals an earlier row's is occurrence n, hashed with `#n` appended to the canonical string (`core.occurrence_part`; the abs()-based transfer hash takes the same suffix); occurrence 1 appends nothing, so no stored hash changes and nothing is migrated; rows are numbered in the order the importers already claimed hashes — the feed per account in payload order, pending or not; files with flat rows and opening balances on one count, each file account's k-th leg of one transfer identity joining transfer k, and a leg's flat hash counted among its own transfer's legs only; the feed's import loop and its vanished-pending sweep read one per-payload hash list; the masked-reference guard (decision 44) is unchanged. No new count, field or migration. | Two identical same-day charges from one merchant are ordinary (two coffees, two fares), and content identity merged them: the #208 investigation found live card accounts short by exactly such charges, and a replay could not bring them back because it re-imports with the same hashes. An ordinal keeps identity content-derived — SimpleFIN ids are unstable (§7.1) — and numbering within a payload is what keeps overlapping windows idempotent: identical rows share a date, so a fetch carries all of them or, cut mid-day, a prefix whose ordinals already exist, and per identity the ledger converges on the largest count any one payload carried. Occurrence 1 hashing exactly as before is the compatibility contract: the first sync after upgrade re-fetches its 7-day overlap and must land on the stored hashes, so the only change it makes is the dropped twins inside that window. Older dropped twins are not recovered automatically: a replay of the archive would land them, but it would land old fetches' pending twins as well, and a replay never sweeps pendings (`window_start=None`), so that recovery stays a deliberate per-account fix (#208). Numbering follows the old claim order so the row that already holds the unqualified hash keeps it. That is also why a leg's flat hash is not counted across transfers: which transfer claimed the unqualified hash depended on file layout and on which transfers split, so a wider count could renumber a leg whose one-leg row already exists. A same-day round trip between two accounts becomes two transfers for the same reason two coffees become two rows — the transfer hash ignores direction to stay inversion-neutral (decision 35), so the way back used to merge into the way there. Residual: when identical rows in one fetch differ in pending status and the bank reorders them between fetches, the sweep can void the pending early, superseded by its posted twin (same balance); a pending that posts under an unchanged identity is #282's. |
-| 69 | **A settlement follows its bank row through the pending lifecycle, and an estimate learns only from posted chain heads** (issue #273, §4/§5/§6; no schema change): the reconciler captures the live match on a pending BEFORE voiding it (`reconcile.void_pending`), then `matching.settle_voided_pending` carries a confirmed match to the posted successor when no other confirmed match holds it (`matches.posted_id` and the expected's `superseded_by`, `match.carry` with reason `pending_posted`; a proposal on the successor yields and is re-decided at once), rescinds a proposal (`match.rescind`, re-decided at once when the pending posted), or releases the confirmed match through decision 65's `release_settlement` (`match.unmatch` with reason `pending_vanished`/`successor_matched`; `keep_pin` carries the instance's pin onto the clone); `matched_actuals` follows each confirmed match's bank row to its lineage head (`superseded_by`, then the `reverses_id` correction chain, walked set-wise), counts only a `posted` head, reads it as one amount from the schedule account's side (decision 65) and counts a head two matches reach once; the estimate probe brackets the carry, so `recurring.price_changed` fires when the posted amount lands, and it brackets a manual pending → posted transition the same way (#330) and a transfer absorb — `transfers._absorb_row`, shared by the auto-link pass and an explicit conversion, probes the transfer and the absorbed row together (#343); a manual void of a matched pending (`transition_status` pending → void) settles its match the same way with no successor — a proposal rescinded and not re-decided, a confirmed match released with `keep_pin` — with reason `pending_voided` and the voiding token as actor (`settle_voided_pending(actor_token_id=, reason=)`, #343) | The matcher pairs expecteds with pending rows, but the reconciler voided a vanished pending without looking at its match: the instance stayed void, "settled" by a dead row, so the bill never came back, never went late and stayed out of every forecast — a dropped payment read as a paid bill. `matched_actuals` meanwhile summed whatever row a match named, whatever its status: a voided pending still fed the estimate, a pending's provisional amount moved it, and a superseded or corrected row was read instead of its successor or replacement. Carrying keeps a settled bill settled with no human step when the bank merely rehashed the row — the same rule decision 65 applies when a merge consumes a matched row; releasing rather than resurrecting keeps void terminal and lets the next matching pass find the real posting (a tip, a different amount) through the normal tiers, and the release goes through the one `release_settlement` that unmatch and unlink share. The pin is kept on these paths because nothing the user decided about the instance changed: the feed's release is automatic, and a manual void is a decision about the bank row — refusing it until the match is undone would make the person do by hand what the feed does on its own. An absorb moves a head exactly as a manual post does, so it takes the same probe. Following lineage rather than filtering on the named row matters because post-sync categorization corrects every posted feed row that lands uncategorized (a reversal plus a replacement): a filter would have dropped each of those actuals. |
+| 69 | **A settlement follows its bank row through the pending lifecycle, and an estimate learns only from posted chain heads** (issue #273, §4/§5/§6; no schema change): the reconciler captures the live match on a pending BEFORE voiding it (`reconcile.void_pending`), then `matching.settle_voided_pending` carries a confirmed match to the posted successor when no other confirmed match holds it (`matches.posted_id` and the expected's `superseded_by`, `match.carry` with reason `pending_posted`; a proposal on the successor yields and is re-decided at once), rescinds a proposal (`match.rescind`, re-decided at once when the pending posted), or releases the confirmed match through decision 65's `release_settlement` (`match.unmatch` with reason `pending_vanished`/`successor_matched`, or `successor_busy` when another writer held the successor's line — *(amended by #824 round 5, no new decision: the feed never waits for the successor, and the next pass settles the reopened bill against it)*; `keep_pin` carries the instance's pin onto the clone); `matched_actuals` follows each confirmed match's bank row to its lineage head (`superseded_by`, then the `reverses_id` correction chain, walked set-wise), counts only a `posted` head, reads it as one amount from the schedule account's side (decision 65) and counts a head two matches reach once; the estimate probe brackets the carry, so `recurring.price_changed` fires when the posted amount lands, and it brackets a manual pending → posted transition the same way (#330) and a transfer absorb — `transfers._absorb_row`, shared by the auto-link pass and an explicit conversion, probes the transfer and the absorbed row together (#343); a manual void of a matched pending (`transition_status` pending → void) settles its match the same way with no successor — a proposal rescinded and not re-decided, a confirmed match released with `keep_pin` — with reason `pending_voided` and the voiding token as actor (`settle_voided_pending(actor_token_id=, reason=)`, #343) | The matcher pairs expecteds with pending rows, but the reconciler voided a vanished pending without looking at its match: the instance stayed void, "settled" by a dead row, so the bill never came back, never went late and stayed out of every forecast — a dropped payment read as a paid bill. `matched_actuals` meanwhile summed whatever row a match named, whatever its status: a voided pending still fed the estimate, a pending's provisional amount moved it, and a superseded or corrected row was read instead of its successor or replacement. Carrying keeps a settled bill settled with no human step when the bank merely rehashed the row — the same rule decision 65 applies when a merge consumes a matched row; releasing rather than resurrecting keeps void terminal and lets the next matching pass find the real posting (a tip, a different amount) through the normal tiers, and the release goes through the one `release_settlement` that unmatch and unlink share. The pin is kept on these paths because nothing the user decided about the instance changed: the feed's release is automatic, and a manual void is a decision about the bank row — refusing it until the match is undone would make the person do by hand what the feed does on its own. An absorb moves a head exactly as a manual post does, so it takes the same probe. Following lineage rather than filtering on the named row matters because post-sync categorization corrects every posted feed row that lands uncategorized (a reversal plus a replacement): a filter would have dropped each of those actuals. |
 | 70 | **Every open pending is re-checked on every sync, and the bank posting a pending under its own identity supersedes it** (issue #282, §4/§7.1; no schema change): the live fetch starts at min(resync overlap, oldest open import pending on the connection's accounts − `PENDING_MATCH_WINDOW_DAYS`; postings-balance accounts only since decision 74), never before `today − BRIDGE_MAX_RANGE_DAYS` (an older pending widens nothing and is left as it is); the reconciler pairs a vanished pending with its posted successor (same account, exact amount, ±7 days) where only another feed pending's `superseded_by` counts as a claim; a posted payload row whose identity — the occurrence-qualified hash `_row_hashes` gives it (decision 68) — an open import pending on the same account holds moves the hash to a new posted row and supersedes the pending via the same `void_pending` path (audit `identity_moved`, match follows per decision 69) on every import path; `pending.vanished` feeds a `whats_new` section `pendings_vanished` (count, material lines largest first, cap 3); a vanished void is never revived | Found in the #208 investigation: the feed re-fetched only the last 7 days, so a pending older than that was never looked at again — card accounts carried pendings for weeks after the bank had posted or dropped them, double-counting against their posted rows. Some posted rows never landed at all: one dated before the overlap was never fetched, and one whose date, amount and description equalled its pending's was skipped as a duplicate of that pending — which the reconciler then voided as vanished, losing a refund. Widening the one live fetch is budget-neutral (a second fetch would break the hourly preset's 24/day), lasts only while an old pending is open on a postings-balance account, and is bounded so a pending the bridge can no longer serve cannot make every sync maximal. The account scope is decision 74's: a brokerage feed that lists every fund purchase as pending forever made the widening permanent, so every sync archived a maximal payload and re-fetched a 90-day tail in which a re-described posted row landed as a duplicate. Moving the identity instead of promoting the pending in place keeps ONE pending→posted shape (a new posted row with the bank's values, the pending superseded) whatever the hash does, so posted amount wins and matches re-point the same way. The claim check was over-broad: a bill matched to the posted row also points `superseded_by` at it, and that hid the successor of a pending the bank had in fact posted. Reviving a vanished void on a later sighting was rejected: void is terminal, and a revival would race the manual repairs of already-lost rows; the digest line is how such a row is noticed. |
 | 71 | **A valuation is stored in ledger sign, and a positive figure on a liability is refused, never guessed** (issue #276, §8): `networth.record_valuation` — the one write path for manual valuations (REST `POST /accounts/{id}/valuations`, and MCP `record_valuation` since decision 73) — takes `convention` = `ledger` (default) \| `statement`; `statement` is the figure as printed, converted by reconciliation's own `to_ledger_sign` over its `LIABILITY_TYPES` (`credit_card`, `loan` negated, every other type unchanged); in `ledger`, a positive value on a liability is 422 with a hint naming both corrections (the negative figure, or the same figure with `convention: "statement"`); zero and every asset figure pass unchanged; the stored row, the response, the audit row and the `valuation.recorded` event carry the ledger-sign figure. The SimpleFIN path is unchanged: it stores the feed's reported balance, already in ledger sign (§7.3). | Every reader of `valuations.value` — `net_worth_at`, the decision-42 overlay on every account surface, the per-account balance series, and the pay-in-full schedule basis, which counts only a negative balance as owed — assumes ledger sign, so `+250000` on a mortgage silently made it an asset and stopped its pay-in-full instances. Reconciliation (decision 61) takes statement convention as its only input because a statement figure is all it ever receives; this endpoint shipped in ledger sign and callers already send negative liability figures, so switching its default to the statement convention would flip each of them into the same bug in reverse, silently. Refusing only the ambiguous case — a positive liability figure with no convention named — keeps those callers working, gives a statement figure an explicit path converted by the very function reconciliation uses (so one statement means one ledger figure everywhere), and never guesses a sign. A negative statement figure on a liability is a credit balance and is stored positive, exactly as a reconciliation reads it. |
-| 72 | **Retired-origin rows are purged by creation batch, and a real account moves with its subtree** (issue #284, §3.4/§7; extends decisions 34/45): `purser admin purge-retired-rows <account>` lists the account's `origin='import'` rows with no `source_fetch_id` grouped by `created_at`, each batch labelled with the change-audit actions recorded at that instant; `--batch <created_at>` (repeatable) previews counts and a sample; `--apply` voids `expected`/`pending` rows through `transition_status` (system actor), hard-deletes `posted` rows through the shared guarded delete and leaves `void` rows; a live match or a live transfer holding a batch row refuses unless `--unlink` (proposals rejected, confirmed matches unmatched, transfers unlinked and the resurrected clone purged by the content hash that moved to it); corrected rows, rows posting to another real account and corrected transfers always refuse; preview, plan and executed counts must agree or nothing commits; audited `account.purge_retired_rows`, evented `account.retired_rows_purged`. The shared guarded delete (delete-account, purge-feed-rows, this command) removes a deleted row's review marks first. `PATCH /accounts/{id}` takes `path`: validated by `validate_path` (#214), the subtree re-rooted through a staging root with relative paths kept and `parent_id` re-derived, 409 when any account outside the subtree sits at or under the destination, 422 for a destination under a category root, a move under itself or a subtree holding a category; open suggestion drafts re-pointed; write scope; audited `account.move`, evented `account.moved`; no balance mark. | **Batches.** `origin='import'` with a NULL source matches every QIF/CSV row too (decision 53 keeps theirs NULL on purpose), and the Direct rows carry no other marker — 0010 purged the captures that would have named them. A transaction timestamp is the one structural identity a batch has: every row an import committed shares it and no other import does. Listing batches with their audit actions makes "which rows are these" an operator decision taken against evidence, not a heuristic deciding for them (decision 40's stance). **Removal follows the ledger's rules:** a pending row is freely editable, so the normal void path suffices and keeps lineage; a posted row has no void path (§4), and a duplicate that must go is decision 34's case for the guarded delete; a void row already moves no money. **Links are undone explicitly or not at all** — the unlink-first precedent of decisions 34/45: a match or a merge records a decision about the row, and undoing it has a defined result (the bill is expected again; the counterpart's bank line returns to its account). A correction cannot be undone that way: its reversal negates the original, so deleting the original alone would leave a standalone reversal unbalancing the account, and whether the replacement is also a duplicate is a judgement the tool must not make — so it refuses and names the rows. **Review marks:** migration 0021 backfilled a mark onto every row that existed and the foreign key has no cascade, so the guarded delete failed on every reviewed row — every row older than 0.14 among them; a mark is an annotation about a row (decision 47) and goes with it. **Moves.** A path is a label in a tree while the ledger stores ids, so a move is a relabel: no history or balance changes, hence no mark. The one semantic boundary in the tree is the category roots — `<@` reads there (category rollups, the register's category filter; spending summaries already filter `is_virtual`) would count a real account's postings as category totals. Real roots carry none: net worth classifies by sign and behaviour keys off `type`, so `assets` ↔ `liabilities` is allowed — it is exactly #284's repair, a card at the ltree root moving under `liabilities.`. An occupied destination is a state conflict (409, like decision 61's); requiring an empty destination subtree means a move never silently adopts other accounts as children. Categories stay fixed because schedule templates store their paths (§3.2). The staging root exists because `accounts_path_uniq` is checked row by row. Open suggestion drafts are the one place a real account's path is stored as live input; without the re-point an accept would miss the account or land on whatever later took the old path. |
+| 72 | *(amended by 171: every selected row is hard-deleted whatever its status; corrections, merged transfers and clones go with `--include-corrections`; outside links are restored with `--unlink`; `--all-accounts` and `--row` select)* **Retired-origin rows are purged by creation batch, and a real account moves with its subtree** (issue #284, §3.4/§7; extends decisions 34/45): `purser admin purge-retired-rows <account>` lists the account's `origin='import'` rows with no `source_fetch_id` grouped by `created_at`, each batch labelled with the change-audit actions recorded at that instant; `--batch <created_at>` (repeatable) previews counts and a sample; `--apply` voids `expected`/`pending` rows through `transition_status` (system actor), hard-deletes `posted` rows through the shared guarded delete and leaves `void` rows; a live match or a live transfer holding a batch row refuses unless `--unlink` (proposals rejected, confirmed matches unmatched, transfers unlinked and the resurrected clone purged by the content hash that moved to it); corrected rows, rows posting to another real account and corrected transfers always refuse; preview, plan and executed counts must agree or nothing commits; audited `account.purge_retired_rows`, evented `account.retired_rows_purged`. The shared guarded delete (delete-account, purge-feed-rows, this command) removes a deleted row's review marks first. `PATCH /accounts/{id}` takes `path`: validated by `validate_path` (#214), the subtree re-rooted through a staging root with relative paths kept and `parent_id` re-derived, 409 when any account outside the subtree sits at or under the destination, 422 for a destination under a category root, a move under itself or a subtree holding a category; open suggestion drafts re-pointed; write scope; audited `account.move`, evented `account.moved`; no balance mark. | **Batches.** `origin='import'` with a NULL source matches every QIF/CSV row too (decision 53 keeps theirs NULL on purpose), and the Direct rows carry no other marker — 0010 purged the captures that would have named them. A transaction timestamp is the one structural identity a batch has: every row an import committed shares it and no other import does. Listing batches with their audit actions makes "which rows are these" an operator decision taken against evidence, not a heuristic deciding for them (decision 40's stance). **Removal follows the ledger's rules:** a pending row is freely editable, so the normal void path suffices and keeps lineage; a posted row has no void path (§4), and a duplicate that must go is decision 34's case for the guarded delete; a void row already moves no money. **Links are undone explicitly or not at all** — the unlink-first precedent of decisions 34/45: a match or a merge records a decision about the row, and undoing it has a defined result (the bill is expected again; the counterpart's bank line returns to its account). A correction cannot be undone that way: its reversal negates the original, so deleting the original alone would leave a standalone reversal unbalancing the account, and whether the replacement is also a duplicate is a judgement the tool must not make — so it refuses and names the rows. **Review marks:** migration 0021 backfilled a mark onto every row that existed and the foreign key has no cascade, so the guarded delete failed on every reviewed row — every row older than 0.14 among them; a mark is an annotation about a row (decision 47) and goes with it. **Moves.** A path is a label in a tree while the ledger stores ids, so a move is a relabel: no history or balance changes, hence no mark. The one semantic boundary in the tree is the category roots — `<@` reads there (category rollups, the register's category filter; spending summaries already filter `is_virtual`) would count a real account's postings as category totals. Real roots carry none: net worth classifies by sign and behaviour keys off `type`, so `assets` ↔ `liabilities` is allowed — it is exactly #284's repair, a card at the ltree root moving under `liabilities.`. An occupied destination is a state conflict (409, like decision 61's); requiring an empty destination subtree means a move never silently adopts other accounts as children. Categories stay fixed because schedule templates store their paths (§3.2). The staging root exists because `accounts_path_uniq` is checked row by row. Open suggestion drafts are the one place a real account's path is stored as live input; without the re-point an accept would miss the account or land on whatever later took the old path. |
 | 73 | **Agents record valuations through MCP `record_valuation`, on the one write path** (issue #323, §8/§10; amends 71's "no MCP tool writes valuations"): a write-scoped tool (`audited_tool(scope="commit")`, so a call row `mcp.record_valuation` joins the service's `valuation.create` change row and `valuation.recorded` event under one request id) taking `account` (UUID or path), `as_of` (ISO date), `value` (decimal string) and `convention` = `ledger` (default) \| `statement`; it calls `networth.record_valuation` with `source='manual'`, so decision 71's sign rule and its refusal reach the agent word for word; the service now also refuses a value with more than 4 decimal places or outside NUMERIC(20,4) (`value has more than 4 decimal places`, `value is out of range`), which REST's request model already refused before it; the answer carries the stored ledger-sign figure; no `source` parameter and no net-worth watermark kick. The reconcile how-to's loan advice, and reconciliation's own refusal of a loan or property account, name the tool. | `how-to/reconcile-an-account.md` tells agents that loan and property balances are valuations, which reconciliation cannot set, and to record a valuation instead, but only REST could, so an agent following its own guide had no move left except a balance-adjusting transaction, which a loan's valuation overlay hides (decision 42). A tool on the existing write path, rather than rewording the how-to into "ask a human", keeps the advice true for agents and humans alike, and adds no second implementation of the sign rule. Commit, not propose: a valuation has no pending state or review queue — it replaces the account's balance on every surface and in net worth the moment it lands — so a propose-scoped write would have nowhere safe to land, exactly like `reconcile_account`. `statement` exists because agents read figures off statements, and reusing decision 71's conversion means one statement figure becomes one ledger figure whether it is reconciled or valued. The checks moved into the service because MCP takes a decimal string with no request model: Postgres would have rounded a fifth decimal place away silently (guardrail 1) and overflowed into a raw SQL error. `source` stays `manual`: `api` is the feed's, and a `source='statement'` parameter beside `convention='statement'` invites confusing provenance with sign. No watermark kick, like every MCP write: stored net-worth rows at or after the dirty cursor are never served, so readers compute live until the nightly job re-materializes (§8). |
 | 74 | **Only postings-balance accounts widen a sync, and the widened tail skips re-described copies of rows the ledger holds** (issue #331, §4/§7.1/§7.3; amends decision 70; no schema change): `_open_pendings_start` counts only open import pendings on checking, savings, cash and credit-card accounts (`drift.ELIGIBLE_TYPES`, the drift check's postings-balance set); `import_fetch(tail_before=…)` starts a payload's tail: the sync passes the start its resync overlap would have had, to the live fetch and its gap windows, and every other import of a fetch (backfill, map re-import, replay) takes `fetched_at − RESYNC_OVERLAP_DAYS`; a posted tail row on a hash miss is skipped when its account holds, from an earlier fetch, a posted feed row on that date for the exact ledger amount whose `normalize_payee` description differs and which the payload lists neither under its own identity nor as a masked re-delivery (decision 44), one skip per such original, unless an open import pending the payload no longer lists may take the row as its successor (same amount, ±`PENDING_MATCH_WINDOW_DAYS`); counted `skipped_redescribed` in the sync and backfill results (`SyncOut`, `BackfillOut`) and the replay summary; the `connection.sync` audit row records `overlap_start` and, under `redescribed`, each skip's account, date, amount and `original_id` | Found the day decision 70 deployed. One brokerage feed (a 401(k)) lists every fund purchase as pending forever, so an open pending always sat near the edge of the bridge's 90-day range and every sync fetched the maximum. Each sync re-fetched a 90-day tail, and a card credit the bank had re-described weeks after it posted landed as a duplicate, because the description is part of the identity. **Scope:** a pending on an account valued by holdings or valuations moves no balance, so re-checking it is not worth a permanent maximal fetch; it is still settled whenever the window covers it. **Guard:** it keys on what a re-description leaves behind, the original's identity gone from a payload that covers its date and a new identity on that date for that amount, not on how alike the two descriptions are (decision 40 keeps fuzzy matching out). A late-posted row has no such original, a second purchase posting late beside one the bank still lists is kept, and a masked re-delivery still lists its original. One original per skip keeps a re-described row and a distinct late row on one day from cancelling each other. Rows inside the overlap are left as they were: that is where fresh same-day rows arrive (decision 44's distinct transfer), and this issue is about what only the widening reaches. A row a vanishing pending may take is kept because #282's successor pairing must see it; the cost is the occasional duplicate where a re-described row and a same-amount pending meet in one sync. **Every path:** a guard only the sync applied would let map re-import and replay land exactly the copies the sync skipped, breaking guardrail 3 across paths. A boundary derived from the fetch is never earlier than the sync's own, so any re-import skips at least what the sync skipped. Residual: a line the ledger holds only inside a merged transfer has void leg rows, which are no neighbour, so its re-described copy imports as before. |
 | 75 | **A token revokes itself; a session token manages its own user's tokens; admin scope manages any; agent tokens see and revoke only themselves** (issue #355, §9; no schema change): `DELETE /tokens/{id}` passes when the target is the caller, when the caller holds `admin`, or when the caller is a `session` token of the target's user (`admin/service.may_manage_token`); `GET /tokens` lists the caller's whole user for a session or admin-scoped token and only the caller's own row for any other token (`manages_user_tokens`); a refused id gets the same `404 token not found` as an unknown one. The admin listing is otherwise unchanged — still the caller's own user, with no cross-user list parameter. | Every agent token is minted under the admin's own user (decision 52), so the old same-user rule let any token — a read-only one included — enumerate and revoke the admin's browser session and every sibling agent: no escalation, but a write performed by a read-scoped token, and one leaked credential could lock out every agent and the admin's sign-in. Keying the user-wide right on `kind` rather than on a scope keeps the Tokens page working for non-admin household members, whose sessions carry no `admin`: a person signed in owns their user's tokens, an agent acting under that user does not. `kind` is server-controlled (only the login paths mint `session`), so a client cannot claim it. Self-revocation stays open to every token so an agent can always retire its own credential, and the identical 404 means a refused probe cannot confirm that a token id exists. |
@@ -6412,7 +10331,7 @@ with no connected agent, or for nuances that surface between sessions.
 | 87 | **A split transaction is one real leg plus N category legs, and a QIF split's transfer lines are carved out as ordinary transfers (decomposition, model B)** (issue #274 part L, migration 0035, §3.3/§7.2; amends §3.3's #245 sentence): `core.expand_split`/`SplitLine` and `ledger.create_split_transaction` build the shape (two or more nonzero lines summing to the amount; not a transfer); split rows are read-only in v1 (`_flat_legs` says "split rows are read-only"; the categorize pass, a categorize rule's apply-history — `skipped_splits`, a row predicate — and the transfer pool leave them out); `TransactionOut.split_lines`, MCP `split: n`, the register's read-only "Split (n)", and `v2_transactions_flat.category_path` NULL. The QIF parser keeps `S`/`E`/`$` lines (`QifSplit`) and ignores `L` when they exist; the planner turns each `S[X]` line into an ordinary transfer leg (sub-count `split_transfers`), the category lines (blank and unexplained remainder on the placeholder, sub-count `split_remainders`) into the row's split or flat category part, identified by the row's flat hash over `T` | Reading the split lines fixes three things at once: `--Split--` no longer becomes an `expenses.split` (or `income.split`) category the UI can never remap; categories land per line; and a transfer line stops debiting checking twice. The faithful alternative (A) — one row with several real legs, the mirror row consumed — needs several import identities per transaction (a side table) and per-line cutoff rules, and contradicts the one-real-leg principle #245's templates are designed around; (B) reuses the transfer machinery whole, and the transfer hash stored on the transfer keeps it idempotent across files. Identity over `T` keeps files imported before this release deduping rather than doubling. Read-only because editing a split is #245's instance editing, and every existing editor assumes one category leg. |
 | 88 | **A brokerage account's holdings come from ONE source — the feed, or positions tracked by hand — and manual snapshots are a regenerable projection of the positions' events** (issue #390 phase 1a, migration 0036, §3.1/§7.1/§8/§10; amends 8 and 50 as far as manual snapshots go): `accounts.holdings_source` (`feed` default \| `manual`), brokerage only (CHECK), switched through `PATCH /accounts/{id}` (admin scope, field-conditional like `feed_start`, audited in `account.update` with what the switch did); the importer stores no feed snapshot for a manual account (`holdings_skipped_manual`) and still imports its cash. `positions` (one open per account and symbol) and append-only `position_events` (`set_quantity` \| `buy` \| `sell`; a BEFORE UPDATE trigger refuses every edit; a correction is a reversal row; `created_at` is `clock_timestamp()`; `actor_token_id` is a session-hygiene attribution anchor) hold the history. Every write locks the account (FOR NO KEY UPDATE, ids in order, before the watermark) and then reads the position again (`lock_position`: a close committed meanwhile refuses it), checks the whole timeline (no date below zero, the 422 naming the first such date; no share count or cost basis beyond its column, a 422 rather than a database error), refuses a date after today and, after every event (recorded or reversed), any day the position would occupy that another position in the symbol occupies (409: positions never overlap; `core.occupied_span` is the held span plus the sell-out day), audits (`position.create` / `record` / `reverse` / `update` / `close`), emits `position.updated` (a rename too, `change='renamed'`; a name is stripped once at entry and the same name is no change), and re-projects in the same transaction. `holdings.projection.project_account` derives the `source='manual'` rows over each manual period (#402, `projection.manual_spans`): the dates after the feed's last run, and every earlier gap between runs that holds manual rows (a feed run: dates carrying feed rows with no manual-only date between them), each from the first effective event to today or the close date, one projection per period so each starts with a full set; so after manual → feed → manual a correction dated in the first period reaches its rows, while a feed account switched to manual never gains rows before its feed history: a set on every event date and every price date of a held symbol, every held position on every set, a zero tombstone on a sell-out date, the first set listing known positions at zero, `market_value` NULL without a price; only rows that differ are rewritten and `networth_dirty_from` drops to the first changed date. Switching manual → feed needs a feed mapping (422 without one), touches no row and records the moment on the database clock (`accounts.holdings_source_changed_at`) and that a manual period is open (`accounts.manual_period_open`): the hand-tracked set stays in effect, with no dip, until the first fetch taken after that moment (`raw_fetches.fetched_at`) ends the period in the importer, once (`end_manual_period`, audited `account.manual_period_end` with the rows deleted, the tombstones and the fetch, counted in the sync result): the manual rows dated on or after the fetch's date go, a MANUAL zero row (a tombstone, `position_id` set) dated that day ends each hand-tracked position the fetch does not report — a cash-only feed ends them all — and its set imports; a later fetch that day reporting such a symbol replaces its tombstone. The tombstones are manual rows, so they never move the feed floor: switched to manual again, the projection re-derives the hand-tracked history from the old floor with no hole. A fetch taken before the switch, re-imported later (the map path does), is inside the manual period, judged by the set in effect on its date (`networth.holdings_set_on`), and adds nothing. An account whose period is still open and whose feed mapping goes (unmapped, closed) ends it that day, with tombstones for every position; one remapped onto another feed account stays mapped, so its new mapping's first fetch ends it (#422). A period still open `price_stale_days` after the switch back (no fetch of the account arrives: the connection fails, or the bank stopped listing it) is reported once per account and switch by the daily price job, `holding.period_open` (dedup key: account and switch moment) and the `whats_new` `open_manual_periods` lines; the frozen set keeps counting until a fetch ends it, never ended by time alone (#422). At most one row per (account, date, symbol) everywhere; positions stay read-only. The importer locks the fetch's mapped accounts (FOR NO KEY UPDATE, id order) before its first watermark mark, and reads `holdings_source` and the period under that lock; the switch, `map_account`, `close_account` and the delete-account path take the account before the watermark too (#413, #403). Average-cost basis. Write scope everywhere: REST `/accounts/{id}/positions`, `/positions/{id}`, `/positions/{id}/events`, `/position-events/{id}/reverse`; MCP `record_position`; `list_holdings` becomes a three-tier tool fitted to the response budget, and one named account pages in symbol order (`cursor` / `next_cursor`, every page inside the budget; a page never repeats a position, but each reads the newest set when called, so a position added meanwhile below the cursor is not listed and the daily job can move later pages to a newer set, #422). The delete-account CLI removes positions and events with the account. | Some brokerages send an account's cash but no holdings — a cash-sweep brokerage: no snapshot at all, so net worth left the position out, and decision 81 rightly refuses a valuation on brokerage. One source per account keeps the read path byte-identical: every reader takes all rows at the newest `as_of`, so a date mixing sources would drop symbols. A projection into the same table, rather than a second read path, is what lets balances, net worth, `balance_history` and Grafana pick the value up unchanged (decision 50's overlay reads it as it reads feed sets). Rewriting only the rows that differ makes the nightly self-heal free when nothing changed and makes "regenerating twice yields identical rows" a tested property. Tombstones because without a zero row the previous set would stay newest and resurrect the shares, in net worth and in `v1_holdings_latest`. The lock order is reconciliation's (§3.7): a sync holds the watermark while its posting inserts take KEY SHARE on the same account rows, so a FOR UPDATE here would deadlock it. Admin scope because the switch changes what the importer writes, like `feed_start`/`feed_invert`/`drift_basis_override`. Commit, never propose: a position has no pending state and moves net worth the moment it lands (decision 73's reasoning), so a propose token gets a tool error, not a draft. No future dates: the projection runs to today, so a future event would only take effect if some later projection happened to cover its date. Decision 8 stands for everything else: these are share counts with a total basis; lot accounting stays a non-goal (§13). |
 | 89 | **A security's close resolves newest date first, the source only breaks a same-date tie, feed-implied closes are computed on read, and the provider key is Purser's own write-only secret** (issue #390 phase 1a, migration 0036, §3.1/§8): `security_prices (symbol, price_date, source)`, `source` `manual` \| `tiingo` (CHECK, widened with each provider that lands); a manual close is an upsert of its date (`price.record`, before/after audited; REST `POST /prices`, MCP `record_price`, write scope), a provider close is insert-if-absent. `record_price` re-projects every manual account holding the symbol, and takes the symbol first (`pg_advisory_xact_lock(PRICE_LOCK, hashtext(symbol))`, #415) so that set is complete: a write that makes a manual account start holding a symbol (a new position, a switch back to manual) takes the same key shared, under its account lock, before it projects — it waits for a close being recorded and then reads it, or the close waits for it and then sees the account; a writer only takes the key on an account that does not hold the symbol yet, so neither waits on what the other holds. `core.holdings.PriceBook`: the newest close dated on or before the day wins; manual, then a provider, then feed-implied only on the same date (a feed-implied close also yields to a current manual or provider close and keeps its first day while unchanged: decision 94); a feed-implied close is market value / quantity of that day's feed snapshot of the symbol holding the most shares, never stored. `price_provider` (`none` default \| `tiingo`) and `price_stale_days` (7) are env + runtime settings (`PURSER_PRICE_PROVIDER`, `PURSER_PRICE_STALE_DAYS`); `price_api_key` is a standalone secret key in `app_settings` (Fernet at rest, write-only, masked in audit), with no env default. Tiingo: `GET /tiingo/daily/{ticker}/prices` (`.` spelled `-`), the unadjusted `close`, parsed with `json.loads(parse_float=Decimal)`, rounded in a local decimal context and range-checked after (an absurd close is dropped, counted and reported; the rest of the answer is stored; every close is checked again where it enters valuation, feed-implied ones included, and a value that does not fit an amount keeps its close with a NULL value and is reported as `value_out_of_range` — on `PositionOut`, in `list_holdings` and `record_position`, logged once when written — whose remedy is the share count, never `record_price`), the key only in the Authorization header — `PUT /config` refuses a key that is not printable ASCII without spaces (422, never echoing it); failures carry the symbol, the status and a fixed reason phrase (or an exception's class name) only, never the key or a provider message. `prices.fetch_daily` at 06:40 UTC, and an admin's `POST /prices/fetch`: for every symbol a position on a manual account has held (closed positions and closed accounts included), the dates its positions need — each position's held span (effective events, up to a closed account's close date) from a week before its first day — less the ranges the provider answered for good, a `datemultirange` per (symbol, source) in `price_answered` (an answer final for dates at least 3 days old and up to the newest close it returned; an empty answer or a not-found for such dates counts), newest window first, each inside its own try (`core.needed_ranges`, `core.fetch_windows`); a failing window — any exception from its provider call or its store — records `price.fetch_failed` (once per symbol, kind and day, with a `reason`; closes dropped as absurd are reported beside any other failure of the symbol, in `failed[]`, the audit row and `/prices/status` too) and blocks nothing; then every manual account is re-projected, each in its own transaction; then `price.stale` once per symbol per stale close (dedup key `symbol:close date`, `none` when there is no close); the run is audited `price.fetch`, and the provider closes it stored are audited `price.closes` (per symbol: how many, first and last date) in the very transaction that stores them, so a run that dies before its summary leaves no close unaudited (#405). Stale = the close in effect today is older than `price_stale_days`. Surfaces: `GET /prices/status`, `whats_new` `stale_prices`, `list_holdings` `stale_price` / `no_price`. | Applied literally, "manual > provider > feed-implied" lets one old manual close pin a symbol forever once daily closes arrive; newest-first with a same-date tie-break keeps a manual correction authoritative for its own day and no longer. Computing feed-implied closes on read keeps the feed rows the single record of what the bank reported, with nothing to keep in sync. Purser is the party that sends the key, so it is Purser's secret: stored like `ai_api_key` (encrypted, write-only), and deliberately not an env setting, so it never sits in a compose file or a process environment. The enum ships with what is implemented, so no config value has no code behind it. 06:40 lands after the 06:30 sync (fresh feed snapshots) and before the 07:30 materialization (which consumes the watermark the re-projections lower); re-projecting every manual account there also picks up feed-implied prices without a cross-account hook in the importer, and heals any account a missed trigger left behind. Answered ranges rather than one covered span, because a span joins an island of old closes to a never-asked gap. Unadjusted closes because the event history records quantities as they were held: a pre-split count times that day's close is that day's value. One stale event per (symbol, close date) is §7.3's episode rule: a new stale close is a new episode, an unchanged one never repeats. |
-| 90 | **The agent is the user's own: writes are one `write` scope, and proposing is the agent's choice per call** (issue #436, migration 0037, §1/§4/§9/§10; no other schema change): `propose` and `commit` collapse into `write`, which grants everything `commit` did, and every token holding either was converted to `write` with a `token.scopes_migrate` audit row. `effective_status` is gone — a write principal's requested status is honoured, so `pending` means only "the bank has not posted it". The inbox and drafts stay for an agent acting on its own initiative: `propose_rule(activate=false)` and `propose_memory(activate=false)` default to drafts, and `create_schedule(propose=true)` lands a suggestion. The memory default stays draft because an active memory is context for every future session and bank text is merchant-controlled. The safety net is undo, not pre-approval: immutable posted rows, reversal pairs and the attributed audit. Landed before the public release so outside users never see the old scopes. | Owner decision 2026-10-24. Treating the user's own agent as untrusted made 15 tools unavailable to it and every write a proposal the user had to approve; server-side AI writes already worked this way (§11 rule 3). |
+| 90 | *(amended by 153: `propose_memory` is removed)* **The agent is the user's own: writes are one `write` scope, and proposing is the agent's choice per call** (issue #436, migration 0037, §1/§4/§9/§10; no other schema change): `propose` and `commit` collapse into `write`, which grants everything `commit` did, and every token holding either was converted to `write` with a `token.scopes_migrate` audit row. `effective_status` is gone — a write principal's requested status is honoured, so `pending` means only "the bank has not posted it". The inbox and drafts stay for an agent acting on its own initiative: `propose_rule(activate=false)` and `propose_memory(activate=false)` default to drafts, and `create_schedule(propose=true)` lands a suggestion. The memory default stays draft because an active memory is context for every future session and bank text is merchant-controlled. The safety net is undo, not pre-approval: immutable posted rows, reversal pairs and the attributed audit. Landed before the public release so outside users never see the old scopes. | Owner decision 2026-10-24. Treating the user's own agent as untrusted made 15 tools unavailable to it and every write a proposal the user had to approve; server-side AI writes already worked this way (§11 rule 3). |
 | 91 | *(amended by 125: the settings are gone; privacy is the agent's per-call `withhold`)* **Minimal disclosure to agents: privatized defaults the agent overrides per call, references, `present`; `read:redacted` retired** (issue #437, migration 0038, §3.1/§9/§10): two settings, off by default, withhold payees (as `HMAC(payee_ref DEK, payee id)` references, stable across rotate-key) plus descriptions/memos/narrative names, and single amounts; aggregates stay exact; every omission is named in `withheld`; `include` returns a field whatever the defaults and stamps `audit_log.disclosed`; references are inputs everywhere a payee is named and refused in free text; `present` hands the user a link instead of the values; `audited_tool` requires an `emits` declaration and scrubs centrally before serialization, errors included, enforced by a canary test over the whole toolset. `read:redacted` becomes `read` (its effect, external ids omitted, is the default for agents). | Owner decisions 2026-10-24: the agent may see anything (#436), but what it reads lands in its vendor's context, so the default should let it work without disclosing — like using a password-manager secret without pasting it. A setting is a default, not a ceiling, and there is no reveal flow. Exact-or-omitted because a fake number is something an agent may reason from or repeat as true. Names are scrubbed by value because they surface outside their own keys (group keys, headlines, rule text, errors); the canary test, not reading each builder, is what proves no tier leaks. |
 | 92 | **A feed row with no value (0 or NULL) while it holds shares is valued on read from stored prices; with none it is unpriced, never a silent 0** (issue #392, migration 0039, §3.1/§8; extends 89, no stored row changes): a FEED `holdings_snapshots` row with `quantity > 0` and `market_value` 0 or NULL is worth `quantity × close` on read — the `security_prices` close of its normalized symbol (stripped, upper case; a symbol that is no ticker is `unpriceable`, never sent to `record_price`) in effect on the row's own `as_of` by decision 89's resolution (newest date first, manual over a provider on the same date; feed-implied closes excluded: a zero row implies none), every close range-checked as at valuation, the product quantized like `core.market_value`, and a value that does not fit keeps the close with no value (`value_out_of_range`, decision 89; not unpriced) (`core.feed_value` through `holdings.overlay.Valuer`; in SQL `overlay.FEED_VALUE_SQL` and the 0039 view, pinned by parity tests). Applied by every reader of a feed row's value: `latest_holdings` (`list_holdings`, `GET /holdings`: `price`, `price_as_of`, `price_source`, stale after `price_stale_days`), `holdings_addends` (account surfaces, `net_worth_at`, `net_worth_daily`, attribution), the balance series, and `readmodel.v1_holdings_latest` (the same overlay in SQL with half-to-even rounding). Unpriced rows read as `market_value` null and `no_price`; the daily price job emits `holding.unpriced` once per (account, symbol) on the transition (dedup key with the newest stored close on or before the row, so it re-arms; `events.emit_once`, an advisory-lock check-then-insert, #405) and `whats_new` lists `unpriced_holdings`. `record_price` marks net worth dirty from its date when a zero-valued feed row of the symbol is dated then or later (`feed_accounts_revalued` in its audit row and answer); a stored provider close does the same. | A 401(k) feed reports its plan-only fund PLANX at 0.0000 in every snapshot since July while the share count grows, so net worth left out a large part of its cost basis. No provider prices a collective trust, so the price can only be recorded by hand, and the feed's rows must stay as the bank sent them (`raw_fetches` provenance, decision 50's overlays are read-side too). Valuing on read keeps every surface consistent from one rule — the same resolution decision 89 gives manual positions — and lets a backdated price heal history through the watermark instead of a rewrite. The row's own date bounds the close so a price recorded later never re-values an older set behind the user's back. 0 or NULL: a feed value of 0 for shares held is the feed's signal that it has none, and the importer stores a numeric 0 or a missing value as NULL; any non-zero value stays the feed's. Unpriced instead of 0 so the gap is visible (`no_price`, one digest line per transition). |
 | 93 | **A correction recorded with `replaces` takes the reversed event's place in its day** (issue #401, migration 0040, §3.1/§8; amends 88's event order): `position_events.replaces_id` names a reversed event of the same position and date (the service refuses another position, another date, an event not yet reversed, a reversal, or one already replaced; a reversal row carries none, CHECK; one replacement per event, partial unique index); `core.holdings.effective_events` orders live events by `(occurred_on, slot, created_at, id)`, where `slot` is `created_at` or, for a replacement, the slot of the event it replaces (through a chain of replacements, so a corrected correction keeps the first slot). REST `POST /positions/{id}/events` takes `replaces`; `PositionEventOut.replaces_id`; the `position.record` audit row carries `replaces_id`. Without `replaces` a new event still goes after the day's live events. | The documented correction, reverse and record again, put the corrected event after every other event of that day, so fixing an opening count recorded before a same-day buy applied the count last and silently dropped the buy (110 shares became 100). Inheriting the slot fixes the correction without guessing intent: a plain re-record keeps its meaning (an event recorded later in the day), and a correction says what it corrects. Ordering by the replaced event's `created_at` rather than writing a new one keeps `created_at` true (insertion time) and the table append-only. Same date only: a correction that moves an event to another day has no slot there to inherit. |
@@ -6429,24 +10348,24 @@ with no connected agent, or for nuances that surface between sessions.
 | 104 | **A broker's copy of trade cash Purser already posted takes it over at import; cash that lands after its trade is valued in transit, so a sale never dips net worth** (issues #408 and #421, migration 0043, §3.1/§7.1/§8; amends 103's "the probe runs when the trade is recorded" and its accepted dip; `position_events` stay append-only): (1) *the copy.* `importer._import_account`, on every import path, asks `cash.unclaimed_cash` for each new feed row on an account with trades: a standing trade whose cash Purser posted itself (live posted, origin `system`, no content hash, not a correction) of exactly the row's amount, with the row dated in [trade, `copy_window_end`] (five days after the later of `settle_on` and the next business day: the probe's window). A posted row is imported as usual, then linked as that trade's cash through 103's link (`position.link_cash`), and Purser's row is voided with `superseded_by` → the link's replacement, audited `position.feed_cash` (event, both rows, amount, fetch); the trade's event keeps naming Purser's row and every reader follows `superseded_by` (`cash.live_cash`: undo, review's `locked`, the purge's refusal, the projection). A pending copy is not stored (`skipped_trade_cash_pending`) while any standing trade's Purser-posted cash of that amount and window exists, taken over or not (`taken_too`), so the posted row takes over later and a re-import skips it again. Oldest trade first; one copy per trade; anything else is an ordinary row. Counts: `linked_trade_cash` (inside `imported`; sync, gap repair, refetch, backfill) and `skipped_trade_cash_pending` (sync). (2) *in transit.* `projection.in_transit` reads each trade event's live cash row and its date; when that date is after the trade, `core.projection_rows` adds the cash (account side: proceeds +, a funded buy's cost −) to the position's row from the trade date to the day before the cash date — the held row's market value, or a zero-share row worth only the cash once nothing is held — records it in `holdings_snapshots.in_transit` (NUMERIC(20,4), manual rows only, CHECK), makes the cash date a change date — in the account's current period even when it is after today, so the set that ends the transit is written ahead and the cash never counts twice on the day it posts (#498 review; every reader takes the newest set at or before its day, `holdings_set_on` defaulting to the ledger day and `readmodel.v1_holdings_latest` bounded by `readmodel.ledger_today()`, migration 0045) — and counts only effective events. A held row with no value stays without one. `latest_holdings` keeps a carrier row; `list_holdings` lines and `HoldingOut` carry `in_transit`, which `unrealized_gain` leaves out. | #408: a broker that sends "SOLD" rows delivers them a day or more after the trade, and an agent recording a sale from the broker's activity page often does so first, so the copy arriving later was the common case and the money was counted twice until someone noticed. Linking at import was the issue's preferred fix; an event-and-review alternative would leave the double count standing until a person acted. The copy is IMPORTED and then linked, rather than stored already booked to `equity.securities`, so the bank row's original never carries the system leg: when the trade is reversed the row gets back the category it was imported with and is an ordinary row again (free for a purge), exactly like a row linked by hand. Purser's row is voided through `superseded_by` because a posted row's only allowed mutation is that one (a transfer merge's), and because events are append-only the trade cannot be re-pointed: following `superseded_by`, the lineage pointer matches already follow (decision 69), keeps one source of truth. A pending copy is skipped rather than stored because a link takes only a posted row and a pending stored beside Purser's cash would double count until it posted; skipping it whenever such cash exists, taken over or not, is what keeps a re-import of the same payload from storing it later. #421: the issue offered moving a cash-moving trade's shares to its cash date (option 1) or a correction primitive that re-dates the cash (option 2, which changes the register and reconciliation, against the bank's dates). Option 1 was not taken because §8 counts shares on the trade date everywhere — the timeline, the oversell and overlap checks, `opened_on`, the price spans — and a share count recorded between the trade and the cash date (a re-count from the broker's holdings page, which already shows the sale) would then subtract the sale twice, silently: holding 412.5, selling 100 linked to a T+2 row and re-counting 312.5 on T+1 would leave 212.5. Valuing the cash in transit keeps both dates as they really are — the shares the broker shows on the trade date, the cash on the bank's date for reconciliation and the drift check — and is what a broker shows too (unsettled proceeds). It lives in the projection because every reader of holdings value (net worth, its daily series, account surfaces, Grafana's latest view) already reads the projected rows; a column, not a folded-in number alone, so an agent can tell cash from shares and the gain stays the shares'. |
 | 105 | **One ledger day: the calendar date in the household time zone, default UTC; instants stay UTC** (issue #471, §2/§3.1/§7.1/§9; migration 0044): new setting `timezone` (IANA name; env `PURSER_TIMEZONE`, runtime override through `/config`, admin scope, audited `config.update`; an unknown zone is a 422, and an unknown env zone stops startup; `GET /clock`, read scope, returns `ledger_today` and `timezone` so a client that dates its own writes — the Positions forms — uses the server's day, #496 review). `purser.clock.ledger_today()` is the only source of "today" for calendar-day decisions across the package, `clock.ledger_date()` turns an instant into a day (an account's close date); the 63 former "today" call sites used `date.today()` (host-local: schedules, suggestions, matching, transfers, reporting, seed, lifecycle) or `datetime.now(UTC).date()` (UTC: digest, net worth, review, reconciliation, holdings, feed staleness, MCP/REST defaults), and 8 close-date and switch-date conversions took a UTC timestamp's UTC date. SQL: `readmodel.ledger_today()` reads the override, else `ledger_clock.env_timezone` (written by every startup), else UTC; `v1_forecast_daily` starts there. Unchanged on purpose: instants (`datetime.now(UTC)`), job times (UTC crons), the dates of imported rows (epoch → UTC date; a fetch's UTC day for its snapshots, decision 94), and the SimpleFIN window (bounds at UTC midnight, now explicit rather than host-local; the Bridge's 90-day reach counted from the UTC date). | Owner decision 2026-11-08. Two definitions of "today" agreed only on a UTC host: on any other host the evening hours put schedules a day behind the digest, and one surface could call a bill late that another still listed as coming. One setting the household chooses is the only definition that is right everywhere; UTC as the default keeps every existing install on the day it already had, since production containers run in UTC. Job times stay UTC because the train is ordered around the Bridge and the 06:45 matching job, not around the household's evening. Imported rows keep their UTC dating so a re-import stays idempotent and no stored row moves; the fetch window follows the rows' frame, so a window never misses a day of them and never asks the Bridge for more than it serves. |
 | 106 | **Every multi-day SimpleFIN request pages at the Bridge's recommended 45 days** (issue #490, §7.1; amends decisions 32 and 70; no schema change): `BRIDGE_PAGE_DAYS` = 45; first sync 88 days in two pages; gap windows, backfill windows, outage repair and `refetch` page at 45 days; the pending widening reaches at most 44 days; sync counts sum every page. | The Bridge answers longer requests with "Requested date range exceeds recommended range of 45 days. In the future, this may be capped." Following upstream guidance before the cap lands means a cap never silently truncates a first sync, a backfill or an outage repair. 88 days for the first sync keeps three monthly occurrences for recurrence detection in two requests (90 would need three because pages overlap by a day). The pending widening shrinks from 90 to 44 days: a pending open for over six weeks on a cash or card account is rare, and widening for it would cost a second page on every sync. Backfill keeps its 180-day empty-history rule and a similar per-call reach by doubling its page counts; each page still counts against the 24-a-day budget. Summing counts across pages is the only truthful report once a first sync is paged: counting the final page alone reported a first sync's history as nothing imported. |
-| 107 | **Hand-tracked positions may track tax lots, and accounts may hold equity awards, as a sub-ledger that never changes how shares, cash or net worth are counted; bulk captures are previewed, hash-bound, idempotent and never infer a sale** (issue #393, migration 0046, §3.1/§8/§10/§13; amends decision 8 and the §13 non-goal "lot-level investment accounting" for hand-tracked positions): new `lots` (opened by one event or adopted from one capture; encrypted reference and plan label with blind indexes; basis per share and total or unknown; identity immutable by trigger, never deleted), append-only `lot_dispositions` (tied to `sell`/`transfer_out` events, inert once reversed), append-only `holdings_captures` (as-of, captured-at, completeness, keyed request and content hashes, plan hash, raw payload in `raw_fetches` `source='capture'`), `awards` and `award_vests`; `position_events` gains `vest` (net shares, `gross_quantity`/`withheld_quantity`, fair market value as price) and `transfer_out` (no price, no cash). Invariants (`core.lots.check`, after every write through `_check_timeline`): no lot below zero, counted lots never above the position on any day (the rest is unallocated, derived), disposals only from live drawable lots, every disposal fully allocated once lots can be drawn on. Allocation: specific (lot id, broker reference or `unallocated`) or fifo/lifo/hifo (never reaching unallocated shares; hifo refused with an unknown basis). Exact basis conservation (the emptying disposal takes the remainder); proceeds are the sale's cash in cents, split by largest remainder (exact, never of the other sign); a given total basis is authoritative and derived figures must fit their columns; term long only after the anniversary; reversing a lot's opening event voids the lot, freeing its reference. A lot-tracked position's cost_basis is its lots' remaining basis (NULL with any unknown or unallocated share), in every reader and the projection. Captures: dry run returns the plan and a keyed `plan_hash` over request, plan and state digest; commit under the account lock recomputes and refuses a different hash (409 `preview_stale`) or conflicts (409 `capture_conflicts`, unless `skip_conflicts`, per symbol), archives raw first, records, applies; an exact retry is a no-op, a repeat observation records freshness only, captures are ordered by as_of then captured_at; decreases, increases, missing rows (complete), totals below the count, basis differences, ambiguous identities, partial captures beyond the unallocated shares and out-of-order captures are conflicts; a complete capture recounts only UP. Vests: event + lot, or a checked link to a held lot with no new shares, or (all withheld) neither; duplicate refused unless forced; identical retry no-op, different figures 409. One entitlement calculation (reported baseline kept when omitted and counting recorded vests up to its date, recorded vests after it, schedule, cancellations; unvested remaining, scheduled, unscheduled, or unknown) bounds every award path. Awards are never read by net worth. The migration's downgrade refuses while any lot, award, capture or new-kind event exists. References are external ids under decision 91. | Owner decision 2026-11-15 (Mike approved amending decision 8 / §13 and building the provider-neutral API; the broker side — logging in, reading pages, scheduling — stays with the agent). A broker's lot list is the only complete account of an equity-plan holding and its basis; average cost misstates both. A sub-ledger keeps every existing guarantee (the projection, cash, net worth, simple positions) unchanged and puts the new rules in one checked place every write path passes through. Captures come from an agent reading pages, so a missing or partial page must never become a sale or a deletion: anything the book cannot explain is a conflict a person or the agent resolves with an explicit, audited, reversible write. The hash binds a commit to the state its preview saw, so two writers or a change in between cannot apply a stale plan. Awards stay out of net worth because unvested units are not owned; linking a vest to an already captured lot is what keeps a vest from being counted twice. |
+| 107 | *(amended by 167: a buy may link a captured lot instead of opening one, captures meet buys halfway, a lot's plan may be set once)* **Hand-tracked positions may track tax lots, and accounts may hold equity awards, as a sub-ledger that never changes how shares, cash or net worth are counted; bulk captures are previewed, hash-bound, idempotent and never infer a sale** (issue #393, migration 0046, §3.1/§8/§10/§13; amends decision 8 and the §13 non-goal "lot-level investment accounting" for hand-tracked positions): new `lots` (opened by one event or adopted from one capture; encrypted reference and plan label with blind indexes; basis per share and total or unknown; identity immutable by trigger, never deleted), append-only `lot_dispositions` (tied to `sell`/`transfer_out` events, inert once reversed), append-only `holdings_captures` (as-of, captured-at, completeness, keyed request and content hashes, plan hash, raw payload in `raw_fetches` `source='capture'`), `awards` and `award_vests`; `position_events` gains `vest` (net shares, `gross_quantity`/`withheld_quantity`, fair market value as price) and `transfer_out` (no price, no cash). Invariants (`core.lots.check`, after every write through `_check_timeline`): no lot below zero, counted lots never above the position on any day (the rest is unallocated, derived), disposals only from live drawable lots, every disposal fully allocated once lots can be drawn on. Allocation: specific (lot id, broker reference or `unallocated`) or fifo/lifo/hifo (never reaching unallocated shares; hifo refused with an unknown basis). Exact basis conservation (the emptying disposal takes the remainder); proceeds are the sale's cash in cents, split by largest remainder (exact, never of the other sign); a given total basis is authoritative and derived figures must fit their columns; term long only after the anniversary; reversing a lot's opening event voids the lot, freeing its reference. A lot-tracked position's cost_basis is its lots' remaining basis (NULL with any unknown or unallocated share), in every reader and the projection. Captures: dry run returns the plan and a keyed `plan_hash` over request, plan and state digest; commit under the account lock recomputes and refuses a different hash (409 `preview_stale`) or conflicts (409 `capture_conflicts`, unless `skip_conflicts`, per symbol), archives raw first, records, applies; an exact retry is a no-op, a repeat observation records freshness only, captures are ordered by as_of then captured_at; decreases, increases, missing rows (complete), totals below the count, basis differences, ambiguous identities, partial captures beyond the unallocated shares and out-of-order captures are conflicts; a complete capture recounts only UP. Vests: event + lot, or a checked link to a held lot with no new shares, or (all withheld) neither; duplicate refused unless forced; identical retry no-op, different figures 409. One entitlement calculation (reported baseline kept when omitted and counting recorded vests up to its date, recorded vests after it, schedule, cancellations; unvested remaining, scheduled, unscheduled, or unknown) bounds every award path. Awards are never read by net worth. The migration's downgrade refuses while any lot, award, capture or new-kind event exists. References are external ids under decision 91. | Owner decision 2026-11-15 (Mike approved amending decision 8 / §13 and building the provider-neutral API; the broker side — logging in, reading pages, scheduling — stays with the agent). A broker's lot list is the only complete account of an equity-plan holding and its basis; average cost misstates both. A sub-ledger keeps every existing guarantee (the projection, cash, net worth, simple positions) unchanged and puts the new rules in one checked place every write path passes through. Captures come from an agent reading pages, so a missing or partial page must never become a sale or a deletion: anything the book cannot explain is a conflict a person or the agent resolves with an explicit, audited, reversible write. The hash binds a commit to the state its preview saw, so two writers or a change in between cannot apply a stale plan. Awards stay out of net worth because unvested units are not owned; linking a vest to an already captured lot is what keeps a vest from being counted twice. |
 | 108 | *(amended by 142: a schedule's auto-confirm rule may settle an estimated occurrence; by 144: an accepted detected schedule is declared, not inferred)* **Certainty belongs to each occurrence and each dimension** (#512, migration 0047; amends 55, 65, 80 and 85): immutable original snapshots, encrypted evidence/history, independent confirmation, matched-actual provenance and variance; uncertain or ambiguous matches require review, and unmatch preserves confirmation. | A recurring rule and an amount edit cannot establish this occurrence's amount and date independently. Keeping evidence separate from posting preserves the immutable ledger and prevents double counting without losing the estimate that led to the payment. |
 
 | 109 | **Projected certainty uses schedule plus recurrence date, independently of value calculation** (#518, migration 0048, §3/§6). Slot evidence is metadata-only, retains a first observed projection, and transfers to the instance with history on materialization. New instance evidence distinguishes value overrides from certainty-only annotations; existing classifications remain compatible. | A fixed planning amount need not be known, and distant projections have no transaction UUID. Preserve forecast values while making uncertainty and its evidence visible through REST, MCP and the UI. |
 | 110 | **A scheduled transaction is entered as a payee and a memo; its name is derived** (issue #534, migration 0050, §3.2/§6; amends 79): `schedules.memo_enc` (encrypted narrative, nullable); `schedules.resolve_labels` derives the label `name` = memo, else payee, else (transfer) the counterparty account's name, and refuses a flat schedule with neither payee nor memo; create, update and suggestion drafts (`ScheduleDraft.memo`, optional, so stored drafts still parse) take `payee` and `memo`; `name` is still accepted and, sent without a memo, splits — a transfer's memo, a flat schedule's payee when none is sent, otherwise its memo unless it normalizes to the payee; on update `""` clears payee or memo and fields not sent keep their value; REST `ScheduleOut` and MCP `list_schedules` return `payee` and `memo` (memo is a description path and a privacy narrative); migration 0050 splits stored names by the same rule, finding or creating the payee by blind index, and leaves `name_enc` unchanged because the derived label equals the old name in every case. | Quicken-style scheduled transactions have a payee and a memo, and the admin form had a single "name" doing two jobs: the instance description and, for payee-less bills, the payee. The payee was accepted on write but never returned, so the form could not show or keep it. Deriving the label keeps every reader of `name` (instance descriptions, decision 79's relabel, the forecast, the digest, privacy scrubbing, suggestion fingerprints) working unchanged; keeping `name` as an accepted input keeps connected agents working without a breaking tool change. |
-| 111 | **The daily sync time is a clock time in the household time zone** (issue #556, migration 0051; amends 105): `sync_schedule`'s daily `hour`/`minute` are read in the household `timezone`, and `feed.sync_daily`'s daily trigger runs in that zone, so it keeps its clock time across daylight-saving changes (a skipped time runs an hour later, a repeated one twice); the interval presets and every other job stay on UTC times; a `timezone` change (set or reset) reschedules the sync; migration 0051 converts a stored daily UTC time with the day's offset, and writes the default's 06:30 UTC as an explicit local time for a non-UTC household with no stored schedule, so no install's sync moves; the admin page shows and sends the stored time as is. | People set the sync for a time of their day ("before I wake up"), and a UTC time moved it by an hour twice a year. The rest of the job train is ordered relative to itself, not to the household's day, and keeping it in UTC keeps that order fixed; the sync was the one time a person picks. |
+| 111 | **The daily sync time is a clock time in the household time zone** (issue #556, migration 0051; amends 105): `sync_schedule`'s daily `hour`/`minute` are read in the household `timezone`, and `feed.sync_daily`'s daily trigger runs in that zone, so it keeps its clock time across daylight-saving changes (a skipped time runs an hour later, a repeated one twice); the interval presets and every other job stay on UTC times; a `timezone` change (set or reset) reschedules the sync; migration 0051 converts a stored daily UTC time with the day's offset, and writes the default's 06:30 UTC as an explicit local time for a non-UTC household with no stored schedule, so no install's sync moves; the Purser UI shows and sends the stored time as is. | People set the sync for a time of their day ("before I wake up"), and a UTC time moved it by an hour twice a year. The rest of the job train is ordered relative to itself, not to the household's day, and keeping it in UTC keeps that order fixed; the sync was the one time a person picks. |
 | 112 | **An admin can ignore an unmapped feed account; the mark changes reporting only** (issue #560, migration 0052, §7.1): `ignored_feed_accounts(connection_id, external_id)`; `POST /connections/{id}/ignore`; `/discovered`, the inventory and `feed_status` honour it; mapping clears it; the setup card asks for mapping only until the first account is mapped, and an account delivered later is raised by its own Dashboard notice until mapped or ignored. | A joint account arrives once per bank login that can see it. The second copy could only be mapped to a new account (double-counting it) or onto the first copy's account (moving the feed between logins), so it stayed "unmapped" for good, kept first-run setup open and was reported to agents as a new account on every check. Keyed by the feed's own id rather than a link to the account it duplicates, so it also covers accounts that are simply out of scope, and it stores nothing the archive does not already hold. It never gates import: unmapped accounts were not imported before either. |
 | 113 | **A hand-valued asset is a ledger: a change in value is an entry against `equity.revaluation`, and "worth X on D" is reconciliation** (issue #566, migration 0054, §3.1/§3.7/§8/§10; amends 42, 71, 73 and 81 for property; owner-approved 2026-11-21): property leaves `VALUATION_TYPES` (loans stay); `assets.record_value_change` posts signed changes with an optional note and retry `reference` (`asset_value_changes`, UNIQUE per account); reconcile accepts property and posts its difference against `equity.revaluation`; `reverse_value_change` undoes either through the reversal pair; a feed-mapped asset's reported balance becomes a value change; 0054 converts stored property valuations into entries. MCP `record_value_change`, `reverse_value_change`; `reconcile_account` takes property and `note`; `record_valuation` refuses property. | The owner tracks a house as an asset ledger whose value moves by +/− amounts, the way a balance does, with a monthly estimate applied as a reconciliation. The snapshot model could not express that: a retried job duplicated rows (and before #565 a same-day pick was random), a wrong figure could never be removed, any transaction on the account was hidden behind the latest valuation, so purchase and improvements had no place, and closing a valued asset posted its leftover to an expense category. As a ledger, every existing guarantee applies unchanged — running balances, reversal-pair corrections, backdating, reconciliation's idempotent retries and live staleness — and the change rows reuse the system-leg exclusions decision 103 built for trade cash. A target stays a calculator, not the stored fact, so a backdated change never needs a target rewritten. Loans keep snapshots: a mortgage feed reports a balance and nothing else, which is exactly what a snapshot is. |
 | 114 | **An asset has a kind (a label and an icon), money put in is kept apart from gains, and a loan can name the asset that secures it** (issue #567, migration 0055, §3.1/§8): `asset_details` (kind, acquired_on, encrypted description), `equity.capital` for `kind="capital"` value changes, `accounts.secured_by_id` on loans with `equity` on the asset; MCP `update_account(asset_kind, secured_by)`, `record_value_change(kind)`, `list_accounts` asset fields. | The owner wants every hand-tracked thing — a house, a car — to say what it is and show it, without types multiplying: the account type stays `property` (agents and integrations name it) and everything that differs between a house and a car is presentation. The purchase price is not appreciation, so booking it against `equity.revaluation` would report the whole price as a gain; a second system account keeps "money put in" and "gain" separable by construction, which the sale flow (#569) reads. Equity is the number a person asks for about a mortgaged house; storing the link on the loan (one asset per loan, many loans per asset) answers it without a join table. |
 | 115 | **An asset's value can go stale: a per-asset limit, an event once per stale value, and a live `whats_new` list** (issue #568, migration 0056, §3.1/§8): `revalue_after_days`; last stated = newest live value entry or reconciliation; daily `assets.stale_check` at 07:20 UTC emits `asset.stale` (dedup account + last date); `whats_new.stale_assets`. | An asset valued by an outside job (a monthly estimate) can stop updating without anyone noticing — the job's own failure alarm may not fire if it silently writes nothing. Purser sees the effect directly: no new value. A reconcile that matched counts, because the monthly job sends the same figure when the estimate did not move and must not trip the alarm. The event follows `price.stale`'s once-per-transition rule; the brief reads the set live so it keeps naming the asset until fixed. |
 | 116 | **An asset is sold by recording its proceeds as transfers out and closing it on the sale date; what is left is its last change in value** (issue #569, §3.4/§8): `dispose(as_of)`, the property branch of `close_account` (value change, not a category), `gain`/`money_put_in` on asset surfaces; MCP `dispose_asset`. | The proceeds are bank reality the feed delivers, so they are recorded where they land (a transfer from the asset), not re-entered as a sale price; the residual is then exactly gain or loss including selling costs, and a write-off is the same call with nothing recorded. Dating the closing entry on the sale date keeps net-worth history right when the sale is entered late; routing it through `equity.revaluation` keeps it out of spending, which the generic close's adjustment category would not. |
 | 117 | **Purser is supported on the machine it runs on and on the home network over plain HTTP; it has no certificate support, and anything beyond the home network is the operator's own reverse proxy, untested** — *amended by decision 132: the machine's other exact names, listed in `PURSER_ALLOWED_HOSTS`, are accepted besides the public URL's host, so "one address everywhere" no longer applies* (issue #581, §9; no schema change; owner-approved 2026-11-21): Compose publishes on `127.0.0.1` by default; `PURSER_BIND_ADDRESS=0.0.0.0` with `PURSER_PUBLIC_URL=http://<host address>:<port>` is the home-network setup; `PURSER_HOST_PORT` moves the published port; the MCP Host guard's 421 names the address to use; a freshly minted token is shown with per-client connection steps (the wizard and Settings -> Agents & API), so it need not pass through a chat. Linux needs Docker already installed; macOS gets `scripts/install-docker-macos.sh` (Colima). | The people who install Purser with their own agent mostly have no domain name, certificate or reverse proxy. Every client that can reach a home server at all (Claude Code, Codex, Gemini CLI, OpenClaw, Claude Desktop through the `mcp-remote` bridge) works over plain HTTP, verified with each; the clients that cannot (claude.ai's and Claude Desktop's connector dialog, the ChatGPT app) connect from the vendor's servers and would not be helped by any certificate. A self-signed certificate was rejected: each browser and each client trusts it separately and differently, the failure is an opaque TLS error, and the usual way out is to turn verification off, which is worse than HTTP on a trusted network. The cost is stated in the docs: the admin password and tokens cross the home network unencrypted. Decision 52 stands: tokens are still minted only by an admin; what changed is where the token goes next. `tests/e2e/run_setup_drill.py` runs the setup guide's own commands on a fresh host, plays the person, connects each client and repeats it from a second machine. |
-| 118 | *(amended by 141: un-split and resurrected rows carry no review mark; a bank row back with no category needs review)* **A split is the row plus category and `[Account]` lines that sum to its amount; it carries a split marker and is never a transfer; an account line may be backed by that account's bank rows, merged with lineage** — *amended by decision 130: "split like last time" reads the payee's alias group, and un-split keeps the row's review mark* (issue #590, migration 0057, §3.1/§3.3/§4/§5/§6/§10; amends 87, generalizes 62's classification): `transactions.split_account_id` names the split's own account and is set on every split and its reversal (0057 backfilled decision 87's shape); `core.expand_split` takes category and account lines (`SplitLine.is_account`), refuses a line on the own account, and stays zero-sum by construction; `core.transfer_shape(split=True)` and `split_line_count(legs, split_account_id)` read the marker, so `transfers.transfer_shape`/`is_transfer`/`split_lines`, unlink, conversions, the purge, the transfer pool and the matcher (own leg only; no "two real legs" pool entry for a split) never treat a split as a transfer; `splits.split_transaction` (create or replace) and `splits.unsplit_transaction` (back to one category, the placeholder by default) are write scope, never token-less for a split, audited `transaction.split`/`transaction.unsplit`, evented (`transaction.split` records each line's backing rows and prior statuses; `transaction.unsplit`; `transaction.split_backing_posted`), `dry_run`-able; a posted row goes through reversal + replacement (the hash stays on the corrected original), a manual pending in place, and a bank pending, an expected row, a transfer, trade cash and closed accounts are refused; an account line's `backing_ids` merge live one-sided bank-line rows on that account (no live match, not a split or transfer, summing exactly to the leg) like `confirm_transfer` merges originals, a re-split re-points the rows it keeps and restores the rest, un-split resurrects each as a clone with its prior status, content hash and review mark (`transfers.resurrect_original`, shared with unlink); bank pendings may back a line, and `splits.carry_posted_backers` (beside `reconcile_vanished_pendings` on every sync) hands a merged pending's place to its posted successor when the bank posts it under a new identity (same identity: the importer skips it); nothing backs a line automatically; a split with backing rows refuses a manual void, and the account and feed purges remove splits first; `suggestions.kind` gains `split` (`SplitDraft`, fingerprint `split:<correction root>`, `splits.sync_split_suggestions` after each feed import and in the daily job: the payee's last live split on that account within 120 days, made by a person or an agent, for a downloaded posted row within 30 days; the difference on the largest category line; one exact backing row per account line when exactly one exists; accept / `edit_then_accept` with `lines` apply through `split_transaction`; reject `exact` or `counterparty` = payee on that account; never automatic); REST `PUT|DELETE /transactions/{id}/split`, `GET /transactions/{id}/split/candidates` (±7 days, `BACKING_WINDOW_DAYS`), `TransactionOut.split_account_path`, `TransactionDetail.split`, `DecisionOut.split_transaction_id`; MCP `split_transaction`, `unsplit_transaction`, `get_transaction.split`, `decide_suggestion` `split{transaction_id}`; `readmodel.v2_transactions_flat` reports a split's own leg, no category and `is_transfer` false; the register's split editor and the inbox's split card | Splits were read-only QIF artifacts while the commonest real case — a paycheck spread over gross pay, taxes, benefits, pre-tax and Roth 401(k) contributions and a second bank — needs lines that reach other accounts. Quicken's model (a line is a category or an `[Account]`, lines add up, an account line matches that account's download) is what users expect, and backing by merge with lineage is the same structure as a confirmed transfer, so double-counting is impossible by construction and un-split is exact. Once lines reach other accounts the postings no longer say what the row is — one category line plus one account line is exactly decision 62's loan payment, and decision 62 deliberately classifies by shape — so a marker is required; a nullable column set at insert (never changed on a posted row) is the least invasive form: it rides the existing posted guard, one test classifies QIF and user splits alike after a backfill, and naming the own account answers "which leg is the bank's" without a posting-order or role column. A side table would add a join to every classifier for no gain, a posting role column would put state on immutable postings. Bank pendings may back a line because some 401(k) feeds send pending-forever rows per fund; refusing them would leave those accounts double-counted. The same-identity post is already harmless (the identity is held) and the new-identity post reuses the reconciler's own successor rule, so a later posted row cannot double-count. A bank pending is not split itself: its posted row replaces it and would void the split, stranding its backing rows. Automatic backing of later rows was left out — the absorb machinery keys on transfer sides, and a wrong automatic merge is balance-neutral and invisible to the drift check (decision 46's reason for gates); the card and the candidates list make the explicit path cheap instead. |
-| 119 | *(amended by 141: a true-up never needs review; the register label keeps it visible)* **"Securities trade" is a user and rule choice on feed-holdings brokerage rows, a manual mark proposes a rule, and a visible balance true-up keeps such an account's cash in step with its broker** — *amended by decision 130: the true-up trusts the stored holdings set by its content, not its fetch* (issue #591, migration 0058, §3.1/§3.2/§7.4/§8/§11; amends 103 and 67's shape for a new kind): `PATCH /transactions/{id}` and MCP `update_transaction` take `securities_trade: true` (never `equity.securities` as a `category`), the register picker offers it on a brokerage register whose holdings come from the feed; it is the ordinary category edit (in place or the correction pair) and is refused on any other account, a hand-tracked one included, on transfers, splits and expected rows; a category changes it back; only a row a recorded trade holds (`ledger.held_by_trade`) stays read-only (`TransactionOut.securities_trade_locked`). A categorize rule may target it (`securities_trade`, `RuleOut.securities_trade`) only with a non-empty `account_ids` of feed-holdings brokerage accounts; it runs at import, in the nightly pass and through apply-history like any categorize rule. A mark upserts one `trade_rule` suggestion (`source = mark`; `TradeRuleDraft`: account, payee-or-description prefix of the first two words, direction; fingerprint over the account, the text's blind index and the direction; rejection remembered, `counterparty` = the account; accept → a DRAFT rule plus `projected_matches`). After every sync, a feed-holdings brokerage account with `accounts.balance_true_up` on (default on there, CHECK; write scope on `PATCH /accounts/{id}`, MCP `update_account`, the account settings) whose balance, balance date and holdings came in the same fetch gets one posted `origin = system` transaction against `equity.securities` for (balance − holdings value) − postings when that is a cent or more, dated the balance date, recorded in `brokerage_true_ups` (UNIQUE per account and fetch), audited `account.balance_true_up`, evented `account.balance_adjusted`, labelled "Balance adjustment (invested cash)"; skipped and recorded with its reason on stale, mismatched, partial, unpriced or foreign data, closed or hand-tracked accounts, the switch off, or a fetch that already adjusted the account. Seeds `income.gifts` and `income.employer_contributions` (`categoryseed.seed_categories`: those paths only, once, under an existing parent). | Brokers word buys and sells differently, so a detector would guess; the owner decided users mark rows and write rules, and the inbox proposes the rule a mark implies, gated like every rule (decision 67's visible, rejectable proposal instead of a hidden memory). An explicit flag rather than accepting the path as a category keeps `equity.securities` out of every category namespace — the one place it is chosen says so. Hand-tracked accounts are refused because their trades are position events whose cash links the row (decision 103): a mark there would move cash without shares and slip past the double-count probe. The read-only rule moves from "has a system leg" to "a recorded trade holds it", so a person's own mark is as reversible as any category while the cash and the shares of a recorded trade still move together. The true-up exists because a feed that drops a buy row leaves the account above the broker by exactly that amount and no category fixes cash; computing it from the same fetch's balance and holdings, and refusing anything stale, partial, unpriced or from another fetch, keeps it from chasing market moves or double counting; booking it to `equity.securities` keeps it out of spending and income, a system leg keeps every automatic pass away from it, the review set and the register label keep it visible, and the per-account switch covers a broker whose balance and holdings do not agree. |
+| 118 | *(amended by 180: a row that is exactly and only an unbacked line's other side is attached at import, everything less certain is a `split_backing` card, and a backing-only re-split writes no correction pair)* *(amended by 141: un-split and resurrected rows carry no review mark; a bank row back with no category needs review)* **A split is the row plus category and `[Account]` lines that sum to its amount; it carries a split marker and is never a transfer; an account line may be backed by that account's bank rows, merged with lineage** — *amended by decision 130: "split like last time" reads the payee's alias group, and un-split keeps the row's review mark* (issue #590, migration 0057, §3.1/§3.3/§4/§5/§6/§10; amends 87, generalizes 62's classification): `transactions.split_account_id` names the split's own account and is set on every split and its reversal (0057 backfilled decision 87's shape); `core.expand_split` takes category and account lines (`SplitLine.is_account`), refuses a line on the own account, and stays zero-sum by construction; `core.transfer_shape(split=True)` and `split_line_count(legs, split_account_id)` read the marker, so `transfers.transfer_shape`/`is_transfer`/`split_lines`, unlink, conversions, the purge, the transfer pool and the matcher (own leg only; no "two real legs" pool entry for a split) never treat a split as a transfer; `splits.split_transaction` (create or replace) and `splits.unsplit_transaction` (back to one category, the placeholder by default) are write scope, never token-less for a split, audited `transaction.split`/`transaction.unsplit`, evented (`transaction.split` records each line's backing rows and prior statuses; `transaction.unsplit`; `transaction.split_backing_posted`), `dry_run`-able; a posted row goes through reversal + replacement (the hash stays on the corrected original), a manual pending in place, and a bank pending, an expected row, a transfer, trade cash and closed accounts are refused; an account line's `backing_ids` merge live one-sided bank-line rows on that account (no live match, not a split or transfer, summing exactly to the leg) like `confirm_transfer` merges originals, a re-split re-points the rows it keeps and restores the rest, un-split resurrects each as a clone with its prior status, content hash and review mark (`transfers.resurrect_original`, shared with unlink); bank pendings may back a line, and `splits.carry_posted_backers` (beside `reconcile_vanished_pendings` on every sync) hands a merged pending's place to its posted successor when the bank posts it under a new identity (same identity: the importer skips it); nothing backs a line automatically; a split with backing rows refuses a manual void, and the account and feed purges remove splits first; `suggestions.kind` gains `split` (`SplitDraft`, fingerprint `split:<correction root>`, `splits.sync_split_suggestions` after each feed import and in the daily job: the payee's last live split on that account within 120 days, made by a person or an agent, for a downloaded posted row within 30 days; the difference on the largest category line; one exact backing row per account line when exactly one exists; accept / `edit_then_accept` with `lines` apply through `split_transaction`; reject `exact` or `counterparty` = payee on that account; never automatic); REST `PUT|DELETE /transactions/{id}/split`, `GET /transactions/{id}/split/candidates` (±7 days, `BACKING_WINDOW_DAYS`), `TransactionOut.split_account_path`, `TransactionDetail.split`, `DecisionOut.split_transaction_id`; MCP `split_transaction`, `unsplit_transaction`, `get_transaction.split`, `decide_suggestion` `split{transaction_id}`; `readmodel.v2_transactions_flat` reports a split's own leg, no category and `is_transfer` false; the register's split editor and the inbox's split card | Splits were read-only QIF artifacts while the commonest real case — a paycheck spread over gross pay, taxes, benefits, pre-tax and Roth 401(k) contributions and a second bank — needs lines that reach other accounts. Quicken's model (a line is a category or an `[Account]`, lines add up, an account line matches that account's download) is what users expect, and backing by merge with lineage is the same structure as a confirmed transfer, so double-counting is impossible by construction and un-split is exact. Once lines reach other accounts the postings no longer say what the row is — one category line plus one account line is exactly decision 62's loan payment, and decision 62 deliberately classifies by shape — so a marker is required; a nullable column set at insert (never changed on a posted row) is the least invasive form: it rides the existing posted guard, one test classifies QIF and user splits alike after a backfill, and naming the own account answers "which leg is the bank's" without a posting-order or role column. A side table would add a join to every classifier for no gain, a posting role column would put state on immutable postings. Bank pendings may back a line because some 401(k) feeds send pending-forever rows per fund; refusing them would leave those accounts double-counted. The same-identity post is already harmless (the identity is held) and the new-identity post reuses the reconciler's own successor rule, so a later posted row cannot double-count. A bank pending is not split itself: its posted row replaces it and would void the split, stranding its backing rows. Automatic backing of later rows was left out — the absorb machinery keys on transfer sides, and a wrong automatic merge is balance-neutral and invisible to the drift check (decision 46's reason for gates); the card and the candidates list make the explicit path cheap instead. |
+| 119 | *(amended by 141: a true-up never needs review; the register label keeps it visible)* *(amended by 183: a Plaid `buy` or `sell` row is born marked a securities trade on a feed-holdings account; when investment history first lands, the account's true-ups are reversed)* **"Securities trade" is a user and rule choice on feed-holdings brokerage rows, a manual mark proposes a rule, and a visible balance true-up keeps such an account's cash in step with its broker** — *amended by decision 130: the true-up trusts the stored holdings set by its content, not its fetch* (issue #591, migration 0058, §3.1/§3.2/§7.4/§8/§11; amends 103 and 67's shape for a new kind): `PATCH /transactions/{id}` and MCP `update_transaction` take `securities_trade: true` (never `equity.securities` as a `category`), the register picker offers it on a brokerage register whose holdings come from the feed; it is the ordinary category edit (in place or the correction pair) and is refused on any other account, a hand-tracked one included, on transfers, splits and expected rows; a category changes it back; only a row a recorded trade holds (`ledger.held_by_trade`) stays read-only (`TransactionOut.securities_trade_locked`). A categorize rule may target it (`securities_trade`, `RuleOut.securities_trade`) only with a non-empty `account_ids` of feed-holdings brokerage accounts; it runs at import, in the nightly pass and through apply-history like any categorize rule. A mark upserts one `trade_rule` suggestion (`source = mark`; `TradeRuleDraft`: account, payee-or-description prefix of the first two words, direction; fingerprint over the account, the text's blind index and the direction; rejection remembered, `counterparty` = the account; accept → a DRAFT rule plus `projected_matches`). After every sync, a feed-holdings brokerage account with `accounts.balance_true_up` on (default on there, CHECK; write scope on `PATCH /accounts/{id}`, MCP `update_account`, the account settings) whose balance, balance date and holdings came in the same fetch gets one posted `origin = system` transaction against `equity.securities` for (balance − holdings value) − postings when that is a cent or more, dated the balance date, recorded in `brokerage_true_ups` (UNIQUE per account and fetch), audited `account.balance_true_up`, evented `account.balance_adjusted`, labelled "Balance adjustment (invested cash)"; skipped and recorded with its reason on stale, mismatched, partial, unpriced or foreign data, closed or hand-tracked accounts, the switch off, or a fetch that already adjusted the account. Seeds `income.gifts` and `income.employer_contributions` (`categoryseed.seed_categories`: those paths only, once, under an existing parent). | Brokers word buys and sells differently, so a detector would guess; the owner decided users mark rows and write rules, and the inbox proposes the rule a mark implies, gated like every rule (decision 67's visible, rejectable proposal instead of a hidden memory). An explicit flag rather than accepting the path as a category keeps `equity.securities` out of every category namespace — the one place it is chosen says so. Hand-tracked accounts are refused because their trades are position events whose cash links the row (decision 103): a mark there would move cash without shares and slip past the double-count probe. The read-only rule moves from "has a system leg" to "a recorded trade holds it", so a person's own mark is as reversible as any category while the cash and the shares of a recorded trade still move together. The true-up exists because a feed that drops a buy row leaves the account above the broker by exactly that amount and no category fixes cash; computing it from the same fetch's balance and holdings, and refusing anything stale, partial, unpriced or from another fetch, keeps it from chasing market moves or double counting; booking it to `equity.securities` keeps it out of spending and income, a system leg keeps every automatic pass away from it, the review set and the register label keep it visible, and the per-account switch covers a broker whose balance and holdings do not agree. |
 | 120 | *(amended by 129: an overlay account's `low`/`high` rank every day its reported balance moves, not the sampled points; `/balance/series` no longer carries the overlay in `opening`)* **The admin chart reads the REPORTED balance per sampled day, not the postings series** (issue #594, §3.5/§8; builds on 51): `GET /accounts/{id}/balance/history` (read scope) samples `[start, end]` with `core.sampling.sample_dates` on its own ladder (`networth.CHART_INTERVALS_DAYS`, cap `CHART_MAX_POINTS` = 400: a year is daily, five years weekly) and values each date with `networth.account_balance_series`, so every point is the balance the account header, MCP `balance_history` and net worth report — holdings added for brokerage, valuations for loans. `range` (1m, 3m, 6m, ytd, 1y, 5y, all) names a window ending on the ledger day; explicit `start`/`end` win. `start` clamps forward to `networth.account_first_activity` (first running-balance row, holdings snapshot or valuation). `change`, `change_pct` and `low`/`high` are computed server-side in Decimal: a postings account ranks every active day (`window_extremes`, decision 63); an overlay account ranks the sampled points, because its value also moves on days with no posting. | `/balance/series` is the per-change postings history (decision 51) and carries the overlay only in `opening`, so a chart drawn from it shows a brokerage account's cash alone and a loan's postings instead of its valuations. Reusing the one series function keeps the chart and every other surface on one answer. A REST read is not token-budgeted (guardrail 6 governs MCP), so the chart can be daily for a year where `balance_history` stops at 31 points. The server does the arithmetic so the SPA never adds or divides money (guardrail 1); the SPA turns strings into numbers only for pixel positions. |
-| 121 | **The admin holdings table is computed on the server, and its totals count only lines whose gain is known** (issue #595, §8): `GET /accounts/{id}/holdings/summary` (read scope, brokerage only) returns the newest set (`latest_holdings`, feed or manual) with per line the unrealized gain (`core.unrealized_gain` on the value less any cash in transit, decision 104; none for a cash-only carrier row), its percent of cost basis, and its weight as a share of `total`; plus `cash` (the postings basis of `reported_balances`), `market_value`, and `total` = cash + market value, which is the reported balance (decision 50). `cost_basis`/`unrealized_gain`/`gain_pct` total only the lines whose gain is known; flags (`stale_price` per decision 89, `no_price`, `unpriceable` per decision 92, `value_out_of_range`) mirror MCP `list_holdings`. Lines are largest first. | A feed account had no holdings view in the admin UI at all, and the Positions tab exists only for hand-tracked accounts. Gains, percentages and weights are arithmetic on money, which the SPA never does (guardrail 1). Totalling only known gains is what keeps a feed line without a basis from reading as a 100% gain; the market value still totals every valued line so the table ties out to the balance. |
+| 121 | **The admin holdings table is computed on the server, and its totals count only lines whose gain is known** (issue #595, §8): `GET /accounts/{id}/holdings/summary` (read scope, brokerage only) returns the newest set (`latest_holdings`, feed or manual) with per line the unrealized gain (`core.unrealized_gain` on the value less any cash in transit, decision 104; none for a cash-only carrier row), its percent of cost basis, and its weight as a share of `total`; plus `cash` (the postings basis of `reported_balances`), `market_value`, and `total` = cash + market value, which is the reported balance (decision 50). `cost_basis`/`unrealized_gain`/`gain_pct` total only the lines whose gain is known; flags (`stale_price` per decision 89, `no_price`, `unpriceable` per decision 92, `value_out_of_range`) mirror MCP `list_holdings`. Lines are largest first. | A feed account had no holdings view in the Purser UI at all, and the Positions tab exists only for hand-tracked accounts. Gains, percentages and weights are arithmetic on money, which the SPA never does (guardrail 1). Totalling only known gains is what keeps a feed line without a basis from reading as a 100% gain; the market value still totals every valued line so the table ties out to the balance. |
 | 122 | **A person creates the agent's token, and how it reaches the agent is that person's choice** (issue #582, §9; no schema or API change): the admin mints the token in the wizard or on Settings -> Agents & API (decision 52 stands); the page and the setup guide offer two equal ways to hand it over, the per-client steps on the agent's machine or a paste to the agent, each with one sentence on what it means, and steer to neither. No request-and-approve flow, no token minted from the host's command line and no OAuth authorization server are built. | The person is already in the wizard when the token step comes up, so creating it there keeps the one moment at which a human grants an agent access and needs no new surface. A request-and-approve flow would add an unauthenticated endpoint and the risk of approving the wrong request to save one paste; a host command would remove the approval. Where a `read + write` token is kept is the owner's call: it is revocable, carries no `admin`, and is only usable where Purser answers, which is the machine itself or the home network (decision 117). The guide therefore discloses that a pasted token is kept in the conversation and sent to the model provider, and does not forbid it. |
-| 123 | **A bank-fed account starts from the bank's reported balance: one system entry against `equity.opening_balances`, derived by Purser, which gives way when older history arrives** (issue #585, migration 0059, §3.1/§7.5/§10; amends 61's "never an importer side effect" for this entry only; owner-approved 2026-11-22): `account_starting_balances` (one per account: the fetch, the bank's figure, the two ledger sums when it was set, basis, horizon, amount); `amount = reported - before(basis) - rows dated before the horizon`, dated the day before the earliest row; the map form asks for it by default on a new account (`MapRequest.starting_balance`, off in the API), `POST`/`DELETE /accounts/{id}/starting-balance` and MCP `set_starting_balance`; `reseat` after every sync, backfill, refetch, replay, manual import and mapping; refused on a reconciled account that differs from the bank; audit `account.starting_balance`, event `account.starting_balance_set`. | The setup guide had the agent read the bank's figure and derive three arguments for `reconcile_account` by rule (the bank's date, a sign flip for a card, the basis), skip an account whose bank dates its balance a day ahead, and ask the human to import older history first, because a later import put the account off again: guardrail 6 forbids designing a tool that makes an agent do arithmetic, and the card path was the one a wrong sign doubles. It also booked the whole pre-history balance as an expense-category plug dated the day of setup, so a balance series jumped that day and a reconciliation claim existed that no statement backed. A starting balance is a different fact from a reconciliation: nobody states it, it is what the feed cannot deliver. Deriving it in Purser removes every argument; dating it before the first row makes history read right; booking it to a system equity account keeps it out of income and spending, and reuses the exclusions decision 103 built; keeping the facts it was derived from lets it yield to older history by exactly the rows that arrive, so history can be imported at any time and no balance from the feed's first row on ever moves. That automatic change is the amendment to decision 61: it is confined to this entry, to rows dated before the horizon and to a basis the drift check learned before any reconciliation; an in-window row still surfaces as drift, and a statement claim is still only ever written by a person or an agent acting for one. Asked for in the form rather than defaulted in the API, so a mapping made by an API client or a test does exactly what it did; refused rather than forced on a reconciled account, whose claim it would silently invalidate. Decision 119's brokerage true-up is the precedent for a visible, system-origin entry that Purser derives from the feed's balance and keeps in step. |
+| 123 | *(amended by 183: a feed-holdings brokerage account whose investment transactions arrive gets an opening cash, anchored on the broker's figure's day, reseated beside the starting balance)* *(amended by 174: a void of a posted row whose bank line the stored sums counted takes the row's amount out of them and keeps it on the void record, a restore puts back exactly that, and the entry is reseated in the same transaction)* **A bank-fed account starts from the bank's reported balance: one system entry against `equity.opening_balances`, derived by Purser, which gives way when older history arrives** (issue #585, migration 0059, §3.1/§7.5/§10; amends 61's "never an importer side effect" for this entry only; owner-approved 2026-11-22): `account_starting_balances` (one per account: the fetch, the bank's figure, the two ledger sums when it was set, basis, horizon, amount); `amount = reported - before(basis) - rows dated before the horizon`, dated the day before the earliest row; the map form asks for it by default on a new account (`MapRequest.starting_balance`, off in the API), `POST`/`DELETE /accounts/{id}/starting-balance` and MCP `set_starting_balance`; `reseat` after every sync, backfill, refetch, replay, manual import and mapping; refused on a reconciled account that differs from the bank; audit `account.starting_balance`, event `account.starting_balance_set`. | The setup guide had the agent read the bank's figure and derive three arguments for `reconcile_account` by rule (the bank's date, a sign flip for a card, the basis), skip an account whose bank dates its balance a day ahead, and ask the human to import older history first, because a later import put the account off again: guardrail 6 forbids designing a tool that makes an agent do arithmetic, and the card path was the one a wrong sign doubles. It also booked the whole pre-history balance as an expense-category plug dated the day of setup, so a balance series jumped that day and a reconciliation claim existed that no statement backed. A starting balance is a different fact from a reconciliation: nobody states it, it is what the feed cannot deliver. Deriving it in Purser removes every argument; dating it before the first row makes history read right; booking it to a system equity account keeps it out of income and spending, and reuses the exclusions decision 103 built; keeping the facts it was derived from lets it yield to older history by exactly the rows that arrive, so history can be imported at any time and no balance from the feed's first row on ever moves. That automatic change is the amendment to decision 61: it is confined to this entry, to rows dated before the horizon and to a basis the drift check learned before any reconciliation; an in-window row still surfaces as drift, and a statement claim is still only ever written by a person or an agent acting for one. Asked for in the form rather than defaulted in the API, so a mapping made by an API client or a test does exactly what it did; refused rather than forced on a reconciled account, whose claim it would silently invalidate. Decision 119's brokerage true-up is the precedent for a visible, system-origin entry that Purser derives from the feed's balance and keeps in step. |
 | 124 | **A scheduled run that never happened is run once when Purser discovers it, with no setting** (issue #584, §7.1; no schema change; owner direction 2026-11-22): a run the scheduler drops for lateness (`EVENT_JOB_MISSED`) is run once by a single catch-up, in registry order; at startup, the sync runs once (with the matching pass after it) when the latest slot before the process started has a non-disabled connection with no fetch and no recorded failure since. | A laptop is the common macOS host, and one asleep at 06:30 that woke more than an hour later got no sync that day, no matching and no word of it: `misfire_grace_time` (decision from #185) exists so a late job still runs, but past it the run was simply gone, and a scheduler started after a slot never knew of it. The owner asked for the plain rule: sync when a missed one is discovered, and once however many were missed. `coalesce` already folds a backlog into one run, so hearing the scheduler's own missed event needs no clock arithmetic and covers every job; the startup case has no such event, so it reads what is stored, and only the sync leaves any (a fetch time, a failure event). Counting a recorded failure as an attempt keeps a bank that needs a new login from being re-fetched at every restart, which would spend the Bridge's 24 fetches a day on deploys. No setting, because there is nothing a person would tune: the grace window already says when a run is late, and the answer to a missed run is always one run. |
 | 125 | **Privacy with agents is the agent's per-call choice: `withhold` on MCP and REST, nothing withheld by default, and the audit says when it was used** (issue #613, migration 0060, §3/§9/§10; amends 91): the two settings (`privacy_purchase`, `privacy_amount`) and the Settings card are removed, their rows deleted, and their env vars ignored with a startup warning. Every MCP tool and REST read route that emits payees, narrative or single amounts takes `withhold` (payee · description · amount); `include` keeps only `external_ids`. REST read routes declare their emits structurally (`disclose(...)`), are scrubbed centrally after serialization, accept payee references as inputs, and gain `POST /transactions/present`. Every integration call row records `{requested, withheld, identifiable}`, with the first and last as filterable columns. | The intended design was an option the agent turns on when a question does not need the details; the settings inverted it. Most financial questions need payees or amounts, so a default that withheld them was overridden on almost every call, and "by default" read as a guarantee. The agent knows the question; the audit shows what it chose and what was identifiable, on both surfaces. A cooperative aid, not a barrier, as before: scopes limit access. |
 | 126 | *(amended by 134: a line onto an account that already takes a feed needs `replace_feed` and admin)* **Agents map bank accounts, from a proposal Purser derives from what the feed states** (issue #583, §7.1/§9/§10; amends 100's "discovery and mapping stay admin" for mapping; no schema change; owner direction 2026-11-22): `feed/proposals.py` proposes name, type (with `type_basis` holdings \| name \| balance \| default, and `confident`), path and starting balance for every delivered account nothing takes, and `ignore` for the same account through a second login; `POST /connections/map-accounts` and MCP `map_feed_accounts` (write scope) answer the plan, or apply lines that name accounts by an opaque `ref`, as one all-or-nothing batch with an exact dry run; the admin form starts from the same proposal. | Mapping was the heaviest step a person had left in setup: one form per bank account, with a type nobody can change afterwards and a path to think up, while the agent that installed Purser could not help. The owner's direction was that agents should do it and that Purser should fill in what SimpleFIN already knows. The protocol states no account type, so the type is derived, and derived on the server: one rule for the person's form and the agent's plan, with the reason attached, instead of a client-side guess from the name alone or an agent inferring it from balances it is not shown. The bank's own word for the product comes first and holdings decide only when the name says nothing; where they disagree the proposal is marked unsure rather than resolved by rule, because the drill showed a rule either way is wrong for some bank. An opaque ref lets an agent name an account without the bank's id, and the plan needs no balance in it, so decision 100's withholding stands unchanged. Write scope, not admin, because it decides what is in the user's own ledger, as a category or a starting balance does (#436); connection management stays admin because it holds the bank credential. A batch rather than one call per account, so the agent shows the person one table and applies what they agreed to, and all-or-nothing so a half-applied plan never has to be explained. There is no undo, because removing an account is deliberately not an API operation (decision 33): the plan, the marked uncertainty and the dry run are the safeguard, and the tool says so. |
@@ -6455,33 +10374,71 @@ with no connected agent, or for nuances that surface between sessions.
 | 130 | **The brokerage true-up trusts the stored holdings set by its content, not its fetch; "split like last time" reads the payee's alias group** *(amended by 141: its un-split review-mark clause removed)* (issue #606, §3.1/§5/§7.4; amends 118 and 119; no schema change): `trueup._held_value` reads the snapshot set in effect on the fetch's UTC date and uses it when every row is a feed row on that date, its symbols are the fetch's, and each quantity and value equals the fetch's at the columns' scales (`NUMERIC(20,6)`/`(20,4)`, half away from zero, the fetch read by `importer.feed_holding`, the importer's own parser); otherwise it skips with `holdings_mismatch` (replacing `holdings_not_from_this_fetch`); a symbol the fetch lists twice stays `partial_holdings`, and the no-holdings and unpriced guards are unchanged. `splits._template_for`, `_splittable_bank_rows` and `_rejected_for_payee` match payee ids in `rules.alias_group` plus the payee itself, resolved at each sweep, so a split made under one descriptor is offered for rows under its aliases and a `counterparty` rejection covers the group; the fingerprint stays per row. The Remove split control asks first (an inline question, Keep split focused, Escape dismisses). | Decision 88 keeps one holdings set per date, so 119's provenance test (the set's `raw_fetch_id` is this fetch) could only pass for the day's first fetch: a deploy, a newly mapped account (its map re-import stores the set without a true-up) or the switch turned on mid-day waited up to a day, though a later fetch's balance and holdings agree with each other just as well. What 119 guards against is a balance split against holdings it did not come with; equal content is exactly that guarantee, and it holds for a set assembled from two fetches (a symbol bought mid-day is stored from the later fetch). Comparing at the stored scale with the importer's parser keeps a feed that sends finer figures from never matching its own set. A moved price still refuses, because the day's set keeps the morning value; storing a second set per day would change decision 88 for every reader. Payee memory and transfer_link scopes already read the alias group (decisions 46, 67) because a rename that consolidates a bank's descriptors must not silently disable what was learned; an exact-id template made a rename lose the split habit the same way. |
 | 132 | **The machine's other names are accepted by exact name: `PURSER_ALLOWED_HOSTS`; `PURSER_PUBLIC_URL` stays the one address Purser gives out** (issue #633, §9; amends 117's "one address"; no schema change; owner-approved 2026-11-22): `PURSER_ALLOWED_HOSTS` is a comma-separated list of host names or IP addresses, each optionally with `:port` (`purser/network.py`); the MCP Host/Origin guard (FastMCP's, fed in `purser/mcp/mount.py` in the SDK's `name` + `name:*` form) and the admin's cross-site check (`admin.auth.cross_site`) accept each name besides the public URL's host and the loopback names, the guard on any port, the origin check on the public URL's port or the one written with the name (http or https). Links, connection steps, the token page and the OIDC callback keep `PURSER_PUBLIC_URL`. Wildcards, schemes, paths and malformed names are refused when Settings load, and every role command then stops with one `error:` line naming the entry. The 421 names the address to use, the listed names and how to add the name the request used. The setup guide's home-network command writes the machine's address, its short name and `<name>.local`; Compose and the Helm chart pass the variable through. | One machine on a home network answers to its IP address, its name and `<name>.local` interchangeably, and a person (or a router's new lease) switches between them; "pick one name and use it everywhere" produced 421s that only a reconfiguration fixed (#581's onboarding analysis). Changing `PURSER_PUBLIC_URL` to each new name would move the OIDC callback and every link, so the canonical address and the accepted names are separate settings. The guard exists to stop DNS rebinding (a page on an attacker's name pointed at this machine), which a pattern such as `*.local` would let through, so only exact names are accepted. FastMCP owns the guard and switches the MCP SDK's own `TransportSecuritySettings` check off; Purser feeds it lists rather than adding a second guard, and FastMCP compares host names without ports, which is all DNS rebinding turns on. The Origin side keeps the port, because another program on the same machine is another site. The REST API still has no Host guard of its own: a rebinding page never holds the session cookie, which belongs to Purser's real name. |
 | 133 | **A local model is its own provider choice, declared by the user, with a model list, a connection test, a timeout and a stated disclosure** (issue #640, §9/§11; no schema change): `ai_provider` gains `local` beside `none`, `openai` and `anthropic`, on the OpenAI-compatible code path. `local` never uses `ai_base_url`'s hosted default: `PUT` and `DELETE /config` refuse (422) a change that would leave it there, and the call path refuses it as a configuration error. Its key is optional, and an explicit null `ai_api_key` override stores "no key", beating `PURSER_AI_API_KEY` (`DELETE` returns to it). `ai_timeout_seconds` (`PURSER_AI_TIMEOUT_SECONDS`, default 30, 5 to 600 through the API) bounds each request for every provider. Admin `POST /config/ai/models` lists the provider's models (`GET {base}/models`, Anthropic's `/v1/models`; 404 or 405 means no list) and `POST /config/ai/test` makes at most two requests, the list and one tiny completion through the categorizer's own path, to report reachable, authenticated, model listed and answered in the expected JSON, plus where the address resolves (this machine, the private network including 100.64/10, the public internet; a `local` provider on a public address gets a warning). Both take the card's unsaved values, fall back to the saved ones and store nothing; their messages are built from status codes, exception types and the host name, never the key, the URL's credentials or the provider's response body. The stored key goes only to the saved destination (#667): a check whose provider or base URL differs from the saved ones sends the request's `api_key` or no key, answers `key_sent` and says the stored key was left out, and its call row records `detail.ai_check` (provider, host and port without credentials or path, `key_sent`). `ai_providers.DISCLOSURES` states per capability what the prompt carries; `ConfigOut.ai_disclosure` serves it to the card, and a test pins its fields to the prompt builders' inputs and its sentences to the privacy page. One provider gate governs every AI capability (§11), so `local` is chosen once. Existing `openai` rows are untouched. | Purser could already reach a local server through `openai`, but nothing said so: the card led to the cloud (a hosted URL by default, an `sk-` placeholder) and no surface answered "does this leave my house?", which decides whether a self-hoster turns AI on at all. A separate value rather than a flag on `openai` keeps the defaults and the wording unambiguous and needs no migration: an existing `openai` install sends exactly what it sent, and choosing `local` changes only the wording, the default and the checks. Declared rather than detected, because the user's statement of intent is honest and works for names Purser cannot classify (a VPN host, split DNS); detection only warns, in the test where Purser resolves the address anyway, because a private address is no proof of privacy and a public one may be the user's own server. The test takes the form's values so a person can try an address before keeping it; the stored key stays with the saved destination, so a check cannot deliver it to an unsaved host (a person testing a LAN server before clearing a hosted key, or an admin token naming a collector), while moving it still takes a `PUT` that the audit records with the URL before and after (#667). Clear key stores a null override rather than deleting one, so a hosted key from the environment is never sent to a local server unasked. The disclosure lives in code beside the prompt builders and is pinned to them, so the card's sentence cannot drift from what the prompt contains. |
-| 135 | **Search runs over an in-process decrypted text cache, with one query grammar for the register's search box, REST `q` and MCP `q`; the token blind index is withdrawn** (issue #141, migration 0062, §3.1/§9/§10; amends 36's "decrypt-and-filter" and its token-index escalation; owner-approved defaults 2026-11-22): `purser serve` keeps each transaction's folded description, memos and payee name in memory (`purser/search/textcache.py`), never at rest; a search scans it for the matching ids and SQL applies everything else (freshness rules in §9); until it is built, and in a process without one, the same grammar decrypts row by row. The grammar (`core.search_query`, mypy strict): words and `"phrases"`, all found in the payee, the description or a memo, as substrings of folded text (accents, case and punctuation folded — `7-eleven` is `7 eleven` — and letters and digits of every script kept); `-` excludes; `payee:` `desc:` (`description:`) `memo:` look in one field; `payee:py_…`, or a bare reference, is exactly that payee (decision 91); `account:` and `category:` match account or category names or paths, a category's subtree included; `amount:` compares the magnitude of the row's account leg (the perspective account's under `account`, a split's own leg, else any account leg) as a Decimal: `42.10`, `>100`, `<=20`, `10..20`, `$` and thousands separators accepted, a sign refused in favour of `is:debit` / `is:credit`; `date:` a year, a month or a day, a comparison or a range; `status:` a list; `is:needs-review` `debit` `credit` (*amended by decision 141: `is:needs-review` replaces `is:unreviewed` / `is:reviewed`*). Clauses AND with each other and with the explicit parameters (contradictions answer nothing); an unknown `word:` is ordinary text; a field name one letter off, a malformed value or an unknown payee reference is a 422 or tool error naming the fix; an empty value is ignored as you type; no OR. Typo tolerance is opt-in per word (phase 2): `word~` (one word, three or more letters, no digits) also matches a row with a word one edit away (an insertion, deletion, substitution or adjacent swap; words with digits never count), found from the cache's vocabulary by generated spellings, or by comparing every word of a nearby length when the vocabulary's alphabet is large; and a one-word search that answers nothing returns `did_you_mean` (REST `SearchPage.did_you_mean`, MCP key present only then), the query with that word replaced by the vocabulary word one edit away found in the most rows — never to a caller withholding payees or descriptions, since it is a word of the ledger's text (declared under `description` in both surfaces' emits). The admin UI has a Search page over every account (`/search?q=`) beside the per-account register box. *Bounds (#698):* a query of more than 1,000 characters or 40 terms is a 422 or tool error, and `~` and `did_you_mean` take words of at most 32 letters (generating one-edit spellings costs about 2 × length × alphabet strings of that length); the cache generates none for a word no vocabulary word is within one character of in length. The response shape, the register order and the exact `total` are unchanged; an unscoped word now reaches payees and memos too, and `desc:` keeps the old scope. | Decrypting every candidate row measured 1.1 s at 50k rows and 4.7 s at 200k, and years of imported history are the scale users bring. The token blind index decision 36 planned as the escalation would have put per-row word HMACs at rest — word frequency and co-occurrence per transaction, joinable to dates and amounts, open to frequency analysis against known bank vocabularies — lost substring and phrase matching, and needed a backfill and a hook on every writer; an in-memory copy stores nothing new, keeps substring matching, and needs no writer hook because posted rows are immutable in the database and pending ones are few. Field scopes need no model, so they belong to every user rather than to an optional AI tier. One grammar keeps the register, REST and agents in step; magnitude plus direction is how people say amounts; an exact query keeps counts predictable. Folding keeps non-Latin letters, which `normalize_payee` (payee identity, rules) drops, so a search works in any script; rule text is still compared in `normalize_payee`'s form, which folding contains. |
+| 135 | **Search runs over an in-process decrypted text cache, with one query grammar for the register's search box, REST `q` and MCP `q`; the token blind index is withdrawn** (issue #141, migration 0062, §3.1/§9/§10; amends 36's "decrypt-and-filter" and its token-index escalation; owner-approved defaults 2026-11-22): `purser serve` keeps each transaction's folded description, memos and payee name in memory (`purser/search/textcache.py`), never at rest; a search scans it for the matching ids and SQL applies everything else (freshness rules in §9); until it is built, and in a process without one, the same grammar decrypts row by row. The grammar (`core.search_query`, mypy strict): words and `"phrases"`, all found in the payee, the description or a memo, as substrings of folded text (accents, case and punctuation folded — `7-eleven` is `7 eleven` — and letters and digits of every script kept); `-` excludes; `payee:` `desc:` (`description:`) `memo:` look in one field; `payee:py_…`, or a bare reference, is exactly that payee (decision 91); `account:` and `category:` match account or category names or paths, a category's subtree included; `amount:` compares the magnitude of the row's account leg (the perspective account's under `account`, a split's own leg, else any account leg) as a Decimal: `42.10`, `>100`, `<=20`, `10..20`, `$` and thousands separators accepted, a sign refused in favour of `is:debit` / `is:credit`; `date:` a year, a month or a day, a comparison or a range; `status:` a list; `is:needs-review` `debit` `credit` (*amended by decision 141: `is:needs-review` replaces `is:unreviewed` / `is:reviewed`*). Clauses AND with each other and with the explicit parameters (contradictions answer nothing); an unknown `word:` is ordinary text; a field name one letter off, a malformed value or an unknown payee reference is a 422 or tool error naming the fix; an empty value is ignored as you type; no OR. Typo tolerance is opt-in per word (phase 2): `word~` (one word, three or more letters, no digits) also matches a row with a word one edit away (an insertion, deletion, substitution or adjacent swap; words with digits never count), found from the cache's vocabulary by generated spellings, or by comparing every word of a nearby length when the vocabulary's alphabet is large; and a one-word search that answers nothing returns `did_you_mean` (REST `SearchPage.did_you_mean`, MCP key present only then), the query with that word replaced by the vocabulary word one edit away found in the most rows — never to a caller withholding payees or descriptions, since it is a word of the ledger's text (declared under `description` in both surfaces' emits). The Purser UI has a Search page over every account (`/search?q=`) beside the per-account register box. *Bounds (#698):* a query of more than 1,000 characters or 40 terms is a 422 or tool error, and `~` and `did_you_mean` take words of at most 32 letters (generating one-edit spellings costs about 2 × length × alphabet strings of that length); the cache generates none for a word no vocabulary word is within one character of in length. The response shape, the register order and the exact `total` are unchanged; an unscoped word now reaches payees and memos too, and `desc:` keeps the old scope. | Decrypting every candidate row measured 1.1 s at 50k rows and 4.7 s at 200k, and years of imported history are the scale users bring. The token blind index decision 36 planned as the escalation would have put per-row word HMACs at rest — word frequency and co-occurrence per transaction, joinable to dates and amounts, open to frequency analysis against known bank vocabularies — lost substring and phrase matching, and needed a backfill and a hook on every writer; an in-memory copy stores nothing new, keeps substring matching, and needs no writer hook because posted rows are immutable in the database and pending ones are few. Field scopes need no model, so they belong to every user rather than to an optional AI tier. One grammar keeps the register, REST and agents in step; magnitude plus direction is how people say amounts; an exact query keeps counts predictable. Folding keeps non-Latin letters, which `normalize_payee` (payee identity, rules) drops, so a search works in any script; rule text is still compared in `normalize_payee`'s form, which folding contains. |
 | 136 | **A card payment can be sized from the card's statement cycle: an optional closing day on the card, a payment setting and a later-months setting on the schedule, and a per-slot amount** (issue #674, migration 0063, §3.1/§6/§10; amends 56, 80, 85): `accounts.statement_close_day` (credit cards, 1..31, last day for a short month); `schedules.payment_amount` (`statement_balance`, `minimum_due`, `fixed`, `current_balance`), `later_estimate` (`statement_average`, `same_cycle_last_year`, `fixed`), `later_window` (1..24, NULL = 6), set together on a transfer schedule only; `instance_statements.minimum_due`. `purser.core.cycles` (pure, mypy strict) plans every unpaid slot; `purser.cycles` reads the card's posted history and its reported balance; `schedules.slot_amount` replaces the one-amount-per-schedule estimate wherever a slot is sized (materialize, refresh, resync, reset, projected slots, `occurrences._projected_amount`), and `schedule_estimate` reports the next unpaid slot. Bases `statement_close`, `cycle_projection`, `statement_average` and `same_cycle_last_year` join `AMOUNT_BASES`; MCP forecast events name the first two. `record_statement_balance` pays `statement_payment(schedule, statement)` (the minimum due, a capped fixed sum, else the balance) and returns `close_day_hint`; REST `GET /accounts/{id}/statement-cycle` and MCP `card_statement_cycle` suggest a closing day without applying it. The nightly refresh moves a slot exactly once its statement has closed, otherwise past 5% and 1.00. | One amount per schedule repeated across every future month is wrong both ways for a card: the current balance (decision 80's default) runs high because it holds charges made after the close, and a median of past payments runs low because it hides the large months, so a checking forecast beyond the next statement drifts by both errors across every card. A full-pay autopay pays the balance at the close less what was credited since, which the ledger can compute once it knows the closing day — and SimpleFIN supplies neither a statement nor a closing date. The closing day is the user's (or their agent's) setting because issuers differ; Purser only suggests it, from the user's own payments, never from built-in knowledge of an issuer. Statement-to-slot pairing by "the close between this payment and the previous one" needs no grace-period constant, so it holds under any issuer's or country's rules. The mean, not the median, sizes later months because over a long horizon only the mean sums to the money that leaves the account. Settings are options because people pay differently (in full, the minimum, a fixed autopay). The refresh threshold keeps a projection that drifts with every charge from writing an audit row per card per night, while a closed statement is a known figure and always lands exactly. |
 | 137 | **The price job also asks the provider for the zero-valued feed rows' tickers; a not-found that only those rows need is quiet** (issue #680, §8; extends 89 and 92, no schema change): `prices.all_needs` adds `feed_needs` to the manual positions' `fetch_needs`: for every normalized ticker of a FEED row `zero_valued_clause` holds for, dated on or before today (`overlay.priced_dates`; a symbol that is no ticker is never sent), each row's date as a one-day span widened by `core.needed_ranges` to the week before it, merged with the manual needs per symbol, then less `price_answered` as before. A symbol only feed rows need (`feed_only`) whose window the provider answers 404 records the whole window as answered (settled or not), is listed in the run's `not_covered` (`POST /prices/fetch`, the `price.fetch` audit row) and emits no `price.fetch_failed` and no `failed[]` entry; with a manual position needing it too, a 404 stays a failure. Stored closes re-value the feed rows through `overlay.first_revalued` and the watermark as before. | Some feeds send 0 for ordinary tickers a provider does price (an index fund, an ETF), and decision 92 left those to closes typed by hand every week although a provider was configured. Each zero-valued row is valued from the close in effect on its own date, so that date and the lookback before it is exactly what it needs; asking per date rather than one span from the first row keeps a symbol held twice years apart from fetching the years between. A plan-only collective trust is the common case decision 92 was written for and no provider knows it: failing it every day would bury real failures, while answering the window keeps it to one quiet request per new row date. |
-| 138 | *(amended by 140: lines carry `manual_price`, not `priced_by`)* **One Holdings view lists every open brokerage account's newest set, and each line says what priced it** (issue #684, §8, no schema change): `GET /holdings/portfolio` (read scope) is decision 121's `summarize` for every open brokerage account (largest total first), with the account's name, path and currency, totals per currency (market value, cash, total; never summed across currencies), and counts of `stale_price`, `no_price` and `unpriceable` lines. Each line adds `priced_by`: `institution` for a feed row with its own value (and its implied `price`, market value / quantity at `PRICE_QUANT`, computed on the server), the stored close's source for a zero-valued feed row (decision 92), the source of the close in effect today for a hand-tracked line when its date matches the line's (`manual`, a provider, or `feed` for feed-implied), and null for a line with no value. The admin UI's Holdings page renders it; Settings → Market data keeps the provider and the job's health and links there. | Users could not see in one place what they hold and where each value comes from, and read the provider page's short symbol list as broken pricing (#678). Reusing `summarize` keeps one rule for gains, weights and flags across the account card and this page. Money stays server-side (guardrail 1), so the implied price and every total are computed here, per currency because amounts in different currencies do not add. |
+| 138 | *(amended by 140: lines carry `manual_price`, not `priced_by`)* **One Holdings view lists every open brokerage account's newest set, and each line says what priced it** (issue #684, §8, no schema change): `GET /holdings/portfolio` (read scope) is decision 121's `summarize` for every open brokerage account (largest total first), with the account's name, path and currency, totals per currency (market value, cash, total; never summed across currencies), and counts of `stale_price`, `no_price` and `unpriceable` lines. Each line adds `priced_by`: `institution` for a feed row with its own value (and its implied `price`, market value / quantity at `PRICE_QUANT`, computed on the server), the stored close's source for a zero-valued feed row (decision 92), the source of the close in effect today for a hand-tracked line when its date matches the line's (`manual`, a provider, or `feed` for feed-implied), and null for a line with no value. The Purser UI's Holdings page renders it; Settings → Market data keeps the provider and the job's health and links there. | Users could not see in one place what they hold and where each value comes from, and read the provider page's short symbol list as broken pricing (#678). Reusing `summarize` keeps one rule for gains, weights and flags across the account card and this page. Money stays server-side (guardrail 1), so the implied price and every total are computed here, per currency because amounts in different currencies do not add. |
 | 139 | *(amended by 140: the API field is `skip_providers`)* **A second provider (EODHD), an optional fallback provider, and per-symbol aliases and price-by-hand** (issue #686, migration 0064, §3.1/§8; extends 89): `price_provider` and the new `price_fallback_provider` (env `PURSER_PRICE_FALLBACK_PROVIDER` + runtime setting, `none` default, never equal to the provider: 422) take `none` \| `tiingo` \| `eodhd`; `price_fallback_api_key` is a second standalone write-only secret like `price_api_key`. `EodhdProvider`: `GET https://eodhd.com/api/eod/{TICKER.EXCHANGE}?from&to&fmt=json&order=a`, key in `Authorization: Bearer`, the unadjusted `close` (never `adjusted_close`) through the same Decimal row parser as Tiingo; a bare symbol is `.US`, a one-letter suffix a share class (`BRK.B` → `BRK-B.US`), a longer suffix an exchange already; 404 not found, 402 `daily limit reached`, 429 `rate limited`, other non-200 refused. The source CHECKs on `security_prices` and `price_answered` accept `eodhd`. With a fallback: the provider's windows are the needs less what EITHER provider answered for good; a window the provider fails (any failure) is asked of the fallback less the fallback's answered ranges; the provider records no answered range for a window it failed (`handed_off`), and its not-found is not reported (any other failure is); the fallback stores and records as a provider does (decision 137's quiet not-found applies to it). `security_settings (symbol, price_by_hand, aliases jsonb provider→ticker)`: `REST GET /prices/symbols` (read), `PUT`/`DELETE /prices/symbols/{symbol}` (write, audited `price.symbol_settings`); an alias is passed to the provider as the ticker it asks for; a changed alias deletes that (symbol, provider)'s `price_answered` row; a `price_by_hand` symbol is left out of every fetch (`all_needs`); defaults delete the row. `POST /prices/test` takes `eodhd` and tests a stored key by provider (`stored_key`). *Amended by #698:* each stored key is bound to the provider it was entered for (non-secret app settings `price_api_key_provider` / `price_fallback_api_key_provider`, written with the key; a key needs its slot's provider chosen, else 422; a key stored before the binding is Tiingo's, an unbound fallback key goes nowhere) and `stored_key(name)` returns only a key bound to `name`, from either slot, so a provider change by Settings, `PUT`/`DELETE /config` or the environment never sends one provider another's key and a swap keeps each key with its provider; `price_api_key_set` means the selected provider has a key. `/prices/status` reports `fallback_provider`; `POST /prices/fetch` and the `price.fetch` audit row report `fallback` and `fallback_skipped`. | Tiingo leaves non-US listings and some funds to hand entry; EODHD covers them with an unadjusted close and a header key, and its terms allow a non-professional user to store data for private use (researched 2026-11-23; Massive's 30-day deletion clause, Alpha Vantage's URL-only key and the free tiers of the rest ruled them out). The owner decided a keyless option is not needed (#626 closed). A fallback lets a household keep Tiingo for US tickers and reach the rest without hand entry; requiring some provider's answer before a window counts as done keeps one provider's coverage gap from hiding dates the other could price. Aliases are per provider because the providers spell tickers differently, and clearing answered ranges on a change is what makes a corrected alias take effect for dates already asked. Price-by-hand stops a ticker no provider carries from costing a request (and, on EODHD's free plan, a twentieth of the day's budget) every run. |
-| 140 | **One user-facing vocabulary for holdings, and only a manual price is labelled** (issue #689; amends 138, 139 and #678's status counts; no schema change): an account's holdings come **from SimpleFIN** or are **entered in Purser** in every user-facing surface (admin UI, docs, MCP tool descriptions, REST descriptions, error messages); "hand-tracked" and "tracked by hand" are retired terms (`scripts/retired-terms.txt`). Internal names stay: `holdings_source` `feed` \| `manual`, the column `security_settings.price_by_hand`. `GET /holdings/portfolio` lines drop decision 138's `priced_by` for `manual_price` (true when the price in effect is a `manual` close, including one valuing a zero-valued feed row); the Holdings page shows no price origin, only a **manual price** tag. The symbol-settings API field is `skip_providers` (stored as `price_by_hand`; the audit row says `skip_providers`); the UI calls it "Don't fetch prices for this symbol". `GET /prices/status` drops `accounts`; Settings → Market data opens with one sentence: Market data prices the holdings of every account that isn't connected through SimpleFIN, and SimpleFIN accounts are valued by the bank. | The owner found "tracked by hand" (an account whose holdings are entered, then priced by Market data) and "priced by hand" (a symbol that really is priced manually) indistinguishable, and the first was the normal case. One plain word per concept fixes it. Where a price comes from follows from the account (SimpleFIN → the bank, otherwise Market data), so labelling every line repeated what the account already says; the one fact a user cannot infer is a price someone typed. `priced_by`, `skip_providers`'s old name and the status counts were unreleased, so the renames break no published client. |
+| 140 | **One user-facing vocabulary for holdings, and only a manual price is labelled** (issue #689; amends 138, 139 and #678's status counts; no schema change): an account's holdings come **from SimpleFIN** or are **entered in Purser** in every user-facing surface (Purser UI, docs, MCP tool descriptions, REST descriptions, error messages); "hand-tracked", "tracked by hand" and "manually tracked" (#743) are retired terms (`scripts/retired-terms.txt`, whose gate reads the docs, the README, the agent skills and, through the generated catalog, MCP tool descriptions). Internal names stay: `holdings_source` `feed` \| `manual`, the column `security_settings.price_by_hand`. `GET /holdings/portfolio` lines drop decision 138's `priced_by` for `manual_price` (true when the price in effect is a `manual` close, including one valuing a zero-valued feed row); the Holdings page shows no price origin, only a **manual price** tag. The symbol-settings API field is `skip_providers` (stored as `price_by_hand`; the audit row says `skip_providers`); the UI calls it "Don't fetch prices for this symbol". `GET /prices/status` drops `accounts`; Settings → Market data opens with one sentence: Market data prices the holdings of every account that isn't connected through SimpleFIN, and SimpleFIN accounts are valued by the bank. | The owner found "tracked by hand" (an account whose holdings are entered, then priced by Market data) and "priced by hand" (a symbol that really is priced manually) indistinguishable, and the first was the normal case. One plain word per concept fixes it. Where a price comes from follows from the account (SimpleFIN → the bank, otherwise Market data), so labelling every line repeated what the account already says; the one fact a user cannot infer is a price someone typed. `priced_by`, `skip_providers`'s old name and the status counts were unreleased, so the renames break no published client. |
 | 134 | **Write scope maps a bank account onto an account that takes no feed; replacing an account's feed is an admin's explicit act** (issue #648, §7.1/§9; amends 126; no schema change): a mapping line onto an existing account that already has a feed (`connection_id`/`external_id`) is refused, naming that feed (the login and the bank's name for it, never its id, and whether the latest sync still lists it), unless it says `replace_feed: true` and the caller holds `admin`; such a line answers `replaces` (the dry run too). Every `account.map` audit row records the mapping it overwrote as `before`, on the admin form's path as well. | Decision 126 moved mapping to write scope for the delivered accounts nothing takes: placing a new account in the user's own ledger, like a category. Its target side was not limited, so a confused or prompt-injected agent could map a waiting bank account onto an account another bank already feeds: that account then stops receiving its own bank's rows and takes the other bank's, posted and immutable, and the replaced bank account drops back to waiting, silently (`new_account: false` was the only sign, where the admin form says "replaces its current feed"). #436's safety net is attribution plus reversal, and here there is no reversal: the rows that land in between leave only through the host's purge command, and removing an account is not an API operation (decision 33). Decision 100 kept mapping changes with an admin; 126 relaxed that only for what nothing takes, so replacing stays with the person who administers the instance, through the form or an admin token, with the flag making it deliberate rather than a by-product of naming a target. The legitimate case (a reissued card arrives as a new bank account) is rare and has a person at hand, since a mapping already needs their yes. Naming the feed in the refusal lets the agent explain what it found instead of guessing. |
-| 141 | **A transaction needs review only for a reason, read from the row: a bank-sync row with no category, or an unaccepted reconciliation adjustment; review marks are removed, and the AI classifier gets a confidence floor** (issue #694, migration 0065, §3.1/§3.7/§4/§9/§10/§11.1/§11.2; supersedes 47 and 82; amends 49, 61, 78, 80, 86, 103, 118, 119, 130 and 135; owner decision 2026-11-25): (1) *reasons.* `uncategorized` — a live chain head (`pending`/`posted`, unsuperseded, unreversed) with a posting on `expenses.uncategorized` or `income.uncategorized` (any leg or split line) whose lineage holds a feed row (`origin='import' AND source_fetch_id IS NOT NULL`, decision 45), walked back as `lineage.ancestry` walks (a correction to the row it replaced, else a one-sided row to the void one-sided row it carries on — a pending's posted successor, an unlinked clone; never a merge, an absorb or a matched expected); behind `review_uncategorized` (env `PURSER_REVIEW_UNCATEGORIZED`, runtime override, default true). `reconciliation_adjustment` — a live chain head with a posting on `expenses.reconciliation_adjustments` whose lineage holds an `account_reconciliations.adjustment_tx_id` with `adjustment_accepted_at IS NULL`; always on; wins when both apply. Never flagged: manual and agent rows, QIF/CSV imports, starting balances, true-ups, trade cash, value changes (`equity.revaluation`), merged transfers, `expected` rows, non-heads. (2) *one predicate.* `review.flagged_rows()` — `(id, reason)`, one self-contained recursive CTE bounded by the candidate heads — is evaluated by `needs_review` + `review_reason` (`uncategorized` \| `reconciliation_adjustment` \| null) on every `/transactions` row, `GET /transactions?needs_review=true\|false` (replaces `?reviewed=`), the search term `is:needs-review` (replaces `is:unreviewed`/`is:reviewed`), `GET /transactions/review-summary` (`total`, `uncategorized`, `reconciliation_adjustments`, `pending`, `agent_pending`, `oldest_date`, per account the same), `review_batch` (REST and MCP: `total`, `remaining`, rows of `id, date, account, payee, description, amount, status, reason, category, memories`; no guidance, context, flags, `locked` or escalated list), `describe()`/`whats_new`/the digest (`review: {needs_review, uncategorized, reconciliation_adjustments}`, headline "N transactions need review (X with no category, Y reconciliation adjustments)"). (3) *acceptance.* `account_reconciliations.adjustment_accepted_at TIMESTAMPTZ` / `adjustment_accepted_by UUID REFERENCES api_tokens` (a token FK, so an attribution anchor for `cleanup_sessions`, #473, derived from the ORM); `reconciliation.accept_adjustment` resolves the reconciliation from any row of the adjustment's lineage, refuses a non-adjustment (422) and an asset's value change (422), is idempotent (`created: false`), and audits `reconciliation.adjustment_accepted` (entity the account; reconciliation, adjustment and asked-about ids, optional ≤200-character note); REST `POST /transactions/{id}/accept-adjustment` (write), MCP `accept_reconciliation_adjustment` (write); reconciliation reads carry the two columns. (4) *confidence floor.* `ai_min_confidence` (env `PURSER_AI_MIN_CONFIDENCE`, runtime override, 0..1, default 0.7): `categorize.run` applies no model answer below it (counted `unresolved`, logged `categorize.below_min_confidence`); a bracket answer needs `max(BRACKET_MIN_CONFIDENCE, ai_min_confidence)`. (5) *removed, no deprecation:* `transaction_reviews` (with 0032's `carried_from`) and the `transactions_review_scope` index (0065 adds `transactions_superseded_by` for the walk), every mark/carry/inherit/copy path, the aged sweep (job `review.aged_sweep`, `review_max_age_days`, `PURSER_REVIEW_MAX_AGE_DAYS`), the server-side review pass (`ai_review`, `PURSER_AI_REVIEW`, `ai_providers.review_row`, its disclosure), escalation, the reviewer checklist (`review_guidance`), `POST /transactions/mark-reviewed`, MCP `mark_reviewed`, `reviewed_at`/`escalated_at` on rows. 0065 first carries a mark on an adjustment's correction chain (the deepest marked row: the live head's, else the original's) into `adjustment_accepted_at/_by` (`reviewed_at`/`reviewed_by`), then drops the table and deletes the `ai_review`, `review_max_age_days` and `review_guidance` settings rows; its downgrade recreates the table started silent (`backfill`), an accepted adjustment as an `explicit` mark. The two removed variables are in `config.REMOVED_ENV_VARS`. | The old flag measured **attention, not correctness**: a bank-sync row a user's own rule or payee memory had filed was as "unreviewed" as one with no category, because decision 47 let automation never mark, so the count grew with every sync and said nothing about what was wrong, and a sweep, an AI pass, escalation, a checklist and four carry paths existed only to manage that count. Every other real problem already has a home — transfer suggestions, the drift check and reconcile, schedules, the category provenance badge — and the two that did not are exactly the two reasons: a bank row nobody (and nothing) categorized, and a plug the user has not explained. Deriving both from the row makes the flag self-clearing and makes "who reviewed it" moot, so the side table, its posted-guard workaround and every copier go; storing only the acceptance (on the reconciliation, the record the decision is about) is the one human judgement that changes nothing in the ledger. The bank-sync test walks the lineage rather than reading the head because a correction's origin is its actor, not evidence of the root (#419): a person who edits a posted bank row's description must not make an uncategorized bank line vanish, while a QIF row a person corrected must not become a bank row; the walk is the same one transfer pairing already trusts, bounded by the few uncategorized and adjustment heads. The confidence floor is the other half of making "no category" meaningful: a guess below it would otherwise silently remove the reason to look. |
+| 141 | *(amended by 161: a row the model answered about below the floor is not sent again by the automatic pass until the provider or model changes)* **A transaction needs review only for a reason, read from the row: a bank-sync row with no category, or an unaccepted reconciliation adjustment; review marks are removed, and the AI classifier gets a confidence floor** (issue #694, migration 0065, §3.1/§3.7/§4/§9/§10/§11.1/§11.2; supersedes 47 and 82; amends 49, 61, 78, 80, 86, 103, 118, 119, 130 and 135; owner decision 2026-11-25): (1) *reasons.* `uncategorized` — a live chain head (`pending`/`posted`, unsuperseded, unreversed) with a posting on `expenses.uncategorized` or `income.uncategorized` (any leg or split line) whose lineage holds a feed row (`origin='import' AND source_fetch_id IS NOT NULL`, decision 45), walked back as `lineage.ancestry` walks (a correction to the row it replaced, else a one-sided row to the void one-sided row it carries on — a pending's posted successor, an unlinked clone; never a merge, an absorb or a matched expected); behind `review_uncategorized` (env `PURSER_REVIEW_UNCATEGORIZED`, runtime override, default true). `reconciliation_adjustment` — a live chain head with a posting on `expenses.reconciliation_adjustments` whose lineage holds an `account_reconciliations.adjustment_tx_id` with `adjustment_accepted_at IS NULL`; always on; wins when both apply. Never flagged: manual and agent rows, QIF/CSV imports, starting balances, true-ups, trade cash, value changes (`equity.revaluation`), merged transfers, `expected` rows, non-heads. (2) *one predicate.* `review.flagged_rows()` — `(id, reason)`, one self-contained recursive CTE bounded by the candidate heads — is evaluated by `needs_review` + `review_reason` (`uncategorized` \| `reconciliation_adjustment` \| null) on every `/transactions` row, `GET /transactions?needs_review=true\|false` (replaces `?reviewed=`), the search term `is:needs-review` (replaces `is:unreviewed`/`is:reviewed`), `GET /transactions/review-summary` (`total`, `uncategorized`, `reconciliation_adjustments`, `pending`, `agent_pending`, `oldest_date`, per account the same), `review_batch` (REST and MCP: `total`, `remaining`, rows of `id, date, account, payee, description, amount, status, reason, category, memories`; no guidance, context, flags, `locked` or escalated list), `describe()`/`whats_new`/the digest (`review: {needs_review, uncategorized, reconciliation_adjustments}`, headline "N transactions need review (X with no category, Y reconciliation adjustments)"). (3) *acceptance.* `account_reconciliations.adjustment_accepted_at TIMESTAMPTZ` / `adjustment_accepted_by UUID REFERENCES api_tokens` (a token FK, so an attribution anchor for `cleanup_sessions`, #473, derived from the ORM); `reconciliation.accept_adjustment` resolves the reconciliation from any row of the adjustment's lineage, refuses a non-adjustment (422) and an asset's value change (422), is idempotent (`created: false`), and audits `reconciliation.adjustment_accepted` (entity the account; reconciliation, adjustment and asked-about ids, optional ≤200-character note); REST `POST /transactions/{id}/accept-adjustment` (write), MCP `accept_reconciliation_adjustment` (write); reconciliation reads carry the two columns. (4) *confidence floor.* `ai_min_confidence` (env `PURSER_AI_MIN_CONFIDENCE`, runtime override, 0..1, default 0.7): `categorize.run` applies no model answer below it (counted `unresolved`, logged `categorize.below_min_confidence`); a bracket answer needs `max(BRACKET_MIN_CONFIDENCE, ai_min_confidence)`. (5) *removed, no deprecation:* `transaction_reviews` (with 0032's `carried_from`) and the `transactions_review_scope` index (0065 adds `transactions_superseded_by` for the walk), every mark/carry/inherit/copy path, the aged sweep (job `review.aged_sweep`, `review_max_age_days`, `PURSER_REVIEW_MAX_AGE_DAYS`), the server-side review pass (`ai_review`, `PURSER_AI_REVIEW`, `ai_providers.review_row`, its disclosure), escalation, the reviewer checklist (`review_guidance`), `POST /transactions/mark-reviewed`, MCP `mark_reviewed`, `reviewed_at`/`escalated_at` on rows. 0065 first carries a mark on an adjustment's correction chain (the deepest marked row: the live head's, else the original's) into `adjustment_accepted_at/_by` (`reviewed_at`/`reviewed_by`), then drops the table and deletes the `ai_review`, `review_max_age_days` and `review_guidance` settings rows; its downgrade recreates the table started silent (`backfill`), an accepted adjustment as an `explicit` mark. The two removed variables are in `config.REMOVED_ENV_VARS`. | The old flag measured **attention, not correctness**: a bank-sync row a user's own rule or payee memory had filed was as "unreviewed" as one with no category, because decision 47 let automation never mark, so the count grew with every sync and said nothing about what was wrong, and a sweep, an AI pass, escalation, a checklist and four carry paths existed only to manage that count. Every other real problem already has a home — transfer suggestions, the drift check and reconcile, schedules, the category provenance badge — and the two that did not are exactly the two reasons: a bank row nobody (and nothing) categorized, and a plug the user has not explained. Deriving both from the row makes the flag self-clearing and makes "who reviewed it" moot, so the side table, its posted-guard workaround and every copier go; storing only the acceptance (on the reconciliation, the record the decision is about) is the one human judgement that changes nothing in the ledger. The bank-sync test walks the lineage rather than reading the head because a correction's origin is its actor, not evidence of the root (#419): a person who edits a posted bank row's description must not make an uncategorized bank line vanish, while a QIF row a person corrected must not become a bank row; the walk is the same one transfer pairing already trusts, bounded by the few uncategorized and adjustment heads. The confidence floor is the other half of making "no category" meaningful: a guess below it would otherwise silently remove the reason to look. |
 | 142 | **A schedule may confirm its estimated occurrences within a tolerance, and a review card asks one plain question with an undo** (issue #705, migration 0066, §3/§5/§6; amends 86 and 108): `schedules.auto_confirm` (`ask` default | `within` an amount and/or a percent | `any`) with `auto_confirm_days` (0–5, default 3); the matcher settles a viable, non-ambiguous pair whose payee term is at least 0.8 when the rule covers its difference and its dates, recording `matches.auto_rule` and `decided_at`; every proposal records `review_reason`. REST `GET /matching/auto-confirmed` (read) lists rule confirmations of the last 7 days (1–90), `POST /matching/{id}/review` (write) sends one back to review (unmatch, then the same pair proposed with `review_reason = returned`), `POST /suggestions/{id}/undo` (write) takes back a match card's accept (the same path) or reject (the pair proposed again, the rejection forgotten). A slot whose rule confirmation a person undid is not rule-confirmed again, and a returned pair is settled only by a person. Setting a rule settles waiting proposals at once (`update_schedule` returns `auto_confirmed`). A match accept returns `auto_confirm_offer` for an `ask` schedule with at least two confirmed matches: the smallest of 1/2/5/10/25 % its last six differences fit, else only "any amount". The match card draft adds `schedule_id`, `posted_description`, `note`, `amount_estimated`, `reason`; its label is the payee, else a transfer's other account; the headline words the difference ("85.00 less than scheduled"). `GET /suggestions?sort=difference` puts the largest relative difference first. MCP `create_schedule`/`update_schedule` take `auto_confirm*`; a proposal starts at `ask`. The UI group is "Confirm scheduled transactions"; the card drops the source and score badges and snooze; the schedule form's "When it posts" sets this rule (`autopost_policy`, never enacted, is no longer offered). | Decision 108 made every estimated occurrence a question, and a detected schedule is estimated in both dimensions for good, so the inbox asked about every paycheck, utility bill, interest credit and card payment every time, although for those the amount is only known when it posts. Only confirmed matches feed estimates, so unanswered cards also froze the estimates. The person, not a heuristic, says which schedules vary on purpose and by how much; the guards keep what 108 protected — a rule never settles an ambiguous pair or a payee that disagrees, and every rule confirmation stays visible for a week with one-step undo, the "never unlogged, always reversible" stance of the transfer auto-link. Remembering an undone slot keeps a person's "not this" from being overruled by the rule that caused it. Wording the difference by magnitude ("less", "more") fixes the sign confusion of a positive variance on a payment. Snooze on a match card hid nothing that mattered: the proposal already counts as settled in the forecast (decision 76). |
 | 143 | **Tracking budgets: effective-dated targets on existing categories, measured against the ledger, prorated by days, with at most one active budget** (issue #706, migration 0067, §3.1/§3.8/§13; amends §13's "Budgeting/envelopes" non-goal; owner-approved 2026-11-28): `budgets` (one active by a partial unique index, never active when archived, names unique among unarchived regardless of case, `starts_on` a month's first day) and `budget_lines` (versions unique per budget, category and `effective_from`; monthly on a month's first day, yearly on January 1; `amount` NULL ends a line; optional twelve `month_amounts`). The version for a month is the latest on or before it; the version for year Y is the latest on or before Y-01-01, and a yearly line added mid-year is dated that January 1 and judged on the whole year. A period change takes effect on a January 1 only. A range's budget prorates each month or year by days (whole periods exact). Actuals read `reporting.category_legs`, shared with `spending_summary`; income reads money received positive. Totals count top-most lines; a parent reports "everything else"; over-allocation warns. Pacing (only when the period holds the ledger day) takes `scheduled_remaining` from the forecast's own enumeration (`schedules.forecast_items`, extracted from `forecast_account` unchanged; `ExpectedItem.schedule_id` names an occurrence's schedule). The suggestion rule: active in a third of the months or fewer ⇒ yearly at the trailing-twelve-month total, else monthly at the median month, the scheduled monthly equivalent (`schedules.monthly_cost`, shared with `list_recurring`) a floor for both. REST under `/budgets`; audit `budget.create\|update\|lines\|activate\|deactivate\|archive\|delete`; a category with a budget line cannot be deleted. *Amended in the #706 fix round (2026-11-28):* the **coverage rule** (a line's actual counts only on days it has a target in effect; its subtree's activity outside that is unbudgeted; rows name a shorter span with `covered_from`/`covered_to`); the **carve-out rule** (a line whose period differs from its nearest budgeted ancestor's, or that the ancestor does not cover throughout, is judged on its own, counts as top-most beside it, and leaves the ancestor's actual, scheduled bills and "everything else" on the days it covers; `over_allocated` only between lines of the same period); a line whose versions all lie ahead is upcoming, not current; the **suggestion rule** becomes monthly at the median when active in more than half of the complete months, else yearly at the last twelve complete months' total (annualized from fewer), never 0 for a category with activity, complete months starting with the first that begins on or after the first activity; **income** lines are `on_track` or `above_plan`, never `over`; totals are the sums of the rounded rows; lines given at creation default to the budget's start; an amount-only edit keeps seasonal amounts; a remove after an edit in the same period ends the line in place; the REST reads declare the MCP tools' disclosure (§3.8). *Amended in the #706 polish round (2026-11-28), after an agent walkthrough:* a copy defaults to its source's `starts_on`; restoring into a name another budget took is a 409 unless the same call renames; write answers echo per-line `changes`; `budget_status` and `suggest_budget` answer in compact rows (§10), with `budget_status` rows fitted to 3400 characters so a twenty-line budget (about 3200) is whole in one answer (#738; `suggest_budget` keeps the shared 1900). | The first build judged a line's budget over the months it had one but its actual over the whole window (a line added in November counted January's spending against two months of budget), let a yearly line inside a monthly one push the monthly line over and count twice, and suggested "monthly at 0.00" for a category active in five months of twelve. One rule each, in `core/budgets.py`, applied by every surface (month, year, range, history, the daily check, the MCP ranking), makes the numbers add up: every posting counts in at most one top-most line and none in a budgeted subtree is lost, and what is shown sums to what is totalled. Tracking (not envelopes) answers "how are we doing against plan" from the ledger Purser already keeps, with nothing to reconcile and nothing that can drift from it; cumulative views and yearly lines cover what rollover would. Effective-dated versions make an edit apply forward, so a month already judged keeps its number and the year to date stays honest. Dating yearly versions on January 1 gives a year exactly one version and makes "change between periods on January 1" a rule the data can state. Proration by days is the one definition that is exact for whole periods and additive for any split, so a range report and its pieces agree. Sharing the actual's query with `spending_summary` and the remaining-bills figure with the forecast's enumeration means three surfaces cannot tell a user three different numbers; a second projection would have drifted at the first edge case (overdue, skipped, settled pending confirmation). The median resists one large purchase; the scheduled floor keeps a new subscription from being suggested at zero or as a yearly line. |
 | 144 | **An accepted detected schedule is declared, not inferred** (issue #709, §6; amends 108): `occurrences.rule_states` gives an occurrence its amount and date states from the schedule's `amount_type`, `date_type` and statement-cycle sizing only; `source = detected` no longer makes both dimensions estimated, and a fixed schedule's amount basis is `fixed`, not `history`. Explicit evidence, overrides and statements keep precedence as before; existing occurrences follow on their next read. | Decision 108 kept a detected pattern inferred in both dimensions for good, so the certain tier could never settle a schedule a person had accepted: a subscription at exactly its amount on exactly its day asked for review every month, unlike the same schedule typed in. `source` is provenance only (#347); accepting the draft — its fixed or estimated amount and date — is the person's decision, which is the evidence 108 asked for. Historical inference still decides nothing while the pattern is a suggestion. A fixed schedule now behaves as a typed-in one does, including that the posted amount wins when payee and date agree. |
 | 145 | **The active budget's over-budget lines are an event once per category, period and level, a `whats_new` section, and a read view** (issue #706, migration 0068, §3.1/§3.8; amends 143): the daily job `budgets.threshold_check` (07:25 UTC) emits `budget.threshold` for the active budget's expense lines that are `projected_over` or `over` in their own period (`YYYY-MM` monthly, `YYYY` yearly), through `events.emit_once` keyed `{category account id}:{period}:{level}` — no budget id — and, for seven days into a new month, judges the previous month too; `over` suppresses a later `projected_over` for the same period. `whats_new.budget` collapses the window's events to one line per category and period, largest overage first, capped at three. `readmodel.v1_budget_month` gives the amount in effect per budget, category and month (yearly lines prorated by days, rounded half to even to 4 places) from January of the start's year through December of the year after the ledger day, pinned to `core/budgets.py` by a parity test. | The key names what the alert is about — the household's spending in a category and period — the way `asset.stale` and `forecast.shortfall` key on their account, so making a scenario active does not repeat what was already said; keying on the category's account id, not its path, survives a rename or a move. The cost is that a scenario switch or an edit that lifts a budget and is overrun again stays silent for that period; status and `whats_new`'s next period show it, and an alert that repeats on every edit is the noise this event exists to avoid. Income lines are excluded because more money than planned is not something to act on. Rows dated the last days of a month routinely post days later, so judging only the current month would never report the month they pushed over; the seven days match the pending re-match window. A projected warning after the line was already reported over says nothing new. The view stops at the end of next year because an open-ended line has no natural end, and a view must be finite; next year covers planning, and a later start widens it. Four places at half to even keep the stored scale and the house rounding (decision 92's holdings view), and twelve rounded months still total a whole-cent yearly amount. |
 | 146 | **A fixed amount that posts at a new price is told, asked or ignored, per schedule** (issue #715, migration 0069, §3/§5/§6): `schedules.on_price_change` (`alert` default | `ask` | `ignore`); runtime settings `price_change_min_amount` (1.00), `price_change_min_percent` (2), `price_change_confirm_after` (1–6, default 2) and `price_change_default`; suggestion kind `price_change` (accept sets the amount through `update_schedule`, reject dismisses that price); `recurring.price_changed` for fixed schedules (`fixed: true`); `matches.review_reason = price_changed` for `ask`; `price_change_offer` on a match accept; REST/MCP `on_price_change` on create/update and in `list_schedules`. | A fixed schedule settles in the certain tier whatever the amount (amount weighs softly, §5), and `recurring.price_changed` came only from estimated schedules, so a subscription's price rise was booked silently while the forecast and the radar kept the old price; `variance.threshold` needs 25%. An alert with a one-step update fixes what goes stale without a review card for every bill; the ledger is right either way. The threshold (the smaller of an amount and a percent) ignores currency and rounding cents; requiring agreeing repeats keeps a prorated month, a netted refund or a one-off fee from alerting, at the cost of one cycle's delay — settable to 1. The first charge a schedule ever had and amounts a person already knew never count. `ask` exists for bills a person wants to see before they settle. |
 | 147 | **Every MCP tool publishes a title and all four behaviour hints from one table; `readOnlyHint` is derived from the audit kind; `tools/list` is sorted by name; the server has a title and an icon** (issue #718, §10; no schema change): `purser/mcp/toolmeta.py` keys each tool's title and its destructive, idempotent and open-world hints by name, read by `audited_tool` at registration; a tool without an entry fails at import naming the entry to add, an entry without a tool fails a test; a `kind="read"` tool is published read-only, not destructive and idempotent, and a test calls every read tool against a seeded instance and finds no table changed but the audit log's call rows; destructive = a call can remove, void, reverse, replace or overwrite something recorded; idempotent = a repeat with the same arguments changes nothing more beyond the audit log, proven by calling each such tool twice; open world = the call itself reaches an outside system (only the SimpleFIN fetches). The title also goes in `annotations.title` for 2025-03-26 clients. `serverInfo`: title `Purser`, Purser's version (FastMCP's own version was sent before), the favicon as SVG and 32-pixel PNG `data:` URIs. | MCP defaults an unannotated tool to destructive and open-world, so hosts asked before every read. One table keeps the 76 decorator calls untouched (no merge conflicts across concurrent branches) while keeping the no-default structure of `scope` and `emits`; deriving read-only from the audit kind means it cannot drift from what the audit log calls a read. Strict hint definitions (a refreshed suggestion or another archived fetch is an effect) keep a host's automatic retry safe. Sorting replaces registration order, which an import change could move. Small data URIs because every 2026-era result repeats `serverInfo` in `_meta`. |
-| 148 | **One needs-attention read returns the Dashboard card's picture, with a link and the allowed actions on every item** (issue #719, §10; no schema change): `needs_attention` (read scope, three tiers) assembles the card's groups, titles, exact counts and item order from the same services the card reads (`purser/attention.py`; nothing new is detected), so an agent in a messaging app shows one message per item with buttons instead of rebuilding the picture from four reads and inventing labels. Every item has `url` (an absolute link from `PURSER_PUBLIC_URL` with ids only; the Dashboard gains the addressable locations `/?attention=<group>&card=<id>` and `/?attention=review&account=<id>&transaction=<id>`, which it forwards to the register filtered to the rows that need review: every link lands on `/`, since a browser loading `/accounts/<id>` directly reaches the REST route of that path) and `actions`, ready-made calls of existing tools only (`decide_suggestion`, `match` with `needs: [posted_id]`, `skip_instance`, `update_transaction` with `needs: [category]`, `accept_reconciliation_adjustment`), from one function, `attention.actions_for`. Labels are fixed phrases, the admin UI's button words ("Set category" is the one the register lacks: it edits a category inline), never a payee, description or amount; `Emits.skip` takes nested paths so withhold rewrites neither a label nor an argument. A kind with no entry degrades to headline and url with no actions; a new kind gets actions by one `SUGGESTION_ACTIONS` entry. Decisions no MCP tool carries out are left to `url`. The budget is 6,000 characters of compact JSON, above the summary tools' 1,900, because each item carries its link and calls and one read replaces several; a typical answer stays well under it, and when every group is busy each group gets its first item before any gets a second. `list_suggestions` gains `sort` so a group's `more` call pages in the card's order. | The card is the specification of what needs a decision; reading it once, with the decisions spelled out as calls an agent makes unchanged, keeps scope, audit and disclosure on the existing tools (no new write path) and gives every surface (a chat, the #720 widget) the same picture and the same words. |
-| 149 | **The Needs attention widget acts through the tools the answer names, and reads withheld details through an app-only tool** (issue #720, §10 presentation; no schema change): `needs_attention` carries `ui://purser/attention`; a click calls the action's tool with its arguments unchanged through the host's `callServerTool` (guardrail 11), so scope, audit and disclosure stay the tools' own and the widget decides nothing the agent could not. `needs` is met in the widget only for `category` (a picker fed by `list_categories`); anything else (`posted_id`) opens the item in the admin UI. Undo appears only where an existing tool undoes the decision (a category set in the widget); no undo tool was added. The model is told what was decided by group, id and label, the whole list each time because `ui/update-model-context` replaces the previous context. `attention_details(ids, account)` returns the withholdable fields of current items, at most 50 ids, from the same picture; it is declared `_meta.ui.visibility ["app"]`, kept out of the agents' tool guide, and is otherwise an ordinary read-scope tool with its own `emits`, audited like any read. | Visibility is the host's to enforce, not the server's: the MCP Apps specification makes a host hide an app-only tool from the model and refuse a widget's call to a model-only one, but the server cannot tell the two callers apart, and a host without MCP Apps (or without visibility) lists the tool to the model like any other. So it carries nothing a read token cannot already read with `needs_attention` itself; it only lets a person see what the agent chose not to, on hosts that keep it from the model. Undo through tools that exist keeps the widget from becoming a second write surface. |
-| 150 | **Agents subscribe to Purser's events through the MCP Events extension: poll over the `(at, id)` cursor behind a commit barrier, and Standard Webhooks delivery only to admin-allowed https origins** (issue #721, migration 0070, §3.1/§9/§10; extends 12 and 54): a FastMCP `ServerExtension` serves `events/list`, `events/poll`, `events/subscribe` and `events/unsubscribe` (no `events/stream`), advertised in `server/discover`'s `capabilities.extensions` and, through an outermost low-level middleware, as `capabilities.events` and `experimental["io.modelcontextprotocol/events"]` in `initialize` and `server/discover` for handshake-era clients and the webhook profile. The catalog (`purser/event_catalog.py`) declares per type its payload schema, filters (`account`/`category` path-or-beneath, `min_amount` as a decimal string on the amount's size, `kind`/`level` enums), amount keys and a projection; payloads are triage projections built at serve time (no names, descriptions or bank messages), scrubbed by the tools' privacy engine for `withhold`. Positions are `(at, id)` keyset cursors; every read stops before the start of the oldest transaction still open (`pg_stat_activity.xact_start`), because `events.at` is transaction start time and a late committer would otherwise land behind a cursor. Replay floor: the later of `maxAgeMs` and 30 days (`truncated` when it skipped events). Webhooks: `event_subscriptions` keyed by the derived `sub_` handle over (token, URL, name, canonical arguments); client `whsec_` secret (24-64 bytes); handshake per (token, URL), cached seven days, **admitted per token** (#740: at most 5 started per sliding minute and one in flight, failed ones counted, so varying the URL cannot buy unlimited signed POSTs; over the limit `ResourceExhausted` with `data.limit` `handshakes` or `handshake_in_flight` (another URL in flight for the token), each with `retryAfterMs`, and no outbound request; the slot is held until the subscription row is written, a parallel subscribe by the same token to the same URL waits for it (up to 15 s) and then finds the URL verified, and the holder re-checks verification before posting, so a client subscribing to several types at once sends one challenge) and **run on a capacity limiter of its own** (4 at once across tokens; the MCP layer runs subscribe's read and write steps on the shared worker threads and the POST between them on that limiter, so slow receivers can never exhaust the pool REST routes and tools share). The admission state is in memory per process like the sign-in throttle (decision 59): handshakes happen only in the process serving MCP, a restart clears it, and each API replica (the Helm chart with a separate worker) keeps its own count; lease 5 minutes to 7 days (24 hours default; `ttlMs: null` gets 7 days, never unlimited); 15-minute dual signing on rotation; deliveries in `webhook_deliveries` (one-of CHECK) with `webhook-id` `msg_<delivery id>` (not the event id), 5 attempts over about 15 minutes, 410/413 final, no redirects; the payload and refresh cursor never pass a pending event; the delivery job sweeps lapsed leases, revoked or expired tokens and sessions past their inactivity window (the same `token_is_live` rule `authenticate_token` applies; signed `terminated`), origins off the allowlist, subscriptions the catalog no longer serves (`retired`: the type is gone or the stored arguments no longer fit, `terminated` with NotFound/Unsupported) and unreadable rows (`faulted`). **Isolation from the admin webhooks** (review of #730): each cycle (`webhooks.run_cycle`) does the admin work first and commits it (late bills, fan-out, delivery of admin rows only), then `event_subscriptions.run_pass`, which has its own batch (50 attempts) and wall-clock budget (30 s; terminated notices too), commits each delivery on its own, runs each subscription in its own savepoint, and catches every failure: a payload that cannot be built fails its own delivery row, an event the filter cannot read is recorded as a failed delivery and passed, a subscription that cannot be loaded is ended `faulted` by a Core update. **Fair share** (#740): the pass takes due deliveries in turn, every token's next before any token's second and, within a token, every subscription's next before any subscription's second (window functions over the due rows; ties within a subscription, as from one fan-out, break on the event's `(at, id)`), so one token's backlog delays another's by at most one turn; after an attempt nothing answered (refused, timeout, TLS), the same token's other deliveries to that origin wait for the next pass untouched. Fan-out gives each token at most 200 new deliveries per pass and none while 1,000 of its deliveries wait, shared equally across its subscriptions (ceiling of what is left over those not yet served, most caught-up first so unused share passes to those behind; at most 100 each, none while 500 of its own wait). Caps only delay: a subscription's position stops before the first event it did not queue and the persisted cursor never passes a pending event, so nothing is skipped and no `truncated` is needed; a replay or a large import drains over several cycles. The admin webhooks' own fan-out and delivery are unchanged. A resubscribe after a lapsed lease replays from the client's cursor even over events an earlier lease had rows for (the upsert resets a non-pending row to pending), never silently. Each callback request has a 10-second overall deadline (asyncio over httpx, 5-second connect/read/write/pool timeouts) and reads at most 64 KiB of the answer; a terminated notice is sent only to an origin still allowed. Errors per the Final specification (-32023..-32027); a handshake-era request gets the draft's -32015 for `CallbackEndpointError`. Admin REST `GET`/`DELETE /events/subscriptions` and a Settings -> Agents & API card. | Purser never notifies a person; the person's agent does, and the Events extension is the standard way for an agent runtime to subscribe with filters and a resumable cursor. A home-network product cannot use "public addresses only" (the gateway is on a private address), so an admin-named origin list is the destination check, empty until someone opts in; poll needs no outbound traffic and works out of the box. Serve-time projections keep the stored event payloads and the existing webhooks unchanged while keeping MCP payloads minimal. The barrier closes the keyset's known gap without a schema change to `events`. Short, renewable leases bound abandoned subscriptions while rows persist across restarts, and the token as principal makes revocation end delivery. The handshake limit and limiter, and the fair share, answer the security review of #740: without them a `read` token could stall the API with slow handshakes or queue tens of thousands of deliveries ahead of every other agent; in-memory admission is enough because only the serving process handshakes, and a per-replica limit still bounds each replica's threads. |
-| 151 | **The person may choose to be asked before consequential writes: one setting, never by default, through MCP elicitation** (issue #722, §9; no schema change; new `app_settings` key `ask_before`): `never` · `when_supported` · `always`; the writes that ask are declared on their `audited_tool` registration (`dispose_asset`; `reconcile_account` when it would post; `set_starting_balance` set or remove; `save_budget` when activating replaces the active budget); an ambiguous account reference becomes a choice when the setting is not `never`; decline or cancel writes nothing and returns a plain result; the call row records `detail.ask`. Both protocol eras; the handshake era needs a back-channel, which the stateless endpoint does not have, so such a client counts as one that cannot ask. **How it sits with decision 90:** decision 90 says no token sets a ceiling on what the agent may do, and that stays true: `ask_before` is not on a token and limits no scope; every token keeps the same authority, and with `never` nothing observable changes. It is the person's own standing instruction about their own approvals, which they set and can change, the way they would tell an assistant "check with me before you close an account". The server asks; it never decides in the person's place, and the safety net is still attribution plus reversal. `always` refusing a client that cannot ask is the person declining to approve in advance, not a limit the server imposes. **A courtesy, not a security boundary** (#740): the answer is what the MCP client reports (on 2026-07-28 a client can compute a confirmation's key from the question), so it does not hold against a compromised agent runtime or a script holding the token, and the same writes are open to a `write` token over REST without asking; the call row records an answer with `reported_by: "client"`, and the admin UI's setting text, the how-to and the configuration reference say this plainly. | MCP elicitation reaches the person, not the model, so it adds a yes from the person without making the agent a proposer. Off by default because decision 90 rejected pre-approval as a default; a setting, not a per-call flag, because the agent must not be the one to decide whether its own writes are checked. No environment variable: it is a person's choice, not deployment configuration. Asking on the handshake era would need stateful HTTP sessions; the 2026-07-28 multi-round-trip result needs none. |
+| 148 | *(amended by 154: groups are the types and levels of `attention.TYPES`; `total` counts the problem and decide types, uncategorized only within its window; `agent_pending` is the `agent_proposals` type; item links open `/needs-attention?type=<type>&card=<id>`, and the old `/?attention=<group>` links map through `attention.LEGACY_KEYS`; the budget is 12,000 characters)* **One needs-attention read returns the Dashboard card's picture, with a link and the allowed actions on every item** (issue #719, §10; no schema change): `needs_attention` (read scope, three tiers) assembles the card's groups, titles, exact counts and item order from the same services the card reads (`purser/attention.py`; nothing new is detected), so an agent in a messaging app shows one message per item with buttons instead of rebuilding the picture from four reads and inventing labels. Every item has `url` (an absolute link from `PURSER_PUBLIC_URL` with ids only; the Dashboard gains the addressable locations `/?attention=<group>&card=<id>` and `/?attention=review&account=<id>&transaction=<id>`, which it forwards to the register filtered to the rows that need review: every link lands on `/`, since a browser loading `/accounts/<id>` directly reaches the REST route of that path) and `actions`, ready-made calls of existing tools only (`decide_suggestion`, `match` with `needs: [posted_id]`, `skip_instance`, `update_transaction` with `needs: [category]`, `accept_reconciliation_adjustment`), from one function, `attention.actions_for`. Labels are fixed phrases, the Purser UI's button words ("Set category" is the one the register lacks: it edits a category inline), never a payee, description or amount; `Emits.skip` takes nested paths so withhold rewrites neither a label nor an argument. A kind with no entry degrades to headline and url with no actions; a new kind gets actions by one `SUGGESTION_ACTIONS` entry. Decisions no MCP tool carries out are left to `url`. The budget is 6,000 characters of compact JSON, above the summary tools' 1,900, because each item carries its link and calls and one read replaces several; a typical answer stays well under it, and when every group is busy each group gets its first item before any gets a second. `list_suggestions` gains `sort` so a group's `more` call pages in the card's order. | The card is the specification of what needs a decision; reading it once, with the decisions spelled out as calls an agent makes unchanged, keeps scope, audit and disclosure on the existing tools (no new write path) and gives every surface (a chat, the #720 widget) the same picture and the same words. |
+| 149 | *(amended by 154: the widget shows the types, by level, and tells the model each decision by type, id and label)* **The Needs attention widget acts through the tools the answer names, and reads withheld details through an app-only tool** (issue #720, §10 presentation; no schema change): `needs_attention` carries `ui://purser/attention`; a click calls the action's tool with its arguments unchanged through the host's `callServerTool` (guardrail 11), so scope, audit and disclosure stay the tools' own and the widget decides nothing the agent could not. `needs` is met in the widget only for `category` (a picker fed by `list_categories`); anything else (`posted_id`) opens the item in the Purser UI. Undo appears only where an existing tool undoes the decision (a category set in the widget); no undo tool was added. The model is told what was decided by group, id and label, the whole list each time because `ui/update-model-context` replaces the previous context. `attention_details(ids, account)` returns the withholdable fields of current items, at most 50 ids, from the same picture; it is declared `_meta.ui.visibility ["app"]`, kept out of the agents' tool guide, and is otherwise an ordinary read-scope tool with its own `emits`, audited like any read. | Visibility is the host's to enforce, not the server's: the MCP Apps specification makes a host hide an app-only tool from the model and refuse a widget's call to a model-only one, but the server cannot tell the two callers apart, and a host without MCP Apps (or without visibility) lists the tool to the model like any other. So it carries nothing a read token cannot already read with `needs_attention` itself; it only lets a person see what the agent chose not to, on hosts that keep it from the model. Undo through tools that exist keeps the widget from becoming a second write surface. |
+| 150 | *(amended by 162: one rule for a row that does not decrypt, on every path; the findings listed under "Known, not fixed here" are fixed there, and a queued delivery whose event does not decrypt is passed after 24 hours and five attempts, not after five attempts)* **Agents subscribe to Purser's events through the MCP Events extension: poll over the `(at, id)` cursor behind a commit barrier, and Standard Webhooks delivery only to admin-allowed https origins** (issue #721, migration 0070, §3.1/§9/§10; extends 12 and 54): a FastMCP `ServerExtension` serves `events/list`, `events/poll`, `events/subscribe` and `events/unsubscribe` (no `events/stream`), advertised in `server/discover`'s `capabilities.extensions` and, through an outermost low-level middleware, as `capabilities.events` and `experimental["io.modelcontextprotocol/events"]` in `initialize` and `server/discover` for handshake-era clients and the webhook profile. The catalog (`purser/event_catalog.py`) declares per type its payload schema, filters (`account`/`category` path-or-beneath, `min_amount` as a decimal string on the amount's size, `kind`/`level` enums), amount keys and a projection; payloads are triage projections built at serve time (no names, descriptions or bank messages), scrubbed by the tools' privacy engine for `withhold`. Positions are `(at, id)` keyset cursors; every read stops before the start of the oldest transaction still open (`pg_stat_activity.xact_start`), because `events.at` is transaction start time and a late committer would otherwise land behind a cursor. Replay floor: the later of `maxAgeMs` and 30 days (`truncated` when it skipped events). Webhooks: `event_subscriptions` keyed by the derived `sub_` handle over (token, URL, name, canonical arguments); client `whsec_` secret (24-64 bytes); handshake per (token, URL), cached seven days, **admitted per token** (#740: at most 5 started per sliding minute and one in flight, failed ones counted, so varying the URL cannot buy unlimited signed POSTs; over the limit `ResourceExhausted` with `data.limit` `handshakes` or `handshake_in_flight` (another URL in flight for the token), each with `retryAfterMs`, and no outbound request; the slot is held until the subscription row is written, a parallel subscribe by the same token to the same URL waits for it (up to 15 s) and then finds the URL verified, and the holder re-checks verification before posting, so a client subscribing to several types at once sends one challenge) and **run on a capacity limiter of its own** (4 at once across tokens; the MCP layer runs subscribe's read and write steps on the shared worker threads and the POST between them on that limiter, so slow receivers can never exhaust the pool REST routes and tools share). The admission state is in memory per process like the sign-in throttle (decision 59): handshakes happen only in the process serving MCP, a restart clears it, and each API replica (the Helm chart with a separate worker) keeps its own count; lease 5 minutes to 7 days (24 hours default; `ttlMs: null` gets 7 days, never unlimited); 15-minute dual signing on rotation; deliveries in `webhook_deliveries` (one-of CHECK) with `webhook-id` `msg_<delivery id>` (not the event id), 5 attempts over about 15 minutes, 410/413 final, no redirects; the payload and refresh cursor never pass a pending event; the delivery job sweeps lapsed leases, revoked or expired tokens and sessions past their inactivity window (the same `token_is_live` rule `authenticate_token` applies; signed `terminated`), origins off the allowlist, subscriptions the catalog no longer serves (`retired`: the type is gone or the stored arguments no longer fit, `terminated` with NotFound/Unsupported) and unreadable rows (`faulted`). **Isolation from the admin webhooks** (review of #730): each cycle (`webhooks.run_cycle`) does the admin work first and commits it (late bills, fan-out, delivery of admin rows only), then `event_subscriptions.run_pass`, which has its own batch (50 attempts) and wall-clock budget (30 s; terminated notices too), commits each delivery on its own, runs each subscription in its own savepoint, and catches every failure: a payload that cannot be built fails its own delivery row, an event the filter cannot read is recorded as a failed delivery and passed, a subscription that cannot be loaded is ended `faulted` by a Core update. **Fair share** (#740): the pass takes due deliveries in turn, every token's next before any token's second and, within a token, every subscription's next before any subscription's second (window functions over the due rows; ties within a subscription, as from one fan-out, break on the event's `(at, id)`), so one token's backlog delays another's by at most one turn; after an attempt nothing answered (refused, timeout, TLS), the same token's other deliveries to that origin wait for the next pass untouched. Fan-out gives each token at most 200 new deliveries per pass and none while 1,000 of its deliveries wait, shared equally across its subscriptions (ceiling of what is left over those not yet served, most caught-up first so unused share passes to those behind; at most 100 each, none while 500 of its own wait). Caps only delay: a subscription's position stops before the first event it did not queue and the persisted cursor never passes a pending event, so nothing is skipped and no `truncated` is needed; a replay or a large import drains over several cycles. The admin webhooks' own fan-out and delivery are unchanged. A resubscribe after a lapsed lease replays from the client's cursor even over events an earlier lease had rows for (the upsert resets a non-pending row to pending), never silently. Each callback request has a 10-second overall deadline (asyncio over httpx, 5-second connect/read/write/pool timeouts) and reads at most 64 KiB of the answer; a terminated notice is sent only to an origin still allowed. Errors per the Final specification (-32023..-32027); a handshake-era request gets the draft's -32015 for `CallbackEndpointError`. Admin REST `GET`/`DELETE /events/subscriptions` and a Settings -> Agents & API card. **Held, not ended** (#735, migration 0073): a subscription the delivery job cannot read or judge (its URL, arguments or secret do not decrypt, or judging it raises anything but a database error) is no longer ended in that cycle. The sweep stamps `unreadable_since` (one audit row, `event_subscription.unreadable`) and holds it: fan-out and delivery skip it, its waiting deliveries wait untouched, and every cycle reads it again; the first cycle that reads it clears the stamp (`event_subscription.readable`) and delivery resumes from its position with nothing skipped. It ends as `faulted` only when it has been unreadable for 24 hours (`UNREADABLE_GRACE`). While the process's own key fails the encryption canary (`rotate-key` ran and the worker still holds only the old key) a decryption failure stamps and ends nothing, however long it lasts, and a delivery that meets one is not an attempt: a restart with the current key resumes everything. With a key that matches, a delivery whose subscription row or secret does not decrypt waits untouched for the sweep's verdict, and a delivery already queued whose event or payload does not decrypt counts a failed attempt (five, then abandoned). An admin can still end a held subscription (no notice). **A database error stays with its subscription** (#735): in the sweep and in fan-out a `DBAPIError` inside one subscription's savepoint skips that subscription for the pass (its position unmoved, judged and fanned out again next cycle) and the others proceed; only a lost connection or a transaction that can no longer be used fails the step. A repeatable error therefore delays one subscription, never all of them, and it shows: the row's `last_error` becomes `internal_error` and `failed_since` is set (by column; one audit row, `event_subscription.internal_error`, when it begins, not one per cycle), so the admin list and a renewal's `deliveryStatus` say the subscription is not being served; the first fan-out of it that succeeds in a pass without such an error clears both. It is not ended and not held: the 24-hour hold belongs to rows that cannot be read, and a database error can be transient or sit in one event's filter while the row itself reads fine, so the hold would be stamped and cleared in turn. A `terminated` notice is queued only after the savepoint that ended its subscription was released, never for an ending that did not hold. **Audit parity** (#735): a delivery the receiver accepts (2xx) writes one `read` call row, `mcp.events/deliver`, under the subscription's token, with the privacy record a poll of the same event writes (`mcp.events/poll`), in the transaction that marks the row delivered and with its completion record (`completion_point` `events_webhook`); retries write none, and a delivery never accepted writes none (the delivery log holds its attempts and last status). A row that cannot be written counts as a capture failure and never undoes the delivery. **Retention** (#735): `webhooks.prune_daily` (08:30 UTC) deletes, in batches, finished deliveries of both kinds (`delivered` or `failed`, the status and the age checked again by the DELETE itself, so a row a replay re-queued or re-delivered meanwhile stays) and ended subscriptions older than `PURSER_DELIVERY_RETENTION_DAYS` (30, the replay ceiling; floor 7, the handshake cache; env-only). Never a pending delivery, whatever its age; an admin webhook's rows only for events strictly before its `cursor_at` (its fan-out re-reads `>= cursor_at` and relies on the row to not send twice); a subscription only when ended for the whole retention, with no delivery row left, past its verified-callback window, and not while its handle's advisory lock is held (a subscribe or unsubscribe in progress). An agent subscription's finished rows are a log only: fan-out moves forward from the position, the watermark reads pending rows, and a replay inserts a pruned row exactly as it resets a kept one; a re-queued row takes the queueing time as `created_at`, so one replay goes out in event order either way. `events/unsubscribe` for a pruned subscription is `NotFound`. **The admin pass holds no transaction across its requests** (#735): `webhooks.process_due` reads its due list and commits, then per delivery reads what the request needs, commits, POSTs with no transaction open, and records the outcome under the row's lock in a transaction of its own (an overlapping cycle that got there first is left alone), so admin webhooks no longer hold back the barrier while they wait on receivers. An agent delivery's transaction still spans its one request (10 seconds at most). The callback request's event loop resolves names on an executor that is never waited for, so the 10-second deadline also covers a resolver that hangs. An unbuildable event's `failed` row is only ever inserted, never written over a row that records a real delivery. **Left out of #735, with the reason:** the `-32027` or `-32015` code for 2026-07-28 clients (waits on how real clients behave); a handshake limit shared by all API replicas (it would need the database; the per-replica limit is stated above); a token's handshake keeping its one in-flight slot while it waits for a handshake thread (only someone who can mint many tokens can fill that queue); a narrower barrier that counts only transactions holding an xid (it needs a guard for transactions that write later, and the proof that it loses no event is not small; committing the admin pass per delivery removes the one long holder Purser itself had). **Known, not fixed here, tracked in #757 (fixed by decision 162):** an event whose stored payload does not decrypt before fan-out stalls every subscription to its type at that position, and `events/poll` past it, without a bound (`_scan` raises); a subscription row whose URL or arguments the serving process cannot decrypt makes refresh, unsubscribe and resubscribe with the same key fail, also after it ended as `faulted`, until the prune removes it; an admin delivery whose event does not decrypt is retried for ever uncounted and can fill the pass's batch of 100; one unreadable event at or after an admin webhook's cursor makes `run_cycle` raise before the agents' pass; fan-out treats a decryption failure inside a projection as an unbuildable event and passes it for good, which can happen in a rotation window; the admin list does not show `unreadable_since` (a held subscription is visible in the log and the audit trail only). | Purser never notifies a person; the person's agent does, and the Events extension is the standard way for an agent runtime to subscribe with filters and a resumable cursor. A home-network product cannot use "public addresses only" (the gateway is on a private address), so an admin-named origin list is the destination check, empty until someone opts in; poll needs no outbound traffic and works out of the box. Serve-time projections keep the stored event payloads and the existing webhooks unchanged while keeping MCP payloads minimal. The barrier closes the keyset's known gap without a schema change to `events`. Short, renewable leases bound abandoned subscriptions while rows persist across restarts, and the token as principal makes revocation end delivery. The handshake limit and limiter, and the fair share, answer the security review of #740: without them a `read` token could stall the API with slow handshakes or queue tens of thousands of deliveries ahead of every other agent; in-memory admission is enough because only the serving process handshakes, and a per-replica limit still bounds each replica's threads. Holding an unreadable subscription (#735): ending one is permanent and the agent is not told, while a key the worker lacks is an operator's temporary fault, so a row that does not decrypt gets a day of retries instead of one cycle; the canary tells a fault of the process from a fault of the row, and the 24-hour limit keeps a row that is truly corrupt from being retried for ever. Retention equals the replay ceiling because a delivery row older than what a cursor can replay explains nothing an agent can still act on, and the events themselves stay. The audit row is written at acceptance, once, because that is the point an event was handed to the agent, as a poll's row is written when the poll returns it. |
+| 151 | **The person may choose to be asked before consequential writes: one setting, never by default, through MCP elicitation** (issue #722, §9; no schema change; new `app_settings` key `ask_before`): `never` · `when_supported` · `always`; the writes that ask are declared on their `audited_tool` registration (`dispose_asset`; `reconcile_account` when it would post; `set_starting_balance` set or remove; `save_budget` when activating replaces the active budget); an ambiguous account reference becomes a choice when the setting is not `never`; decline or cancel writes nothing and returns a plain result; the call row records `detail.ask`. Both protocol eras; the handshake era needs a back-channel, which the stateless endpoint does not have, so such a client counts as one that cannot ask. **How it sits with decision 90:** decision 90 says no token sets a ceiling on what the agent may do, and that stays true: `ask_before` is not on a token and limits no scope; every token keeps the same authority, and with `never` nothing observable changes. It is the person's own standing instruction about their own approvals, which they set and can change, the way they would tell an assistant "check with me before you close an account". The server asks; it never decides in the person's place, and the safety net is still attribution plus reversal. `always` refusing a client that cannot ask is the person declining to approve in advance, not a limit the server imposes. **A courtesy, not a security boundary** (#740): the answer is what the MCP client reports (on 2026-07-28 a client can compute a confirmation's key from the question), so it does not hold against a compromised agent runtime or a script holding the token, and the same writes are open to a `write` token over REST without asking; the call row records an answer with `reported_by: "client"`, and the Purser UI's setting text, the how-to and the configuration reference say this plainly. | MCP elicitation reaches the person, not the model, so it adds a yes from the person without making the agent a proposer. Off by default because decision 90 rejected pre-approval as a default; a setting, not a per-call flag, because the agent must not be the one to decide whether its own writes are checked. No environment variable: it is a person's choice, not deployment configuration. Asking on the handshake era would need stateful HTTP sessions; the 2026-07-28 multi-round-trip result needs none. |
 | 152 | **Topic how-tos are agent skills the MCP server serves from one source; the installable skill is generated from the same files** (issue #723, §10; no schema change; extends 77's tools-only fallback to skills): six skills in the Agent Skills format live in `purser/skills/<name>/SKILL.md` (`weekly-review`, `budgets`, `bills-and-card-statements`, `brokerage-holdings`, `hand-valued-assets`, `splits-and-paychecks`), ship inside the image, and are served by FastMCP's `SkillCatalogProvider`: the `io.modelcontextprotocol/skills` extension (SEP-2640: `skills/list`, `skills/get` on 2026-07-28 connections, files through `resources/read` at `skill://<name>/SKILL.md`, manifests with digest and size), the read-scope tool `read_skill(name)` (the file byte for byte through FastMCP's own read path, like `read_series`), and `describe`'s `skills` (name and description). Static text: no per-instance templating or gating, no prompts, no AI. What every session needs stays always loaded in the server `instructions` and `describe` (write or propose, privacy per call, decimal strings, never sum rows, the sync limit). `skills/purser/` is generated by `scripts/export_skills.py` from `scripts/purser-skill.template.md` (install, human-only steps, connect, the always-loaded conventions) plus the served sources (`SKILL.md` lists them; each is written beside it as `<name>.md`), drift-gated in the CI docs job; `tests/test_skills.py` (smoke set) fails when a skill writes a call to a tool that is not registered or an argument that tool does not take. The installable skill's version moves into `metadata.version`, since the specification allows no top-level `version`. The holdings skill is named `brokerage-holdings`, not "hand-tracked", per decision 140's vocabulary, and also carries reading holdings and the feed-holdings trade marks that had no other home. | The single skill file loaded about 250 lines of topic how-tos for every question, was versioned apart from the server and installed by hand, so an agent could follow instructions for a tool its Purser did not have yet, or miss one it had. Served skills load only when a task needs them and always match the server; the generated folder keeps today's install path working and cannot drift from what the server serves, because both come from the same bytes. The always-loaded rules are the ones a wrong guess costs data or privacy, so they stay where every client sees them. `read_skill` exists because gateways forward tools but not new protocol methods (77); a tool-reference test turns a renamed tool into a red build instead of an instruction an agent cannot follow. |
+| 153 | **Memories are removed** (issue #744, migration 0071, §3.6; withdraws 48 and §11.3): the tables `memories` and `memory_links`, the column `rules.memory_id`, the tools `list_memories` / `propose_memory` / `archive_memory`, the `/memories` routes, the `memories` key in `describe()` and `review_batch`, the classifier's note context and the Settings page are deleted. Existing notes are dropped, not exported. `payee_memory` (§11) is unrelated and stays | Nothing pulled the feature: no served skill read or wrote a note, the rule link was never wired and the hints and the §11.3 tier were never built. Its motivating examples are now schedules and rules (an annual bill, a transfer that is a contribution, the account a card is paid from), and an agent keeps its own memory. It was also the only free text Purser served back to agents, so scopes (90), privacy (#437, #613), key rotation and session cleanup each carried it. No export: the user base is too small to justify a migration path (owner decision, 2026-11-29). |
+| 154 | *(amended by 165: `sign_changes` joins the problem types after `reconciliation_adjustments`)* *(amended by #770, no new decision: the level `recommended` is titled Recommendations and keeps its key; every level has a help line in `attention.LEVELS`, in `GET /attention/summary` `levels[]` and in `needs_attention`'s `levels`; the headline says "Recommendations: …" and a narrowed one names a level by its title in lower case. The Dashboard preview shows one type at a time behind tabs, and its items are existing actions of the Needs attention page, none new to the product: the uncategorized type's per-account Open in register links now appear on the Dashboard too, and every account list in the preview puts the accounts with the most rows first)* **Needs attention sorts what it shows into types and levels from one table; only problems and decisions count, and uncategorized transactions only within a look-back window** (issue #750, §4/§10; amends 148 and 149; no schema change; new setting `attention_uncategorized_days`; owner decisions 2026-11-29): `attention.TYPES` is the one table of types — key, title, help line, level and what each holds — in order: `problem` `late_bills`, `reconciliation_adjustments`; `decide` `payment_variations` (kinds `match`, `price_change`), `possible_transfers` (`transfer_pair`), `uncategorized`, `agent_proposals`; `recommended` `recommended_schedules` (`schedule`), `category_rules` (`split`, `transfer_link`, `trade_rule`); `done` `confirmed_automatically`. Level titles: Problems, To decide, Recommended, Done for you; "Recommended" replaces "Suggested". A suggestion kind no type holds is its own type at `decide`, titled from the kind. `counted` = the problem and decide types; recommended and done report their own counts and never add to it. Uncategorized transactions count every flagged row (`count`) and add to `counted` only rows whose transaction date is the ledger day or one of the `attention_uncategorized_days` days before it (env `PURSER_ATTENTION_UNCATEGORIZED_DAYS`, runtime override, integer 1–3650, default 90; the day N days ago is inside). `GET /attention/summary` (read; `account`) returns `counted`, `uncategorized_days`, every level's `count`/`counted` and every type with key, title, help, level, `count`, `counted`, `kinds` (`{kind, count}` in the type's order) and `legacy_keys` (the old link keys that land on it), from count queries only (`matching.late_expected_count` and `rule_confirmed_count` count what `list_unmatched` and `list_rule_confirmed` list; the review reasons and the window are one statement over `review.flagged_rows()`). `needs_attention`: `groups` are the types with `level`, `help`, `count`, `counted`; `total` = `counted`, plus `levels`; the top-level `agent_pending` becomes the `agent_proposals` type (accounts with their pending-rows links, no items); the review group splits into `uncategorized` (with `days`) and `reconciliation_adjustments`, each with its accounts, and `by_reason` goes; a type of several kinds lists them in its order, each oldest first, with `kinds` (kind → count) and `kind` on every suggestion item, and `more` pages the first kind with items left (later kinds from offset 0); `kind` takes a type key, while `total` and `levels` stay whole-picture, so a narrowed headline leads with that type, its level and counts, then "Everything together: …"; the headline puts what counts first ("N items need attention (P problems, D to decide): …"), then "Recommended: …" and what was confirmed automatically; the response budget rises from 6,000 to 12,000 characters, because the types' fixed part (help lines, levels, three account lists) is about 4,750 characters when all nine are busy and the eight first items about 5,200, so the 6,000 left most types without their first item. Item and type links open `/needs-attention?type=<type>[&card=<id>]` (a path no REST route has, answered with the app); a row to review keeps its register link; links issued before (`/?attention=<group>&card=<id>`) resolve through `attention.LEGACY_KEYS` (`match`/`price_change` → `payment_variations`, `transfer_pair` → `possible_transfers`, `schedule` → `recommended_schedules`, `split`/`transfer_link`/`trade_rule` → `category_rules`, `auto_confirmed` → `confirmed_automatically`; `review` became three types, so its link opens the page unfiltered and names none in `legacy_keys`); `kind` accepts the old keys that became one type and refuses `review` naming the three. The review types' `more` is `review_batch` with the type's `reason` and `offset`, which `review_batch` (MCP and REST) gains so every row of a type can be paged. No card gains or loses an action; no decision path, audit entry, event or scope changes. | Ten groups named after mechanisms, four presentations and one count that drowned the rest told a person neither what was wrong nor what was optional. A type is what the person reads; a level only orders, colours and decides whether it counts, so it is never a verb to interpret. Counting only problems and decisions makes the number mean "this needs you"; a recommendation is still shown with its own count. Every uncategorized row stays listed, but counting years of imported history in the headline number made it meaningless after a first sync: counting by transaction date within a window keeps the number about what is new without hiding, marking or dismissing anything, so decision 141's single predicate stays the only test. One table on the server, read by the REST summary, the tool, the web app and the widget, keeps the words and the order from drifting; counts from count queries keep a number shown on every page cheap on a ledger with years of history. |
+| 155 | **Kubernetes with the Helm chart is a supported deployment, beside Docker Compose** (issue #763; amends 13, which called the chart experimental). Supported means tested at every release: `tests/e2e/run_helm_drill.py` installs the chart on a real cluster (kind) in a namespace that enforces the `restricted` Pod Security Standard and checks first-run setup and writes through `kubectl port-forward`, an agent's MCP read, a pod replacement, the worker split (exactly one scheduler), the enforced network policy, the bundled database and uninstall. The bundled database stays for evaluation only. Not covered, and said so in the how-to: ingress controllers, managed clusters, database operators and more than one API replica | People who run a cluster at home should not need Docker Compose beside it. The chart's defaults were already hardened and render-tested (#429); what it lacked was evidence from a cluster and a place in release qualification, so a regression could ship unnoticed. The drill supplies both in about three minutes on the machine that builds the candidate. |
+| 156 | *(amended by 158: the shipped compose files pass both forms of the key and Purser guards; a key file needs only an override file)* **A secret may come from a file its `_FILE` variable names, read once at startup in the settings model, and no failure on any path prints a secret** (issue #760, §9; no schema change): `PURSER_ENCRYPTION_KEY_FILE`, `PURSER_DATABASE_URL_FILE`, `PURSER_OIDC_CLIENT_SECRET_FILE`, `PURSER_AI_API_KEY_FILE`; the stripped content is the value; empty is unset; both forms set, or a missing, non-regular, unreadable, empty, non-UTF-8 or over-64-KiB file, stops every role command pre-bind with one `error:` line naming the variable and the path (and the uid when permission is denied), never content, and a value that cannot be a path is not echoed. The read is a `Settings` model validator (`purser/config_secrets.py`) raising `SecretFileError`, not `ValueError`; `Settings` has `hide_input_in_errors` and `repr=False` secrets, and the typer apps set `pretty_exceptions_show_locals=False`. No mode check on the file. The compose file and the Helm chart are unchanged. | A container's environment is readable by anyone with read access to the Docker API (`docker inspect`, `docker compose config`, dashboards, agent tooling), so the key could leak through one routine command; decision 89 already keeps the price-provider keys out of the environment for this reason. The explicit `_FILE` convention is what self-hosters know from the official Postgres image and gives actionable errors; pydantic-settings' `secrets_dir` was rejected because it maps files to settings by name with silent precedence and generic errors. Reading in the settings model (not in a separate step before it) means every way of loading settings, `.env` included, resolves files the same way and sees both forms; the custom exception keeps pydantic from attaching the whole settings dict (with the database password and the key) to a `ValidationError`, whose text quotes the start and end of its input even when shortened. A mode check would warn on every standard Kubernetes or Swarm secret (0644, 0444), so the docs recommend 0400 owned by UID 999 instead. The compose file is left as is because an override cannot lift its `${PURSER_ENCRYPTION_KEY:?}` guard, and changing the guard changes the first-run setup guide: a separate decision. |
+| 157 | **First-run setup needs a one-time setup code: stored encrypted, the same code printed at every start until the first administrator exists** (issue #657, migration 0072, §3.1/§9; owner-approved 2026-11-29; amends "complete setup before exposing a fresh instance", #429): `setup_code` holds at most one row while no user exists; `purser serve` creates it under the bootstrap lock and prints the code as one unconditional log line at every start; `POST /auth/setup` requires `setup_code`, compares it with `hmac.compare_digest` and and the row is deleted in the transaction that creates the first user (the administrator, or an SSO member provisioned before setup); a wrong code is `403` and audited without the code, and a per-address in-memory throttle (5 failures, sign-in's backoff) answers `429`, auditing the first refusal of each lockout only. 16 symbols of Crockford base32 (80 bits), as four groups of four; case, spaces, hyphens and look-alike letters are normalized away. The wizard's first step asks for the code and names the command that shows it; the setup guide has the agent read it from the log and hand it over with the address, and gains a start-over section for an install someone else set up first (a question, a read-only check that it holds no records, a saved copy, then the deletion, guarded to the Purser directory). No operator-chosen code, no CLI or environment bootstrap. | Until an administrator exists the setup route is necessarily unauthenticated, and the home-network setup the guide supports (decision 117) puts it on the network before the wizard; a page in the owner's browser can reach it by DNS rebinding even on a loopback-only install, because the REST API has no Host guard (decision 132). Both callers can reach the address and neither can read the log, so a secret printed only to the log separates the owner from them without a second channel: Jenkins' initial admin password and Jupyter's token are the precedents. Stored rather than per-process, because the chart runs several API replicas and the image runs `serve` and `worker` as separate processes; encrypted rather than hashed, because the guide's own home-network step recreates the container before the wizard and a restart must print a usable code, and regenerating on each start would let any replica or crash restart silently invalidate the code the person is typing. Encryption costs nothing in exposure: the code already sits in the log, and whoever holds the database and the key does not need it. 80 bits because the code is typed by a person or relayed by an agent yet can only be guessed online against one throttled route during a short window; the throttle is defence in depth, and it is per address so that a guesser elsewhere on the network cannot lock the owner out (it can where all clients share one address, for as long as it keeps guessing and at most 15 minutes after; that delays setup and nothing more). The line bypasses the log level because setup is impossible without it. Reordering the guide (wizard first, through an SSH tunnel) was rejected as harder for a non-technical person and no answer to rebinding; a Host check on every REST request was rejected because it refuses existing users who open the Purser UI at an unlisted name and, with the code in place, a rebinding page can neither complete setup nor use the session cookie afterwards. An operator-set code (an environment variable) was not added: it would be the one weak, reusable value in a flow that otherwise has none, and every automated first run has the log. |
+| 158 | **The shipped compose files pass the key in both forms, and Purser's startup error is the only guard for a missing key** (issue #768; amends 156's "the compose file is unchanged"; no schema change; option 1 of the issue, chosen there 2026-11-29 after the owner asked for the change): `docker-compose.yml` (`purser`) and `docker-compose.split.yml` (`worker`) pass `PURSER_ENCRYPTION_KEY: ${PURSER_ENCRYPTION_KEY:-}` and `PURSER_ENCRYPTION_KEY_FILE: ${PURSER_ENCRYPTION_KEY_FILE:-}`; an unset one reaches Purser empty, which is unset (156). A key file is an override file only: a `secrets:` entry with `file:`, the service's `secrets:` list (and `group_add` for a file kept by a non-root owner at 0440), and `PURSER_ENCRYPTION_KEY_FILE=/run/secrets/<name>` in `.env` in place of the key, which reaches the split file's `worker` too; an upgrade replaces the shipped files and touches none of these. Consequences: Compose no longer refuses to start without a key: `up -d` succeeds, `purser` exits with `error: PURSER_ENCRYPTION_KEY is not set (nor PURSER_ENCRYPTION_KEY_FILE); ...` and `restart: unless-stopped` restarts it until a key is set; the `PURSER_ENCRYPTION_KEY=keygen` placeholder for `docker compose pull`/`build`/`config --images` is gone from the setup pages, `.env.example` and the installable skill (a retired term), and the setup guide's troubleshooting row quotes Purser's line. No Compose-level guard (an `x-` field with nested interpolation, a sentinel value): every expression that fails when both are empty also writes the key somewhere new in the rendered configuration. Not changed here: the Helm chart (it passes the Secret as environment variables; `kubectl describe` does not print a Secret-sourced value, and a chart change needs the cluster drill), and the key file as the default for new installs. | Compose interpolates each file before merging overrides, so the `${PURSER_ENCRYPTION_KEY:?}` guard could not be lifted by an override (`!reset null` still fails on Compose v5.3.0), and keeping the key out of `docker inspect` meant editing one's own copy of the release's file and repeating it after every upgrade. Purser already refuses a missing key pre-bind with an actionable line, so the Compose guard only duplicated it, at the cost of a placeholder in every utility command of the setup guide. A Compose secret built from the host variable (`environment:`) was rejected for the default path: the file lives in the container's writable layer with no mount, so a container recreated outside Compose (an image updater) would start without the key. The price is a later failure for someone who forgets the key: a restarting container with Purser's message instead of Compose refusing to start, which the setup guide and the Compose how-to name. |
+| 159 | **A webhook receiver an agent asked for is approved with one click, or by a token with the admin scope; asking never allows it** (issue #781, migration 0074, §3.1/§9; extends 150, whose allowlist stays empty by default; owner decision 2026-11-29): a refused `events/subscribe` records the request in `event_callback_requests` (token, origin, count, first and last asked), the error's `data.approval` tells the agent it is `requested`, `dismissed` or `not_recorded`, Settings -> Agents & API -> Events lists the waiting requests with Allow and Dismiss, and the same three actions are admin REST routes. Allow adds the origin to the runtime `event_callback_origins` (carrying forward the environment's list) and removes every request for it; the agent subscribes again and the handshake of decision 150 runs as before. Bounds: 5 rows per token, printable ASCII origins of at most 300 characters, a 30-day lapse, rows deleted with their token. Rejected: allowing private or same-host addresses automatically, allowing a token's first verified receiver, and allowing on subscribe when the caller holds `admin`. | The list was the right check and the wrong chore: the agent had already sent Purser the address when it was refused, and the person was then asked to find the same address in the platform's documentation and reduce it to an origin by hand. Keeping the refused request removes the typing and keeps the decision. A default that allows without a person was rejected because the allowlist is the only thing between a `read` token and a standing feed of amounts, dates and account paths: an agent that has read a hostile memo or payee could subscribe a receiver of someone else's choosing, on the internet or, with any automatic rule for private addresses, at a path on a home device that accepts a POST. A verified handshake proves the receiver cooperates with the token, not that the person wants it. An explicit approve call, audited under the admin token that made it, is preferred to approving as a side effect of subscribing, so the audit log shows a decision and not a subscribe. The cap, the lapse and the ASCII rule exist because any `read` token can write these rows and a person reads them: a list an agent can fill, or a name written with look-alike characters, would turn a one-click approval into a way to be tricked. |
+| 160 | **The feed purge deletes only what the replay can rebuild, unless the operator says otherwise** (issue #786, §7; amends 45; no schema change): `purge-feed-rows` works out, for each row it would delete, whether the bank account that delivered it is the one feeding the account now, on that account's connection; a row from another bank account (the feed was replaced, decision 134, or the account takes no feed now) or from another connection is an **earlier feed's row**. The dry run counts them with their dates and a sample; `--yes` refuses, naming them, unless `--keep-earlier-feeds` (they stay, and only what a replay rebuilds is purged) or `--include-earlier-feeds` (they are deleted knowingly; the archive keeps them). The two flags exclude each other; `--since` narrows the set as before. Origin is read cheapest first: the row's fetch names its connection; on the current connection the row's stored date, amount (either sign, decision 43) and description recompute its keyed content hash under the current bank account, which proves it without the archive; a row that does not recompute (a second identical row, an edited pending, an earlier bank account) is looked up in the payload of the fetch that delivered it, one decryption per distinct fetch, with the importer's own hash recipe. A row whose identity moved on (a superseded pending, an unlinked original, #282) is judged by the row now carrying its hash. An account that never changed feeds purges exactly as before. The audit row records the choice and the count. | Decision 45 paired a purge that selects an account's feed rows by origin with a replay that re-imports one connection under the current mapping, and nothing connected the two: after a replaced feed the documented repair deleted the earlier bank account's history and re-landed only the new one's, with no warning in the dry run (#786). The rows survive in `raw_fetches`, but nothing re-derives them onto the account, so for the ledger they were lost. Refusing by default keeps the purge's promise that a replay restores what it removes; the two explicit choices cover the operator who wants the repair anyway (keep) and the one who wants that history gone (include), mirroring `--include-corrections`. Reading every archived payload would cost one decryption per fetch that delivered a row, which on years of daily syncs is thousands; the stored hash is keyed over exactly the facts the row keeps, so recomputing it is proof at the cost of one HMAC per row and the archive is opened only for what that cannot prove. Rebuilding an earlier feed's rows in a replay needs to know which bank account fed the account when: recording feed periods is #688's design, not this one. |
+| 161 | **Automatic AI categorization has a daily limit and asks each row once per model; a person or an agent can ask the model about chosen transactions** (issue #776, migration 0075, §3.1/§9/§10/§11.1; owner requirements 2026-11-29; amends 49 and 141): (1) *limit.* `ai_daily_limit` (env `PURSER_AI_DAILY_LIMIT`, runtime override, integer 0..10000, default 200) is the most rows the automatic pass (`categorize.run`: post-sync and `POST /categorize/run`) sends to the provider in one ledger day, newest first (transaction date, then creation time); the rest count `deferred` and wait for a later day; `0` sends none; rules and payee memory are not limited. The budget is read under `pg_try_advisory_xact_lock`, so overlapping passes cannot both spend it. (2) *memory.* `ai_category_asks` holds one row per provider answer (transaction, ledger day, provider, model, `trigger` auto \| request, outcome applied \| unchanged \| below_confidence \| no_answer \| refused, suggested path, confidence; no payee, description or amount). The automatic pass skips a row the current provider and model already answered about; a provider failure records and counts nothing. The day's count is the day's `auto` rows. (3) *on request.* `categorize.ask` behind `POST /categorize/ask` (write) and MCP `recategorize_with_ai` (write, `openWorldHint`), 1 to 100 ids, `dry_run`: the model is asked directly about rows with or without a category, the answer meets the same bars and refusals and travels the same paths, provenance adds `requested`, the limit does not apply, and each row answers `changed`, `unchanged`, `below_confidence`, `no_answer`, `refused`, `skipped` or `not_asked`; refused (422) without a provider and a model. (4) *shown.* `GET /categorize/status` adds `daily_limit`, `asked_today`, `remaining_today`, `waiting`, `unplaced`; the settings card shows them and what saving a hosted provider will send; the disclosure names both occasions. Each pass or call that asked anything writes one `categorize.ask` audit row. Not built: a "review queue only" switch (the limit, newest first, bounds what is sent and when) and batching several transactions into one request. | Saving a provider used to send every uncategorized row at the next sync, one request each, in one transaction, with no count shown first: an install that imported years of history paid for thousands of requests it never asked for, and a row the model could not place was paid for again on every sync, with `temperature: 0` giving the same answer each time. A limit per ledger day, newest first, makes the cost of turning AI on a number the person sets and sees, and serves today's bank rows before a 2019 import without a second switch to explain. Remembering the answer per provider and model is what makes the limit meaningful over days (the budget goes to rows not yet asked) and it is the smallest key under which a new answer can differ; the confidence floor is left out of the key because lowering it changes what Purser does with an answer, not the answer. The record keeps no narrative because it only has to answer "was this row asked, by what, with what result". The model was never asked about a categorized row, so a person who doubted a category had no way to get its opinion: the on-request route gives exactly that, for the rows named, through the same bars and paths, so nothing it writes is less reversible or less attributed than the pass's writes. It is not held to the limit because the person chose the rows and their number, and a count of 100 a call keeps one call's duration and cost in sight. |
+| 162 | *(amended by 184: an admin webhook with filters, or one that skips corrections, reads its events by an `(at, id)` keyset behind the barrier, bounded per pass, and judges each in its own savepoint, queuing one that does not decrypt as `match_pending`; such a row that then does not match is deleted)* **One rule for a row that does not decrypt, on every delivery path: hold while the process's key fails the canary; otherwise read each event on its own, retry it for a day and pass it with an audit row and a visible signal** (issue #757, migration 0076, §3.1/§9/§10; amends 150's held-not-ended rule and fixes the findings it listed as known). Agent fan-out and `events/poll` scan payloads still encrypted and open each event in its own savepoint; admin fan-out reads only `id`, `at` and `type`; so one event that does not decrypt (its payload, or a row its projection reads) never fails a scan. **The process's key fails the encryption canary:** `webhooks.run_cycle` does nothing at all (no late-bill events written under the wrong key, nothing fanned out, sent, counted, stamped or ended; log `webhooks.key_mismatch`), and the paths that can still meet it hold: fan-out stops the subscription before the event, the admin and agent delivery passes stop at the first unreadable delivery, `events/poll` stops before it (`hasMore: false`, nothing skipped), and a renewal refuses to rewrite anything. **The key matches:** fan-out queues the event as a pending delivery with `match_pending` (its filters could not be applied) and moves on; any delivery (agent or admin) that cannot be built because a value does not decrypt counts a failed attempt by column (`event_subscriptions.count_unreadable_attempt`, the one implementation), stamps `unreadable_since` (audit `event_delivery.unreadable` / `webhook.delivery_unreadable`, once), backs off 1, 2, 4, 8 minutes then hourly, and is passed (`failed`, the stamp kept, `skipped_at` set) only once it has been unreadable for `UNREADABLE_GRACE` (24 h) **and** tried `MAX_ATTEMPTS` (5) times (audit `event_delivery.skipped` / `webhook.delivery_skipped`, naming event and delivery ids, never the payload); `skipped_at` is set on exactly those rows, so a row failed for any other reason (its subscription ended, its token revoked) is never reported as skipped. A delivery that reads again clears the stamp and gets a fresh set of attempts; a `match_pending` row applies its filters first and is closed unsent (`failed`, not a skip, never deleted) when the event does not match. A `match_pending` enqueue rewrites only a `failed` row: a replay over an event the agent already received that has since become unreadable leaves the `delivered` row as it is (the #735 rule that a row recording a real delivery is never rewritten). The persisted cursor never passes a pending row, so nothing is lost while it waits; the deliveries behind it go out as usual. **A poll passes at once and names it:** `skipped: [{eventId, name, timestamp, reason: "unreadable", cursor}]` with `truncated: true`, the entry counting toward `maxEvents`; the `cursor` resumes just before that event, so the agent can read it again later; the poll's audit call row lists the skipped ids. **Signals:** a renewal's `deliveryStatus` gains `skippedEvents` (newest 10 passed events still in the delivery log) and, while the subscription is held, `active: false` with `heldSince`; the admin list (`GET /events/subscriptions`, Settings -> Agents & API -> Events) gains `held_since`, `failed_since`, `events_unreadable` (waiting) and `events_skipped`; an admin delivery's log row shows `unreadable_since`. **An agent can always end or replace its subscription:** subscribe, renew and unsubscribe load the row with its encrypted URL and arguments deferred (the handle is derived from the request's URL and arguments, so they are not needed to find it); a renewal under a matching key rewrites whatever of the URL, arguments, secret and previous secret does not decrypt from the request (the secret becomes the one sent, no previous kept; audit `after.repaired`), and the sweep then clears the hold. `run_cycle` also runs each admin step (late bills, fan-out, delivery) on its own, so a failure in one never keeps the agents' pass from running. Not changed: ordering, cursors, leases, replay and at-least-once for events that read (the property test in `tests/test_event_unreadable.py`); `GET /events` (admin REST replay) still fails a page that holds an event that does not decrypt. **By design, recorded by the review of #805:** during a rotation, a poll served by an API replica that still holds only the old key (its canary still passes) skips an event written under the new key at once, with a cursor back to it, where before it returned a retryable error; and the property test's wrong-key steps stop at the `run_cycle` gate, so the wrong-key branches inside fan-out and the delivery passes are covered by the example tests only. The migration's downgrade fails `match_pending` rows still waiting, since the older code would send them unfiltered. | #753 bounded a subscription row that does not decrypt but left the same fault on events stalling every subscription to their type and every poller without a bound, admin deliveries retried for ever and able to fill their batch, and a cycle that raised before the agents' pass. The canary is the only thing that tells "this process lacks the key" from "this row lacks a key": while it fails, holding is the only safe answer, and skipping the whole cycle also keeps a wrong-key process from writing late-bill events nobody else can read. While it passes, a row can still be under a key this process lacks (a rotation's first step restarted the API before the worker), so the bound is the day #735 chose for subscription rows rather than the 15 minutes of HTTP retries: a merely late restart loses nothing, a slow worker still tries five times, and a truly corrupt event is passed once, visibly. A poll is stateless and its caller holds the cursor, so passing at once with a cursor back to the event loses nothing and holds nobody up; a webhook agent cannot make that choice, so the server retries for it. Queuing an unreadable event before its filter is known, instead of holding the subscription, is what keeps it from blocking the events behind it; deleting the row when the filter later says no restores what fan-out would have done. Rewriting the stored values on renewal is safe because the handle proves the agent sent the same URL and arguments. |
+| 163 | **Forwarded headers are applied only from the proxies the operator names, by the app, and from none while `FORWARDED_ALLOW_IPS` is unset** (issue #784, §9; no schema change; owner-approved 2026-11-29; amends 59 and the forwarding note of 157): `purser serve` passes `proxy_headers=False` to `uvicorn.run`, so uvicorn applies nothing. The app's outermost middleware, `api.middleware.ForwardedHeaders`, runs uvicorn's own `ProxyHeadersMiddleware` with the `FORWARDED_ALLOW_IPS` list when that is set and non-empty, and nothing otherwise: `X-Forwarded-For` and `X-Forwarded-Proto` change neither the client address nor the scheme from any peer, 127.0.0.1 and ::1 included, until the operator names a proxy. Before applying, it records in the scope whether the connecting peer is on the list (`purser.peer_trusted`), which `GET /config/network` uses for `forwarded_trusted` (a client address found in the header does not prove trust: a browser on the proxy's machine puts the peer's own address there). It logs `forwarded headers ignored` once per process for the first request whose forwarded headers it did not apply, naming the variable and never an address or header value. The variable keeps uvicorn's name and syntax (addresses, networks, `*`), read from the process environment, so values set for Compose, the chart and the reverse-proxy how-to keep their meaning. A list that trusts every address (`*`, a `/0` network such as `0.0.0.0/0` or `::/0`) is accepted, since a person may mean it, but `purser serve` logs a warning at start naming what it allows and `GET /config/network` reports `forwarded_trusts_everyone` for Settings -> General to say the same. `GET /config/network` also adds `forwarded_allow_ips`, and Settings -> General gives a loopback proxy the plain variable (`FORWARDED_ALLOW_IPS=127.0.0.1`) with the warning that every local program can then claim any address. Breaking for setups whose proxy connects from loopback and relied on uvicorn's default: a native `purser serve` behind a reverse proxy on the same machine, and a pod whose sidecar proxy (a service mesh, an auth proxy) connects from 127.0.0.1; both see every visitor as 127.0.0.1 until the variable is set. | uvicorn's default (`proxy_headers` on, `FORWARDED_ALLOW_IPS` = `127.0.0.1,::1`) let any caller whose connection came from loopback pick the key of the sign-in throttle (59) and the setup throttle (157) with each request, and write an audit row per attempt (found by the #752 review). Applying the headers in the app rather than through uvicorn's options keeps the same code and list but knows the peer before it is replaced, which the report needs, and makes the rule hold under whatever runs the app with uvicorn's proxy handling off. Under Compose and the chart without a sidecar the peer is Docker's gateway or the ingress controller, never loopback, so their behaviour does not change: those that set the variable keep it, those that did not were already untrusted. Scheme handling does not regress behind an untrusted TLS proxy, because secure cookies, the OIDC redirect and links follow `PURSER_PUBLIC_URL`, and the cross-site check accepts the public and allowed origins whatever the request's scheme; only a browser without `Sec-Fetch-Site` at an unlisted name is judged by the http address, and FastAPI's trailing-slash redirect names an `http://` address, as on every untrusted Compose proxy already (documented, routing unchanged). A `PURSER_FORWARDED_ALLOW_IPS` of Purser's own was rejected: a second name for the same list would leave existing values half-working, and uvicorn already defines the syntax. Refusing `*` and `/0` lists was rejected (a lab behind a trusted network may mean it); saying so loudly was not. Detecting the proxy and trusting it automatically was rejected: a forwarded header is exactly what an attacker sends. |
+| 164 | **Passwords can be changed and reset through a one-time reset code that the person redeems on Purser's own page; the host command prints such a code; making someone an administrator needs an administrator's own browser sign-in** (issue #785, migration 0077, §3.1/§9; owner-approved build 2026-11-29; amended after the security review of PR #794, and after the release security review by #870): `POST /auth/password` changes one's own password with the current one, a person's own session only, under the sign-in throttle, ending every session of the user and issuing the browser a fresh one, and leaving an outstanding reset code valid; an administrator's own session issues a reset code for another user (`POST /users/{id}/password-reset`, 24 h, shown once) and `purser reset-password EMAIL` on the host issues one (1 h, printed to the command's stdout only, audited `via: host`); issuing replaces any earlier code in one upsert, ends the user's sessions and keeps the current password valid until redemption; `POST /auth/password/reset` (no credential) takes email, code and new password, throttled per client address only (fixed limit, its own instance), one uniform refusal, and spends the code with one `DELETE ... RETURNING` that must return the row before anything changes, then sets the password, ends every session and signs the browser in; every path that mints a session from a password or writes a hash locks the user's row after argon2 (sign-in `FOR SHARE`, the writers `FOR NO KEY UPDATE`) and re-checks the hash it verified (and a change its own session) before acting; an administrator cannot withdraw, or see in `GET /users`, a code for their own account; while a host-issued code is outstanding no administrator can withdraw or replace it, and only the host command (again, or `--cancel`) or its lapse ends it; codes reuse the setup code's generator and normalization (80 bits) and are stored as SHA-256 digests; API tokens survive every path; SSO-only accounts are refused everywhere and never given a password; `POST /users` refuses `role: admin` from any API token (breaking for a client that created administrators with a token); no MCP tool, event or setting. | The issue's requirement is that a sole administrator regains access without the database or the key, and that nobody but the person learns the new password. A code the person redeems meets both: the admin or host operator handles a short-lived, single-use code, never the password, and an agent helping a non-technical person can run the host command and relay the code exactly as it relays the setup code (decision 157) without ever choosing or seeing the password. Rejected: an administrator setting a password directly (the admin would know a password people reuse elsewhere); a host command that reads the new password from a prompt (it needs a TTY that `docker compose exec` from an agent often lacks, and the agent would type the password) or from an argument (shell history, `ps`); printing the code to the container log (logs are shipped and kept; the setup code is logged only because no other channel exists before an account does). Hashed rather than encrypted because nothing needs to print a reset code twice, unlike the setup code. Email plus code rather than code alone, so a code is bound to its account; one query and one constant-time comparison for every refusal keep the email from being an oracle. The code is spent by a conditional `DELETE ... RETURNING`, not a read then a delete, because the review showed two concurrent redemptions both succeeding and a withdrawn code still working mid-redemption; the row lock the statement takes serializes them. Per-address throttling only: with 80 bits the code needs no per-email count, and one let anyone who knows an email block that person's recovery indefinitely. A separate throttle instance because the person most likely to redeem a code has just locked sign-in out with old guesses. Sessions end at issue (an operator resetting a possibly-compromised account cuts the sessions off at once) and again at redemption (sign-ins made with the old password in between), while the old password keeps working until redemption so a mistaken reset locks nobody out; for the same reason a password change leaves the code alone, or whoever knows the old password could kill the reset. A change renews the caller's own session too, so a copied cookie from that browser does not outlive the change. Verify, then lock, then re-check, rather than holding the row lock across verification, because the release review showed a sign-in or a change that had verified the old password landing after a change or redemption (a live session, or the old password put back), and a lock held across argon2 would queue every sign-in to the account behind a writer and every writer behind the slowest sign-in; with the lock taken after verification, sign-ins share it and nobody waits for a hash. A refused re-check is a wrong password to the throttle and the audit, so it is no oracle. Withdrawing one's own code is refused, and the code hidden from that account's Users list, for the reason a change leaves it alone: the same review showed the old password's holder withdrawing a host-issued code. Its re-test showed the same holder making a second administrator and withdrawing or replacing the code through it; hence host codes are immune to the API, because the host is the root of recovery and someone who has only the old password does not have it. Refusing administrators the right to make administrators, or to act on one another's codes, was rejected as a redesign of administrator trust. What an administrator-level attacker can still do while a host code is outstanding, and is not blocked: everything an administrator does that does not touch the code (make users and tokens, change settings including SSO, which can link the owner's account to a provider it controls, #809), guess the code (80 bits, throttled), and read the audit log; none of it stops the redemption, so the docs tell the owner what to review after redeeming. There is no route that deletes a user, demotes one or changes an email, so none needs blocking. API tokens are kept: they are separate, separately revocable credentials, and revoking an agent's token because a person forgot a password breaks the integration for no security gain; the pages tell the person where to revoke them. Session-only for change and issue because an agent's token must not obtain or replace a person's sign-in, and administrators are made only from a session because otherwise an admin token could create an administrator with a password it chose, sign in and issue itself a reset code for anyone (found by the review; no documented flow creates an administrator with a token). An admin token keeps the SSO settings, a pre-existing route to an existing account through a provider it controls, which §9 states. SSO-only accounts stay password-less because SSO's value is off-boarding at the provider. |
+| 165 | **A bank that changes its sign convention is detected by mirror identity: a re-sent copy of a posted row is skipped, and the person is told once per original at level Problems until they acknowledge it** (issue #638 phase 1, migration 0078, §3.1/§7.1/§7.4/§10; amends 43 and 154; owner approval 2026-11-29 after a delegated design review): on every hash miss `_import_account` asks `feed/sign_changes.mirrored_original` for an import row on the account, from an earlier fetch, holding a posted incoming row's mirror identity (`_mirror_hashes` from `simplefin.mirror_identities`: the negated raw amount, the same ordinal), which this payload does not list under its own identity (no window is checked: a replay has none, and the live import and a replay must agree); a posted original → the copy is skipped, an open pending one → it imports (the sweep then settles the pending as usual), a void one merged into a transfer or split → followed to its lineage head (`schedules.chain_heads`) and treated as that head is (posted, pending, or void = no evidence), any other void (a vanished pending, a person's void, a pending posted under another identity) → no evidence (*amended by 174: a line a person voided is reported with `voided`: a posted one's copy is skipped, a voided pending's posted copy imports*); the reported `original_id` is the head; the re-description guard counts an original whose mirror the payload lists as listed; counted `sign_changed` / `skipped_sign_changed` in every result (sync, gap repair, refetch, backfill, replay), listed under `sign_changes` on `connection.sync`; `import_fetch(notify_sign_changes=)` lets the sync tell once after its last page, a replay never tells; `suggestions.kind` gains `sign_change` (the draft: account, `account_id`, `feed_invert`, `count`, `skipped`, `imported`, dates, up to 20 `pairs` of `date`/`was`/`now`/`original_id`/`outcome`; evidence `original_hashes`, the reported originals' identities); new originals extend the account's open card (a snooze ends) or open a new one, fingerprint `sign_change:<account>:<one new identity>`; `feed.sign_changed` per account and telling (`dedup_key` the same `<account>:<identity>`; also an MCP Events type); accept (Acknowledge) or reject closes the episode, `edit_then_accept` is refused; `attention.TYPES` gains `sign_changes` "Bank sign changes" at `problem` after reconciliation adjustments (items add `pairs` with signs only, `rows`, `skipped`, `advice`, `settings_url`); `whats_new` gains `sign_changes` and `suspect_true_ups` (cap 3 each); the true-up adds `suspect_sign` when 2 × one row of its fetch, or of one description's rows, = −d exactly; the account page gains the `feed_invert` checkbox (admin), which `/?attention=feed&account=<id>` opens. `feed_invert` keeps its meaning; scoped sign rules, the `sign_rule` card and the previewed repair are phase 2. | One brokerage feed changed sign for some row types weeks after `feed_invert` was set right, and the resync overlap re-delivered rows the ledger held with the opposite sign: hash misses that landed a second time, which neither decision 44 nor 74 catches because both need the same ledger amount, while the true-up absorbed the doubled gap in silence. Purser imports unattended, so it has to notice by itself, and it may only compare identities and balances, never wording (#591, #622). The mirror identity is decision 74's evidence shape — the original's identity gone from a payload that covers its date and a new identity on that date — made exact by computing it with the importer's own recipe, so a legitimate refund beside a purchase the bank still lists is never caught; false positives cost money. A posted original makes skipping safe; a pending one does not, because the sweep would void the only copy. Remembering reported originals by identity in the card's evidence, rather than by id or by a new table, survives a purge and replay and needs no new machinery: the suggestions table already gives status, snooze, audit, an inbox decision for people and agents, and a Needs attention level (decision 154). Level Problems because rows may be landing backwards, which counts. A merged original is the main path, not an edge: contributions that auto-link as transfers are what changed sign in the case that prompted #638, and a merge voids the feed row while its money stands in the transfer. A pending is never skipped because its date is when it was made, which a refund can share with a posted charge. Known and accepted: a flip shown only on pending rows is never reported; a merged transfer a person later corrects onto another account is still walked to; a pending whose posted successor is a merged transfer counts as evidence. The true-up hint is the cheap second signal for a backwards row that is no copy; "same direction on consecutive syncs" was rejected because a broker that never sends buy rows does exactly that. |
+| 166 | **A file import takes payee-level category overrides, decided on the plan before rows are written, matched by the rules engine and reported by position** (issue #812, §7.2; no schema change; builds on 35, 46 and 87): `/import/qif` and `/import/csv` (preview and commit) take an ordered `category_overrides` list beside `category_map`; each entry `{payee: {mode, text}, file_account?, direction?, file_categories?, category, note?}` decides the category of a flat row or of one category line of a split row, first match in list order. (1) *One matcher.* The payee test is `core.rules.text_matches` over `normalize_payee`; file account and direction are a rules `Predicate` under `core.rules.matches` with the file's account name in the account slot; only the file-category condition is new (`core/import_overrides.py`, with a text index a property test pins equal to a plain scan: since #970 token and character automata, so a line consults only the entries whose text matches its payee). (2) *One hook.* The planner's collection and classification are unchanged: the decisions are computed from the collected rows, keyed by (row content hash, line position), and read where the commit resolves a category, so every reader that feeds the planner gets them. (3) *Out of reach:* transfers, carved transfer lines, opening balances; lines without a file category unless `file_categories` contains `null`. (4) *Target:* an existing category or one created as a mapped category is; `[account]` refused. (5) *Identity:* hashes stay on raw file content, so other entries never re-import or rewrite a row. (6) *Reported:* `category_overrides` (per position: rows, lines, amount, `from_categories`, `already_imported`, `skipped_cutoff`) and `category_overrides_unmatched` in preview and result, built from the plan each executes; `category_summary` (per file category: before, after, moved) in the preview. (7) *Audited:* definitions and counts of the entries that decided rows in the batch row; a `transaction.import_override` row per decided transaction. (8) *Limit:* 2,000 entries; unknown fields refused; at most 10,000,000 (line, entry) checks, counted before matching (#970, §7.2). `save_as_rules` was left out. | A name-for-name category map carries a source's categorization mistakes into the ledger (catch-all categories, one merchant under several, categories coarser than Purser's), and correcting a posted row afterwards costs a reversal and a replacement, so thousands of corrections double the rows they touch. The moment that costs nothing is before the row exists. Reusing the rules engine's text test keeps one definition of "this payee" (decision 46's reasons against regex and substring matching hold here unchanged), and file account names fit the predicate's account slot because the planner has no Purser account ids until commit. Deciding after classification rather than inside collection keeps identity structurally independent of the list and leaves the planner's counting untouched. Position, not payee text, names an entry in responses, so the preview keeps disclosing no payee and a 2,000-entry list is not echoed back; the audit trail, which is encrypted, keeps the entries themselves so a row's provenance can be read without the request. The summary is keyed by file category, not by Purser path, because that is what the preview can state exactly without writing: a row without a file category is placed by payee memory at commit, and the path of a named one depends on the row's sign. A separate audit action because `transaction.categorize` is how apply-history tells automation's choices, which it may replace unasked, from a person's: rows that keep their file's category have none, and an overridden row is no less the person's decision. Lines without a file category need an explicit `null` so a wide entry cannot sweep up split remainders and blank lines nobody looked at. Unknown fields are refused because a dropped condition widens a match in silence. `save_as_rules` does not fit: entries are written against a file's cleaned-up payee and account names, a `categorize` rule runs against the bank's wording on a Purser account, `file_categories` has no rule equivalent, and up to 2,000 drafts would bury the rules list; a person who wants the judgement kept writes the rule against the feed's payee. |
+| 167 | **A buy on a lot-tracked position may be the purchase of a lot a capture already holds: it links that lot, which then counts as that purchase from the buy's date; its shares must be absorbed by a count; captures meet buys halfway; duplicates are refused** (issue #639, migration 0079, §3.1/§8/§10; amends 107; owner-approved design review 2026-11-29, reworked after the independent review): `position_events.links_lot_id` (a non-reversal buy only, CHECK `position_events_link_is_buy`; set at insert; one standing link per lot, service-checked under the account lock); REST `link_lot` / MCP `lot` (id or broker reference) on a buy links a live lot adopted from a capture, linked by no standing buy or vest, acquired on the buy's date or the given `acquired_on`, holding the bought shares or fewer, whose known basis agrees with the price paid with fees per share within `basis_tolerance` (409 `basis_differs`) or whose unknown basis takes it (`basis_source` `event`, audited `lot.basis` `buy_link`; 422 `basis_locked` while a disposal drew on it); no lot opens and the cash moves as for any buy. *The lot counts as the purchase*: while the link stands the lots timeline counts the captured lot from the buy's date, drawable that day, holding the capture's figure plus what disposals dated on or before the capture day drew on it (at most the shares bought), at the buy's cost when that is every share bought — derived at read time from the buy's `links_lot` (`core.lots.as_purchase`), the lot row unchanged. *Absorbed shares*: the buy's shares count from its date and a `set_quantity` ordered after it and dated on or before the lot's capture day (or the buy's date when later) must absorb them — exactly when the count from that day on is the same with and without the buy (`core.holdings.unabsorbed`, checked by `_check_timeline` after every write; 409 `link_not_absorbed` with the first differing day). A linked buy dated on its lot's capture day goes first in that day after a split (`core.holdings.first_in_day`). A buy that would open a lot beside any live lot acquired that day is 409 `possible_duplicate` with the lot ids unless `force_new_lot`. `plan_capture` meets a buy's bare lot halfway (the unique event-opened lot with no reference and no plan, on the row's date, whose remaining equals the row's quantity: `assign_ref`, new `assign_plan`, audited `lot.plan`; several: `ambiguous_identity`; a taken plan slot: `identity_collision`), gives a reference-matched lot with no plan the row's plan, compares rows with the lots as counted, and never adopts a partial capture's new lot beside an unmatched event-opened lot of the row's date (`possible_duplicate`). `lots_guard`: `plan_bidx` set once from NULL. Reversing a linked buy undoes its cash, releases the link (`link_released`) and the basis it filled (`buy_link_reversed`; 422 `basis_locked` while a disposal draws on the lot), and puts the lot back to counting from its capture day (refused while a disposal before that day draws on it); `void_lot` is refused while a standing buy links the lot. A first lot opened by a buy says it starts lot tracking (REST `lot_tracking_started`), and MCP `record_buy` refuses lot arguments on a position that tracks no lots unless `start_lot_tracking`. MCP `record_buy` (write scope; title "Record a purchase", destructive, not idempotent): the REST path through `service.record_buy`, opening the position on a first buy, with a savepoint dry run like `record_sale`; `list_lots` shows `linked_by`. The downgrade refuses while a buy links a lot. **What holds**: whichever of the buy and the capture is recorded first, every day shows the same shares, cash, reported balance, lots' basis, unknown and unallocated shares; each purchase is one lot; a sale between the buy and the capture day, or after it, has the same basis, gain and term; the cash posts once (property-tested). **What does not**: a sale between the buy and the capture day recorded before the link drew on no lot and is not re-allocated by itself — the link is refused naming it (the position tracked no lots then) or recorded naming it (it was explicitly unallocated); reversing and recording that sale again makes the orders agree. Not in this decision (follow-ups): recurring purchases as schedules settled by a captured lot, and the absorbed-shares model for vests. | A purchase is one fact in an investment register: the lot and the cash it used; downloaded lots are matched to purchases already entered, never added beside them. Buys and captures each did half and ignored each other, so whichever came second duplicated the lot, was refused, counted the shares twice on a recount day, or forced users onto hand-made cash rows. Adding the linked buy's shares on its own date (rather than vest parity's share-neutral link) is the only model under which shares, cash and net worth agree on every day whichever arrives first: a share-neutral link moves the cash on the purchase date but the shares only from the capture, so net worth dips by the purchase for as long as the capture lags — decision 104's failure in reverse. The review showed that shares were not enough: with the lot counting from its capture day, basis on the days in between and a sale before the capture still depended on the order. Counting the lot as its purchase from the buy's date, derived from the standing link rather than written onto the lot, closes that without touching the lot's identity, origin or triggers, and a reversal restores the capture's view. Its count is the capture's figure plus the shares drawn before the capture, because that figure already left those out: a fixed count of the shares bought could never be linked when the lot was sold down before its capture and the rest of the position was in lots. The absorption rule is a structural invariant of the timeline, so no later write (a reversed recount) can undo it unnoticed. Counting a linked lot as a duplicate catches an agent's retry in both orders. Quantity guards a unique date match only, because it is a heuristic and the explicit link is the safer half; the plan becomes settable once for the same reason the reference already was. |
+| 168 | **A Quicken for Mac data file is a third parser for the manual-import planner, with the file's exact transfer links, a reconciliation report and closing on the file's date** (issue #810, migration 0080, §3.1/§3.4/§7.2): `core/quicken_mac.py` reads the Core Data store read-only into the `core.qif` dataclasses (entities by name, `ZENTEREDDATE` as the date, float amounts through their decimal text to cents) and `quicken_import.py` runs them through `qif_import` as `fmt="quicken"`. The planner gains four narrow things, all inert for QIF and CSV input: `peer_date` (a linked transfer is identified and booked on the earlier of its two sides' dates); `opening` (an opening balance the source names, booked as one, identified by its flat hash); `new_accounts` / `planned` (accounts created at commit, mapped in preview); and the whole-row guard (a split's transfer line is not booked when the ledger already holds the row whole). Three corrections apply to every format: a split row that nets to zero around transfer lines is decomposed instead of skipped as a zero-amount row; two one-leg forms of different transfers that share a flat hash in one run are two rows (the second takes the next occurrence; amends 68 for that case only); and the two-leg guard's flat-hash check reads the ledger, not the run's own plan. After review: repeats of one transfer identity are numbered in the order of both sides' dates, so each leg joins its own other side under a cutoff (amends 68's numbering for sources that give `peer_date`); an opening balance dedups against its other spelling by an alias hash; transfer timing is recorded by the classification, not read off the file; a per-request `uncleared_older_than` rule posts or leaves out old uncleared rows (default unchanged, amends nothing of 60); the reader never creates a file beside the one it reads, opens it as untrusted, counts off-noon dates, and suggests no type for a Quicken type it does not know; both upload routes need write scope. `close_account` gains `closed_on` and an optional token. `raw_fetches.source` gains `quicken`; the archive is the reader's canonical JSON. REST takes the file as multipart with its own body limit; `purser import-quicken` reads it from disk. Check numbers are not stored. | Quicken for Mac has no QIF export and its CSV export cannot carry splits, transfer links, account types or closed accounts, so the data file is the only complete source, and reading it removes the hand export per account. One planner, because every rule a second one would need (cutoffs, invert, splits, cleared flag, occurrences, promotion, the starting-balance reseat) is already there and already tested; a parser cannot drift from it. Hashing as the CSV export does, because that is the earlier import a Quicken for Mac user can have: the fallback text is CSV's and an opening balance takes the flat hash, since CSV writes it as an ordinary row. The date is the entered date because it is the register's: the posted date is null on every hand-entered row and is the bank's, not the user's. Booking a two-date transfer once is the reason to read the links at all: a text export forces one transfer per date, which moves the money twice whenever the two banks' dates differ, an everyday case; the earlier date rather than the outgoing side's keeps the identity independent of `invert`. The cost is that an account's year-end balance can lead Quicken's by a transfer in transit, which the report names (`transfer_timing`) instead of hiding. Unlinked transfers stay one-sided because Quicken's own balance for the other account does not include them; creating the other leg would make that account differ from the program the user is checking against. The whole-row guard is needed because CSV carries a split as one row: without it a paycheck's transfer line would be booked on top of the paycheck. The report states differences and posts nothing because a plug would turn an import error into a silent wrong balance. The archive is the extract, not the file: raw-first needs the import's input kept, and the database holds credentials and account numbers the import never reads and Purser should not store. A multipart upload read after authentication keeps the #429 protection (nothing is buffered for an unauthenticated caller) while allowing a file far over the JSON limit; the command exists because a proxy's body limit and timeout are outside Purser's control, and 30,000 rows take minutes through the audited ledger service. No bulk write path: every row stays an audited ledger write. |
+| 169 | **Bank-feed providers sit behind one seam; SimpleFIN is the only provider** (issue #688 slice 1a, migration 0081, §3.1/§7; no behaviour change; prepares Plaid, design review 2026-11-29) | Plaid is to arrive as a second provider beside SimpleFIN, and its archived payload, credential and sync differ. The seam keeps that difference in one module per provider (`purser/feed/providers/`): the credential, one fetch, and the account set its archived payload reads as. The account set stays SimpleFIN's v2 AccountSet as a dict (a typed one would touch every reader; it waits for a third provider). `envelope.load(raw_fetch)` dispatches on `raw_fetches.source` and is the only reader of an archived fetch, so no importer or reader path decrypts a fetch or sees a provider's payload shape. `connections.provider` (since 0001, every row SimpleFIN since 0010) becomes a CHECKed value the next provider widens. Row identity stays the content recipe of §7.1 for every row, so no stored `content_hash` changes; the row keys `identity`, `supersedes` and `movement` are reserved and unread until the slices that use them. The §13 non-goal "bank aggregation beyond the SimpleFIN protocol" and decision 8 stand until the first Plaid-specific slice merges (design review). The sign-change guard's mirror identity (decision 165) comes from the same provider recipe, and a row may have none. Proven by `tests/test_feed_seam_characterisation.py`, whose fixture main's code produced without the seam. |
+| 170 | **An investment account's value history comes from a Quicken for Mac data file as share counts and closes, through the manual-holdings model, and its cash as posted rows: one row per trade day against `equity.securities`, income as income, and never a transfer the register import owns; a feed account takes only the days before the feed's first snapshot** (issues #811 and #841, §7.6, §8; amends 88 as far as the days before a feed account's first snapshot go; no migration): the reader of the investment tables (`core/quicken_mac_investments.py`) derives the count at the end of every change day from the share-moving rows and checks it against the file's own lots; `purser/quicken_investments.py` records a count as a `set_quantity` event and a split of whole-number terms as a `split` event (`holdings/history.py`: planned against the stored events, inserted together with `origin` `import`, checked and audited once per position, `position.import`), the file's closes as manual closes (`prices.record_closes`, `price.import`), and projects once. `project_account(before_feed=True)` writes the manual rows of the days before a feed account's first snapshot. `POST /import/quicken/investments[/preview]` on the register import's file and upload handling (decision 168), the reader's dump archived raw-first, and as `investments` inside the register import's own request, so one call brings registers, holdings and cash in one transaction; preview equal to commit, a second commit writes nothing; creating or switching an account to manual holdings inside the commit needs admin; cash lines are booked as posted rows under content hashes of their own namespace (the day's `securities` lines as one `equity.securities` row, income and other rows under their category, a transfer between investment accounts as a transfer, a transfer with a register account not at all), with a handover row on the cash cutoff of an account whose feed keeps its balance true; `close_closed` closes on the file's date through `close_account(closed_on=)`, which stamps `closed_at` at noon of that ledger day and is refused for a day in the future or before the account's last live transaction (the argument the register import of issue #810 adds). No trade, lot or gain. | A person moving years of history had no value for investment accounts before the day a feed or a hand-entered position started, and a closed account never appeared. Share counts as `set_quantity` because that is what the model already means by "I hold N as of D": an absolute count per day survives a backfill before counts a person entered, and re-running compares instead of adding. A split stays a split so the closes around it need no rewriting (decision 127) and a later lot capture still sees it. Manual closes because decision 89's order already says what the issue asks: the file's close wins its date, a provider completes the rest. The file's lots are the check because they are a second, independent record of the same shares inside the same file: a reader that misreads an action in some other Quicken version is caught by the file itself rather than trusted. The days before a feed's first snapshot were already a valid state (a manual account switched to the feed); only a way to reach it for an account already on the feed was missing, so the projection gained that one period instead of a second read path. Events are inserted together because a decade of reinvestments is thousands of events and the per-event path loads the position's history every time. Cash had to come too (#841): with the transfers of the register import in and the purchases out, contributed money stayed as cash beside the shares it bought, and a liquidated account could never close. One row per trade day against `equity.securities` because that is what a trade's cash already is in Purser (decisions 103, 119) and because the issue wants holdings, not trades: a day's net is the smallest fact that makes the cash right. Register transfers stay with the register import because a transfer has one owner: the bank side writes both legs there, so splitting by line is the only division that is exact in either order without one import knowing the other's hashes. The handover exists because a true-up made the feed's days right against a ledger without this history; history that carried into them would be corrected only at the next sync and only from then on. |
+| 171 | *(amended by 176: a transfer a selected row was absorbed into is reverted to the rows it was made from, or stays named)* **Retiring an import removes it with everything derived from it; a reconciliation can be withdrawn; a hand-entered posted row or an old-form opening row is removed by the same guarded purge, not voided** (issues #846/#847, §3.7/§7/§7.5; amends 72; no schema change): one removal engine (`purser/admin/removal.py`) takes seed rows to their closure — corrections (with `--include-corrections`), transfers merged from a seed, non-feed rows carrying a seed's bank line on — and plans what happens to everything outside it: outside rows merged, absorbed or backing a split of the set are restored as clones with their prior status and hash, matched bills released, proposals rejected (`--unlink`, else refused); a closed account, trade cash, `equity` legs no import booked itself (amended by #923: an import's own opening balances and investment cash go with it), Purser's own entries and schedule instances refuse. `purge-retired-rows` selects by batch (one account or `--all-accounts`) or by `--row` (human/agent rows and import rows with no fetch; feed rows, system rows and instances refuse with the way that applies); every row of the set is hard-deleted through the guarded delete, payees and open inbox cards only those rows named go, net-worth days before the earliest remaining activity are dropped, starting balances are reseated. `withdraw-reconciliation` seeds the engine with a claim's adjustment, deletes the claim, moves the marker back, and refuses later claims and reviewed adjustments unless asked (`--include-later`/`--keep-later`, `--include-reviewed`). Dry runs print each account's balance change, starting balance, bank comparison and reconciliation differences after; applies lock the accounts and shut other writers out of the ledger (amended by #922: transactions EXCLUSIVE, the guarded tables and the watermark, taken NOWAIT with retries), recompute, compare with the preview and roll back on any difference, the links the delete cuts included; audited and evented per account. | **Why a closure.** A large import is corrected for years before a better source turns up: thousands of recategorizations (reversal pairs), payments converted to transfers, merges with the other account's side, splits, reconciliations whose adjustments plugged gaps. Decision 72 refused all of it, so retiring the import meant scripts calling internals. The engine follows exactly the links the ledger records (`reverses_id`, `superseded_by` with the merge event naming the originals, matches), so "derived from the selection" is a fact read from lineage, not a heuristic, and a merge is told from an absorb by the event that made it. **Why restore outside rows rather than refuse.** A merge or a split records that an outside bank line *is* part of a row of the set; deleting the set must give that line back to its account exactly as unlink and un-split do (decisions 29/118), so the outside account's balance never moves; refusing would leave every merged import unremovable. A clone whose original is outside is the opposite case (the set holds the only live copy of an outside line) and refuses. **Why delete every status.** A void or voided-pending row keeps its content hash (decision 29), so the corrected file the person wants to import next would dedup against the rows just removed — decision 34's reason for a hard delete applies to them all. **Why reseat.** The starting balance stands for everything before the first row Purser holds (decision 123); removing older rows is the mirror of importing them, so the feed era's balances and the bank comparison stay exactly as they were. **Hand-entered rows: a guarded purge, not a void.** Issue #637 designs a user-facing *dismiss* for posted **bank** rows: a reversal without a replacement that keeps the original as forensic history because its content hash must keep the next sync, backfill or replay from bringing the bank line back. None of that applies to a row a person typed: no archive re-derives it, no hash guards it, and the operator retiring an import wants no trace of the plug it compensated. Making it a write-scope API now would also decide #637's open questions (reversal versus self-linked void, naming, surfaces, undo) for one class of rows. So the removal is the guarded, audited, offline CLI the other remediations are (decisions 34/45/72), and it refuses feed rows, leaving #637's design whole; when #637 lands, a person can dismiss a hand row through it as well, and this command stays the tool for retiring history without trace. **Reconciliations are withdrawn, not re-dated.** A claim is a person's statement; the reconcile path rightly refuses to move one silently (`reconciliation_moved`, out of order), so withdrawing is a separate, explicit, audited step, and later claims — computed on a ledger holding the adjustment — are never invalidated without being asked. |
+| 172 | **A file import's own rows are never absorbed into its own transfers; a later import completes the transfers an earlier one booked one-legged; the Quicken preview reports months an earlier import holds in another shape; the reconciliation report names the auto-link pass and the starting balance and compares on the day before the cutoff and the feed** (issues #848, #849, #851, #858; §5, §7.2; no schema change): `transfers.SameFileImport` keeps the absorb phases from voiding a row into a transfer whose lineage root shares the row's file-import root `created_at` (one import, one database transaction); `qif_import._classify_group` completes a transfer whose stored sides are completable one-leg rows (`_stored_one_legs`) and books it with the hash a first import would have given it, absorbing the stored rows (`_Complete`, counts `completed_transfers` and `transfers_left_one_leg`); `quicken_import._overlaps` compares, per account and month the plan adds to, held + added with the file's total and lists what would not match (`overlaps`, warning `overlapping_import`); the report adds `day_before_cutoff` and `day_before_feed`, a `starting_balance` term, auto-link moves in `transfer_timing` (`_linked_moves`), and reads the ledger as chain heads. | Every row of one file is counted by that file's balance, so a same-import absorb can only lose money; the bank's line for a file transfer arrives from another import or the feed, which absorb still claims, so the rule is the narrowest that fixes the loss ("never a file row" would also stop a bank download from deduplicating against a Quicken transfer). `created_at` is used because the import already runs in one transaction and DESIGN keeps backing structural; a column would mark every row for one guard. Completing through the existing absorb keeps one audited write path and makes the completion reversible by unlink; booking it with the first import's hash keeps every later run, in any account grouping, idempotent. Recognising per-line CSV rows as a split was rejected: nothing in them identifies one split, and a false match silently drops a real row, while a month total exposes the doubling without guessing. Folding the starting balance into the per-date comparison alone would hide a real difference between Quicken and the bank, so it is named on every date and compared once, where the ledger is the bank's by construction. |
+| 173 | **A file import's opening balances are equity, not income; the Quicken request decides old uncleared rows per account and before a date, sends unlinked transfer lines to an account, gives one-leg rows into a left-out account a category, finds the accounts its earlier run created, and the preview gives the cutoff its numbers** (issues #850, #852, #853, #854, #855, #856, #857, #859, #860; §3.4/§7.2/§7.5; amends 123's "only the starting-balance service books here", 166's refused `[account]` target and 35's margin for the data file; no schema change): opening balances from QIF and the Quicken data file book against `equity.opening_balances` (origin `import`, `system_leg`), identity unchanged; `starting_balance._history` leaves out only the entry's own chain (origin not `import`); the register flags them `opening_balance`; `purser admin move-opening-balances [--yes]` corrects rows earlier imports left on `income.opening_balances` (posted, import-origin chain heads with one real leg and that category) through the reversal pair dated the row's date, audited `transaction.opening_balance_moved`, a closed account refused and listed. `uncleared_older_than` and `account_options[name].uncleared` take `days`, a `before` date or `before: "cutoff"`, and `action` `post` \| `leave_out` \| `expected` (no rule); resolved per account to `UnclearedRules`; a transfer posts when any leg's rule posts it and is left out only when all leave it out. A category override's target may be `[File account]`: unlinked lines it matches become transfer legs in `_collect`. `account_options[name].left_out_category` categorizes the one-leg rows of transfers into a skipped or omitted account. `category_overrides_unmatched_detail` explains each unmatched entry by counts. The data file's suggested cutoff is the first feed row's date; the preview's `cutoff_check` compares the file's and the ledger's balance the day before it and what each candidate leaves out. Preview `existing_account`, `--write-request` maps to it; a `create` entry finds an account an earlier `quicken.import` created for the same file account (`accounts_created_for` on its audit row). `POST /accounts/{id}/close` takes `as_of`. With decision 172: an `[account]` entry over a row an earlier import booked under a category completes the transfer from that row (absorbed once, its line counted `already_imported`), and the report's `starting_balance` term and `overlaps` leave import-origin opening balances among the file's rows. | A rehearsal of the Quicken import against a whole ledger found each of these. Opening balances in income made every account's first year report its whole balance as income, a card's or a loan's as negative income; the starting balance already established that the figure before the first row is equity, and one place for it keeps every report right. Moving old rows by a person's command through the reversal pair, rather than a migration, keeps posted rows immutable and lets a person see what moves; the reversal on the row's own date leaves no year with a stray amount. Excluding the import's openings from the entry's own rows is what keeps the starting balance's arithmetic right once they share the account: otherwise the entry would not give way to them and the balance would count them twice. One threshold for a whole file could not separate a checking account's recent uncleared rows from a loan's never-reconciled ones, and a day count made a request mean something else a week later; a date, the cutoff and a per-account entry state the person's intent. Posting a transfer when either side's rule says so follows Quicken, whose balances count the row on both sides. An `[account]` target acts before classification because only there can a line join the transfer machinery (pairing, both-older, one-leg) and its identities; the two-leg guard and the whole-row guard already make a row booked earlier under a category dedup, so no identity moves. The suggested cutoff's margin exists for text exports whose dates precede the feed's; the data file stores the bank's date, and the margin only dropped rows nobody delivers; numbers, not a rule, settle the rest. A token-boundary miss and a typo look alike in a bare list of unmatched positions; counts tell them apart without naming a payee. Finding the account an earlier run created makes the documented promise true (the same request creates nothing) and is what closes, on the file's date, accounts emptied after the first run; recording the file account keeps it from adopting an account made by hand or for another file account. `as_of` on the close endpoint exposes what `close_account(closed_on=)` already does. |
+| 174 | **A posted bank row that should not count is voided by a correction to zero, recorded with its reason in `transaction_voids`, kept out of every pool by one predicate, kept by archive repair, and restorable** (issue #637 phase 1, migration 0082, §3.1/§3.5/§4/§7.5/§10; amends 45, 123 and 165; owner-approved 2026-11-29 after a delegated design review): one verb, Void, for pending and posted rows (`POST /transactions/{id}/void` with `{reason, duplicate_of, note, dry_run}`, `POST /transactions/{id}/restore`, MCP `void_transaction(transaction_id, reason, duplicate_of, note, restore, dry_run)`); a posted row needs a reason (`duplicate` with `duplicate_of`: a live, unvoided chain head on the same account for the same amount within 7 days; `information_only`; `other` with a note) and becomes the reversal plus a zero replacement (decision 103's undo shape); a pending one is voided by the status funnel and restored as a clone holding its moved hash (decision 29); refusals name their remedy (§4); `voids.voided_clause()` is THE predicate every pool excludes (matcher, transfer pool, unmatched, schedule history, categorize pass, rules, split backing, pending successors, the trade probe, review and Needs attention, whats_new's notable lines) and `ledger.refuse_corrected` refuses every write to a zero head but the restore; a voided line settles nothing whichever row of its correction chain a match, confirm, auto-confirm or proposal names, and a void, a restore and a match lock the line in one order (`matching.lock_bank_line`: its first row, then the rest by id, after any account lock and the match's expected row), so two at once wait and the second is refused in words (#918); `GET /transactions` hides zero heads unless `include_voided`; a purge with `--include-corrections` keeps the record by account and hash and a re-landed row is voided again (`voids_reapplied`), `delete-account` deletes the records; a posted void takes out of the starting balance's stored sums exactly what they hold for the bank line (`starting_balance.counted_for_line`, THE rule in §7.5: the line's current row when the starting balance was set, followed back through corrections and a pending's posting, plus the void and restore moves since, which the record keeps), a restore puts back exactly that, the entry is reseated, and where Purser cannot tell (a replay re-landed the line, or a pending current then was edited since) the void is refused; a voided pending is restored unless the bank posted its charge under another identity since the void; a voided pending never holds back its posted form: a posted row under its own identity takes the identity over and counts, the void closes as posted (`posted_id`) and the person is told once (`transaction.void_posted`, `whats_new.voided_pendings_posted`), while the bank's pending re-sends stay voided (`skipped_voided`); where Purser cannot tell what the starting balance counted, the remedy is ONE call that sets it again in place (`reset_from_bank`, `reset: true`), refused before anything changes on a reconciled account whose figure would move, and a plain removal is refused there too; known limit: after a purge and replay such voids are refused until that reset; a void in a reconciled period is allowed and answers `reconciliation_affected`; events `transaction.voided` / `transaction.restored`; phase 1 adds nothing to Needs attention. Also (the #606 carry-over): the trade double-count probe sees a row marked a securities trade while the account's holdings came from the feed, so a switch to hand-tracked holdings no longer hides it. | Users met duplicates the hash guards cannot see and information-only rows, and had only wrong options: a misleading category or a reconciliation plug, neither of which says what happened, and the drift check kept reporting the delta. Standard register software voids such a row in place (Quicken's VOID, GnuCash's Void with a reason and Unvoid) and remembers it across downloads. A correction to zero keeps decision 5 literally true and needs no trigger change; a bare reversal would be a live head of −X that every heads-only reader disagrees with (decision 103 hit exactly that), and a self-linked void would need a guard carve-out. The original keeping its hash on an immutable posted row is what makes re-import idempotent without a skip list; the side table exists because the posted guard freezes any new column, and it carries the hash so a purge does not lose the person's choice. One predicate, rather than a filter per pool, because a pool that forgets a zero head would settle a bill, pair a transfer or ask for a category with it; the write guard sits in the corrected-row check every write path already runs. The starting-balance step exists because the starting balance is derived from sums taken when it was set: a duplicate present then was absorbed into it, and voiding it without giving it back would leave the account short of the bank. |
+| 175 | **The investment half of a one-request Quicken import closes its accounts after both halves, previews what the commit does with the register half's rows counted, takes the request's overrides, hands over only the file's cash, and says what it changes past the file** (issues #889, #894, #896, #897, #898, #899, #900, #901; §7.2, §7.6; amends 170's handover and suggested cash cutoff and 173's suggested cutoff; no schema change): the register commit takes `closed_elsewhere` and `close_closed` there skips the investment accounts the investment half takes, which `quicken_investments._close_closed` closes after both halves through `_closing` (cutoff, active schedule or pending row, a balance that is not zero, rows still expected; else on the file's date, the last row's or share change's when later); the preview's `closing` is the same decision over the ledger plus the commit's rows, the register half's included (`quicken_import.planned_rows`, from the register plan's own actions), which the preview's handover also counts (`cash.register_planned`). The handover is minus the file imports' rows (origin `import`, no source fetch) dated before the cash cutoff, less handovers already booked; the suggested cutoff of both halves is the first row Purser holds on the account from any source but a file import (`quicken_import.first_held_row`), with a `cutoff_check` in the investment half. `category_overrides` decide investment cash rows; an `[Account]` target pairs with the register half's override-sent leg of the same day and amount (`quicken_import.override_legs`) and the row is then not booked, else it keeps its category; standalone routes take `category_overrides` too. Opening cash books against `equity.opening_balances`. The preview and the result add `later_counts`, `cash.carries`, `revalued_holdings`, `category_overrides`, and the net-worth comparison without the accounts left out. | A rehearsal of a whole-file import found each. The register half closed an empty investment account it had just created before the investment half had written, so the documented one-request flow failed at commit while its preview showed nothing; closing has to wait for the last write, and the half that owns an account's holdings owns its closing. A preview that ignored the register half's rows promised a handover the commit then did not post, and a closing it could not predict; the register plan is the commit's own plan, so counting its actions makes the two equal by construction (only the auto-link pass, which no preview predicts, can still move a row). The handover existed to cancel history a true-up never saw; rows Purser already held were seen, so taking them out lowered every later balance; "a file import's row" is the narrowest test the ledger already records (origin and source fetch) and it keeps the earlier formula's self-correction (a later run books the difference, and corrects a handover that took a held row). One suggestion for both halves, at the first row Purser holds, is the only date that leaves neither a gap nor an overlap with what Purser has. Overrides were the request's in the register half only, so an investment account's payee could not be refiled and a transfer Quicken never linked counted twice; pairing on the same day and amount follows #855's rule, and an unpaired row keeping its category keeps the money where the file has it, since this half never writes a register's leg. Equity for opening cash is decision 173's reason. The remaining reports state effects the import already had (a later count stepping the series, cash carrying forward, a feed holding gaining a value, left-out accounts inside the file's net worth) so a person sees them before committing. |
+| 176 | *(amends 171)* **A transfer that absorbed a row of a retired import is reverted to the rows it was made from; every truncated list says so** (issues #890/#891, §7; no schema change): the removal engine judges each transfer outside the set that a void row of the set points at and no merge event names (an absorb). It is reverted — joining the set as `reverted_transfer`, with its conversion's reversal as `conversion_reversal` — when it was made from rows that can come back (a merge's originals, restored as clones; or the row its reversal names, restored in place) and those rows, with any other row it absorbed, carry each of its legs outside the absorbed rows' accounts exactly, and it is live, uncorrected, no schedule instance or trade cash, and on open accounts with no `equity` leg; it needs `--unlink` and counts as `transfers_reverted`. Otherwise it stays, its leg unbacked as before the absorb, and the dry run names it with the reason and the way out (`--row` for a typed transfer, its batch for one imported whole, unlink and recategorize for a pending bank row converted in place). The dry run names every such transfer with the account, date and amount of the leg; every truncated list says `showing N of M`, and `--full` (both commands) prints them whole; the apply lists restored rows with account, date and amount. A `--row` on a transfer Purser made from rows names `unlink-transfer`. | **The leg is the absorbed row's.** An absorb records that the absorbed row *is* the bank's line for one leg of the transfer; retiring the import says that line is being replaced by better data, which brings it back. Decision 171 kept the transfer "because it exists on its own" and the leg kept standing for a line that was gone: a rehearsal against a copy of a real ledger left two such legs, found only by the next import's overlap warning, and the import counted the money twice. Reverting can never double-count: the transfer's other side comes back as the row it was, so every other account reads as before, and the better import's row lands one-sided on its account, where the auto-link pass pairs it again or proposes the pair — at worst a categorization to confirm, never a wrong balance. Keeping the leg is right only when the absorb pass reliably claims the better row again, which a different file's text need not allow. **Why in place for a conversion.** Its reversal and replacement exist only as the conversion; deleting both leaves the converted row the head of its chain exactly as before (its hash never moved), which is what "never happened" means for the ledger; a clone would give it a new id for nothing. The conversion is a choice lost, like a correction's, and the dry run shows it. **Why some stay.** A transfer typed by a person, imported whole by another batch or converted in place from a pending bank row has no row of its own to come back for its other side: removing it would move another account, and it is not the retired import's (its leg predates the absorb). The plan names it instead of guessing, with the command that removes it. **Why say "showing".** The dry run is the operator's evidence before an irreversible delete; a list cut to ten without saying so reads as complete (#891). |
+| 177 | **A matched bank row takes a flat hand entry's category, unless a person chose its category; the server refuses the expected transfer that would lose a side; a hand entry entered after the fact waits the date window plus 2 days** (issue #824 rounds 2 to 4, §5; migration 0083 — `audit_log.seq` and `transactions.entered_on`, §3.1; amends decision 46's apply-history test (Q3) and decision 69's carry; owner decision 2026-11-29): (1) *category.* When a flat hand entry settles — auto tier, confirmed proposal, a person's match, or a confirmed match carried to a pending's posted successor — the bank row takes the entry's category through the ledger's recategorization (pending in place, posted by reversal and replacement with the entry's origin), audited `transaction.categorize` with the entry's author as actor and `source: hand_entry` naming the entry; a category a person or an agent chose stays (`hand_entries.category_chosen_by_person`); a rule's, payee memory's or the AI's is replaced; amount, date, payee and description stay the bank's, a missing payee takes the entry's; apply-history treats it as the person's; undoing the match leaves it. Splits, transfers and schedule instances are unchanged. (2) *transfers.* `hand_entries.refuse_one_sided_transfer` (an expected row with no schedule, a bank feed on exactly one of its two accounts) from `ledger.create_transfer` (hand entries) and `transfers.convert_to_transfer` (every schedule-less expected row), 422 / tool error in the Add form's words. (3) *late.* The wait applies only to a hand entry dated on or before the ledger day it was created, and is `DATE_WINDOW_DAYS` + 2; an entry dated ahead is late from the day after its date; the clone an unmatch leaves of a hand entry keeps its origin and author, and carries the day the entry was first entered in `transactions.entered_on` (round 4; round 3 copied `created_at`, which hid the clone from the search text cache, decision 135, until its reconcile). Round 3 also: a person's category on the pending carries to the posted successor as theirs (`source: person`), a confirmed proposal whose row was corrected carries the entry's category to the chain's current row, and "the latest categorization" orders by `audit_log.at` then `seq` (migration 0083). (4) *one bank line, one bill* (round 3: across the whole correction chain, root and every descendant). A candidate whose chain holds a live match is excluded; a match on any row of a chain is refused when a confirmed match sits elsewhere on it, and an open proposal elsewhere on it is withdrawn when one is confirmed; automatic paths skip a refused pair, and a pass first withdraws a proposal whose line is already settled. | "Utilities, -42.00" entered by hand came back as an uncategorized bank row to review: the person had already named the category of this very transaction, and asking again is the register's worst habit. The bank row, not the entry, is what stays, so the category moves onto it; the bank stays the record of amount, date and text. A person's own choice on the bank row wins because it is the later and more specific decision about that row; automation's does not, because it guessed what the person stated. Going through the existing correction path keeps immutability, zero-sum and the audit as they are, and a posted correction already leaves the match on the original, which is why (4) was needed: that rule existed for the transfer pool but not for bill candidates, so a replacement was matchable again — first reachable by a person's recategorization of a matched row, and by every hand entry settled against a posted row once (1) landed. The category follows a pending to its posted successor because most cards post pending first, and the successor is a new uncategorized row. Reading "a person chose" from the audit trail is the register's existing provenance source; where retention pruned it, keeping a category is the safe mistake. The transfer refusal moves to the server because the register's form was only one of three ways to make the row (the category picker, the REST route, MCP), and the loss was silent. A file import's uncleared transfer is not refused because the import would fail; whether it loses a side the same way is not decided here. The late wait is for a purchase entered after the fact; a bill recorded ahead has no bank row to wait for before its date. |
+| 178 | **An import override may be limited by the line's amount and the row's dates, an `[account]` override pairs the other register's side within a window, and a match by name alone never maps a closed account to an open one** (issues #892, #893, #895; §7.2, §7.6; amends 166's conditions, 173's same-day `[account]` pairing, 175's same-day pairing of an investment cash row with the register half's leg, and 173's `--write-request` mapping; no schema change): `category_overrides` entries take `amount_exact`/`amount_min`/`amount_max` and `effective_from`/`effective_to`, judged by `core.rules.matches` through the rules `Predicate` (which gains `effective_to`, the inclusive last day, unused by rule rows); the report adds `left_out_by_amount`/`left_out_by_dates` per entry and in the unmatched detail (`Matcher.misses`). `qif_import._pair_across_days` pairs, before transfer numbering, the legs an `[account]` entry made that the file leaves unpaired with the other account's opposite unpaired leg (one an entry made, or a file-linked one without `peer_date`) within the entry's `within_days` (default `TRANSFER_WINDOW_DAYS`, at most `TRANSFER_WINDOW_MAX_DAYS`), nearest date then file order, each leg once, re-dating the pair to the earlier date as decision 168 does; the report adds `within_days`, `paired_lines`, `most_days_apart`, `unpaired_lines`, `unpaired_dates`. An investment cash row sent to a register account pairs with the register half's leg the same way (`quicken_investments._pair_with_register`, window from `override_legs`), its conditions and left-out counts as for register rows (`investments.category_overrides`, `merge_override_report`). The Quicken preview's `existing_account` adds `review` when one side is closed and the other open; `--write-request` then writes a `create` (or `null` for a path match) and a `review` note instead of the mapping. | A rehearsal against a whole ledger found each of these. One payee's lines that differ only by amount (payroll against reimbursements) or by date (a plug that became a contribution) could not be told apart, and a second matcher for them would have drifted from the rules engine people already know, so the entry reuses the rule fields and the one predicate. A range that misses lines is the likeliest mistake, so the preview counts what each range leaves out rather than leaving it to a person to notice a short total. Two banks date one transfer days apart; same-day pairing made each side book the whole transfer, doubling it in both accounts, where the auto-link pass, with its window, would have paired them. The import uses that window so the two agree, nearest date first and file order second so the answer never depends on the database, and books the pair on the earlier date because that keeps the identity the earlier side had alone: a run made before the window dedups instead of booking a third copy. Counting paired and unpaired lines makes the remaining doubling visible before the commit. A path is made from the name, so neither match is evidence that a closed account and an open one are the same; an old card and today's card sharing a name is common. Writing the mapping would book years of a closed card into a live one; writing a `create` (the request stays valid) with a note the person reads keeps the decision theirs. |
+| 179 | **Plaid is a second bank-feed provider a person turns on with their own keys: Hosted Link and polling to link and repair, investment holdings and balances first** (issue #688 slice 1b, migration 0083, §3.1/§7.4/§7.7/§9/§10/§13; amends decision 8 and the §13 non-goal, as the design review required; amends 154 with the `bank_connections` type and 148/154's budget to 13,000; owner go-ahead 2026-11-29): `plaid_client_id`/`plaid_secret` (secret) and `plaid_environment` in `app_settings`, set only through `/plaid/keys`; every Plaid route but `GET /plaid` needs an administrator's own browser sign-in; one environment per installation and every call to its host only; a new link is confirmed before its Hosted Link session exists and checked against the links held, the session polled (`/link/token/get`, the admin page and the `plaid.link_poll` minute job, under a row lock) and exchanged at once unless it is the same login; a session ending without an exchange is recorded; repair is update mode and never exchanges; removal calls `/item/remove`, unmaps the accounts and keeps the `plaid_items` row so Purser's estimate of the Items it created stays true (the Plaid Dashboard is named as the authority, no number of Items left is ever claimed); token rotation through `/item/access_token/invalidate`; one sync is ONE `raw_fetches` bundle (`/item/get` once, then holdings) with bodies verbatim and no secret parameter, read by a pure `account_set` into SimpleFIN's v2 shape (investment accounts only; currency positions are cash, funds and anything ambiguous holdings); the true-up posts only when Plaid's reported cash agrees with balance less holdings; Plaid's item errors become `con.*` issues with Purser's own text, so health, events, `feed_status` (with `provider` and `action`) and a Problems-level "Bank connections" type shared with SimpleFIN logins read them unchanged; `access_url_enc` becomes `credential_enc`; the importer asks the fetch's own provider for row identities and Plaid refuses rows; after the security review of PR #882: one waiting new link enforced by an advisory lock before any Plaid call and a unique partial index, the link committed in its own transaction right after the exchange and never exchanged twice (a transient exchange failure is retried), the duplicate check on accounts stored with each link (unknown is never a match), accounts listed from `/accounts/get` or what Purser last knew when holdings do not come (nothing posted from them; they age and go stale), archived bodies scrubbed of echoed secrets, Needs attention's bank items named by an opaque `bl_` reference, the poll a POST and the session GET read-only. | The Sandbox spike settled what the draft could only assume: Hosted Link completes OAuth with no redirect address and no webhook, so a home install needs no public domain; the Item exists before the exchange, so confirming before the session (not before the exchange) is the only point at which a person can still decline to spend a Trial Item; an update session returns a public token too, so dispatching by the stored purpose is what keeps a repair from minting a second access token; Plaid's cash position reconciled on one account and not on another, so an automatic adjustment from the comparison alone would book an invented figure. Bring-your-own keys keep Purser a product every self-hoster can use (each signs up for Plaid's Trial themselves) without Purser ever holding a shared secret. Session-only routes because a Trial Item spent is spent for good and a hosted URL is a bearer value; an agent reads status and tells the person, as the slice-7 repair link will let it hand over a URL without ever starting a new link. Holdings on every sync rather than only when Plaid's update timestamp moved, because discovery, health and the map re-import read the latest sync's fetch and need every account in it; holdings are a subscription product, not billed per call. Investment accounts only, because bank and card rows need row identity by Plaid's ids, which slice 4 brings with its own idempotency proof; the link already collects their consent. The budget rises because eleven busy types' first round no longer fits 12,000, and decision 148's rule (every type shows its first item) is what the budget exists to keep. |
+| 180 | **A bank row that is the other side of a split's unbacked `[Account]` line is attached to it without rewriting the split — offered as a `split_backing` card, or, only when the household turns automatic attach on, attached at import when it is certain; a detach is exact and remembered** (issue #627, migration 0085, §3.1/§3.3/§5/§6/§7.4/§10; amends 118's "nothing backs a line automatically"; owner approval 2026-11-29 after a delegated design review; automatic attach made opt-in and stricter by the delegated reviewer after the independent review of #804): the household setting `split_backing_auto_attach` (env `PURSER_SPLIT_BACKING_AUTO_ATTACH`, runtime override, Settings -> General -> Split lines; **default off**) decides whether the import attaches on its own; with it off every case, the exact unique one included, is a card; attaching is `splits.attach_rows` — each row voided into the live split head with `superseded_by` (the void-with-lineage the posted guard allows), a `transaction.split_backing_added` event (`seq`, `line`, `line_amount`, `to_id`, `to_status`, `date`, `amount`, `automatic`, `suggestion_id`) that `_prior_statuses`/`_event_lines` read, audit `transaction.split_attach`, open `transfer_pair` cards naming the row withdrawn; detaching is `splits.detach_rows` — `transfers.resurrect_original` per row (status and hash; review marks no longer exist, #694), `transaction.split_backing_removed` (`from_id`, `restored_id`), audit `transaction.split_detach`, the card for that line and those rows marked rejected or created rejected; `split_transaction` with lines equal to the current ones (target, amount, memo, in order) and only `backing_ids` changed attaches and detaches with no correction pair (`replaces_id` null), and a lines-changing re-split records the rows it drops as detached and accepts the open card for rows it names. Who may back what: a line of a live split head with origin `human`/`agent`, dated within the last 30 days (`CARD_WINDOW_DAYS`), unbacked; a row passing `_check_backer` on that account with a nonzero leg within ±7 days (`BACKING_WINDOW_DAYS`), whose bank line is free by `splits.backer_refusals` — THE one rule every eligibility decision reads (explicit backing, accept, candidates, the survey, cards, automatic step): no live match on any row of its correction chain, and an attach the account's starting balance can follow (§7.5; amended by #977, the release review); one row backs a line only at exactly its leg, never a partial amount. `split_backing.attach_arrivals` runs in `import_fetch` after the per-account imports, `reconcile_vanished_pendings` and `carry_posted_backers` and before `auto_link_pass` (so before the sync's drift check and true-up), and first in `run_matching_job` (before `run_matching`); with the setting on it attaches only when the row is posted, the one exact row for the line, the line the only unbacked line it is exact for, the row in no transfer candidate pair (`candidate_pairs`, pending included) and no absorb or merge of `plan_auto_links`, no live unsplit row from the split's payer on the split's account is as near to it as the split, and no rejected card names that pair; every backing writer (split, re-split, un-split, the pending carry, the step and its re-check, a card's accept and undo) locks the split row before its rows, then the card it decides (read afresh under that lock, so a decision committed meanwhile stands; the automatic passes take all three with `skip_locked` and never wait for a person; #977), and re-reads the backing under that lock, and `detach_rows` refuses a row that no longer backs the split; a rejection is matched under the row's bank identity and its bank line's earlier ones (a rejected pending stays rejected once posted); voided rows are no candidate and no nearer paycheck; the true-up holds back, per split line dated on or before the balance date that open cards offer rows for, the smaller of the line's leg and the distinct offered rows counted at that date, adjusts the rest of a difference as usual, records the held amount and the card count, skips with `split_card_open` when nothing else is left, and posts the line's money once after a rejection; for 7 days after an automatic attach every sync and daily job re-runs the transfer pairing as if the row were standalone and, when it would now pair, detaches it exactly without remembering a rejection and re-opens its card marked `taken_back` (never attached on its own again) (`transaction.split_backing_removed` reason `transfer_counterpart`, audit `suggestion.reopen`, `whats_new.splits_unattached`), whatever the setting; it records a `split_backing` card already accepted with `source = automatic` (`suggestion.created` + `suggestion.decided`); stats `split_backing_attached` on sync, refetch, backfill and gap repair results. `split_backing.sync_cards` (after the transfer pass, on feed imports and in the daily job) offers a card per (line, exact row) left and, for a line with no exact row, one for the whole same-day set from one fetch summing exactly; open cards that stop fitting are withdrawn; a withdrawn one that fits again re-opens. `suggestions.kind` gains `split_backing` (`SplitBackingDraft`; fingerprint `split_backing:<split correction root>:<line account>:<line amount>:<sorted bank identities>`, a row's bank identity being the content hash its lineage holds so a purge and replay keep the memory, a sha256 past 8 rows) and `suggestions.source` gains `automatic`; the downgrade refuses while a `split_backing` card exists, saying what is lost (the detach memory; attached rows stay attached, and older code un-splits an attached pending as posted) and the statement to run. Decide: accept attaches (`DecisionOut.split_backing`), reject exact only, snooze, `edit_then_accept` refused; `POST /suggestions/{id}/undo` detaches an accepted card's rows (rejecting it) and re-opens a rejected card that still fits. Needs attention (decision 154): `split_backing` cards sit in `possible_transfers` after `transfer_pair`, at To decide; automatic attaches still attached are listed under Done for you in `confirmed_automatically` with the rule-confirmed matches (one list, newest first; counted in its count, never in `counted`), REST `GET /suggestions/attached-automatically`, Undo through the card. REST `TransactionDetail.split.lines[]` gains `unbacked`, `backed_automatically {at, suggestion_id}`, `suggestion_id`; `TransactionOut.split_unbacked` (the register's "no matching row yet": a person's or agent's split, a line on a bank-connected account with no row, more than 7 days after its date). MCP: no new tool — `split_transaction` attaches and detaches by `backing_ids`, `get_transaction.split` shows `unbacked`, `backed_automatically` and `suggestion_id`, `decide_suggestion` returns `split_backing{transaction_id, backing_ids}`, `list_suggestions` counts the kind, `whats_new` gains `splits_backed` (count, three largest) and `splits_unattached`. Known and unchanged: a row dated before the split with the broker's balance date between the two moves the money to the split's date, so the true-up books +X then −X (as it did without attaching). Events `transaction.split_backing_added` and `transaction.split_backing_removed`; `GET /events` withholds their `line_amount` and the true-up's `held_for_split_cards` with `amount` (#977). | Decision 118 left automatic backing out because a wrong automatic merge is balance-neutral and invisible to the drift check. Card-only had its own cost every paycheck: the target account counts the contribution twice until someone acts, and on a feed-holdings brokerage the true-up books −X at that sync and +X once the split is fixed. The split line is the person's own explicit declaration that the money went to that account, so the only question left is which bank row it is; with exactly one exact row, no rival line and no transfer reading of the row, the answer is deterministic in the way §5's certain tier and a declared `transfer_link` pair are, and every attach stays visible (event, `whats_new`, Done for you, the editor) and reversible with a detach that is remembered. Running before the transfer pass lets the declaration win over the name-signal heuristic, while a row the planner could also pair is only ever a card, so no row is claimed twice; running before the true-up and drift check means neither sees the double count. Attaching without a rewrite is possible because a backing row changes no posting of the split, so the register gains no correction pair and the split keeps its id. A Match row (#705's `auto_rule` record) cannot carry an attach: a match pairs an expected row with the bank row that settles it, every live-match check (`_check_backer`, the matcher, the transfer pool) would then treat the bank row as settling the split, and the split's id changes on a lines-changing re-split; the `split_backing` card already holds the rejection memory a detach needs, so it is the record, and the Done for you list and its Undo read the cards beside the matches. Groups are offered only as a whole day's rows from one fetch because a subset search over a 401(k) feed's per-fund rows would find coincidental sums. Automatic attach is off by default because the independent review ran wrong merges the four original conditions could not stop — a transfer whose other side arrives a sync later, and weekly pay whose earlier split line still waits — exactly the risk decision 118 named: a wrong attach is balance-neutral, so nothing flags it, while a card costs one click. The stricter conditions (posted only, no nearer paycheck, the 7-day transfer recheck) narrow what an install that turns it on can get wrong, and Done for you with Undo keeps every attach visible there. |
+| 181 | **A transaction's history is one API resource built from the row and the audit log, with names following existing access** (issue #981, §4 "A transaction's history", §9, §10; owner decisions 2026-11-30: "everything should be api driven. if the user has access, it should be shown." and "members should be able to see history and names of who owns a key"): REST `GET /transactions/{transaction_id}/history` (`read`, 404 exactly when the detail is) and MCP `get_transaction_history` (default 5 changes, same body less a change's null optional keys) return `created` (`source` person, api_token, bank_feed, file_import or purser; `actor`; `channel` ui, rest or mcp, null once retention pruned the creating audit row; `feed`, `file`, `purser`) resolved from the lineage's first row, and `changes` (newest first, keyset-paged: `action` from a fixed set, server-rendered `label` and `detail`, `category_source`, `actor`, `channel`, `request_id`) from the audit log's change rows about the lineage, its matches and its accepted adjustment, plus `retention_days`, `may_be_incomplete` and `can_open_audit_log`. A person's name goes to every caller who may read the row; a token's name and revocation only under `may_manage_token` (decision 75); a session token's name never. Details are rendered withhold-aware, and `privacy.CallNotes` carries what rendered text returned or left out into the answer's `withheld` and the call row's privacy record on MCP and REST. `TransactionOut` is unchanged. | The register's "by your agent" read origin, which a correction rewrites, so a bank row an agent only recategorized looked agent-made, and it named no token and no time. The row already holds who made it and when (`created_by`, `created_at`, `origin`, `source_fetch_id`) and the audit log holds every change, so no schema is needed: reading the lineage's first row fixes the misattribution, and the lineage is the same walk transfer pairing and voids trust. Serving it from the API (not the SPA) keeps one access rule for every client; decision 75 already says who may see a token, and the owner chose to show people's names to every reader. Rendering details on the server keeps clients free of audit payload shapes, which makes the text itself a disclosure surface: a key-path declaration cannot reach inside a sentence, so the service leaves withheld values out itself and reports what it did, rather than dropping every detail whenever anything is withheld. |
+| 182 | **Balance reconciliation is one category, `expenses.reconciliation_adjustments`, and it is never spending or income; a file import's balance-only lines go there; every request target is checked before any work; a one-leg row pairs with the account its file names; override cash a handover took out is not subtracted** (issues #983, #984, #985, #986, migration 0086, §3.2/§3.7/§3.8/§7.2/§7.6; amends 61's "a category rollup" and 143's budget actuals, which no longer count that category): `reporting.category_legs` and `spending_baseline` leave the subtree of `ledger.BALANCE_ADJUSTMENTS_PATH` out unless the caller names it, so every spending total, month, payee group, category rollup, budget actual, unbudgeted and income-against-spending figure, the Spending page, the Overview and the MCP tools leave it out; the spending summary, a category rollup and a budget view show it as `balance_adjustments`; a budget line on it is refused; `readmodel.v1_spending_by_category_month` leaves it out (0086). `balance_only_categories` (QIF, CSV, the Quicken data file and its investment half) maps file categories there (`qif_import.balance_map`), an override's `balance_only: true` sends a line there; preview and commit report `balance_only` per file account, year and category with `already_imported`, `balance_only_largest`, `balance_only_pairs` (opposite lines on two accounts within 7 days) and `balance_only_unused`. Rows already imported elsewhere are not rewritten. `category_map` targets, overrides, `left_out_category` and `balance_only_categories` are checked before the archive and any write (`category_map_errors`; the data file's preview reports a refused map target per category). The commit hands the auto-link pass its posted one-leg rows with the account each names; the pass pairs each with the opposite posted one-sided row there within the standard window first (signal `import`), and the result lists the rest (`transfers_unpaired`) with the nearest row within 14 days and the `confirm_transfer` arguments. On a day outside the cash history of an account whose feed keeps its cash true, `booked_by_overrides` is 0. | A register's balance adjustments, imported from a file, were booked under their file category and counted as spending: a loan's first balance read as a year's spending and its payoff as negative spending in a later year. A correction of a balance is not money spent or received, but it must stay: the balance has to be right at every point in time, and a correction booked as a row on its date keeps it so. Adjustments are best kept few (a transfer the source never linked is better fixed at the source), and those that remain belong in one category; an opening balance stays an opening balance. Purser's own reconcile difference already had one category; making that category the one place for every balance correction, and leaving it out of spending, keeps each correction a visible row on its date (the balance is right at every point in time) without a second home for the same kind of entry. Kept a category rather than turned into a system account: existing reconcile adjustments need no migration of posted rows, decision 141's review rule (a reconcile's own adjustment needs review until recategorized or accepted) is unchanged, a person can still move a line out of it, and the exclusion is one condition in the two queries every report goes through plus the read model view. The preview's largest lines and opposite pairs help clean up at the source: a plug that is really an unlinked transfer shows as a pair. Opening balances stay on `equity.opening_balances` (decision 173). Changing spending for every user is deliberate: a ledger with reconcile adjustments sees its spending, budgets' actuals and the read model's spending fall by their total (a negative adjustment raises them), each period by its own adjustments, and the figure appears beside them as `balance_adjustments`. A target the commit would refuse minutes in is refused before any work, as overrides already were. A file's `[Account]` link is a stronger statement than a payee, so it pairs within the standard window and leaves the rest listed with the call that pairs them. A true-up's handover takes the file's cash out of the feed's days, the override's legs with it. |
+| 183 | **Plaid investment transactions become cash rows identified by Plaid's own ids and append-only share movements that never wait; a buy or sell is born a securities trade on a feed-holdings account; when an account's cash rows first land, every row the archive holds for it lands, its true-ups are reversed and an opening cash anchored on the broker's trusted cash or on Purser's own cash keeps the balance from its day on where it was** (issue #688 slice 2, migration 0087, §3.1/§7.4/§7.5/§7.7; amends decision 119 (the trade mark at import) and decision 123 (an opening cash for feed-holdings brokerage accounts); built to the design review of 2026-11-30 and its review round): a sync whose holdings came reads every page of `/investments/transactions/get` into its one bundle, the whole 24 months for seven days after linking or mapping, until a whole answer came and once more after an account lands, otherwise 30 days behind the last whole answer, backing off after answers that are not whole; only a whole answer is imported and PRODUCT_NOT_READY is `history_pending`; nothing in the transactions call fails the sync or costs its holdings: a page Purser cannot read makes that sync's history `failed` (backed off, a Purser entry archived in its place) and a row with an unreadable field is skipped alone; rows are identified by the keyed hash of `plaid|<id>` and skip the content heuristics; the cash row is Plaid's amount as stated (fees kept apart), a movement's link to it is read through that identity (`cash_identity`); movements are recorded for every mapped feed-holdings account whatever its cash does, never for a hand-tracked one, which takes cash rows only from `feed_start` (the day the feed reached it); a cancellation applies only when its movement is found and agrees, else it is held, its cash too, until a person resolves it (`share_movement_resolutions`, write scope, REST and the admin UI); cash rows wait while the true-up is on and no trusted figure exists (a standing note when only the institution can change it, a Needs attention item when a person can act); at landing every row the archive holds lands, standing true-ups (locked without waiting) are reversed, and `brokerage_opening_cash` posts the anchor (`broker`: the trusted figure; `ledger`: Purser's own cash before the landing, when the true-up is off) less every live row dated on or before its day, re-derived on every path and reporting a moved reconciled day. | Plaid states a structured type and a stable id for every investment transaction, so marking trades at import guesses nothing and the id is a better identity than content. The spike contradicted the draft on fees, so cash and fees stay separate evidence. Plaid allows nearly every field to be null, so the table maps each case and nothing crashes or vanishes silently. Cancellations could not be observed and arrive without a target in practice, so the rule is built, fails closed, and a person resolves what it cannot. The anchor is the day a figure describes, not decision 123's horizon, because Plaid's history arrives late and in pieces; anchoring on Purser's own cash whenever no broker figure is trusted makes every way into landing keep the balance from that day on, so turning the true-up off is a safe way out of waiting. Movements never wait because they have no ledger effect and slice 3 needs them for exactly the accounts whose cash cannot land. Landing imports from the archive rather than pulling the whole window on every sync while an account waits, because an account can wait for years and each full pull archives megabytes. Hand-tracked accounts take rows from the day the feed reached them because their earlier cash is the person's own entries. |
+| 184 | **An admin webhook may filter, decides for itself whether a correction is news, carries `data` beside the stored payload, may send an authorization header, and may be an OpenClaw agent hook** (issue #1014 and its security review, migration 0088, §3.1/§9; extends 54 and 162; owner decision 2026-11-30 for 2026.12.0): **Filters** (`account`, `category` path-or-beneath; `min_amount`/`max_amount` on the amount's size; `direction` `in`/`out`; `text` terms matched folded, as search folds, in the payee or description; at most 10 terms of 100 characters, paths of 255, amounts below 10^12) are stored as one Fernet value and must all hold; an event without the fact a filter reads does not match. The facts are `webhook_data.build`: the MCP Events projection of the type (so the two kinds of subscription mean the same by "account" and "amount": the catalog filter's own keys, the counterparty included for `transaction.posted`, `delta`/`variance` as the amount where the catalog's `min_amount` reads them), plus, for an event about a transaction, `tx_facts`, the date, payee and description as the ledger holds them when the event is judged; `{}` for a type the catalog does not serve. **Direction and the bounds on a transaction read its real legs** (`webhook_data.real_legs`, summed per account): under an account filter, the legs on that path or beneath it, so a transfer into checking is `in` for `account: assets.checking` and `out` for the account it left; when the legs the filter looks at are all the real legs (no account filter, or `account: assets` over two asset accounts) and they net to zero, the money stayed among the person's own accounts: it matches no `direction`, and the bounds use its size. **Corrections are decided per subscription.** `data.correction` on `transaction.posted` marks `{part, corrects}` from plaintext columns only: a row with `reverses_id` is a reversal when it is an odd number of hops from its chain's first row (the rule of `voids._is_reversal_leg`; one recursive query) and a replacement otherwise (`corrects` the row its reversal reverses); a row without one is a `restatement` when it supersedes (`superseded_by`) a row whose own `transaction.posted` exists. For a subscription without `include_corrections`, **a webhook announces a row once, when it first matches, if the row was first posted after the webhook started watching and within the last 7 days** (`webhook_data.correction_is_news`): a reversal never; a replacement whose postings are all zero (a void's) never, `transaction.voided` says it; a replacement or restatement only when (a) the subscription has no delivery row (any status) for a `transaction.posted` of an earlier row of the lineage, (b) the lineage's first `transaction.posted` is at or after `watching_since` (set on create and when turned back on), and (c) that first posting is within `NEWS_WINDOW` (7 days, no longer than the retention floor) of the database's now. The lineage is one recursive `UNION` query back along `reverses_id` and `superseded_by`, at most 64 steps and 256 rows; a walk cut by either bound is an old or much-edited row: not news. (a) and the first posting come from one more query through `events_entity` and the `(subscription_id, event_id)` unique. Admin delivery rows are never pruned while their event is within the window (by the database clock, whatever `now` the prune is given), so (a) never depends on retention. So a bank row categorized within days of posting (by a rule, payee memory, the AI classifier, a hand entry it settles, or a person) reaches a category or text filter it now matches, an edit of a row a webhook was told about stays silent, and a webhook added after years of history are imported hears nothing when that history is categorized. A webhook whose filters were edited reads its log as before: a recent row it was not told about is still news when it starts to match. **Known limit:** a delivery queued `match_pending` (its event did not decrypt at fan-out, a key-rotation window) counts as telling the webhook about its row; if, judged later, it does not match and is deleted, a replacement already skipped as told is not sent again. `include_corrections` defaults to false for new subscriptions and was set true on every existing one by 0088. **Where the filter runs: at fan-out, bounded.** A subscription with filters, or without `include_corrections`, is judged (`_fan_out_judged`): it reads its event types in `(at, id)` keyset order after `(cursor_at, cursor_id)` and before the commit barrier (the start of the oldest other open transaction, as the agents' fan-out reads), at most 500 events a pass, committing every 100 with its position, so no transaction spans a backlog and a backlog drains over passes in event order. Each event is judged in its own savepoint; one that does not match leaves no delivery row; one whose payload or facts do not decrypt under a key that matches the database is queued `match_pending`, as agents' are (162), and judged on delivery, where one that then does not match is deleted, not closed as failed (an admin row records no send, and the admin log must not fill with skips); while the key fails the canary the subscription stops at that event. Filters that do not decrypt hold that subscription only (nothing queued, position unmoved, `unreadable: ["filters"]` in the list) until an edit sets them again. When a pass reads everything of its types up to the barrier, the position moves to the barrier, so it tracks time even while no event of its types comes. An event type an edit adds starts at the edit (`event_type_starts`, applied in the scan and in the unjudged path alike): adding a type never replays its history, and the types it had keep every event not yet read; new filters apply to events not yet read, never to ones a pass already judged. A subscription without filters that takes corrections keeps decision 54's unjudged `>=` scan, setting `cursor_id` to zero, so a later judged pass re-reads its boundary and the unique key keeps it single. **Cost per event per judged subscription:** for `transaction.posted` without `include_corrections`, the marking (two or three indexed queries) and, for a replacement or restatement, the lineage walk and the delivery probe (two queries); with filters, the projection's reads, the payee and description, and the legs when direction or bounds are set (about four more); other types only the filters' reads. The marking is computed again at delivery for the body's `data` (built at delivery so its facts are current); the judgement is not repeated except for a `match_pending` row. **`data`** is built at delivery, in its own savepoint; a value that does not decrypt follows 162, any other fault sends `data: {}` (it is additive). `payload` keeps its bytes, and the signature covers the whole body. **Authorization header**: one name (default `Authorization`) and value, sent beside the signature; the value Fernet-encrypted like the secret and in `rotate-key`'s raw list; reserved and framing headers refused; an `http` URL takes it only for an address whose text names a private destination, judged from that text alone, not from where it resolves (§9); a name without a value on an edit renames the stored value. **Requests**: a total deadline (10 s, the agents' `REQUEST_DEADLINE_SECONDS`; 20 s for OpenClaw, past its 15-second admission limit), the status line and headers read and the body never, no redirects; the admin pass takes due deliveries in turn across webhooks (every webhook's next before any webhook's second, a window function over the due rows; each webhook's own in its order), leaves a webhook's other deliveries for the next cycle after an attempt nothing answered, and starts no request after 30 s, so one slow receiver cannot hold the other webhooks or the agents' pass back, and what is left waits for the next cycle in order. **OpenClaw** (`kind` `openclaw`, checked against https://docs.openclaw.ai/gateway/config-hooks with OpenClaw 2026.11.12): `POST <gateway>/hooks/agent` (or a given address ending `/agent`), `Authorization: Bearer <hooks.token>` (stored as the header), body `message` + `name` and, when set, `agentId`, `deliver`, `channel`/`to` (together, never `last`); `message` is the instruction (at most 500 characters) or a default, a line that the facts are untrusted data, and the facts as fenced JSON with backticks escaped; `*` and unregistered types refused; no secret; `Idempotency-Key: purser-<delivery id>` on every attempt, so a retry within OpenClaw's 5-minute replay window does not start a second turn (outside it, across a gateway restart, or, since OpenClaw's documentation does not say whether the message is one of the "resolved dispatch fields", after the row changed between attempts, it can: stated in the how-to). **API**: `PATCH /webhooks/{id}` (a field left out stays; `null` clears secret, filters and header; `filters` and `openclaw` replace the whole set; a URL on another scheme, host or port needs the header value or hook token again, or a clear, in the same request, and deliveries still waiting read the address and header together when sent, so none carries the old credential to the new host; reactivation starts at the newest event), `POST /webhooks/{id}/test` (a marked `webhook.test` body with the webhook's headers and signature, no transaction open across the request, at most 3 per webhook in 10 minutes: the webhook's row is locked while the count is read and this test's `webhook.test` audit row is written and committed before the request goes out, so tests sent at once are counted, and the answer is audited as `webhook.test_result`; `429` past the bound), `GET /webhooks/event-types` (30-day counts by type, before filters, for the OpenClaw cost note); a URL with userinfo is refused; a 422 on these routes never echoes the rejected input; a Webhooks section on Settings -> Agents & API -> Events. The downgrade refuses while an active webhook filters, sends a header or is OpenClaw, and fails admin `match_pending` rows. Not done, decided: a mandatory secret and a timestamp in the signature (out of scope by the issue); filtering the 30-day counts (that would read the ledger for every event of the window). | A webhook that can only choose event types makes "deposits over 1,000 into checking" a receiver's job, and its thin body makes every receiver hold a Purser credential to decide whether an event matters. Judging at fan-out is what keeps the delivery log free of skips; judging each event in its own savepoint keeps #757's promise that one unreadable value never fails a pass; the keyset, the barrier and the per-chunk commits keep a large import from holding one transaction (which would hold back every `events/poll` and agent delivery) or being read again each pass. Deciding corrections per subscription, from what that subscription was told, is what lets a row categorized after import reach a category filter without announcing every edit of a row already sent; a global "is this a correction" could do only one of the two. The watching-since and 7-day bounds keep that from turning into floods (each a paid agent turn on OpenClaw): history imported before a webhook existed, or categorized long after it posted, is not news, and the window is no longer than the retention floor so the log can always answer. Reading direction on the filtered account's leg is what a person means by "money into checking". Reusing the catalog projections means one definition of each fact. Corrections are detected from `reverses_id` and `superseded_by` rather than stored on the event because the payload must stay as it is and the rows already say it; the migration keeps existing receivers whole. The http rule keeps a token off a plainly public http address while a home receiver on a private address still works without a certificate; it is judged from the text, so the answer cannot change with DNS, digits are read as a resolver reads them so a public address cannot pass as a local name, and the docs say plainly that it is no resolver check. The preset turns OpenClaw's documented hook into a form, and naming events plus the 30-day count make the cost of agent turns visible before it is incurred. |
 
 ## 13. Non-goals (v1)
 
 Envelope budgeting (assigning money, category balances, covering
 overspending) · performance math (TWR/IRR) and tax computation · lot
 accounting for feed-sourced holdings · multi-currency FX · server-side
-email/bill parsing · bank aggregation beyond the SimpleFIN protocol ·
+email/bill parsing · bank aggregation beyond SimpleFIN and Plaid ·
 statistical (non-deterministic) forecasting.
+
+*(History: "bank aggregation beyond the SimpleFIN protocol" was a non-goal
+until issue #688 — the design review approved Plaid as a second bank-feed
+provider on 2026-11-29, amended by the slice that first used it (1b,
+decision 179, §7.7); SimpleFIN stays the default and Plaid is something a
+person turns on with their own keys.)*
 
 *(History: "budgeting" was a non-goal until issue #706 — the owner approved
 tracking budgets on 2026-11-28, decision 143 and §3.8; envelope budgeting
@@ -6492,7 +10449,7 @@ remains out.)*
 positions, as a sub-ledger; the owner approved the amendment on 2026-11-15.)*
 
 *(History: "ledger-view UI" was a non-goal until 0.5.0 — the per-account
-registers replaced the review queue as the admin UI's action surface,
+registers replaced the review queue as the Purser UI's action surface,
 issue #112.)*
 
 ## 14. Open items

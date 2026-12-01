@@ -1,0 +1,946 @@
+/* What each Needs attention type shows (#750, decision 154), shared by the
+ * Needs attention page and its Dashboard preview so both use the same
+ * components and buttons. The summary (lib/attention.ts) says which types
+ * there are, their words and counts and which suggestion kinds each holds;
+ * the items come from the reads the Dashboard card always used
+ * (/suggestions, /matching/unmatched, /matching/auto-confirmed and
+ * /suggestions/attached-automatically, /transactions/review-summary). The only knowledge kept here is which
+ * component draws which kind of item, as before. */
+
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
+import type { components } from "../api/schema";
+import { api, errorDetail } from "../lib/api";
+import { formatMoney } from "../lib/money";
+import { formatDate } from "../lib/dates";
+import { attentionPath, type AttentionType } from "../lib/attention";
+import { cn } from "../lib/utils";
+import { EstimatedAmount } from "./EstimatedAmount";
+import {
+  confirmableInBulk,
+  matchDifference,
+  type MatchOutcome,
+  SuggestionCard,
+  type SuggestionOut,
+} from "./SuggestionCard";
+import { Badge, Button, buttonVariants, Card, ErrorText } from "./ui";
+import { attentionCardId, linkedCardClass, useScrollToCard } from "./attentionLink";
+import { inventoryQuery } from "../pages/settings/FeedStatus";
+
+type Bill = components["schemas"]["UnmatchedOut"];
+type ReviewSummary = components["schemas"]["ReviewSummary"];
+type ReviewAccount = components["schemas"]["ReviewAccountSummary"];
+type RuleConfirmed = components["schemas"]["RuleConfirmedOut"];
+type AttachedAutomatically = components["schemas"]["AttachedAutomaticallyOut"];
+/** One row of Done for you: a scheduled payment a schedule's rule confirmed
+ * (#705), or a bank row attached to the split line it was the other side
+ * of (#627, decision 180). One list, newest first, one Undo per row. */
+export type DoneRow =
+  | { kind: "rule"; at: string; row: RuleConfirmed }
+  | { kind: "split_backing"; at: string; row: AttachedAutomatically };
+type Kind = SuggestionOut["kind"];
+export type Sort = "oldest" | "confidence" | "difference";
+
+/** The suggestion kinds SuggestionCard draws. A kind outside it (one a newer
+ * server adds) still shows its type, title, help and count. */
+const CARD_KINDS: readonly string[] = [
+  "match",
+  "price_change",
+  "transfer_pair",
+  "split",
+  "schedule",
+  "transfer_link",
+  "trade_rule",
+  "sign_change",
+  "split_backing",
+] satisfies Kind[];
+
+/** How a type's items are drawn: per-account review links, the late-bills
+ * list, the auto-confirmed list, or suggestion cards. Decided by what the
+ * type holds (the summary's `kinds`), plus the keys of the types that are
+ * not suggestions, whose components predate #750. */
+export function bodyOf(type: AttentionType):
+  | "late_bills"
+  | "auto_confirmed"
+  | "uncategorized"
+  | "reconciliation_adjustments"
+  | "agent_proposals"
+  | "bank_connections"
+  | "suggestions"
+  | "none" {
+  switch (type.key) {
+    case "late_bills":
+      return "late_bills";
+    case "confirmed_automatically":
+      return "auto_confirmed";
+    case "uncategorized":
+    case "reconciliation_adjustments":
+    case "agent_proposals":
+    case "bank_connections":
+      return type.key;
+  }
+  return type.kinds.some((k) => CARD_KINDS.includes(k.kind)) ? "suggestions" : "none";
+}
+
+/* ---------------------------------------------------------------- reads */
+
+/** Expected payments past their date with no proposed match. */
+export function useLateBills() {
+  return useQuery({
+    queryKey: ["late-bills"],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/matching/unmatched", {
+        params: { query: { direction: "expected" } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      // `late` is the server's rule (#824): past its date, or for an entry
+      // made by hand, past the matcher's date window.
+      return (data ?? []).filter((b) => b.late && !b.has_proposed_match);
+    },
+  });
+}
+
+/** Rows that need review and agents' pending rows, per account. */
+export function useReviewSummary() {
+  return useQuery({
+    queryKey: ["needs-review", "summary"],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/transactions/review-summary");
+      if (error) throw new Error(errorDetail(error));
+      return data!;
+    },
+  });
+}
+
+/** What was done automatically in the last 7 days: what schedules' rules
+ * confirmed and the bank rows attached to a split line, newest first. */
+export function useAutoConfirmed(account: string, enabled = true) {
+  return useQuery({
+    queryKey: ["auto-confirmed", account],
+    enabled,
+    placeholderData: keepPreviousData,
+    queryFn: async (): Promise<DoneRow[]> => {
+      const query = { ...(account ? { account } : {}) };
+      const [rules, attached] = await Promise.all([
+        api.GET("/matching/auto-confirmed", { params: { query } }),
+        api.GET("/suggestions/attached-automatically", { params: { query } }),
+      ]);
+      if (rules.error) throw new Error(errorDetail(rules.error));
+      if (attached.error) throw new Error(errorDetail(attached.error));
+      const rows: DoneRow[] = [
+        ...(rules.data ?? []).map((row) => ({ kind: "rule" as const, at: row.decided_at, row })),
+        ...(attached.data ?? []).map((row) => ({
+          kind: "split_backing" as const,
+          at: row.decided_at,
+          row,
+        })),
+      ];
+      return rows.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+    },
+  });
+}
+
+/* ------------------------------------------------------------ headings */
+
+/** A type's heading: title, count and help line. A problem carries the
+ * warning marker, with its level title for a screen reader (never colour
+ * alone); a quiet type (recommended, done) reads lighter. */
+export function TypeHeading({
+  type,
+  levelTitle,
+  as: H = "h3",
+  quiet = false,
+  children,
+}: {
+  type: AttentionType;
+  /** The level's title from the summary ("Problems"), read before a problem's title. */
+  levelTitle?: string;
+  as?: "h2" | "h3";
+  quiet?: boolean;
+  /** Extra things on the heading's line (a link). */
+  children?: React.ReactNode;
+}) {
+  const problem = type.level === "problem";
+  return (
+    <div className="min-w-0">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        {problem && <ProblemMarker />}
+        <H className={cn("text-base", quiet ? "font-medium text-muted-foreground" : "font-semibold")}>
+          {problem && levelTitle && <span className="sr-only">{levelTitle}:</span>}
+          {problem && levelTitle && " "}
+          {type.title}
+        </H>
+        <Badge variant={problem ? "amber" : "default"}>{type.count}</Badge>
+        {children}
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">{type.help}</p>
+    </div>
+  );
+}
+
+/** The warning dot of a problem type; `label` is its spoken equivalent. */
+export function ProblemMarker({ label }: { label?: string }) {
+  return (
+    <>
+      <span aria-hidden="true" className="inline-block h-2 w-2 shrink-0 rounded-full bg-warning" />
+      {label && <span className="sr-only">{label}:</span>}
+      {label && " "}
+    </>
+  );
+}
+
+/* --------------------------------------------------------------- bodies */
+
+/** A type's own read: loading, or its error with a retry, until it answers;
+ * then its items. Never an empty list under a count while it loads. */
+export function BodyState<T>({
+  query,
+  what,
+  children,
+}: {
+  query: Pick<UseQueryResult<T>, "data" | "error" | "isPending" | "refetch" | "isFetching">;
+  what: string;
+  children: (data: T) => React.ReactNode;
+}) {
+  if (query.data !== undefined) return <>{children(query.data)}</>;
+  if (query.error)
+    return (
+      <div role="alert" className="space-y-2 text-sm">
+        <p className="text-destructive">{`Could not load ${what}: ${query.error.message}`}</p>
+        <Button size="sm" variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>
+          Retry
+        </Button>
+      </div>
+    );
+  return (
+    <p role="status" className="text-sm text-muted-foreground">
+      Loading {what}…
+    </p>
+  );
+}
+
+/** Where a late bill's Review expectation opens: the expected row in its
+ * register, or the scheduled transactions when it has no account. */
+function lateBillPath(b: Bill): string {
+  return b.account_id
+    ? `/accounts/${b.account_id}?status=expected&start=${b.date}&end=${b.date}&transaction=${b.transaction_id}`
+    : "/schedules";
+}
+
+const daysAgo = (n: number) => `${n} ${n === 1 ? "day" : "days"} ago`;
+
+const lateBillName = (b: Bill) => b.description || b.payee || "Expected payment";
+
+/** A late bill's amount (an estimate reads as one), date and lateness.
+ * `unbroken`: each part stays on one line, so a narrow card breaks the line
+ * only between them ("12 / days ago" never splits). */
+function LateBillFacts({ bill: b, unbroken = false }: { bill: Bill; unbroken?: boolean }) {
+  const amount = b.amount_estimated ? <EstimatedAmount value={b.amount} /> : formatMoney(b.amount);
+  if (unbroken)
+    return (
+      <>
+        <span className="whitespace-nowrap">{amount}</span> ·{" "}
+        <span className="whitespace-nowrap">expected {formatDate(b.date)}</span> ·{" "}
+        <span className="whitespace-nowrap">{daysAgo(b.aging_days)}</span>
+      </>
+    );
+  return (
+    <>
+      {amount} · expected {formatDate(b.date)} · {daysAgo(b.aging_days)}
+    </>
+  );
+}
+
+/** A late bill's estimate and paused-schedule labels. */
+function LateBillBadges({ bill: b }: { bill: Bill }) {
+  return (
+    <>
+      {(b.amount_estimated || b.date_estimated) && <Badge variant="amber">Estimate — verify details</Badge>}
+      {b.schedule_status === "paused" && <Badge>Scheduled transaction paused</Badge>}
+    </>
+  );
+}
+
+/** Late bills: each with Review expectation, as on the card before #750. */
+export function LateBillsList({ bills, focus }: { bills: Bill[]; focus: string | null }) {
+  useScrollToCard(focus, bills.some((b) => b.transaction_id === focus));
+  return (
+    <ul className="divide-y divide-border">
+      {bills.map((b) => (
+        <li
+          key={b.transaction_id}
+          id={attentionCardId(b.transaction_id)}
+          className={`flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
+        >
+          <div className="min-w-0 break-words">
+            <p className="font-medium">{lateBillName(b)}</p>
+            <p className="text-xs text-muted-foreground">
+              {b.account_name} · <LateBillFacts bill={b} />
+            </p>
+            <LateBillBadges bill={b} />
+          </div>
+          <Link className="text-primary underline" to={lateBillPath(b)}>
+            Review expectation
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** What was done automatically this week: each scheduled payment a
+ * schedule's auto-confirm rule settled (#705, decision 142), with its
+ * difference and Send to review, and each bank row attached to the split
+ * line it was the other side of (#627, decision 180), with Undo. */
+export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: string | null }) {
+  const idOf = (r: DoneRow) => (r.kind === "rule" ? r.row.match_id : r.row.suggestion_id);
+  useScrollToCard(focus, rows.some((r) => idOf(r) === focus));
+  const qc = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const refresh = () => {
+    setError(null);
+    for (const key of [
+      "auto-confirmed",
+      "suggestions",
+      "late-bills",
+      "schedules",
+      "register",
+      "transaction",
+      "accounts",
+    ])
+      qc.invalidateQueries({ queryKey: [key] });
+  };
+  const review = useMutation({
+    mutationFn: async (matchId: string) => {
+      const { error: err } = await api.POST("/matching/{match_id}/review", {
+        params: { path: { match_id: matchId } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: refresh,
+    onError: (e: Error) => setError(e.message),
+  });
+  const undo = useMutation({
+    mutationFn: async (suggestionId: string) => {
+      const { error: err } = await api.POST("/suggestions/{suggestion_id}/undo", {
+        params: { path: { suggestion_id: suggestionId } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: refresh,
+    onError: (e: Error) => setError(e.message),
+  });
+  return (
+    <>
+      <ul className="divide-y divide-border">
+        {rows.map((item) => {
+          const id = idOf(item);
+          const cls = `flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${id === focus ? linkedCardClass : ""}`;
+          if (item.kind === "split_backing") {
+            const r = item.row;
+            return (
+              <li key={id} id={attentionCardId(id)} className={cls}>
+                <div className="min-w-0 break-words">
+                  <p className="font-medium">{r.label}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {r.account_name} · {formatMoney(r.posted_amount)} on{" "}
+                    {formatDate(r.posted_date)} · attached to the split of{" "}
+                    {formatDate(r.split_date)}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={undo.isPending}
+                  title="Detach the row from the split line; it comes back as it was and is never attached to that line again automatically"
+                  onClick={() => undo.mutate(id)}
+                >
+                  Undo
+                </Button>
+              </li>
+            );
+          }
+          const r = item.row;
+          return (
+            <li key={id} id={attentionCardId(id)} className={cls}>
+              <div className="min-w-0 break-words">
+                <p className="font-medium">{r.label}</p>
+                <p className="text-xs text-muted-foreground">
+                  {r.account_name} · {formatMoney(r.posted_amount)} on {formatDate(r.posted_date)}{" "}
+                  ·{" "}
+                  {
+                    matchDifference({
+                      expected_id: "",
+                      posted_id: r.match_id,
+                      account: "",
+                      label: r.label,
+                      expected_date: r.expected_date,
+                      expected_amount: r.expected_amount,
+                      posted_date: r.posted_date,
+                      posted_amount: r.posted_amount,
+                      variance: r.variance,
+                    }).text
+                  }
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={review.isPending}
+                onClick={() => review.mutate(r.match_id)}
+              >
+                Send to review
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+      {error && <ErrorText>{error}</ErrorText>}
+    </>
+  );
+}
+
+/** The accounts a review type has rows in, each with its count in words
+ * and a link that opens the account's register filtered the way the card's
+ * links always did. The register cannot narrow to one reason (or to an
+ * agent's rows among the pending ones), so the link promises no number. */
+export function reviewAccounts(
+  summary: ReviewSummary | undefined,
+  key: "uncategorized" | "reconciliation_adjustments" | "agent_proposals",
+  account: string,
+): { account: ReviewAccount; count: number }[] {
+  const field = key === "agent_proposals" ? "agent_pending" : key;
+  return (summary?.accounts ?? [])
+    .filter((a) => !account || a.account_id === account)
+    .map((a) => ({ account: a, count: a[field] }))
+    .filter((a) => a.count > 0);
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** One account's count, in words, for a review type. */
+function reviewCount(key: "uncategorized" | "reconciliation_adjustments" | "agent_proposals", n: number) {
+  if (key === "uncategorized") return `${n} with no category`;
+  if (key === "reconciliation_adjustments")
+    return plural(n, "reconciliation adjustment", "reconciliation adjustments");
+  return plural(n, "proposal", "proposals");
+}
+
+type ReviewKey = "uncategorized" | "reconciliation_adjustments" | "agent_proposals";
+
+/** Where a review type's Open in register goes: the account's register
+ * filtered to the rows that need review, or to the pending rows for an
+ * agent's proposals. */
+function registerPath(type: ReviewKey, accountId: string): string {
+  return type === "agent_proposals"
+    ? `/accounts/${accountId}?status=pending`
+    : `/accounts/${accountId}?needs_review=true`;
+}
+
+export function ReviewAccountLinks({
+  rows,
+  type,
+}: {
+  rows: { account: ReviewAccount; count: number }[];
+  type: "uncategorized" | "reconciliation_adjustments" | "agent_proposals";
+}) {
+  return (
+    <ul className="divide-y divide-border">
+      {rows.map(({ account: a, count }) => (
+        <li key={a.account_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 text-sm">
+          <span className="min-w-0 break-words">
+            {a.name}
+            <span className="text-muted-foreground"> · {reviewCount(type, count)}</span>
+          </span>
+          <Link
+            className="text-primary underline"
+            aria-label={`Open in register: ${a.name}`}
+            to={registerPath(type, a.account_id)}
+          >
+            Open in register
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Uncategorized transactions' two numbers: those inside the window, which
+ * count toward the total, and every one. */
+export function UncategorizedCounts({ type, days }: { type: AttentionType; days: number }) {
+  return (
+    <p className="text-sm">
+      <span className="font-medium">{type.counted}</span> in the last {days} days ·{" "}
+      <span className="font-medium">{type.count}</span> in all
+    </p>
+  );
+}
+
+/** One kind's suggestion cards, a page at a time (or the first `limit` in a
+ * preview). A linked card loads pages until it is shown, then scrolls into
+ * view (#719). */
+function KindCards({
+  kind,
+  total,
+  account,
+  sort,
+  focus,
+  limit,
+}: {
+  kind: Kind;
+  total: number;
+  account: string;
+  sort: Sort;
+  focus: string | null;
+  /** A preview: only this many cards, no paging. */
+  limit?: number;
+}) {
+  const qc = useQueryClient();
+  const size = limit ?? 10;
+  const pages = useInfiniteQuery({
+    queryKey: ["suggestions", kind, account, sort, size],
+    initialPageParam: 0,
+    placeholderData: keepPreviousData,
+    queryFn: async ({ pageParam }) => {
+      const { data, error } = await api.GET("/suggestions", {
+        params: {
+          query: {
+            kind,
+            limit: size,
+            offset: pageParam,
+            sort,
+            ...(account ? { account } : {}),
+          },
+        },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data ?? [];
+    },
+    getNextPageParam: (last, all) => {
+      if (limit) return undefined;
+      const loaded = all.reduce((n, page) => n + page.length, 0);
+      return last.length === size && loaded < total ? loaded : undefined;
+    },
+  });
+  // A match card someone just decided leaves the server's list at once; it
+  // stays here, decided, so its Undo is still in reach (#705).
+  const [kept, setKept] = useState<Map<string, { card: SuggestionOut; outcome?: MatchOutcome }>>(
+    () => new Map(),
+  );
+  const keep = (card: SuggestionOut, outcome?: MatchOutcome) =>
+    setKept((m) => new Map(m).set(card.id, { card, outcome }));
+  const fetched = pages.data?.pages.flat() ?? [];
+  const fetchedIds = new Set(fetched.map((c) => c.id));
+  const cards = [...[...kept.values()].filter((k) => !fetchedIds.has(k.card.id)).map((k) => k.card), ...fetched];
+  const bulk = fetched.filter((c) => !kept.has(c.id) && confirmableInBulk(c));
+  const focusShown = !!focus && fetchedIds.has(focus);
+  useEffect(() => {
+    if (focus && !focusShown && pages.hasNextPage && !pages.isFetchingNextPage)
+      void pages.fetchNextPage();
+  }, [focus, focusShown, pages]);
+  useScrollToCard(focus, focusShown);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const confirmAll = useMutation({
+    mutationFn: async (batch: SuggestionOut[]) => {
+      const failed: string[] = [];
+      for (const card of batch) {
+        const { error } = await api.POST("/suggestions/{suggestion_id}/decide", {
+          params: { path: { suggestion_id: card.id } },
+          body: { decision: "accept", reject_scope: "exact" },
+        });
+        if (error) failed.push(errorDetail(error));
+        else keep(card, "accepted");
+      }
+      return failed;
+    },
+    onSuccess: (failed) => {
+      setBulkError(failed.length ? `${failed.length} could not be confirmed: ${failed[0]}` : null);
+      for (const key of ["suggestions", "late-bills", "schedules", "needs-review", "register"])
+        qc.invalidateQueries({ queryKey: [key] });
+    },
+  });
+  return (
+    <div className="space-y-3">
+      {pages.isPending && <p role="status">Loading suggestions…</p>}
+      {pages.isSuccess && !pages.isPlaceholderData && !cards.length && (
+        <p role="status" className="text-sm text-muted-foreground">
+          No open suggestions of this kind now.
+        </p>
+      )}
+      {pages.error && (
+        <>
+          <ErrorText>{pages.error.message}</ErrorText>
+          <Button variant="outline" onClick={() => pages.refetch()}>
+            Retry suggestions
+          </Button>
+        </>
+      )}
+      {kind === "match" && bulk.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={confirmAll.isPending}
+            onClick={() => confirmAll.mutate(bulk)}
+          >
+            Confirm {bulk.length} with small differences
+          </Button>
+          {bulkError && <ErrorText>{bulkError}</ErrorText>}
+        </div>
+      )}
+      {cards.map((s) => (
+        <div key={s.id} id={attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
+          <SuggestionCard
+            suggestion={s}
+            outcome={kept.get(s.id)?.outcome}
+            onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
+          />
+        </div>
+      ))}
+      {pages.hasNextPage && (
+        <Button
+          variant="outline"
+          disabled={pages.isFetchingNextPage}
+          onClick={() => pages.fetchNextPage()}
+        >
+          Show {Math.min(size, total - fetched.length)} more of {total - fetched.length}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** A type's suggestion cards: each kind it holds in the summary's order
+ * (Payment variations: confirmations, then price changes), each paged on
+ * its own. A preview shows the first `limit` across the kinds. A linked
+ * card is looked for only in its own kind: one read of the suggestion names
+ * the kind when the type holds several, so no other kind pages for it. On
+ * the page a kind stays once shown, so a decided card keeps its Undo when
+ * the counts drop to zero. */
+export function SuggestionCards({
+  type,
+  account,
+  sort,
+  focus,
+  limit,
+}: {
+  type: AttentionType;
+  account: string;
+  sort: Sort;
+  focus: string | null;
+  limit?: number;
+}) {
+  const drawn = type.kinds.filter((k) => CARD_KINDS.includes(k.kind));
+  const several = drawn.length > 1;
+  const linked = useQuery({
+    queryKey: ["suggestion", focus],
+    enabled: !!focus && several,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/suggestions/{suggestion_id}", {
+        params: { path: { suggestion_id: focus! } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data!;
+    },
+  });
+  const focusKind = !focus ? null : several ? (linked.data?.kind ?? null) : (drawn[0]?.kind ?? null);
+  // A kind stays once shown (on the page and in a preview), so a card just
+  // decided keeps its outcome and Undo when its kind's count drops to zero.
+  const [seen, setSeen] = useState<Set<string>>(() => new Set());
+  const listed = drawn.filter((k) => k.count > 0 || seen.has(k.kind));
+  let left = limit ?? Infinity;
+  const kinds = listed
+    .map((k) => {
+      if (limit !== undefined && k.count === 0)
+        // Emptied in a preview: kept mounted (its read now finds nothing),
+        // taking none of the preview's places.
+        return { ...k, take: 1 };
+      const take = Math.min(left, Math.max(k.count, limit === undefined ? 1 : 0));
+      left -= take;
+      return { ...k, take };
+    })
+    .filter((k) => k.take > 0);
+  useEffect(() => {
+    const fresh = kinds.filter((k) => !seen.has(k.kind));
+    if (fresh.length) setSeen((was) => new Set([...was, ...fresh.map((k) => k.kind)]));
+  }, [kinds, seen]);
+  if (!kinds.length)
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        No open suggestions here now.
+      </p>
+    );
+  return (
+    <div className="space-y-3">
+      {kinds.map((k) => (
+        <KindCards
+          key={k.kind}
+          kind={k.kind as Kind}
+          total={k.count}
+          account={account}
+          sort={sort}
+          focus={k.kind === focusKind ? focus : null}
+          limit={limit === undefined ? undefined : k.take}
+        />
+      ))}
+    </div>
+  );
+}
+
+/* ------------------------------------------------- the Dashboard's cards */
+
+/** An outline button's look for a link that stays a link (same destination
+ * as the plain link it replaces). */
+export const buttonLink = buttonVariants({ variant: "outline", size: "sm" });
+
+/** The Dashboard card's items (#770): small cards of one shape, two or three
+ * across on a wide screen and stacked on a phone. */
+export function CompactGrid({ children, label }: { children: React.ReactNode; label?: string }) {
+  return (
+    <ul aria-label={label} className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,15rem),1fr))] gap-3">
+      {children}
+    </ul>
+  );
+}
+
+/** One small card: a name, the account (when the name is not the account),
+ * one line of fact, labels, and the item's own button or link at the
+ * bottom, so cards in a row line up whatever their text. */
+export function CompactCard({
+  name,
+  account,
+  fact,
+  badges,
+  action,
+}: {
+  name: React.ReactNode;
+  account?: React.ReactNode;
+  fact: React.ReactNode;
+  badges?: React.ReactNode;
+  action: React.ReactNode;
+}) {
+  return (
+    <li className="min-w-0">
+      <Card className="flex h-full flex-col gap-1 rounded-lg p-3 text-sm sm:p-3">
+        <p className="break-words font-medium">{name}</p>
+        {account && <p className="break-words text-xs text-muted-foreground">{account}</p>}
+        <p className="break-words text-xs text-muted-foreground">{fact}</p>
+        {badges && <div className="flex flex-wrap gap-1">{badges}</div>}
+        <div className="mt-auto flex flex-wrap items-center gap-2 pt-2">{action}</div>
+      </Card>
+    </li>
+  );
+}
+
+/** Late bills as small cards, each with its Review expectation link. */
+export function LateBillCards({ bills }: { bills: Bill[] }) {
+  return (
+    <CompactGrid>
+      {bills.map((b) => (
+        <CompactCard
+          key={b.transaction_id}
+          name={lateBillName(b)}
+          account={b.account_name}
+          fact={<LateBillFacts bill={b} unbroken />}
+          badges={
+            b.amount_estimated || b.date_estimated || b.schedule_status === "paused" ? (
+              <LateBillBadges bill={b} />
+            ) : undefined
+          }
+          action={
+            <Link
+              className={buttonLink}
+              to={lateBillPath(b)}
+              aria-label={`Review expectation: ${lateBillName(b)}`}
+            >
+              Review expectation
+            </Link>
+          }
+        />
+      ))}
+    </CompactGrid>
+  );
+}
+
+/** A review type's accounts as small cards: the account, its count in
+ * words, and Open in register. */
+export function ReviewAccountCards({
+  rows,
+  type,
+}: {
+  rows: { account: ReviewAccount; count: number }[];
+  type: ReviewKey;
+}) {
+  return (
+    <CompactGrid>
+      {rows.map(({ account: a, count }) => (
+        <CompactCard
+          key={a.account_id}
+          name={a.name}
+          fact={reviewCount(type, count)}
+          action={
+            <Link className={buttonLink} aria-label={`Open in register: ${a.name}`} to={registerPath(type, a.account_id)}>
+              Open in register
+            </Link>
+          }
+        />
+      ))}
+    </CompactGrid>
+  );
+}
+
+/** The link from a Dashboard panel to the page filtered to its type, shown
+ * only when the panel left items out (#770): `text` says what the person
+ * gets ("See all 5 late bills", "See all 11 accounts"); the accessible name
+ * adds which type and where it opens. */
+export function SeeAllLink({ type, text }: { type: AttentionType; text: string }) {
+  return (
+    <div className="flex justify-end">
+      <Link
+        to={attentionPath(type.key)}
+        className="text-sm text-primary underline"
+        aria-label={`${text}: ${type.title}, on the Needs attention page`}
+      >
+        {text}
+      </Link>
+    </div>
+  );
+}
+
+/* ------------------------------------------------- bank connections */
+
+type InventoryLogin = components["schemas"]["InventoryLoginOut"];
+type LoginAction = NonNullable<InventoryLogin["action"]>;
+
+/** What a login asks of the person: its `action`, or `wait` for a Plaid
+ * link that has been unavailable long enough for its accounts to go stale
+ * (the server's Bank connections type counts it the same way). */
+function loginAction(
+  c: components["schemas"]["InventoryConnectionOut"],
+  login: InventoryLogin,
+): LoginAction | null {
+  if (login.action) return login.action;
+  const unavailable =
+    c.provider === "plaid" &&
+    !!login.issue?.code.startsWith("gen.") &&
+    login.accounts.some((a) => a.connected && a.stale);
+  return unavailable ? "wait" : null;
+}
+
+/** The bank logins that need the person (#688), from the feed inventory:
+ * each login whose `action` is set, SimpleFIN and Plaid alike. */
+export function useBankLogins() {
+  return useQuery({
+    ...inventoryQuery,
+    select: (data: components["schemas"]["InventoryConnectionOut"][]) =>
+      data.flatMap((c, i) =>
+        c.logins.flatMap((login, j) => {
+          const action = loginAction(c, login);
+          return action
+            ? [
+                {
+                  key: `${c.connection_id ?? i}-${login.conn_id ?? j}`,
+                  institution: login.institution ?? "Unknown bank",
+                  message:
+                    action === "check_history" ? historyMessage(login) : (login.issue?.message ?? null),
+                  action,
+                },
+              ]
+            : [];
+        }),
+      ),
+  });
+}
+
+type BankLogin = NonNullable<ReturnType<typeof useBankLogins>["data"]>[number];
+
+const ACTIONABLE_WAITING = new Set(["cash_mismatch", "reconciled", "unpriced_holdings"]);
+
+/** Why a healthy Plaid link is listed (#688 slice 2): accounts whose
+ * investment transactions wait for a cash figure Purser can trust, and share
+ * movements that need a look. The same words as the server's. */
+export function historyMessage(login: InventoryLogin): string {
+  // Only a reason a person can act on lists the link (a standing reason is a
+  // note on the account): the server's own test.
+  const waiting = login.accounts.filter(
+    (a) => a.account && a.history_waiting && ACTIONABLE_WAITING.has(a.history_waiting),
+  ).length;
+  const review = login.accounts.reduce(
+    (n, a) => n + Object.values(a.movements_to_review ?? {}).reduce((m, k) => m + k, 0),
+    0,
+  );
+  const parts: string[] = [];
+  if (waiting)
+    parts.push(
+      `${waiting} account(s) wait for a cash figure Purser can trust before their investment transactions are imported`,
+    );
+  if (review) parts.push(`${review} share movement(s) need a look`);
+  return `${parts.join("; ")}.`;
+}
+
+/** What the person does about a login, as a link or in words. */
+function BankLoginAction({ login, compact = false }: { login: BankLogin; compact?: boolean }) {
+  if (login.action === "repair")
+    return (
+      <Link
+        className={compact ? buttonLink : "text-primary underline"}
+        to="/settings/connections"
+        aria-label={`Repair in Connections: ${login.institution}`}
+      >
+        Repair in Connections
+      </Link>
+    );
+  if (login.action === "simplefin_bridge") return <span>Sign in again at SimpleFIN Bridge</span>;
+  if (login.action === "check_history")
+    return (
+      <Link
+        className={compact ? buttonLink : "text-primary underline"}
+        to="/settings/connections"
+        aria-label={`Check in Connections: ${login.institution}`}
+      >
+        Check in Connections
+      </Link>
+    );
+  if (login.action === "wait")
+    return <span>Nothing to do in Purser yet: Plaid or the institution is unavailable</span>;
+  return <span>Plaid no longer has this link: link it again in Connections</span>;
+}
+
+/** The Needs attention page's list of bank logins that need the person. */
+export function BankConnectionsList({ logins }: { logins: BankLogin[] }) {
+  return (
+    <ul className="space-y-2 text-sm">
+      {logins.map((l) => (
+        <li key={l.key} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="font-medium">{l.institution}</span>
+          {l.message && <span className="text-muted-foreground">{l.message}</span>}
+          <BankLoginAction login={l} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The Dashboard card's bank logins as small cards. */
+export function BankConnectionCards({ logins }: { logins: BankLogin[] }) {
+  return (
+    <CompactGrid>
+      {logins.map((l) => (
+        <CompactCard
+          key={l.key}
+          name={l.institution}
+          fact={l.message ?? "This bank login needs you."}
+          action={<BankLoginAction login={l} compact />}
+        />
+      ))}
+    </CompactGrid>
+  );
+}

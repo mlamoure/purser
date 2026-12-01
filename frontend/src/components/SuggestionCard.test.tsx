@@ -5,6 +5,7 @@ import {
   accountOut,
   matchSuggestion,
   ruleOut,
+  splitBackingSuggestion,
   splitSuggestion,
   transferLinkSuggestion,
   transferPairSuggestion,
@@ -23,6 +24,7 @@ const ACCOUNTS = [
   accountOut({ id: "a-2", name: "Rainy Day Savings", path: "assets.savings" }),
   accountOut({ id: "a-3", name: "Example Card", path: "liabilities.card", type: "credit_card" }),
   accountOut({ id: "a-4", name: "Example Brokerage", path: "assets.broker", type: "brokerage" }),
+  accountOut({ id: "a-5", name: "Example 401(k)", path: "assets.retirement", type: "brokerage" }),
 ];
 beforeEach(() => mockApi({ "GET /accounts": ok(ACCOUNTS) }));
 
@@ -537,6 +539,79 @@ describe("SuggestionCard — price change (#715)", () => {
   });
 });
 
+describe("SuggestionCard — sign change (#638)", () => {
+  const signChange = (over: Partial<SuggestionOut> = {}) =>
+    matchSuggestion({
+      id: "sc-1",
+      kind: "sign_change",
+      headline:
+        "The bank re-sent 3 transactions on Example Brokerage with the opposite sign: it may have changed how it signs amounts",
+      draft: {
+        version: 1,
+        account: "assets.broker",
+        account_id: "a-4",
+        feed_invert: true,
+        count: 3,
+        skipped: 3,
+        imported: 0,
+        first_date: "2026-07-10",
+        last_date: "2026-07-12",
+        pairs: [
+          { date: "2026-07-10", was: "-500.0000", now: "500.0000", original_id: "t-1", outcome: "skipped" },
+          { date: "2026-07-12", was: "-25.0000", now: "25.0000", original_id: "t-2", outcome: "skipped" },
+        ],
+      },
+      ...over,
+    });
+
+  it("says what happened, shows the pairs and links the feed settings", () => {
+    renderWithProviders(<SuggestionCard suggestion={signChange()} />);
+    expect(screen.getByText("The bank re-sent 3 transactions with the opposite sign")).toBeInTheDocument();
+    expect(screen.getByText(/3 copies skipped/)).toBeInTheDocument();
+    expect(screen.getByText("-$500.00")).toBeInTheDocument();
+    expect(screen.getByText("$500.00")).toBeInTheDocument();
+    expect(screen.getByText("and 1 more")).toBeInTheDocument();
+    // The account inverts today: the advice is to turn it off.
+    expect(screen.getByText(/turn off/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /feed settings/ })).toHaveAttribute(
+      "href",
+      "/accounts/a-4?feed_settings=1",
+    );
+  });
+
+  it("marks a pair whose line you voided (#637)", () => {
+    const base = signChange();
+    const draft = base.draft as unknown as { pairs: Record<string, unknown>[] };
+    renderWithProviders(
+      <SuggestionCard
+        suggestion={signChange({
+          draft: { ...base.draft, pairs: [{ ...draft.pairs[0], voided: true }, draft.pairs[1]] },
+        })}
+      />,
+    );
+    expect(screen.getAllByText("(you voided this one; skipped)")).toHaveLength(1);
+  });
+
+  it("acknowledges the episode", async () => {
+    mockApi({
+      [DECIDE]: ok({
+        suggestion: signChange({ status: "accepted" }),
+        schedule: null,
+        rule: null,
+        projected_links: null,
+        match: null,
+      }),
+    });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={signChange()} />);
+    await user.click(screen.getByRole("button", { name: "Acknowledge" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
+      params: { path: { suggestion_id: "sc-1" } },
+      body: { decision: "accept", reject_scope: "exact" },
+    });
+    expect(await screen.findByText(/Acknowledged\./)).toBeInTheDocument();
+  });
+});
+
 describe("matchDifference and confirmableInBulk (#705)", () => {
   const draft = (over: Record<string, unknown> = {}) => ({ ...matchSuggestion().draft, ...over });
 
@@ -810,10 +885,68 @@ describe("SuggestionCard — trade_rule (#591)", () => {
       body: { decision: "edit_then_accept", edits: { match_text: "Example" }, reject_scope: "exact" },
     });
     expect(await screen.findByText(/It matches/)).toBeInTheDocument();
+    // History is marked only over REST: the Rules page has no control for it.
+    expect(screen.getByText(/applying the rule to history through the REST API/)).toBeInTheDocument();
+    expect(screen.getByText("POST /rules/{rule_id}/apply-history")).toBeInTheDocument();
+    expect(screen.queryByText(/from the Rules page/)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Activate" }));
     expect(apiMock.POST).toHaveBeenLastCalledWith("/rules/{rule_id}/state", {
       params: { path: { rule_id: "r-9" } },
       body: { state: "active" },
     });
+  });
+});
+
+describe("SuggestionCard — split_backing (#627)", () => {
+  it("names the split, its waiting line and the row, by name", async () => {
+    renderWithProviders(<SuggestionCard suggestion={splitBackingSuggestion()} />);
+    expect(
+      await screen.findByText(/has a line to Example 401\(k\) of \$600\.00 that no bank row backs yet/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/The split of Nov 24, 2026 on Checking \(EXAMPLE PAYROLL\)/)).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Bank row on Example 401(k)" })).toBeInTheDocument();
+    expect(screen.getByText(/exactly the line's/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Inspect the split and the row" })).toHaveAttribute(
+      "href",
+      "/selection?id=tx-split&id=row-1",
+    );
+  });
+
+  it("attaches on accept, and remembers Not this one exactly", async () => {
+    mockApi({ [DECIDE]: ok({ suggestion: splitBackingSuggestion({ status: "accepted" }) }) });
+    const onDecided = vi.fn();
+    const { user } = renderWithProviders(
+      <SuggestionCard suggestion={splitBackingSuggestion()} onDecided={onDecided} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Attach to the split" }));
+    await waitFor(() => expect(onDecided).toHaveBeenCalled());
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
+      params: { path: { suggestion_id: "s-sb" } },
+      body: { decision: "accept", reject_scope: "exact" },
+    });
+    await user.click(screen.getByRole("button", { name: "Not this one" }));
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/suggestions/{suggestion_id}/decide", {
+      params: { path: { suggestion_id: "s-sb" } },
+      body: { decision: "reject", reject_scope: "exact" },
+    });
+    // Nothing to edit: another row is chosen in the split editor.
+    expect(screen.queryByRole("button", { name: /Edit/ })).not.toBeInTheDocument();
+  });
+
+  it("explains a day's rows that add up to the line together", async () => {
+    const base = splitBackingSuggestion();
+    const draft = {
+      ...base.draft,
+      rows: [
+        { id: "row-a", date: "2026-11-26", amount: "250.0000", status: "pending" },
+        { id: "row-b", date: "2026-11-26", amount: "350.0000", status: "pending" },
+      ],
+    };
+    renderWithProviders(<SuggestionCard suggestion={splitBackingSuggestion({ draft })} />);
+    expect(await screen.findByText(/arrived together and add up to the line exactly/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Inspect the split and the rows" })).toHaveAttribute(
+      "href",
+      "/selection?id=tx-split&id=row-a&id=row-b",
+    );
   });
 });

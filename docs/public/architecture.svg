@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" role="img" aria-labelledby="t d"
+     font-family="-apple-system, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif">
+  <title id="t">How Purser fits together</title>
+  <desc id="d">You ask your AI agent a question. The agent asks Purser, which runs on your own
+    computer or server next to your financial records. Purser returns exact figures and the agent
+    answers you. Purser can also sync transactions and balances from your banks.</desc>
+  <style>
+    svg {
+      --bg: #ffffff; --edge: #d5dbd7; --card: #ffffff; --panel: #eef6f1; --panel-edge: #7fb89a;
+      --ink: #1a1d21; --soft: #56606a; --flow: #046c3d; --badge: #046c3d; --badge-ink: #ffffff;
+      --tint: #dcefe4; --data: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #12171a; --edge: #313c37; --card: #1b2226; --panel: #14251c; --panel-edge: #3f7d5e;
+        --ink: #e8ecea; --soft: #a3aeaa; --flow: #6fd3a2; --badge: #6fd3a2; --badge-ink: #0c1a13;
+        --tint: #1d3a2b; --data: #1b2226;
+      }
+    }
+    .bg { fill: var(--bg); stroke: var(--edge); }
+    .card { fill: var(--card); stroke: var(--edge); stroke-width: 1.5; }
+    .panel { fill: var(--panel); stroke: var(--panel-edge); stroke-width: 1.5; }
+    .data { fill: var(--data); stroke: var(--panel-edge); stroke-width: 1.5; }
+    .tint { fill: var(--tint); }
+    .icon { fill: none; stroke: var(--flow); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .flow { fill: none; stroke: var(--flow); stroke-width: 2; stroke-linecap: round; }
+    .head { fill: var(--flow); }
+    .link { fill: none; stroke: var(--panel-edge); stroke-width: 2; stroke-dasharray: 2 6; stroke-linecap: round; }
+    .badge { fill: var(--badge); }
+    .num { fill: var(--badge-ink); font-size: 12.5px; font-weight: 700; text-anchor: middle; }
+    .title { fill: var(--ink); font-size: 18px; font-weight: 700; }
+    .text { fill: var(--soft); font-size: 14px; }
+    .label { fill: var(--ink); font-size: 14px; font-weight: 600; }
+    .mid { text-anchor: middle; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="head" d="M0 0 10 5 0 10z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0.5" y="0.5" width="959" height="499" rx="14"/>
+
+  <!-- What runs on your own machine -->
+  <rect class="panel" x="650" y="28" width="296" height="444" rx="16"/>
+  <path class="icon" d="M673 58 683 49 693 58M676 56v10h14V56"/>
+  <text class="label" x="703" y="64">Your own computer or server</text>
+
+  <!-- You -->
+  <circle class="tint" cx="92" cy="158" r="36"/>
+  <circle class="icon" cx="92" cy="150" r="9"/>
+  <path class="icon" d="M74 178a18 15 0 0 1 36 0"/>
+  <text class="title mid" x="92" y="222">You</text>
+
+  <!-- Your AI agent -->
+  <rect class="card" x="260" y="95" width="222" height="140" rx="14"/>
+  <path class="icon" d="M281 114h30a5 5 0 0 1 5 5v16a5 5 0 0 1-5 5h-17l-8 7v-7h-5a5 5 0 0 1-5-5v-16a5 5 0 0 1 5-5z"/>
+  <path class="icon" d="M288 127h.01M296 127h.01M304 127h.01" stroke-width="3"/>
+  <text class="title" x="328" y="134">Your AI agent</text>
+  <text class="text" x="280" y="174">Claude, Codex, Gemini…</text>
+  <text class="text" x="280" y="194">with any AI model,</text>
+  <text class="text" x="280" y="214">local or hosted</text>
+
+  <!-- Purser -->
+  <rect class="card" x="670" y="95" width="256" height="140" rx="14"/>
+  <rect x="690" y="112" width="40" height="40" rx="9" fill="#1c1f2e" stroke="#3a4150"/>
+  <path d="M703.75 142V122h9c4 0 6.6 2.5 6.6 6.25s-2.6 6.25-6.6 6.25h-4.5v7.5z" fill="none" stroke="#7dd3a8"
+        stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="title" x="742" y="139">Purser</text>
+  <text class="text" x="690" y="178">Does the arithmetic: balances,</text>
+  <text class="text" x="690" y="198">bills, budgets and forecasts</text>
+
+  <!-- Your financial records -->
+  <path class="link" d="M806 240v42"/>
+  <path class="data" d="M731 300v72a75 14 0 0 0 150 0v-72"/>
+  <ellipse class="data" cx="806" cy="300" rx="75" ry="14"/>
+  <text class="label mid" x="806" y="343">Your financial</text>
+  <text class="label mid" x="806" y="362">records</text>
+  <text class="text mid" x="798" y="418">Stored here and encrypted,</text>
+  <text class="text mid" x="798" y="438">with no cloud account</text>
+
+  <!-- Your banks -->
+  <rect class="card" x="260" y="295" width="222" height="110" rx="14"/>
+  <path class="icon" d="M280 328 297 317 314 328zM284 333v12M293 333v12M301 333v12M310 333v12M280 349h34"/>
+  <text class="title" x="328" y="340">Your banks</text>
+  <text class="text" x="280" y="372">through SimpleFIN Bridge</text>
+  <text class="text" x="280" y="392">(optional)</text>
+
+  <!-- 1: you ask -->
+  <path class="flow" d="M138 150H250" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="162" cy="131" r="10"/><text class="num" x="162" y="135.5">1</text>
+  <text class="label" x="178" y="136">You ask</text>
+
+  <!-- 2: the agent asks Purser -->
+  <path class="flow" d="M492 150H660" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="514" cy="131" r="10"/><text class="num" x="514" y="135.5">2</text>
+  <text class="label" x="530" y="136">It asks Purser</text>
+
+  <!-- 3: exact figures come back -->
+  <path class="flow" d="M660 186H492" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="514" cy="207" r="10"/><text class="num" x="514" y="211.5">3</text>
+  <text class="label" x="530" y="212">Exact figures</text>
+
+  <!-- 4: the agent answers -->
+  <path class="flow" d="M250 186H138" marker-end="url(#arrow)"/>
+  <circle class="badge" cx="156" cy="207" r="10"/><text class="num" x="156" y="211.5">4</text>
+  <text class="label" x="172" y="212">It answers</text>
+
+  <!-- Bank sync -->
+  <path class="flow" d="M492 350H690Q702 350 702 338V245" marker-end="url(#arrow)"/>
+  <text class="label mid" x="571" y="338">Bank sync</text>
+</svg>

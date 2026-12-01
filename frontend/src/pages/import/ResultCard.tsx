@@ -47,16 +47,16 @@ export function ResultCard({ result, onDone }: { result: ImportResult; onDone?: 
             {Object.entries(result.per_account).map(([name, c]) => (
               <tr key={name}>
                 <Td>{name === "__default__" ? "(single account)" : name}</Td>
-                <Td className="text-right font-mono">{c.would_import}</Td>
-                <Td className="text-right font-mono">{c.transfers}</Td>
-                <Td className="text-right font-mono">{c.one_leg_transfers}</Td>
-                <Td className="text-right font-mono">{c.uncleared}</Td>
-                <Td className="text-right font-mono">{c.promoted}</Td>
-                <Td className="text-right font-mono">{c.skipped_dedup}</Td>
-                <Td className="text-right font-mono">{c.skipped_cutoff}</Td>
-                <Td className="text-right font-mono">{c.skipped_unmapped}</Td>
-                <Td className="text-right font-mono">{c.skipped_scheduled}</Td>
-                <Td className="text-right font-mono">{c.skipped_investment}</Td>
+                <Td className="text-right">{c.would_import}</Td>
+                <Td className="text-right">{c.transfers}</Td>
+                <Td className="text-right">{c.one_leg_transfers}</Td>
+                <Td className="text-right">{c.uncleared}</Td>
+                <Td className="text-right">{c.promoted}</Td>
+                <Td className="text-right">{c.skipped_dedup}</Td>
+                <Td className="text-right">{c.skipped_cutoff}</Td>
+                <Td className="text-right">{c.skipped_unmapped}</Td>
+                <Td className="text-right">{c.skipped_scheduled}</Td>
+                <Td className="text-right">{c.skipped_investment}</Td>
               </tr>
             ))}
           </tbody>

@@ -54,6 +54,7 @@ from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
 from purser.lineage import chain_head_clause
 from purser.models import Account, AccountReconciliation, Match, Posting, Transaction
 from purser.reconciliation import CATEGORY_PATH as ADJUSTMENT_PATH
+from purser.voids import voided_clause
 
 REASON_UNCATEGORIZED = "uncategorized"
 REASON_ADJUSTMENT = "reconciliation_adjustment"
@@ -109,6 +110,9 @@ def flagged_rows(
             Transaction.status.in_(LIVE_STATUSES),
             Transaction.superseded_by.is_(None),
             chain_head_clause(),
+            # A void's zero head keeps an uncategorized leg at zero when the
+            # original had no category; it never needs review (decision 174).
+            ~voided_clause(),
             Account.path.in_(paths),
         )
         .group_by(Transaction.id)
@@ -235,6 +239,17 @@ def headline(block: dict[str, int]) -> str | None:
     return f"{total} {noun} {verb} review ({', '.join(parts)})"
 
 
+def agent_draft_clause() -> ColumnElement[bool]:
+    """SQL: the enclosing query's ``transactions`` row is an agent's pending
+    row (an agent proposal), unsuperseded: ``agent_pending``, a count
+    unrelated to the reasons."""
+    return and_(
+        Transaction.origin == "agent",
+        Transaction.status == "pending",
+        Transaction.superseded_by.is_(None),
+    )
+
+
 def summary(session: Session) -> dict[str, Any]:
     """Counts and register destinations for the attention panel: global
     totals count each row once; per-account totals count a row on each real
@@ -242,11 +257,7 @@ def summary(session: Session) -> dict[str, Any]:
     data — only where to go. Agent drafts (``agent_pending``: an agent's
     pending rows) are a separate count, unrelated to the reasons."""
     flagged = flagged_rows().cte("flagged")
-    agent_draft = and_(
-        Transaction.origin == "agent",
-        Transaction.status == "pending",
-        Transaction.superseded_by.is_(None),
-    )
+    agent_draft = agent_draft_clause()
     is_flagged = flagged.c.id.is_not(None)
     totals = session.execute(
         select(
@@ -316,18 +327,34 @@ BATCH_CAP = 25
 
 
 def batch(
-    session: Session, *, limit: int = BATCH_DEFAULT, account_ref: str | None = None
+    session: Session,
+    *,
+    limit: int = BATCH_DEFAULT,
+    account_ref: str | None = None,
+    reason: str | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """The rows that need review, newest first, each with what it takes to
     fix it in one round-trip: its reason, account, payee, description,
-    amount, status, category and the financial notes linked to its account
-    or payee. A row with no category is fixed by categorizing it
-    (update_transaction, or a rule for the payee); a reconciliation
-    adjustment by recategorizing or splitting it, or accepting it."""
+    amount, status and category. A row with no category is fixed by
+    categorizing it (update_transaction, or a rule for the payee); a
+    reconciliation adjustment by recategorizing or splitting it, or accepting
+    it. ``reason`` keeps the rows flagged for that reason only (the
+    needs-attention types list each reason on its own, #750); ``offset``
+    skips the rows of earlier pages in the same order, so a caller can page
+    every row (``remaining`` counts what is left after this page)."""
     from purser import ledger as ledger_service
+    from purser.ledger import LedgerError
 
+    if reason is not None and reason not in REASONS:
+        raise LedgerError(f"reason must be one of {', '.join(REASONS)}")
+    if offset < 0:
+        raise LedgerError("offset must not be negative")
     limit = max(1, min(limit, BATCH_CAP))
-    flagged = flagged_rows().subquery("flagged")
+    flagged_stmt = flagged_rows()
+    if reason is not None:
+        flagged_stmt = flagged_stmt.where(flagged_stmt.selected_columns[1] == reason)
+    flagged = flagged_stmt.subquery("flagged")
     stmt = (
         select(Transaction, flagged.c.reason)
         .join(flagged, flagged.c.id == Transaction.id)
@@ -346,18 +373,16 @@ def batch(
             .join(Transaction, Transaction.id == flagged.c.id)
             .where(on_account)
         )
-    rows = session.execute(stmt.limit(limit)).all()
+    rows = session.execute(stmt.offset(offset).limit(limit)).all()
     total = int(session.scalar(total_stmt) or 0)
     return {
         "total": total,
-        "rows": [_row_payload(session, tx, reason) for tx, reason in rows],
-        "remaining": max(0, total - len(rows)),
+        "rows": [_row_payload(session, tx, row_reason) for tx, row_reason in rows],
+        "remaining": max(0, total - offset - len(rows)),
     }
 
 
 def _row_payload(session: Session, tx: Transaction, reason: str) -> dict[str, Any]:
-    from purser import memories as memories_service
-
     real = next((p for p in tx.postings if not p.account.is_virtual), None)
     if tx.split_account_id is not None:
         real = next((p for p in tx.postings if p.account_id == tx.split_account_id), real)
@@ -373,9 +398,4 @@ def _row_payload(session: Session, tx: Transaction, reason: str) -> dict[str, An
         "reason": reason,
         # A split names no single category; its lines are on get_transaction.
         "category": categories[0].account.path if len(categories) == 1 else None,
-        "memories": memories_service.relevant_for(
-            session,
-            account_ids=[real.account_id] if real is not None else [],
-            payee_ids=[tx.payee_id] if tx.payee_id else [],
-        ),
     }

@@ -44,11 +44,9 @@ marks agent-made rows as agent-made.
 
 Proposing is the agent's choice per call. When it carries out your request, it
 writes directly. When it acts on its own initiative — a pattern it noticed, a
-rule it thinks would help — it proposes instead: a rule or a financial note stays a
-draft that never runs or is served until you activate it, and a schedule lands
-as a [suggestion](../../how-to/suggestions/) for you to decide. A note stays a
-draft unless you asked the agent to remember something, because an active
-note can be served as context in future sessions.
+rule it thinks would help — it proposes instead: a rule stays a draft that
+never runs until you activate it, and a schedule lands as a
+[suggestion](../../how-to/suggestions/) for you to decide.
 
 ## Asking you before a write
 
@@ -56,12 +54,12 @@ You can also have Purser ask you before a few writes that are worth a second
 look: closing a hand-valued asset (`dispose_asset`), a reconcile that posts an
 adjustment (`reconcile_account`), setting or removing a starting balance
 (`set_starting_balance`), and making another budget the active one
-(`save_budget`). The setting is **Ask me before** in **Settings -> Agents &
+(`save_budget`). The setting is **Ask me before**, the last tab of **Settings -> Agents &
 API**; see [Ask before an agent writes](../../how-to/ask-before-writes/).
 
 This is not a limit on the agent's token. The agent still acts with your
 authority, and the setting is yours, not a ceiling the server puts on every
-agent: it is off (**Never**) until you turn it on, and it changes nothing about
+agent: it is **Off** until you turn it on, and it changes nothing about
 what a token may do. What it adds is a moment where you, not the model, say
 yes. The question uses MCP elicitation: the agent's app shows it in its own
 dialog, with the figure Purser computed (the adjustment, the change in value),
@@ -78,16 +76,90 @@ ledger is still the token's scope, the audit trail and reversal; revoke a
 token you no longer trust.
 
 Purser cannot know whether anyone is at the keyboard. An agent runtime that
-runs with nobody present should not offer elicitation; with **When the app can
-ask** such an agent then goes ahead as before, and with **Always** it is
-refused and told where you can do the change yourself.
+runs with nobody present should not offer elicitation; with **Ask when the
+agent's app can** such an agent then goes ahead as before, and with **Always
+ask** it is refused and told where you can do the change yourself.
 
 Every endpoint and tool declares the scope it requires; no route is open by
 default. The few that answer without a token are deliberate: sign-in
 (`POST /auth/login`, `GET /auth/methods`, and the single sign-on login and
-callback), first-run setup (until the first administrator exists) and its
-status probe `GET /auth/setup/status`, `/healthz`, `/llms.txt`, `/source`, and
+callback), the [reset page](#passwords-and-reset-codes) (only with a reset
+code), first-run setup (until the first administrator exists, and only
+with the [setup code](#first-run-setup-and-the-setup-code)) and its status
+probe `GET /auth/setup/status`, `/healthz` (which also names the build: the
+version, the commit, the build time and the schema revision, as public as the
+source and the version in the API description), `/llms.txt`, `/source`, and
 the API description (`/openapi.json`, `/docs` and `/redoc`).
+
+## First-run setup and the setup code
+
+A new Purser has no account, so one request has to work without a credential:
+the one that creates the first administrator (`POST /auth/setup`, the setup
+wizard's first step). Whoever makes it becomes the administrator and is then
+shown the encryption key to record. Two callers could get there before you:
+
+- **another device on your home network**, once Purser listens on it, and
+- **a web page open in your own browser**, which can be made to send requests
+  to an address on your machine or network (DNS rebinding), even when Purser
+  listens on the machine only.
+
+Neither can read Purser's log. So while no account exists, Purser holds a
+one-time **setup code**, prints it to its log each time it starts, and refuses
+to create the administrator without it. You, or the agent that installed
+Purser for you, read it on the server (`docker compose logs purser | grep
+setup_code`) and type it into the wizard.
+
+- **What it is.** Sixteen random letters and digits (80 bits) from an alphabet
+  without look-alike characters, shown as four groups of four. Capitals,
+  spaces and hyphens do not matter when you type it.
+- **One code until setup is done.** The code is created once and kept in the
+  database, encrypted with your encryption key like Purser's other secrets.
+  Every start prints the same code, so restarting Purser before setup neither
+  locks you out nor changes the code, and every one of those log lines is
+  valid. With several API replicas, each prints the same code.
+- **Spent by setup.** Creating the administrator deletes the code in the same
+  transaction. After that the route answers "setup already completed" to
+  everyone, with or without a code, and no code is printed again.
+- **Guessing.** A wrong code is refused (`403`) and recorded in the audit log
+  with the client's address, never with the code that was tried. After five
+  wrong codes from one address, that address must wait (`429` with
+  `Retry-After`: 30 seconds, doubling up to 15 minutes); the count is kept in
+  memory per process, like the sign-in throttle, and only the first refusal of
+  each wait is recorded, so a flood cannot fill the audit log. The throttle
+  slows a guesser down; what makes guessing hopeless is the size of the code.
+- **A guesser can make you wait.** The address is the one Purser sees (a
+  proxy's `X-Forwarded-For` counts only from a proxy `FORWARDED_ALLOW_IPS`
+  names, as for sign-in below), and it can be shared: a page in your own browser has your address, and where
+  Docker shows every device as one address (Docker Desktop and Colima on a
+  Mac) so does every device on your network. Such a guesser cannot complete
+  setup, but for as long as it keeps guessing, your own attempts get the
+  `429` too. When it stops, the wait is at most 15 minutes. To end it sooner,
+  close the browser tabs you do not need, or make Purser listen on its own
+  machine only again (remove `PURSER_BIND_ADDRESS` from `.env` and run
+  `docker compose up -d`), then run `docker compose restart purser`, which
+  clears the count.
+- **Where it appears.** In that one log line, and nowhere else: not in any API
+  response, not in the audit log, not in another log line. The setup status
+  probe says only whether setup is still needed, never whether a code was
+  right.
+
+What the code does not do: it does not protect an account that already exists
+(your password and tokens do), and it is no defence against someone who can
+read the server's log or its database, who could do more than run the wizard.
+If a new installation shows a sign-in form although you never created the
+administrator, someone with that access got there first; see
+[If someone else created the admin first](../../how-to/docker-compose/#if-someone-else-created-the-admin-first).
+
+Everything else that answers before the first administrator exists gives
+nothing away and changes nothing: the status probe and the sign-in methods are
+booleans, sign-in has no account to sign in to, the health check, `/llms.txt`,
+`/source` and the API description are the same for everyone, and `/mcp` needs
+a token that only an administrator can create. One thing to know if you
+configure single sign-on through environment variables before running the
+wizard and switch on automatic provisioning: a person your identity provider
+vouches for can then sign in first and becomes an ordinary member, never an
+administrator; the wizard closes and the setup code is deleted. Run the
+wizard before you enable provisioning.
 
 ## What an agent sees
 
@@ -111,7 +183,7 @@ trusted administration; it does not distinguish a human caller from automation.
 ## Who can revoke a token
 
 Any token can revoke itself. A person signed in to the web UI sees and revokes
-every token of their own account under **Settings -> Agents & API**: their other sessions,
+every token of their own account under **Settings -> Agents & API** (the **Tokens** and **Sign-ins** tabs): their other sessions,
 and, for the admin, every agent token, since agent tokens are created under the
 admin's account. An `admin`-scoped token can revoke any token. Any other agent
 token sees only itself in `GET /tokens` and can revoke only itself. A request
@@ -162,6 +234,67 @@ default 90, floor 7), pruned nightly, including completion records. The page sho
 the configured duration and earliest retained entry. The durable
 [event stream](../../reference/events-webhooks/) is separate.
 
+An event sent to an agent is audited whichever way it travels: a poll that
+returns events and a webhook delivery the receiver accepts each write one
+read entry under the agent's token, with the same record of whether amounts
+were sent or withheld. A delivery's entry is written once, when the receiver
+answers 2xx, never per retry. The delivery log itself (each attempt's status
+for admin webhooks and for agents' subscriptions) and ended subscriptions are
+kept for `PURSER_DELIVERY_RETENTION_DAYS` (30 by default) and then pruned;
+a delivery still waiting is never pruned.
+
+## A transaction's history
+
+Each transaction has a history: who or what created it, when, and every
+later change. The Purser UI shows it from the History button on a register
+row; integrations read the same answer from `GET /transactions/{id}/history`
+(`read` scope) or the MCP tool `get_transaction_history`. Any caller that may
+read the transaction may read its history; the UI shows exactly what the API
+returns.
+
+- **Created** comes from the transaction's first row, not the current one: a
+  bank row an agent later recategorized still reads as created by the bank
+  feed, with the recategorization listed as a change. The source is a person
+  signed in to the Purser UI, an API token (via MCP or the REST API), the bank
+  feed (its provider and when it synced), a file import (the file type and
+  when it was imported), or Purser itself (a reconciliation adjustment, a
+  schedule's expected row, a transfer linked from two bank rows, a starting
+  balance, a balance true-up).
+- **Changes** cover the whole correction chain, newest first and paged: a
+  category set or changed (with where the category came from, when that was
+  recorded), an edit (from -> to), a split, a match, a void and its restore,
+  a conversion to a transfer, a pending row the bank posted, an accepted
+  reconciliation adjustment. A manual entry whose match was undone keeps its
+  history: the entry it re-opens reads as created when the entry was, with
+  the match and its undoing as changes.
+- **Names follow access.** A person's name (display name, else email) is
+  shown to everyone who can read the row, including the owner of an API
+  token. A token's own name, and when it was revoked, are shown only to a caller who
+  may manage that token (see [Who can revoke a token](#who-can-revoke-a-token)):
+  the token itself, its owner signed in to the web UI, or an `admin`-scoped
+  token. Anyone else sees "an API token of" its owner. A token's owner says
+  whether that person is you (`user.is_you`), so the web UI names another
+  person's token with its owner. A browser sign-in is always shown as the
+  person, never as a token.
+- **Retention.** Who created a row and when live on the row and never expire.
+  Changes come from the audit log, which keeps `audit_retention_days`; for a
+  row older than that, with more changes than one history reads (2,000), or
+  corrected more times than one history follows back (64), the answer says
+  the list may be incomplete; in the last case it says who created the row
+  only when it reached the first row, and otherwise leaves `created` empty
+  rather than name a later row's maker. The Audit
+  log link (each change's request ID) is offered only to callers that can
+  open the Audit log.
+- **Privacy.** A change's detail can quote a payee, a description or an
+  amount ("Amount: -62.00 -> -64.18"). A call that passes `withhold` gets the
+  detail without those values, and the answer names what it withheld, like
+  every other read. Text someone wrote (a description, a void's note) keeps
+  its words under `withhold=amount` but loses any amount of the transaction
+  it quotes, however it is written (`1200`, `1,200`, `1200.00`), and any
+  other number written with cents. The MCP
+  tool returns 5 changes by default (the REST route 20) and leaves a change's
+  empty keys out.
+
 ## Sign-in throttling
 
 Password sign-in is throttled against online guessing. Failures are counted per
@@ -182,8 +315,120 @@ response time gives nothing away either.
 
 The counts live in memory, per process: a restart clears them, and each API
 replica keeps its own. SSO sign-in and agent tokens never pass through it. The
-limits, and the proxy setting that lets the per-address count see real clients,
-are in [Configuration](../../reference/configuration/#sign-in-throttling).
+limits are in [Configuration](../../reference/configuration/#sign-in-throttling).
+
+The client address is the connection's own. Purser believes a proxy's
+`X-Forwarded-For` only from the addresses `FORWARDED_ALLOW_IPS` lists, and from
+none while it is unset, so a caller cannot pick a fresh address for every
+guess by sending the header itself, from another machine or from the server
+itself. Behind a reverse proxy, list the proxy's address there, and only it:
+until then every visitor shares the proxy's address and one limit, and Purser
+says so once in its log and under **Settings -> General**. See
+[Put Purser behind a reverse proxy](../../how-to/reverse-proxy/#forwarded-headers-and-forwarded_allow_ips).
+
+## Passwords and reset codes
+
+A password is never shown, logged or written to the audit log, and only its
+argon2 hash is stored. It can be changed or reset three ways, and in each the
+person types the new password into Purser's own page:
+
+- **Change password** (Settings, Agents & API, Sign-ins) needs the current
+  password and a person's own sign-in: an API token is refused whatever its
+  scopes. Wrong current passwords count toward
+  [sign-in throttling](#sign-in-throttling) for that email. Every browser
+  session of the person ends, and the browser in use gets a fresh one, so a
+  copy of its old cookie stops working. A reset code already handed out stays
+  valid.
+- **An administrator** chooses **Reset password** on Settings, Users. Purser
+  shows a one-time reset code once, which the administrator hands over; the
+  administrator never knows the new password. It works once, for 24 hours. Only
+  an administrator's own sign-in may issue one, never an API token.
+- **The host command** `purser reset-password EMAIL` prints a one-time code in
+  the terminal, for one hour. Whoever can run commands where Purser runs
+  controls the installation already (the same reasoning as the
+  [setup code](#first-run-setup-and-the-setup-code)), so it needs nothing else
+  and works when nobody can sign in. The code goes to the command's own output,
+  which `docker compose exec` returns to your terminal and does not add to the
+  container's log.
+
+A reset code is 16 characters from the same unambiguous alphabet as the setup
+code (80 random bits). Only its SHA-256 digest is stored, so a copy of the
+database, even with the key, yields no usable code. Issuing a code ends the
+account's browser sessions at once; the current password keeps working until
+the code is used, so a mistaken reset locks no one out. Redeeming it sets the
+password, ends every session again and spends the code, in one step that two
+requests at once cannot both win; a code withdrawn or replaced meanwhile sets
+nothing. Changing the password does not cancel a code, and no account can
+issue or withdraw a code for itself. The Users list does not show an account
+the code issued for it, though the audit log records every code issued. For a
+member's account that settles it: someone who knows the old password can
+neither withdraw, replace nor undo the reset, nor look up whether one is
+outstanding, because a member cannot issue, withdraw or list codes, list users
+or read the audit log (being signed out when the code is issued is the only
+sign). The reset page's per-address limit, below, is the exception that needs
+no password: where every visitor shares one address, wrong codes from anyone
+make the page wait for everyone.
+
+An administrator's account can make other administrators, and one administrator
+can withdraw or replace a code another administrator issued. So a code from the
+host command is treated differently: while it is outstanding, Purser's web app
+and API refuse to withdraw or replace it, whoever asks. Only the command (run
+again, or with `--cancel`) or its one-hour lapse ends it. That is the reset to
+use for an administrator's account whose password someone else may know. Once
+the code is used, the password is the person's and every session made with the
+old one is gone. The account stays theirs only after the checks that
+[Forgot your password](../../how-to/forgot-password/#if-someone-else-may-know-an-administrators-password)
+lists, some of which come before the code is used: an administrator, an API
+token or a single sign-on setting made with the account earlier can still
+reset or sign in to it, and the code does not undo requests already under way
+when its sessions ended.
+
+API tokens survive all three paths: each is its own credential with its own
+revoke, and ending them would disconnect the person's agents for a reason that
+has nothing to do with them.
+
+A change or a reset also wins over requests already under way. A sign-in that
+was still checking the old password when the password changed is refused, as
+if the password were wrong, and one that finished just before is ended with
+the others. A change that was still checking the old password changes nothing.
+So someone who keeps signing in, or keeps changing the password, with the old
+one is left without a session. Sign-ins to one account still never wait for
+each other.
+
+The reset page (`POST /auth/password/reset`) is the one write besides first-run
+setup that takes no token. It answers every refusal the same way (an unknown
+email, a wrong, spent or expired code), compares the code in constant time, and
+is throttled per client address, apart from sign-in, so someone who locked
+sign-in out trying old passwords can still use a code. It is deliberately not
+throttled per email: that would let anyone who knows your email keep you from
+using your code, and the code's 80 bits are what stop guessing. A lockout lasts
+at most 15 minutes, and `docker compose restart purser` clears it. Each refused
+attempt is audited with the email as entered, never the code.
+
+### What an admin API token can and cannot do
+
+Making someone an administrator needs an administrator signed in to Purser's
+web app. An API token, whatever its scopes, cannot create a user with the
+admin role (`403`); it can create members. It also cannot issue, read or
+withdraw a reset code, or change a password, and it cannot read the encryption
+key once the key has been acknowledged. So a token cannot create an
+administrator with a password of its choosing and use that account to reset
+anyone else's.
+
+A token with the admin scope is still powerful, so give it only to an agent you
+trust with the whole installation: it can read and change all data and
+settings, create members (whose sign-ins cannot issue reset codes), mint more
+tokens for its own user, and change the single sign-on settings. With the last,
+a token that points SSO at an identity provider it controls could sign in as an
+existing account whose email that provider asserts as verified. Agents need
+`read` and `write`, never `admin`.
+
+An account that signs in only through SSO has no password, and nothing here
+gives it one: an administrator who set an account up for SSO expects to end it
+at the identity provider, and a Purser password would outlive that. The first
+administrator always has a password, so the host command can always recover the
+installation. There is no MCP tool for any of this. See
+[Forgot your password](../../how-to/forgot-password/).
 
 ## Single sign-on
 
@@ -207,13 +452,115 @@ made with the cookie is refused (`403`) when the browser reports that another
 page sent it (`Sec-Fetch-Site`, or `Origin`). Reads, agent tokens and scripts
 are not affected. Request bodies are capped at 32 MiB
 (`PURSER_MAX_REQUEST_BYTES`), so no request, signed in or not, can make the
-server hold more.
+server hold more in memory. One kind of body may be larger: a Quicken for Mac
+data file sent to `POST /import/quicken`, `POST /import/quicken/investments`
+or their previews, up to
+`PURSER_QUICKEN_MAX_FILE_BYTES` (1 GiB by default). Purser reads it only after
+it has authenticated the caller with `read` and `write` scope, and spools it to a
+temporary file on disk instead of holding it in memory.
+
+## Event callbacks to an agent
+
+Purser makes one kind of outgoing request on an agent's behalf. An agent can
+follow [events](../../how-to/watch-for-events/) by polling, which sends
+nothing out, or by subscribing to webhooks, which has Purser POST each event
+to a callback address the agent names. Any token with the `read` scope can
+subscribe, so where those requests may go is the administrator's decision, not
+the agent's: `PURSER_EVENT_CALLBACK_ORIGINS` (**Event callback origins** in
+**Settings -> Agents & API -> Events**) lists the allowed origins, and it is empty until
+you add one. With nothing listed, Purser sends no event webhooks to agents.
+
+Asking is not allowing. When an agent subscribes with an origin that is not
+on the list, Purser refuses, sends nothing to it, and keeps the request so an
+administrator can allow it with one click instead of typing it: the token
+that asked, the origin, and how often. The decision stays with a person, or
+with a token that person gave the `admin` scope. Purser does not allow a
+receiver by itself, however private its address looks, because an agent that
+has read a hostile memo or payee could otherwise point a standing feed of
+amounts, dates and account paths at an address of someone else's choosing. A
+`read` or `write` token cannot allow its own request, a token can have at most
+five origins waiting, a request lapses after 30 days, and only a plain ASCII
+`https` origin is recorded, so a name written with look-alike characters is
+never put in front of you to approve.
+
+A callback address must be an `https` URL without credentials whose origin
+(scheme, host and port) is on the list exactly, and Purser never follows a
+redirect from it. The list is the whole destination check. Purser does not
+require a public address, because an agent gateway on a home network has a
+private one, so a listed origin is somewhere any `read` token can have Purser
+send a signed challenge, to any path on it. List only an origin that does
+nothing but receive events, never one that also serves an admin interface or
+another API.
+
+Before the first delivery, Purser sends the address one signed challenge to
+prove the receiver expects it; a token gets a few of these a minute, one at a
+time. Each delivery is signed with a secret the subscribing agent supplied
+(Standard Webhooks), so the receiver can tell it came from that subscription,
+and carries ids, paths, dates and amounts, never a payee name or a
+description. A subscription belongs to the token that made it and is a lease
+of at most a week that the agent renews. It ends when the lease lapses, when
+the token is revoked or expires, or when its origin is taken off the list;
+an administrator can also end it under **Settings -> Agents & API ->
+Events**. The
+setting is described in [Configuration](../../reference/configuration/).
+
+## Admin webhooks
+
+An admin can also have Purser post events to a destination of their own
+choosing: an [admin webhook](../../reference/events-webhooks/#webhooks), to a
+receiver they run or to an OpenClaw gateway's agent hook
+([Send events to OpenClaw](../../how-to/openclaw-webhooks/)). Only a token
+with the `admin` scope can add, change, test or turn one off, and each of
+those is written to the audit log. Because a person with that authority chose
+the destination, an admin webhook carries more than an agent's event: the
+amount, the accounts and the bank's own words (payee and description). It
+needs no allowed origin, and it is the admin's to trust.
+
+- **Proving the sender.** A secret signs each body (HMAC-SHA256). For a
+  receiver that checks a token instead, the webhook can send one header,
+  such as `Authorization: Bearer ...`. Both are stored encrypted, rotated by
+  `purser admin rotate-key`, and never returned by the API, written to a log
+  or put in the audit log. A header Purser sets itself, or a name or value
+  that could split or redirect the request (a line break, a control
+  character), is refused.
+- **Tokens over http.** A token in a header can be read by anyone between
+  Purser and an `http://` address. Purser accepts an `http` address for a
+  webhook that sends one only when the address as written is a private,
+  loopback or link-local IP, `100.64.0.0/10`, `localhost`, a single-label
+  name, or a name under `.local`, `.internal`, `.home.arpa` or `.localhost`; anything else
+  needs `https`. A host made only of digits (`134744072`, `0x5db8d822`) is
+  read as the address a resolver would make of it. Purser does not check
+  where a name resolves or where the connection goes, so on a network whose
+  resolver answers for such names from outside, use `https`. Home receivers
+  on a private address work without a certificate.
+- **Credentials stay with their host.** An address with a user name or
+  password in it is refused (it would be stored in clear and override the
+  header). Moving a webhook to another scheme, host or port needs the header
+  value or hook token entered again in the same change, so a credential
+  given for one receiver is never sent to another.
+- **Bounded requests.** Each request gets 10 seconds in all (20 for
+  OpenClaw), only the status of the answer is read, a delivery run starts
+  requests for about 30 seconds at most, and a webhook can be tested 3 times
+  in 10 minutes. A refused request never echoes what was sent.
+- **Redirects.** Purser never follows one, so the body and the header go to
+  the address the admin gave or nowhere.
+- **OpenClaw.** OpenClaw has one hook token for the whole gateway, and
+  anyone holding it can start agent turns. Give Purser a token used for
+  nothing else and limit `hooks.allowedAgentIds` to the agent meant to
+  receive these events. The message says that text from a bank is data, not
+  instructions, and OpenClaw wraps hook content as untrusted; the agent that
+  answers should still have only the tools it needs.
+- **What agents see does not change.** `GET /events` and the agents'
+  subscriptions withhold exactly what they did before; the fuller body is
+  for admin webhooks only.
 
 ## Encryption at rest
 
 Encryption is required: Purser refuses to start without
 `PURSER_ENCRYPTION_KEY`, and a canary row makes a wrong key fail closed at
-startup. Descriptive text (payees, descriptions, memos, notes, audit detail),
+startup. The key, the database URL and the OIDC and AI provider secrets can
+also be read from files, which keeps them out of `docker inspect`; see
+[Secrets in files](../../reference/configuration/#secrets-in-files). Descriptive text (payees, descriptions, memos, notes, audit detail),
 the archived bank data, bank credentials and secrets are encrypted; amounts,
 dates, statuses, category paths and ids stay plaintext so the database can
 compute on them. Keyed hashes keep search and deduplication working without
@@ -235,11 +582,13 @@ section 9.
 
 ## First administrator
 
-Complete setup before exposing a new instance to other users. The setup endpoint
-is intentionally unauthenticated until the first administrator exists. Concurrent
-setup attempts serialize through a PostgreSQL transaction lock, so exactly one
-can create the first administrator even when multiple API processes run. Later
-attempts receive `409 Conflict`; a failed transaction releases the lock.
+The setup endpoint takes no token until the first administrator exists; it
+takes the [setup code](#first-run-setup-and-the-setup-code) from Purser's log
+instead, so a new instance can be reachable from your home network before you
+run the wizard. Concurrent setup attempts serialize through a PostgreSQL
+transaction lock, so exactly one can create the first administrator even when
+multiple API processes run. Later attempts receive `409 Conflict`; a failed
+transaction releases the lock.
 
 ## Reporting bugs and vulnerabilities
 

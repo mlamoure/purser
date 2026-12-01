@@ -102,19 +102,20 @@ You meet candidates in two places:
 
 - **The suggestions inbox.** After each import and the nightly matching job,
   a candidate whose two sides have both posted, the newer in the last **60
-  days**, becomes a `transfer_pair` card on the Dashboard (and in MCP
+  days**, becomes a `transfer_pair` card under **Possible transfers** in Needs
+  attention (and in MCP
   `list_suggestions`), and Purser emits one `transfer.candidate` event for
   it. A pair with a side still pending waits until both post. **Link as transfer**
   merges the pair; **Not a transfer** remembers that it is not one; snooze
   hides it for 30 days. See the [suggestions inbox](../../how-to/suggestions/).
-- **The register.** Every candidate, however old, shows a **Link ⇄** button
-  on its rows, and a **✗** beside it for "not a transfer". Over the API the
+- **The register.** Every candidate, however old, shows **Link transfer**
+  in its rows' category cell, and **Not a transfer** beside it. Over the API the
   list is `GET /matching/transfer-candidates`: the whole history by default,
   or `?lookback_days=N` for pairs whose newer side is at most N days old. Each
   pair names its inbox card as `suggestion_id` when it has one. Reading the
   list changes nothing.
 
-To merge a pair yourself, use the card, the register's Link ⇄, or
+To merge a pair yourself, use the card, the register's Link transfer, or
 `confirm_transfer` (MCP) / `POST /matching/confirm-transfer`. Or leave it as
 two categorized rows.
 
@@ -262,7 +263,12 @@ transfer to that account. Depending on what already exists on the other side,
 the conversion **absorbs** into a matching transfer, **merges** with a live
 one-sided counterpart (including one already matched to an expected transfer
 between the same two accounts — the match moves onto the merge), or converts
-in place. Set a plain category back to undo
+in place. One conversion is refused: an `expected` row that no schedule made
+(a transaction [entered by hand](../../explanation/matching/#manual-entry)
+that waits for the bank, say) cannot become a transfer when only one of the
+two accounts has a bank feed, because the other account would never get its
+side. Wait for the bank's row on the account with the feed and convert that
+row instead. Set a plain category back to undo
 it, naming in `account` the side that keeps the row. A conversion must be the
 **only** change in the call, and a transfer carrying linked bank rows must be
 unlinked first.
@@ -286,7 +292,10 @@ of duplicating it (a `transfer.absorbed` event). A side a bank row already
 accounts for is never absorbed into: the side of a merged bank row, and the
 own side of a bank row you (or the categorize pass) converted to
 `[account]` — so a second, real payment of the same amount from that
-account stays a row of its own. **Unlink** undoes a link —
+account stays a row of its own. Nor is a row a file import created ever
+absorbed into a transfer the same import booked: the file counts both, so
+the row is another register line, not the bank's copy of the transfer.
+**Unlink** undoes a link —
 the merged transfer splits back into its one-sided originals (with their
 content hashes moved onto the resurrected rows) and a `transfer.unlinked`
 event fires. If the transfer settled an expectation, such as a scheduled

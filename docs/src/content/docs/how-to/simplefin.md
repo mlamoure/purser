@@ -99,16 +99,20 @@ feed: mapping onto it would replace the feed, the other bank account would wait
 to be mapped again, and the new bank's rows would land in the account. Only an
 admin can replace a feed: use the map form, which marks such accounts "replaces
 its current feed", or send `"replace_feed": true` with an admin token. The
-answer then names the feed it replaced, in the dry run too.
+answer then names the feed it replaced, in the dry run too. The rows the
+earlier bank account delivered stay in the account; if you ever repair the
+account's feed rows (`purge-feed-rows`, see the
+[CLI reference](../../reference/cli/)), the purge will not delete them unless
+you choose to, because a replay rebuilds only the current feed's rows.
 
 Mapping cannot be undone from the app. To remove an account that was mapped
-with the wrong type, close it first (**Close…** in its register, or
+with the wrong type, close it first (**Close…** under **Account options** in its register, or
 `POST /accounts/{id}/close`; closing unmaps it), because `delete-account`
 refuses an account attached to a feed. Then use the `delete-account` command
 described in the [CLI reference](../../reference/cli/), and map the bank
 account again.
 
-Until you decide, the Dashboard lists each such account under **bank accounts
+Until you decide, the Overview lists each such account under **bank accounts
 not in Purser yet**, with a link that opens its row.
 
 ### Ignore an account you do not want
@@ -277,9 +281,10 @@ not reported as `not_connected`.
 
 ## Sync schedule and the fetch budget
 
-The schedule is a runtime setting in **Settings -> Connections** (not an environment
-variable): **daily** at a time you choose (06:30 by default), **every 12h**,
-**every 6h**, or **hourly**. The interval presets land a run just before the
+The schedule is a runtime setting (not an environment variable), on the
+**Sync schedule** card under **Maintenance and schedule** in
+**Settings -> Connections** (admin): **Once daily at…** a time you choose
+(06:30 by default), **Every 12 hours**, **Every 6 hours** or **Every hour**. The interval presets land a run just before the
 matching job. SimpleFIN
 Bridge allows **24 fetches per day**; the hourly preset sits exactly at that
 budget, and the per-connection guard fails soft beyond it. Each run starts
@@ -348,6 +353,17 @@ bank no longer lists. Sync and backfill results count these as
 row that posted late with no such neighbour imports normally, and so does a
 row a disappearing pending may have posted as.
 
+### Duplicates the guards miss
+
+Two identical rows in one fetch are kept as two rows: two equal charges on one
+day are usually real. A copy the bank delivers again on another day, or with a
+store number added to its description, is not caught by the re-described and
+masked-reference checks either, because they need the same date. When you know
+a row is such a copy, void it as a duplicate (see
+[Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
+The original keeps its place in the bank's identity, so no later sync,
+backfill or refetch brings it back, and the account's drift clears.
+
 ## Backfill older history
 
 The first sync reaches 88 days back. To page **older** history,
@@ -375,17 +391,80 @@ you first map the account.
 
 ## Fix a sign-inverted feed with feed_invert
 
-Some institutions deliver an account's transaction stream with the signs
-flipped — deposits arriving as negative amounts (seen on some brokerage,
-HSA and retirement accounts). The symptoms are an asset account
-whose balance trends negative and transfers that never pair (both legs
-carry the same sign). Set `accounts.feed_invert` via `PATCH /accounts/{id}`
-(admin, like `feed_start`) and the importer negates every feed amount for
-that account from then on. The inversion happens after content hashing, so
-a row's identity stays exactly what the bank sent: flipping the flag never
-re-imports history, and rows already in the ledger are never rewritten —
-repairing existing wrong-signed rows is a separate, deliberate admin
-operation.
+Some feeds deliver an account's transactions with the signs flipped:
+deposits arrive as negative amounts (seen on some brokerage, HSA and
+retirement accounts). The symptoms are an asset account whose balance trends
+negative and transfers that never pair (both legs carry the same sign). On the
+account's page, open **Account options -> Bank feed settings…** and turn on
+**The bank sends amounts with the opposite sign** (admin; or set `feed_invert`
+with `PATCH /accounts/{id}`, like `feed_start`) and the importer negates every feed amount for that account
+from then on. The inversion happens after content hashing, so a row's
+identity stays exactly what the bank sent: flipping the setting never
+re-imports history, and rows already in the ledger are never rewritten.
+Correct an existing wrong-signed row like any other row, or purge and replay
+the account's feed rows (see [the CLI](../../reference/cli/)).
+
+The setting covers every row the account imports, so it fits a bank that
+signs everything one way. It cannot say "flip contributions but not
+dividends", or "flip from this month on".
+
+### When a bank changes its sign convention
+
+A bank can change how it signs an account's amounts partway through its
+history, for some kinds of row or for all of them. When it does, it often
+sends again, with the new sign, transactions Purser already has (the last
+week of every sync overlaps the one before, and a backfill or refetch reaches
+further). Purser recognises such a copy exactly: a posted transaction with
+the same account, date, description and amount as a row it imported from an
+earlier sync, with the opposite sign, while the bank no longer lists the
+original on that date.
+
+- A copy of a **posted** row is skipped, so the money is never counted twice.
+  That includes a row Purser has since linked into a transfer or merged into
+  a split: its money is still there, in the transfer or split, which the
+  report then points to.
+- A copy of a **pending** row imports as usual (the pending is then settled
+  as any pending the bank stopped listing), so the only copy is never lost.
+- A row that arrives **pending** is never treated as a copy: a pending is
+  dated by when it was made, so a pending refund can fall on the date of the
+  charge it refunds.
+
+Both are counted in sync, backfill and replay results (`sign_changed`, and
+`skipped_sign_changed` for the skipped copies), listed on the sync's audit
+entry, and reported once per original row:
+
+- **Needs attention** shows a **Bank sign changes** problem for the account:
+  what the bank re-sent, each pair's date with what the bank sent before and
+  now, and a link to the account's settings. **Acknowledge** clears it; it
+  comes back only when the bank re-sends another row this way, never for the
+  copies it already reported.
+- A `feed.sign_changed` event (see [Events](../../reference/events-webhooks/)),
+  and a `sign_changes` line in the agent's `whats_new` brief.
+
+A purchase and a refund of one amount at one merchant on one day are not a
+sign change: the bank still lists the purchase. Two such rows arriving in one
+sync are not either. A pending the bank dropped is no evidence: a copy of
+it imports as a new row. A row you voided (see
+[Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row))
+is different: a posted row's flipped copy is that same line, so it is
+skipped too and the card says it mirrors a voided row. A voided pending
+never holds back what the bank later posts, so its flipped posted copy
+imports, as an open pending's does, and the card says it mirrors a voided
+row.
+
+What to do: check the account's new transactions. If the bank now sends every
+kind of row with the opposite sign, flip **The bank sends amounts with the
+opposite sign** and correct the new rows that landed backwards (or purge and
+replay the account's feed rows since the change). If only some kinds of row
+changed, correct those rows as they arrive; a setting scoped by row and date
+is planned.
+
+On a brokerage account whose holdings come from the feed, a backwards row
+that is not a copy is also caught by the balance true-up (see
+[Mark brokerage buys and sells](../brokerage-trades/)): when its adjustment is
+exactly what rows imported with the wrong sign would leave, the adjustment
+still posts, and its `account.balance_adjusted` event names those rows in
+`suspect_sign`, which `whats_new` lists as `suspect_true_ups`.
 
 ## Loan balances come from valuations
 
@@ -469,7 +548,8 @@ A brokerage account's feed balance is usually its total value, so brokerage
 accounts are left out of the check. The exception is a cash sweep whose
 positions are entered in Purser: an admin can say its feed balance is its cash
 (`PATCH /accounts/{id}` with `{"feed_balance_is_cash": true}`, or **Feed
-balance is cash** on the account page), and the account is then checked like a
+balance is cash** under **Account options -> Holdings…** on the account page),
+and the account is then checked like a
 checking account. See
 [Enter holdings in Purser](../../how-to/manual-holdings/#check-a-cash-sweeps-balance).
 

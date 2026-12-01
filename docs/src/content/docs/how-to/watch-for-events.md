@@ -13,6 +13,14 @@ keyboard.
 There are two ways to receive events. **Polling** works out of the box.
 **Webhooks** need one setting from an admin first.
 
+This page is about agents subscribing for themselves. To have Purser post
+events to a place you choose, without an agent asking (your OpenClaw gateway,
+or a receiver you run), add an admin webhook instead: see
+[Send events to OpenClaw](../openclaw-webhooks/). An admin webhook can
+filter by account, category, amount, money in or out and words in the payee
+or description, carries the payee and the bank's description, and skips the
+corrections an edit writes unless asked for them.
+
 ## What you can watch
 
 | Ask your agent to watch for | Event |
@@ -22,12 +30,15 @@ There are two ways to receive events. **Polling** works out of the box.
 | A budget line going over, or projected to | `budget.threshold` |
 | A bank login that needs you to sign in again | `feed.auth_required` |
 | A bank that stopped updating an account | `feed.stale` |
+| A bank that starts sending amounts with the opposite sign | `feed.sign_changed` |
 | A bank balance that disagrees with Purser | `balance.drift` |
 | A new card in the suggestions inbox | `suggestion.created` |
 | A subscription or bill that changed price | `recurring.price_changed` |
 | A bill that came in far from what was expected | `variance.threshold` |
 | A house or car whose value needs updating | `asset.stale` |
 | New transactions | `transaction.posted` |
+| A transaction voided so it no longer counts | `transaction.voided` |
+| A voided transaction restored | `transaction.restored` |
 
 Most take filters, so the agent hears only what matters: an `account` or
 `category` path (it matches everything beneath it too), a `min_amount`, a
@@ -55,36 +66,70 @@ With webhooks, Purser POSTs each event to an address your agent platform
 gives it, signed so the platform knows it came from this subscription. This
 suits a runtime that cannot keep polling.
 
-1. **Find the gateway's origin.** Your agent platform's documentation names
-   the HTTPS address its event callbacks use, such as
-   `https://agent-gateway.example.com`. The origin is the scheme, host and
-   port only; leave out any path. Purser allows the whole origin, every path
-   on it, so choose one that only receives events: a dedicated host name or
-   port for the gateway's event endpoint, not one that also serves its admin
-   pages or another API.
-2. **Allow it in Purser.** As an admin, open **Settings -> Agents & API**,
-   enter the origin under **Event callback origins** and save (or set
-   `PURSER_EVENT_CALLBACK_ORIGINS`; see
-   [Configuration](../../reference/configuration/)). The gateway may be on
-   your home network, such as `https://192.168.1.30:8443`: what matters is
-   that you listed it. Until at least one origin is listed, Purser sends no
-   event webhooks to agents (webhooks an admin set up are separate).
-3. **Ask your agent to watch.** The platform subscribes through Purser's MCP
-   connection with the token it already uses. Purser checks the address is
-   allowed and uses HTTPS, sends one signed challenge to prove the gateway
-   expects it, and starts delivering. Each token gets a few of these
-   challenges a minute, one at a time; renewing a subscription, or
+Purser sends event webhooks only to addresses you allowed, and the list
+starts empty. You do not have to find or type the address: your agent asks
+for it and you allow it.
+
+1. **Ask your agent to watch.** The platform subscribes through Purser's MCP
+   connection with the token it already uses, naming the HTTPS address its
+   event callbacks use. The first time, Purser does not know that address: it
+   refuses, records the request and tells the agent it is waiting for you.
+   Nothing is sent to the address.
+2. **Allow it.** As an admin, open **Settings -> Agents & API -> Events**.
+   Under **Waiting for you** the request names the token that asked and the
+   address, such as `https://agent-gateway.example.com`. Check that it is your
+   agent platform's, then select **Allow**. The address may be on your home
+   network, such as `https://192.168.1.30:8443`. **Dismiss** says no: the
+   request leaves the list and the agent is told not to ask again.
+3. **The agent subscribes again.** Purser now sends one signed challenge to
+   prove the gateway expects it, and starts delivering. Each token gets a few
+   of these challenges a minute, one at a time; renewing a subscription, or
    subscribing again to an address it already proved, needs none.
+
+Allow an address only if you recognise it. Events carry amounts, dates and
+account paths, and an allowed address receives them for as long as an agent
+keeps a subscription to it. Purser allows the whole origin (scheme, host and
+port), every path on it, so the right address is one that only receives
+events: a dedicated host name or port for the gateway's event endpoint, not
+one that also serves its admin pages or another API.
+
+### Other ways to allow an address
+
+- **Type it.** Under **Event callback origins** on the same tab, enter the
+  origin (scheme, host and port, no path) and save, or set
+  `PURSER_EVENT_CALLBACK_ORIGINS`; see
+  [Configuration](../../reference/configuration/).
+- **Have an admin token allow it.** A token with the `admin` scope can do
+  what the button does: `GET /events/callback-requests` lists the waiting
+  requests, `POST /events/callback-requests/{id}/approve` allows one and
+  `DELETE /events/callback-requests/{id}` dismisses it. The refusal an agent
+  gets names the request's id. An agent with a `read` or `write` token cannot
+  allow its own request.
+
+A request you neither allow nor dismiss lapses 30 days after the agent last
+asked. A token can have at most five addresses waiting, and Purser records
+only a plain `https` address: one written with look-alike characters is
+refused without being shown to you.
 
 Webhooks need HTTPS with a certificate the Purser server trusts. Purser
 never follows a redirect.
 
 ## See and end subscriptions
 
-**Settings -> Agents & API -> Event subscriptions** lists each webhook
+**Settings -> Agents & API -> Events** lists each webhook
 subscription: the event and its filters, the token that made it, where it
 delivers, when it must be renewed by and how delivery is going. **End**
 stops it at once and tells the gateway.
+
+The list also says when Purser cannot read something. **Held since** means
+the stored subscription does not decrypt with the key the delivery job has:
+nothing is sent until it reads again (the agent renewing it, or every
+Purser process restarted with the current key, usually after a key
+rotation), and it ends after 24 hours otherwise. A count of events that
+**cannot be read yet** or were **skipped** means single events did not
+decrypt: the others are delivered as usual, and one is skipped only after a
+day of retries, with an entry in the audit log. See
+[events that cannot be read](../../reference/events-webhooks/#events-that-cannot-be-read).
 
 A subscription also ends by itself when:
 

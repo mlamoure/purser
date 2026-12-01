@@ -1,31 +1,55 @@
-import { Navigate, NavLink, Outlet, useLocation } from "react-router-dom";
+import { useId } from "react";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { cn } from "../../lib/utils";
 import { useIsAdmin } from "../../lib/useIsAdmin";
 import { Card } from "../../components/ui";
+import { PageHeader } from "../../components/PageHeader";
 
 /** A tab of a section, at /settings/<section>/<path> ("" is the section's
  * own URL). An `adminOnly` tab works like an admin-only section. */
 export type SettingsTab = { path: string; label: string; adminOnly: boolean };
 
+/** The groups Settings' sections are listed in (#827). "admin" holds the
+ * admin-only sections, so a member sees neither them nor the group. */
+export type SettingsGroupKey = "finances" | "agents" | "admin";
+
+export const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
+  { key: "finances", label: "Your finances" },
+  { key: "agents", label: "Agents" },
+  { key: "admin", label: "Administration" },
+];
+
 export type SettingsSection = {
   path: string;
   label: string;
+  /** One line saying what the section is for: the overview's row and the
+   * section page's subtitle. */
+  description: string;
+  group: SettingsGroupKey;
   adminOnly: boolean;
   tabs?: SettingsTab[];
 };
 
-/** Settings' sections, in sub-navigation order (#542). `adminOnly` sections
- * read admin-scoped endpoints throughout (GET/PUT /config, /users, /audit),
- * so a member session neither sees them nor calls them. The others work with
- * a member's read + write scopes; their admin-only parts are gated inside the
- * page (Connections, Market data, Categories, Agents & API) or are a tab of
- * their own (Categories' AI categorization). */
+/** Settings' sections, in sub-navigation order (#542), grouped (#827).
+ * `adminOnly` sections read admin-scoped endpoints throughout (GET/PUT
+ * /config, /users, /audit), so a member session neither sees them nor calls
+ * them. The others work with a member's read + write scopes; their
+ * admin-only parts are gated inside the page (Connections, Market data,
+ * Categories, Agents & API) or are a tab of their own (Categories' AI
+ * categorization; Agents & API's Events and Ask me before). */
 export const SETTINGS_SECTIONS: SettingsSection[] = [
-  { path: "general", label: "General", adminOnly: true },
-  { path: "connections", label: "Connections", adminOnly: false },
+  {
+    path: "connections",
+    label: "Connections",
+    description: "Your banks through SimpleFIN, how often Purser checks them, and older history.",
+    group: "finances",
+    adminOnly: false,
+  },
   {
     path: "categories",
     label: "Categories",
+    description: "Your category list, the rules that file transactions, and optional AI categorization.",
+    group: "finances",
     adminOnly: false,
     // How transactions get their categories, in one place (#694): the
     // category set, the rules that file rows (once a section of its own) and
@@ -36,13 +60,70 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: "ai", label: "AI categorization", adminOnly: true },
     ],
   },
-  { path: "agent-memory", label: "Agent memory", adminOnly: false },
-  { path: "market-data", label: "Market data", adminOnly: false },
-  { path: "agents", label: "Agents & API", adminOnly: false },
-  { path: "security", label: "Security", adminOnly: true },
-  { path: "users", label: "Users", adminOnly: true },
-  { path: "audit", label: "Audit log", adminOnly: true },
+  {
+    path: "market-data",
+    label: "Market data",
+    description: "Where share prices come from, and how old a price may be before it counts as stale.",
+    group: "finances",
+    adminOnly: false,
+  },
+  {
+    path: "agents",
+    label: "Agents & API",
+    description: "The tokens your agents connect with, browser sign-ins, events, and Ask me before.",
+    group: "agents",
+    adminOnly: false,
+    // One page had grown to six cards (#771): the tokens agents connect
+    // with, the browser sign-ins, and the agents' event subscriptions. Ask
+    // me before is last (#779): off by default, and of use only with an
+    // agent app that can ask.
+    tabs: [
+      { path: "", label: "Tokens", adminOnly: false },
+      { path: "sign-ins", label: "Sign-ins", adminOnly: false },
+      { path: "events", label: "Events", adminOnly: true },
+      { path: "ask-before", label: "Ask me before", adminOnly: true },
+    ],
+  },
+  {
+    path: "general",
+    label: "General",
+    description: "Time zone, automatic transfer linking, and when a changed bill price alerts you.",
+    group: "admin",
+    adminOnly: true,
+  },
+  {
+    path: "users",
+    label: "Users",
+    description: "Who can sign in, and whether they are an administrator or a member.",
+    group: "admin",
+    adminOnly: true,
+  },
+  {
+    path: "security",
+    label: "Security",
+    description: "Single sign-on, how long a sign-in lasts, and the encryption key.",
+    group: "admin",
+    adminOnly: true,
+  },
+  {
+    path: "audit",
+    label: "Audit log",
+    description: "Every change, the person or agent who made it, and when.",
+    group: "admin",
+    adminOnly: true,
+  },
+  // Options most households never change (#750); more will join it.
+  {
+    path: "advanced",
+    label: "Advanced",
+    description: "Options most households never change.",
+    group: "admin",
+    adminOnly: true,
+  },
 ];
+
+/** The overview's title and subtitle, also the page's when no section is open. */
+export const SETTINGS_SUBTITLE = "How Purser gets your data, who and what can reach it, and how it runs.";
 
 /** The section a /settings/... path opens, if any. */
 export function settingsSection(pathname: string): SettingsSection | undefined {
@@ -110,17 +191,70 @@ export function SettingsTabs() {
   );
 }
 
-function useVisibleSections(): SettingsSection[] {
+export function useVisibleSections(): SettingsSection[] {
   const isAdmin = useIsAdmin();
   return SETTINGS_SECTIONS.filter((s) => isAdmin || !s.adminOnly);
 }
 
-/** /settings opens the first section this session can use. */
-export function SettingsIndex() {
-  const [first] = useVisibleSections();
-  return <Navigate to={first.path} replace />;
+const navLinkClass = ({ isActive }: { isActive: boolean }) =>
+  cn(
+    "-mb-px block border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground",
+    "md:mb-0 md:rounded-md md:border-b-0 md:py-1.5 md:text-foreground md:hover:bg-muted",
+    isActive && "border-primary text-foreground md:bg-primary/10 md:font-semibold md:text-primary",
+  );
+
+/** Settings' own navigation (#827): the overview, then the sections in
+ * their groups. From md up a column beside the page, each group under its
+ * name; below md one row that scrolls sideways, so ten links never wrap
+ * into a stack (the group names stay for screen readers). A group with no
+ * section this session may open is left out. */
+function SettingsNav({ sections }: { sections: SettingsSection[] }) {
+  const groupId = useId();
+  // `relative`: below md the group names are sr-only, which is absolutely
+  // positioned; without a positioned nav they escape its sideways scroll and
+  // the whole page scrolls sideways at phone width.
+  return (
+    <nav
+      aria-label="Settings"
+      className="relative -mx-3 overflow-x-auto border-b border-border px-3 sm:mx-0 sm:px-0 md:mx-0 md:overflow-visible md:border-b-0 md:px-0"
+    >
+      <ul className="flex gap-1 whitespace-nowrap md:flex-col md:gap-4 md:whitespace-normal">
+        <li>
+          <NavLink to="/settings" end className={navLinkClass}>
+            Overview
+          </NavLink>
+        </li>
+        {SETTINGS_GROUPS.map((group) => {
+          const members = sections.filter((s) => s.group === group.key);
+          if (members.length === 0) return null;
+          const id = `${groupId}-${group.key}`;
+          return (
+            <li key={group.key}>
+              <span
+                id={id}
+                className="sr-only md:not-sr-only md:block md:px-3 md:pb-1 md:text-xs md:font-semibold md:uppercase md:tracking-wider md:text-muted-foreground"
+              >
+                {group.label}
+              </span>
+              <ul aria-labelledby={id} className="flex gap-1 md:flex-col md:gap-0.5">
+                {members.map(({ path, label }) => (
+                  <li key={path}>
+                    <NavLink to={`/settings/${path}`} className={navLinkClass}>
+                      {label}
+                    </NavLink>
+                  </li>
+                ))}
+              </ul>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
 }
 
+/** Settings: its PageHeader (the overview's, or the open section's name and
+ * what it is for), then the grouped list beside the page. */
 export default function SettingsLayout() {
   const isAdmin = useIsAdmin();
   const visible = useVisibleSections();
@@ -128,34 +262,16 @@ export default function SettingsLayout() {
   const blocked = section?.adminOnly && !isAdmin;
 
   return (
-    <div className="space-y-4 md:grid md:grid-cols-[11rem_minmax(0,1fr)] md:items-start md:gap-6 md:space-y-0">
-      {/* A row that scrolls sideways on a phone, a column beside the page
-          from md up: ten sections never wrap into a stack of rows. */}
-      <nav
-        aria-label="Settings"
-        className="-mx-3 overflow-x-auto border-b border-border px-3 sm:mx-0 sm:px-0 md:mx-0 md:overflow-visible md:border-b-0 md:px-0"
-      >
-        <ul className="flex gap-1 whitespace-nowrap md:flex-col md:whitespace-normal">
-          {visible.map(({ path, label }) => (
-            <li key={path}>
-              <NavLink
-                to={path}
-                className={({ isActive }) =>
-                  cn(
-                    "-mb-px block border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground",
-                    "md:mb-0 md:rounded-md md:border-b-0 md:py-1.5 md:hover:bg-muted",
-                    isActive && "border-primary text-foreground md:bg-primary/10 md:text-primary",
-                  )
-                }
-              >
-                {label}
-              </NavLink>
-            </li>
-          ))}
-        </ul>
-      </nav>
-      <div className="min-w-0">
-        {blocked ? <AdminOnly label={section.label} /> : <Outlet />}
+    <div className="space-y-6">
+      <PageHeader
+        title={section?.label ?? "Settings"}
+        subtitle={section?.description ?? SETTINGS_SUBTITLE}
+      />
+      <div className="space-y-4 md:grid md:grid-cols-[11rem_minmax(0,1fr)] md:items-start md:gap-8 md:space-y-0">
+        <SettingsNav sections={visible} />
+        <div className="min-w-0">
+          {blocked ? <AdminOnly label={section.label} /> : <Outlet />}
+        </div>
       </div>
     </div>
   );

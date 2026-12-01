@@ -33,7 +33,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import privacy
+from purser import hand_entries, privacy
 from purser import suggestions as suggestion_kinds
 from purser.models import Account, Event, Match, Posting, Schedule, Transaction
 
@@ -84,6 +84,9 @@ class Filter:
     name: str
     schema: dict[str, Any]
     matches: Callable[[dict[str, Any], Any], bool]
+    # The payload keys it reads, so an admin webhook's filters (#1014) read
+    # the same fact an agent's subscription does.
+    keys: tuple[str, ...] = ()
 
 
 def _under(value: Any, path: str) -> bool:
@@ -103,6 +106,7 @@ def account_filter(*keys: str) -> Filter:
             "(assets.checking, liabilities).",
         },
         matches=lambda data, arg: any(_under(data.get(k), arg) for k in keys),
+        keys=keys,
     )
 
 
@@ -116,6 +120,7 @@ def category_filter(key: str = "category") -> Filter:
             "(expenses.dining).",
         },
         matches=lambda data, arg: _under(data.get(key), arg),
+        keys=(key,),
     )
 
 
@@ -136,6 +141,7 @@ def min_amount_filter(key: str, what: str) -> Filter:
             '(a decimal string, "100.00").',
         },
         matches=lambda data, arg: _abs_at_least(data.get(key), arg),
+        keys=(key,),
     )
 
 
@@ -144,6 +150,7 @@ def enum_filter(name: str, key: str, values: tuple[str, ...], what: str) -> Filt
         name=name,
         schema={"type": "string", "enum": list(values), "description": f"Only this {what}."},
         matches=lambda data, arg: data.get(key) == arg,
+        keys=(key,),
     )
 
 
@@ -162,6 +169,12 @@ class EventType:
     filters: tuple[Filter, ...] = ()
     # Payload keys that are single amounts: withheld with "amount".
     amounts: tuple[str, ...] = ()
+    # Decimal payload keys kept under "amount" on purpose: aggregates (a
+    # balance, a total, a budget line's figures) and figures that are not
+    # money (a ratio, a score). tests/test_event_catalog.py fails on a
+    # decimal key in neither, so a new type's amount cannot go out
+    # undeclared (#627 release review M1).
+    kept: tuple[str, ...] = ()
     delivery: tuple[str, ...] = field(default=("poll", "webhook"))
 
     @property
@@ -281,11 +294,18 @@ def _budget_threshold(session: Session, event: Event) -> dict[str, Any]:
 
 
 def _feed_auth_required(session: Session, event: Event) -> dict[str, Any]:
+    from purser.feed.inventory import login_action
+    from purser.models import Connection
+
     p = event.payload
+    connection = session.get(Connection, event.entity_id) if event.entity_id else None
+    provider = connection.provider if connection is not None else None
     return {
         "connection_id": _uuid(event.entity_id),
         "institution": p.get("institution"),
         "code": p.get("code"),
+        "provider": provider,
+        "action": login_action(provider, p.get("code")) if provider else None,
     }
 
 
@@ -316,6 +336,20 @@ def _balance_drift(session: Session, event: Event) -> dict[str, Any]:
     if p.get("basis_pinned") is True:
         out["basis_pinned"] = True
     return out
+
+
+def _feed_sign_changed(session: Session, event: Event) -> dict[str, Any]:
+    p = event.payload
+    return {
+        "account_id": _uuid(event.entity_id),
+        "account": p.get("account"),
+        "count": p.get("count"),
+        "skipped": p.get("skipped"),
+        "imported": p.get("imported"),
+        "first_date": p.get("first_date"),
+        "last_date": p.get("last_date"),
+        "suggestion_id": p.get("suggestion_id"),
+    }
 
 
 def _suggestion_created(session: Session, event: Event) -> dict[str, Any]:
@@ -393,6 +427,38 @@ def _transaction_posted(session: Session, event: Event) -> dict[str, Any]:
     }
 
 
+def _transaction_voided(session: Session, event: Event) -> dict[str, Any]:
+    # The original keeps its postings (a posted one stays posted, netted by
+    # its reversal; a pending one turned void), so its facts are the void's.
+    facts = tx_facts(session, event.entity_id)
+    return {
+        "transaction_id": _uuid(event.entity_id),
+        "voided_id": event.payload.get("voided_id"),
+        "void_id": event.payload.get("void_id"),
+        "reason": event.payload.get("reason"),
+        "duplicate_of": event.payload.get("duplicate_of"),
+        "prior_status": event.payload.get("prior_status"),
+        "date": event.payload.get("date"),
+        "account": facts["account"],
+        "category": facts["category"],
+        "amount": facts["amount"],
+    }
+
+
+def _transaction_restored(session: Session, event: Event) -> dict[str, Any]:
+    facts = tx_facts(session, event.entity_id)
+    return {
+        "transaction_id": _uuid(event.entity_id),
+        "original_id": event.payload.get("original_id"),
+        "void_id": event.payload.get("void_id"),
+        "prior_status": event.payload.get("prior_status"),
+        "date": event.payload.get("date"),
+        "account": facts["account"],
+        "category": facts["category"],
+        "amount": facts["amount"],
+    }
+
+
 # -- the catalog --------------------------------------------------------------
 
 SUGGESTION_KINDS: tuple[str, ...] = suggestion_kinds.KINDS
@@ -402,7 +468,9 @@ CATALOG: tuple[EventType, ...] = (
     EventType(
         name="bill.late",
         description="An expected bill or payment passed its date without a matching bank "
-        "row (checked every two minutes; once per transaction).",
+        "row; a purchase entered by hand after the fact waits "
+        f"{hand_entries.HAND_ENTRY_GRACE_DAYS} days past its date first "
+        "(checked every two minutes; once per transaction).",
         properties={
             "transaction_id": UUID_S,
             "schedule_id": UUID_N,
@@ -431,6 +499,7 @@ CATALOG: tuple[EventType, ...] = (
         required=("account_id", "account", "date", "low", "min_balance"),
         project=_forecast_shortfall,
         filters=(account_filter(),),
+        kept=("low", "min_balance"),
     ),
     EventType(
         name="budget.threshold",
@@ -459,13 +528,27 @@ CATALOG: tuple[EventType, ...] = (
             category_filter(),
             enum_filter("level", "level", BUDGET_LEVELS, "level (projected_over or over)"),
         ),
+        # The line's own target and what its schedules still expect are
+        # withheld, as budget_status withholds them per line; the actual is
+        # the category's spending, an aggregate (decision 143, #979).
+        amounts=("budget", "scheduled_remaining"),
+        kept=("actual",),
     ),
     EventType(
         name="feed.auth_required",
-        description="A bank login in SimpleFIN Bridge needs the person to sign in again; once "
-        "per episode. The person acts in SimpleFIN Bridge, not in Purser.",
-        properties={"connection_id": UUID_S, "institution": STR_N, "code": STR_N},
-        required=("connection_id", "institution", "code"),
+        # Plaid ships switched off (#1030): SimpleFIN only here; restore the
+        # Plaid actions (git history) when Plaid is released.
+        description="A bank login needs the person; once per episode. provider says whose: "
+        "simplefin (action simplefin_bridge: the person signs in again at SimpleFIN Bridge). "
+        "An agent tells the person; it never repairs a link or asks for a bank password.",
+        properties={
+            "connection_id": UUID_S,
+            "institution": STR_N,
+            "code": STR_N,
+            "provider": STR_N,
+            "action": STR_N,
+        },
+        required=("connection_id", "institution", "code", "provider", "action"),
         project=_feed_auth_required,
     ),
     EventType(
@@ -512,6 +595,28 @@ CATALOG: tuple[EventType, ...] = (
         project=_balance_drift,
         filters=(account_filter(), min_amount_filter("delta", "difference")),
         amounts=("delta",),
+        kept=("reported", "ledger_posted", "ledger_pending"),
+    ),
+    EventType(
+        name="feed.sign_changed",
+        description="After an import, the bank re-sent transactions the ledger already holds "
+        "with the opposite sign: it may have changed how it signs amounts on that account "
+        "(#638). Once per original row, summed per account and sync; copies of posted rows "
+        "were skipped (skipped), copies of open pendings imported (imported). Tell the person; "
+        "suggestion_id names the sign_change item on Needs attention, which says what to do.",
+        properties={
+            "account_id": UUID_S,
+            "account": PATH_S,
+            "count": INT_S,
+            "skipped": INT_S,
+            "imported": INT_S,
+            "first_date": DATE_S,
+            "last_date": DATE_S,
+            "suggestion_id": UUID_N,
+        },
+        required=("account_id", "account", "count", "skipped", "imported", "first_date"),
+        project=_feed_sign_changed,
+        filters=(account_filter(),),
     ),
     EventType(
         name="suggestion.created",
@@ -537,6 +642,7 @@ CATALOG: tuple[EventType, ...] = (
             account_filter("account", "counterparty_account"),
         ),
         amounts=("amount",),
+        kept=("confidence",),
     ),
     EventType(
         name="recurring.price_changed",
@@ -594,6 +700,7 @@ CATALOG: tuple[EventType, ...] = (
         project=_variance_threshold,
         filters=(account_filter(), category_filter(), min_amount_filter("variance", "variance")),
         amounts=("expected_amount", "variance"),
+        kept=("ratio",),
     ),
     EventType(
         name="asset.stale",
@@ -629,6 +736,68 @@ CATALOG: tuple[EventType, ...] = (
             category_filter(),
             min_amount_filter("amount", "amount"),
         ),
+        amounts=("amount",),
+    ),
+    EventType(
+        name="transaction.voided",
+        description="A person or an agent voided a row so it no longer counts (a duplicate, an "
+        "information-only row, or another reason): a posted row is corrected to zero, a "
+        "pending row voided. transaction_id is the row taken out; voided_id the zero row a "
+        "posted void left.",
+        properties={
+            "transaction_id": UUID_S,
+            "voided_id": UUID_N,
+            "void_id": UUID_S,
+            "reason": {
+                "type": ["string", "null"],
+                "enum": ["duplicate", "information_only", "other", None],
+            },
+            "duplicate_of": UUID_N,
+            "prior_status": {"type": "string", "enum": ["pending", "posted"]},
+            "date": DATE_S,
+            "account": PATH_N,
+            "category": PATH_N,
+            "amount": DEC_N,
+        },
+        required=(
+            "transaction_id",
+            "voided_id",
+            "void_id",
+            "reason",
+            "prior_status",
+            "date",
+            "account",
+            "category",
+        ),
+        project=_transaction_voided,
+        filters=(account_filter(), category_filter(), min_amount_filter("amount", "amount")),
+        amounts=("amount",),
+    ),
+    EventType(
+        name="transaction.restored",
+        description="A voided row was restored and counts again. transaction_id is the row that "
+        "counts now; original_id the row the void had taken out.",
+        properties={
+            "transaction_id": UUID_S,
+            "original_id": UUID_S,
+            "void_id": UUID_S,
+            "prior_status": {"type": "string", "enum": ["pending", "posted"]},
+            "date": DATE_S,
+            "account": PATH_N,
+            "category": PATH_N,
+            "amount": DEC_N,
+        },
+        required=(
+            "transaction_id",
+            "original_id",
+            "void_id",
+            "prior_status",
+            "date",
+            "account",
+            "category",
+        ),
+        project=_transaction_restored,
+        filters=(account_filter(), category_filter(), min_amount_filter("amount", "amount")),
         amounts=("amount",),
     ),
 )

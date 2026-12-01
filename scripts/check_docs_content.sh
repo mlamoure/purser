@@ -2,7 +2,10 @@
 # Gates on the HAND-AUTHORED docs pages (the generated ones have their own
 # drift gates in ci.yml):
 #   1. retired-terms: language for removed/renamed features must not appear
-#      in docs prose or the agent skills' sources (scripts/retired-terms.txt).
+#      in docs prose, the README, or the agent skills, sources and the
+#      generated installable skill alike (scripts/retired-terms.txt). The docs
+#      tree includes the generated tool catalog, so MCP tool descriptions are
+#      covered too.
 #   2. env-var coverage: every PURSER_* variable the app understands — the
 #      Settings fields in purser/config.py (env_prefix PURSER_) plus literal
 #      PURSER_* references in code — must be documented in
@@ -16,8 +19,9 @@ fail=0
 # 1) Retired terms. Add --exclude=<page> here if a page ever legitimately
 #    discusses a retired feature's history.
 if hits=$(grep -rniIE -f <(grep -vE '^\s*(#|$)' scripts/retired-terms.txt) \
-    docs/src/content/docs purser/skills scripts/purser-skill.template.md); then
-  echo "Retired terms in docs or agent skills — rewrite the page (or exclude it here):"
+    docs/src/content/docs README.md purser/skills scripts/purser-skill.template.md \
+    skills); then
+  echo "Retired terms in docs, the README or agent skills — rewrite the text (or exclude it here):"
   echo "$hits"
   fail=1
 fi

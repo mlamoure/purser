@@ -5,9 +5,58 @@ ambiguous date format; transfers are encoded as [Account Name] in the
 category field — on BOTH sides, which naive importers double-count.
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
+
+from purser.core import ledger as core_ledger
+
+
+class TooManyLines(Exception):
+    """The file holds more lines than the caller's ``max_lines`` (issue
+    #970): a row is one line, a split row one per split line. The parser
+    stops at the first line past it, before reading the rest."""
+
+    def __init__(self, max_lines: int) -> None:
+        super().__init__(f"the file has more than {max_lines:,} lines")
+        self.max_lines = max_lines
+
+
+# The most accounts and categories one file may name (#975). A file account
+# costs the preview about 6 KiB (its mapping, counts and sign diagnostic) and
+# a category about 2 KiB, and a file could name one per row; real files name
+# dozens of accounts and at most a few thousand categories, so these are
+# constants, far above real use, not settings. An account is named by an
+# !Account block, by holding rows, or as a transfer target ([Account]); a
+# category with a class (Food/Trip) is a category of its own.
+MAX_FILE_ACCOUNTS = 2_000
+MAX_FILE_CATEGORIES = 20_000
+
+
+class TooManyNames(Exception):
+    """The file names more accounts or categories than the caller allows
+    (#975); the parser stops at the first name past the limit."""
+
+    def __init__(self, what: str, limit: int) -> None:
+        super().__init__(f"the file names more than {limit:,} {what}")
+        self.what = what
+        self.limit = limit
+
+
+class NameCounter:
+    """The distinct names a file uses, counted as they are read (#975)."""
+
+    def __init__(self, what: str, limit: int | None) -> None:
+        self.what, self.limit = what, limit
+        self.seen: set[str] = set()
+
+    def add(self, name: str | None) -> None:
+        if name is None or name in self.seen:
+            return
+        self.seen.add(name)
+        if self.limit is not None and len(self.seen) > self.limit:
+            raise TooManyNames(self.what, self.limit)
 
 
 class QifParseError(Exception):
@@ -24,6 +73,8 @@ class QifSplit:
     transfer_account: str | None
     amount: Decimal
     memo: str | None
+    # As QifTransaction.peer_date, for a transfer line.
+    peer_date: date_type | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +105,18 @@ class QifTransaction:
     # (``--Split--`` or the first line's category), so ``category`` and
     # ``transfer_account`` are None and the lines carry the categorization.
     splits: tuple[QifSplit, ...] = ()
+    # The date the other side of this transfer carries in the file, when the
+    # source links the two sides explicitly (a Quicken for Mac data file,
+    # decision 168). The two rows of one transfer often differ by a few days;
+    # the planner then books the transfer once, on the earlier date. None for
+    # QIF and CSV, which name only the other account: both sides must then
+    # carry one date to pair.
+    peer_date: date_type | None = None
+    # An opening balance the source names as one (a Quicken for Mac data
+    # file): booked as an opening balance, identified as the ordinary row it
+    # is. QIF spells an opening balance as a transfer to the row's own account
+    # instead, and CSV has no way to.
+    opening: bool = False
 
 
 # QIF ``C`` values (case-insensitive): ``*``/``c`` cleared, ``X``/``R``
@@ -110,6 +173,10 @@ def parse_category_label(label: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+class DateOutOfRange(QifParseError):
+    """A date that parses but is outside the ledger's (``core.ledger``)."""
+
+
 def parse_date(raw: str, *, date_format: str = "mdy") -> date_type:
     """Quicken dates: 1/15/04, 01/15/2004, 1/15'04 (apostrophe = 2000s),
     with mdy vs dmy ambiguity resolved by caller preference."""
@@ -131,9 +198,21 @@ def parse_date(raw: str, *, date_format: str = "mdy") -> date_type:
     if month > 12 and day <= 12:
         month, day = day, month  # the file disagrees with the stated format
     try:
-        return date_type(year, month, day)
+        parsed = date_type(year, month, day)
     except ValueError as exc:
         raise QifParseError(f"invalid QIF date: {raw!r}") from exc
+    if not core_ledger.date_in_range(parsed):
+        raise DateOutOfRange(
+            f"QIF date {raw!r} is outside {core_ledger.EARLIEST_DATE.year} to "
+            f"{core_ledger.LATEST_DATE.year}"
+        )
+    return parsed
+
+
+def _line_of(content: str, offset: int) -> int:
+    """The 1-based line number of ``offset`` in ``content``: computed only
+    when a refusal names it."""
+    return content.count("\n", 0, offset) + 1
 
 
 def _parse_amount(raw: str) -> Decimal:
@@ -160,9 +239,38 @@ def _lenient_amount(record: dict[str, str]) -> Decimal:
     return Decimal(0)
 
 
-def parse(content: str, *, date_format: str = "mdy") -> QifFile:
-    """Parse a full QIF export (single- or multi-account)."""
+# A line as str.splitlines delimits it: everything up to the next boundary.
+_LINES = re.compile("[^\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*")
+
+
+def parse(
+    content: str,
+    *,
+    date_format: str = "mdy",
+    max_lines: int | None = None,
+    max_accounts: int | None = None,
+    max_categories: int | None = None,
+) -> QifFile:
+    """Parse a full QIF export (single- or multi-account). With ``max_lines``,
+    raise :class:`TooManyLines` at the first line past it (#970): a record
+    counts one line, or one per split line when it has them, each counted
+    as it is read. With ``max_accounts`` or ``max_categories``, raise
+    :class:`TooManyNames` at the first account or category past it (#975)."""
     result = QifFile()
+    accounts_named = NameCounter("accounts", max_accounts)
+    categories_named = NameCounter("categories", max_categories)
+    lines_read = 0
+    # The account names result.accounts holds, for a membership test that
+    # does not rebuild a dict of every account per block (#970: 80,000
+    # !Account blocks took 160 s).
+    known_accounts: set[str] = set()
+
+    def count_line() -> None:
+        nonlocal lines_read
+        lines_read += 1
+        if max_lines is not None and lines_read > max_lines:
+            raise TooManyLines(max_lines)
+
     current_account = DEFAULT_ACCOUNT
     in_account_block = False
     in_transactions = False
@@ -171,12 +279,14 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
     pending_account_type = "checking"
     pending_investment = False
     record: dict[str, str] = {}
+    date_offset = 0  # where the current record's D line starts, to name it
     # Split lines of the current record, in order: S opens one, E/$ attach
     # to the open one (a repeated E or $ opens a blank-category line).
     split_lines: list[dict[str, str]] = []
 
     def add_split_field(code: str, value: str) -> None:
         if code == "S" or not split_lines or code in split_lines[-1]:
+            count_line()
             split_lines.append({} if code != "S" else {"S": value})
             if code == "S":
                 return
@@ -210,6 +320,7 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
                     when = parse_date(record["D"], date_format=date_format)
                 except QifParseError:
                     when = date_type.min  # counted, never imported or dated
+                accounts_named.add(current_account)
                 result.transactions.setdefault(current_account, []).append(
                     QifTransaction(
                         date=when,
@@ -234,8 +345,13 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
         # With split lines, L is only a summary (--Split--, or in some
         # exporters the first line's category): the lines categorize the row.
         category, transfer = (None, None) if splits else parse_category_label(record.get("L", ""))
+        try:
+            when = parse_date(record["D"], date_format=date_format)
+        except QifParseError as exc:
+            # Name the row (#1013): the line of its date in the file.
+            raise QifParseError(f"line {_line_of(content, date_offset)}: {exc}") from None
         txn = QifTransaction(
-            date=parse_date(record["D"], date_format=date_format),
+            date=when,
             amount=_parse_amount(record.get("T") or record["U"]),
             payee=record.get("P", "").strip() or None,
             memo=record.get("M", "").strip() or None,
@@ -244,11 +360,21 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
             cleared=is_cleared_mark(record.get("C", "")),
             splits=splits,
         )
+        accounts_named.add(current_account)
+        accounts_named.add(transfer)
+        categories_named.add(category)
+        for line in splits:
+            accounts_named.add(line.transfer_account)
+            categories_named.add(line.category)
         result.transactions.setdefault(current_account, []).append(txn)
         record = {}
 
-    for raw_line in content.splitlines():
-        line = raw_line.rstrip("\r\n")
+    # One line at a time, split where str.splitlines splits (#970: the list
+    # of every line of a 30 MB body held hundreds of MiB before the first
+    # line was read); the empty strings between \r and \n are skipped with
+    # the empty lines.
+    for match in _LINES.finditer(content):
+        line = match.group()
         if not line:
             continue
         if line.startswith("!"):
@@ -276,6 +402,7 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
                         result.investment_accounts.add(current_account)
                     if current_account == DEFAULT_ACCOUNT and not result.accounts:
                         fallback = "brokerage" if in_investment else "checking"
+                        known_accounts.add(DEFAULT_ACCOUNT)
                         result.accounts.append(
                             (DEFAULT_ACCOUNT, _TYPE_MAP.get(type_name, fallback))
                         )
@@ -291,7 +418,9 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
                 pending_investment = value.strip().lower() in INVESTMENT_TYPES
             elif code == "^" and pending_account_name:
                 current_account = pending_account_name
-                if pending_account_name not in dict(result.accounts):
+                accounts_named.add(pending_account_name)
+                if pending_account_name not in known_accounts:
+                    known_accounts.add(pending_account_name)
                     result.accounts.append((pending_account_name, pending_account_type))
                 if pending_investment:
                     result.investment_accounts.add(pending_account_name)
@@ -300,11 +429,15 @@ def parse(content: str, *, date_format: str = "mdy") -> QifFile:
         if in_transactions:
             code, value = line[0], line[1:]
             if code == "^":
+                if record and not split_lines:
+                    count_line()  # a split row was counted line by line
                 flush_record()
             elif code in ("S", "E", "$"):
                 add_split_field(code, value)
             else:
                 record[code] = value
+                if code == "D":
+                    date_offset = match.start()
     flush_record()
     if not result.transactions and not any(
         line.lstrip().startswith("!") for line in content.splitlines()

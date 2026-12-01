@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import matching
+from purser import hand_entries, matching
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
@@ -92,6 +92,16 @@ class UnmatchedOut(BaseModel):
     payee: str | None
     description: str | None
     aging_days: int
+    late: bool = Field(
+        default=False,
+        description=(
+            "a late bill: past its date (aging_days > 0), except that a hand entry (an "
+            "expected row a person or an agent entered, with no schedule) dated on or "
+            f"before the day it was entered waits {hand_entries.HAND_ENTRY_GRACE_DAYS} days "
+            f"(the matcher's {core_matching.DATE_WINDOW_DAYS}-day date window plus "
+            f"{hand_entries.HAND_ENTRY_LAG_DAYS}) for its bank row first; always false for posted"
+        ),
+    )
     has_proposed_match: bool
     proposed_posted_id: uuid.UUID | None = Field(
         default=None,

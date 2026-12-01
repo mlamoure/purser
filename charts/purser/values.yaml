@@ -1,6 +1,6 @@
-# EXPERIMENTAL. This chart is outside Purser's supported release matrix:
-# Docker Compose is the supported deployment. The defaults below are
-# secure-by-default, but the chart has not been qualified against a cluster.
+# A supported deployment, beside Docker Compose: every release is tested on
+# Kubernetes with this chart (tests/e2e/run_helm_drill.py). The defaults below
+# are secure-by-default; the how-to says what the release test covers.
 
 image:
   # The published image. To run your own build instead, point this at the
@@ -42,6 +42,21 @@ secrets:
 # the database URL): those belong in secrets.extra or existingSecret.
 env:
   PURSER_LOG_LEVEL: INFO
+  # A Quicken for Mac file is read in a separate process whose memory counts
+  # against the API pod's limit (api.resources.limits.memory, 1Gi), beside
+  # the server's own (about 250 MiB at start) and, once the child has
+  # answered, the server's copy of the result (0.9 to 1.6 times the child's).
+  # 448 MiB is enough to READ (preview) a dense file of about 14 MiB (the
+  # worst case, all rows; one real file of 58.8 MiB was read with the child
+  # peaking at 75 MiB), with the pod
+  # at about 885 to 965 MiB. IMPORTING a file (the commit) needs more memory
+  # in the server than reading it, outside this setting (#930): the commit
+  # of a dense 14 MiB file exceeds a 1Gi pod, as it does without the
+  # separate process. To import a file of that size, raise
+  # api.resources.limits.memory well above 1Gi (a 12 MiB file's commit
+  # already peaked near 960 MiB); raise this setting with it only to read
+  # larger files.
+  PURSER_QUICKEN_READER_MAX_MEMORY_BYTES: "469762048"
   # External URL of the instance: secure cookies (https), the OIDC redirect
   # URI, and the MCP endpoint's Host/Origin allowlist (/mcp answers 421 to any
   # other host). With ingress.enabled the chart derives
@@ -50,14 +65,15 @@ env:
   # Other exact names users reach Purser by (comma-separated, no wildcards);
   # /mcp accepts them besides PURSER_PUBLIC_URL's host:
   # PURSER_ALLOWED_HOSTS: purser.internal.example.com
-  # Settings -> Agents & API shows how Purser is reached. With the ingress
+  # Settings -> General shows how Purser is reached. With the ingress
   # (an https PURSER_PUBLIC_URL) that is "through a reverse proxy"; without
   # it the Service and your network decide, so the chart reports nothing and
   # Settings says "not reported" rather than guess. To report a LoadBalancer
   # or NodePort Service on your home network, set:
   # PURSER_BIND_ADDRESS: 0.0.0.0
   # Behind an ingress, trust the controller's forwarded client address so
-  # sign-in throttling counts real clients (uvicorn's trusted-proxy list):
+  # sign-in throttling counts real clients. Unset, Purser trusts no proxy's
+  # X-Forwarded-For (not even one in the pod on 127.0.0.1):
   # FORWARDED_ALLOW_IPS: 10.0.0.0/8
 
 serviceAccount:

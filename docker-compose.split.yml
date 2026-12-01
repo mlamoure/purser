@@ -8,7 +8,7 @@ services:
       PURSER_DISABLE_SCHEDULER: "1"
   worker:
     # The same image as the api service in docker-compose.yml.
-    image: ghcr.io/mlamoure/purser:v2026.11.8
+    image: ghcr.io/mlamoure/purser:v2026.12.0
     build: .
     restart: unless-stopped
     cap_drop: [ALL]
@@ -19,5 +19,8 @@ services:
         condition: service_healthy
     environment:
       PURSER_DATABASE_URL: postgresql+psycopg://purser:${POSTGRES_PASSWORD:-purser}@postgres:5432/purser
-      PURSER_ENCRYPTION_KEY: ${PURSER_ENCRYPTION_KEY:?generate with 'purser keygen' and record it — see https://mlamoure.github.io/purser/tutorials/ai-setup/}
+      # The same key as the purser service, in the same form: see
+      # docker-compose.yml. With a key file, the override file mounts it here too.
+      PURSER_ENCRYPTION_KEY: ${PURSER_ENCRYPTION_KEY:-}
+      PURSER_ENCRYPTION_KEY_FILE: ${PURSER_ENCRYPTION_KEY_FILE:-}
       PURSER_TIMEZONE: ${PURSER_TIMEZONE:-UTC}

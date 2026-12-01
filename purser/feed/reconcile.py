@@ -22,13 +22,13 @@ its posted row here and nowhere else.
 """
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
-from purser import audit, balances, events
+from purser import audit, balances, events, voids
 from purser.models import Account, Posting, Transaction
 
 # A vanished pending is considered "became posted" when a posted row for the
@@ -73,8 +73,8 @@ def reconcile_vanished_pendings(
     for tx in db_pendings:
         if tx.content_hash in still_pending_hashes:
             continue
-        void_pending(session, tx, successor=find_posted_replacement(session, tx, account.id))
-        voided += 1
+        if void_pending(session, tx, successor=find_posted_replacement(session, tx, account.id)):
+            voided += 1
     return voided
 
 
@@ -84,19 +84,39 @@ def void_pending(
     *,
     successor: Transaction | None,
     identity_moved: bool = False,
-) -> None:
+) -> bool:
     """Void one import pending the feed reports gone: superseded by its posted
     ``successor`` when there is one, else flagged ``pending.vanished``.
+    Returns whether it voided the row (callers count only those).
     ``identity_moved`` records that the successor carries the pending's own
     content hash (the bank posted it under the same identity, #282) — the
     importer released the hash from this row before creating the successor.
 
     A live match on the pending follows it (decision 69): it is captured
     BEFORE the void, so the schedule estimate it feeds can be compared across
-    the change, then re-pointed to the successor or released."""
-    # Function-local: the feed layer stays decoupled from the services.
-    from purser import matching
+    the change, then re-pointed to the successor or released.
 
+    The pending's bank line is locked before its match is read (#824 round
+    5): a person confirming a proposal on it holds that line, so the feed
+    waits for the decision and carries what was decided, never a stale read
+    of it. The feed must void the row, so this is the one place an import
+    waits for a bank line, and then for the match rows on it, while it may
+    hold the balance watermark (the lock order in ``matching``). Only a row
+    already ``void`` once locked (voided by hand meanwhile) is left as it
+    is. A row a person or an agent posted
+    by hand meanwhile (``POST /transactions/{id}/post``) is still the bank's
+    pending line, and the feed's posted row is its successor: it is voided
+    and superseded as a pending is (#824 round 6), so the money is never
+    counted twice — and on the ``identity_moved`` path the importer has
+    already given the row's content hash to the successor."""
+    # Function-local: the feed layer stays decoupled from the services.
+    from purser import ledger, matching
+
+    matching.lock_bank_line(session, tx.id)
+    tx = ledger.lock_transaction(session, tx.id)
+    if tx.status == "void":
+        return False
+    before_status = tx.status
     live = matching.live_match_on(session, tx)
     tx.status = "void"
     if successor is not None:
@@ -109,7 +129,7 @@ def void_pending(
         action="transaction.void",
         entity_type="transaction",
         entity_id=tx.id,
-        before={"status": "pending"},
+        before={"status": before_status},
         after={
             "status": "void",
             "reason": "pending_posted" if successor else "pending_vanished",
@@ -127,10 +147,15 @@ def void_pending(
         )
     if live is not None:
         matching.settle_voided_pending(session, live, successor=successor)
+    return True
 
 
 def find_posted_replacement(
-    session: Session, pending_tx: Transaction, account_id: uuid.UUID
+    session: Session,
+    pending_tx: Transaction,
+    account_id: uuid.UUID,
+    *,
+    created_after: datetime | None = None,
 ) -> Transaction | None:
     window = timedelta(days=PENDING_MATCH_WINDOW_DAYS)
     pending_amount = _real_amount(session, pending_tx, account_id)
@@ -145,6 +170,11 @@ def find_posted_replacement(
                 Transaction.status == "posted",
                 Transaction.origin == "import",
                 Transaction.id != pending_tx.id,
+                # A voided bank row carries no pending on (decision 174).
+                ~voids.voided_clause(),
+                # Restoring a voided pending asks only for rows the bank
+                # posted since the void (``voids._posted_twin``).
+                *(() if created_after is None else (Transaction.created_at > created_after,)),
                 Posting.account_id == account_id,
                 Posting.amount == pending_amount,
                 Transaction.date >= pending_tx.date - window,

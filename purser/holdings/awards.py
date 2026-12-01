@@ -933,6 +933,9 @@ def _linkable(
     taken = session.execute(select(AwardVest.id).where(AwardVest.lot_id == row.id)).first()
     if taken is not None:
         raise VestConflict(f"lot {row.id} is already linked to award vest {taken[0]}")
+    bought = holdings.live_buy_link(session, row.id)
+    if bought is not None:
+        raise VestConflict(f"lot {row.id} is the purchase recorded by buy {bought.id}")
     return row
 
 
@@ -953,10 +956,12 @@ def _refuse_duplicate(session: Session, position: Position, vest_date: date) -> 
     found = list(rows)
     if found:
         raise VestConflict(
-            f"possible_duplicate: {position.symbol} already holds {len(found)} unlinked lot(s) "
-            f"acquired {vest_date.isoformat()} ({', '.join(str(i) for i in found)}); pass lot "
-            "to link the one holding this vest's shares (no shares are added), or "
-            "force_new_lot if this vest is a different lot"
+            f"possible_duplicate: {position.symbol} already holds {len(found)} lot(s) "
+            f"acquired {vest_date.isoformat()} no vest links "
+            f"({', '.join(str(i) for i in found)}); if one is a captured lot no purchase "
+            "links, pass lot to link the one holding this vest's shares (no shares are "
+            "added); a lot a buy opened or links is that purchase and cannot be linked, so "
+            "pass force_new_lot if this vest is a different lot"
         )
 
 

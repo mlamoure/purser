@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import balances, ledger, splits
+from purser import audit, balances, ledger, splits
+from purser import history as history_service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.core import ledger as core
@@ -42,6 +43,45 @@ class PostingOut(BaseModel):
             amount=p.amount,
             currency=p.currency.strip(),
             memo=p.memo,
+        )
+
+
+VoidReason = Literal["duplicate", "information_only", "other"]
+
+
+class VoidOut(BaseModel):
+    """A live void (decision 174): set on the zero row a posted void left
+    (the register's VOID row) and on the row it took out of the books."""
+
+    void_id: uuid.UUID
+    original_id: uuid.UUID | None = Field(
+        description="the row the void took out of the books (its amount still stands there, "
+        "netted to zero by the reversal); null only after a purge"
+    )
+    reason: VoidReason | None = Field(description="null only on a voided pending given none")
+    duplicate_of: uuid.UUID | None = Field(
+        default=None, description="reason duplicate: the live row this one repeated"
+    )
+    note: str | None = None
+    amount: Decimal | None = Field(
+        default=None, description="what the void took out: the original row's amount"
+    )
+    prior_status: Literal["pending", "posted"]
+    at: datetime
+    by: uuid.UUID | None = Field(description="the token that voided it; null for a replay")
+
+    @classmethod
+    def from_info(cls, info: Any) -> "VoidOut":
+        return cls(
+            void_id=info.void_id,
+            original_id=info.original_id,
+            reason=info.reason,
+            duplicate_of=info.duplicate_of,
+            note=info.note,
+            amount=info.amount,
+            prior_status=info.prior_status,
+            at=info.at,
+            by=info.by,
         )
 
 
@@ -94,8 +134,17 @@ class TransactionOut(BaseModel):
         description="The account a split transaction splits (its real leg keeps the bank's "
         "amount); null for every other row.",
     )
+    split_unbacked: bool = Field(
+        default=False,
+        description="A split a person or an agent made has an [Account] line on a "
+        "bank-connected account that no bank row backs, more than 7 days after its date "
+        "(decision 180): the register's 'no matching row yet' badge. Filled by the register "
+        "list; false elsewhere and on every other row.",
+    )
     has_linked_originals: bool = False  # voided bank rows hang off this row (unlink-able)
-    # 'deterministic' | 'ai' — filled only with ?with_category_provenance=true
+    # 'rule' | 'deterministic' | 'ai' | 'hand_entry' (a settled hand entry gave it,
+    # decision 177) | 'person' (a person's choice on the pending row it posted
+    # from, #824 round 3) — filled only with ?with_category_provenance=true
     category_source: str | None = None
     # Computed by review.py's one predicate (#248, decision 141): clients
     # render these, never re-derive them from origin or category.
@@ -150,8 +199,22 @@ class TransactionOut(BaseModel):
     # The account's starting balance from the bank (#585, decision 123): its
     # other leg is the system account equity.opening_balances. Purser derives
     # it and keeps it in step, so it is never edited; DELETE
-    # /accounts/{id}/starting-balance takes it out.
+    # /accounts/{id}/starting-balance takes it out. Also true for an opening
+    # balance a file import recorded there (#860), which then has
+    # `opening_balance` true too: the file's figure, never edited.
     starting_balance: bool = False
+    # A brokerage account's opening cash (#688 slice 2): the cash it held
+    # before its first delivered transaction, derived from the broker's
+    # balance less its holdings and kept in step as transactions arrive.
+    # Also `starting_balance` (both book to equity.opening_balances).
+    opening_cash: bool = False
+    opening_balance: bool = False
+    void: VoidOut | None = Field(
+        default=None,
+        description="Set on a voided row (decision 174): the zero row a posted void left (the "
+        "register's VOID row, hidden unless include_voided=true) and the row the void took "
+        "out of the books. Restore with POST /transactions/{id}/restore.",
+    )
     created_at: datetime
 
     @classmethod
@@ -166,6 +229,8 @@ class TransactionOut(BaseModel):
         balance: Decimal | None = None,
         securities_trade_locked: bool | None = None,
         balance_adjustment: bool = False,
+        void: Any = None,
+        split_unbacked: bool = False,
     ) -> "TransactionOut":
         """``securities_trade_locked`` None (a caller that did not look):
         a securities trade reads as locked, the safe answer."""
@@ -221,6 +286,7 @@ class TransactionOut(BaseModel):
             remainder_amount=remainder_amount,
             split_lines=transfers.split_lines(t),
             split_account_path=own.account.path if own is not None else None,
+            split_unbacked=split_unbacked,
             # Unlink undoes a transfer; a split's backing rows come back
             # through removing the split.
             has_linked_originals=has_linked_originals and is_transfer,
@@ -235,7 +301,10 @@ class TransactionOut(BaseModel):
             balance_adjustment=balance_adjustment,
             value_change=ledger.is_value_change(t.postings),
             money_put_in=ledger.is_capital(t.postings),
-            starting_balance=ledger.is_starting_balance(t.postings),
+            starting_balance=(starting := ledger.is_starting_balance(t.postings)),
+            opening_balance=starting and t.origin == "import",
+            opening_cash=starting and ledger.is_opening_cash(t.postings),
+            void=VoidOut.from_info(void) if void is not None else None,
             created_at=t.created_at,
         )
 
@@ -252,6 +321,30 @@ class SplitLineOut(BaseModel):
     backing_ids: list[uuid.UUID] = Field(
         default_factory=list, description="bank rows backing an account line's leg"
     )
+    unbacked: bool = Field(
+        default=False,
+        description="an account line no bank row backs yet: its leg is Purser's own until the "
+        "other account's row arrives and is attached (decision 180)",
+    )
+    backed_automatically: "BackedAutomaticallyOut | None" = Field(
+        default=None,
+        description="set when the rows backing this line were attached automatically at "
+        "import (an exact, unique match): when, and the suggestion whose Undo "
+        "(POST /suggestions/{id}/undo) detaches them",
+    )
+    suggestion_id: uuid.UUID | None = Field(
+        default=None,
+        description="an open split_backing suggestion waiting for this line: a row that may "
+        "be its other side",
+    )
+
+
+class BackedAutomaticallyOut(BaseModel):
+    at: datetime
+    suggestion_id: uuid.UUID
+
+
+SplitLineOut.model_rebuild()
 
 
 class SplitOut(BaseModel):
@@ -287,6 +380,7 @@ class TransactionDetail(TransactionOut):
         split_lines: list[dict[str, Any]] | None = None,
         securities_trade_locked: bool | None = None,
         balance_adjustment: bool = False,
+        void: Any = None,
     ) -> "TransactionDetail":
         base = TransactionOut.from_model(
             t,
@@ -294,6 +388,7 @@ class TransactionDetail(TransactionOut):
             review_reason=review_reason,
             securities_trade_locked=securities_trade_locked,
             balance_adjustment=balance_adjustment,
+            void=void,
         )
         split = None
         if split_lines is not None and base.split_account_path is not None:
@@ -330,8 +425,15 @@ class TransferCreate(BaseModel):
     to_account: str
     amount: Decimal = Field(gt=0, decimal_places=4, max_digits=20)
     date: date_type
+    payee: str | None = None
     description: str | None = None
-    status: Literal["pending", "posted"] = "pending"
+    status: Literal["expected", "pending", "posted"] = Field(
+        default="pending",
+        description=(
+            "expected: a transfer entered ahead of the bank, outside the balances until the "
+            "matching engine settles it against the bank's row (§5)"
+        ),
+    )
 
 
 class TransactionUpdate(BaseModel):
@@ -390,7 +492,7 @@ def _handle(exc: ledger.LedgerError) -> HTTPException:
 
 def _detail(session: Session, tx_id: uuid.UUID) -> TransactionDetail:
     from purser import review as review_service
-    from purser import transfers
+    from purser import transfers, voids
 
     tx = ledger.get_transaction(session, tx_id)
     locked, adjusted = _trade_flags(session, [tx])
@@ -398,10 +500,35 @@ def _detail(session: Session, tx_id: uuid.UUID) -> TransactionDetail:
         tx,
         has_linked_originals=transfers.has_linked_originals(session, tx.id),
         review_reason=review_service.review_reasons(session, [tx.id]).get(tx.id),
-        split_lines=splits.describe_lines(session, tx) if tx.split_account_id else None,
+        split_lines=_split_lines(session, tx) if tx.split_account_id else None,
         securities_trade_locked=tx.id in locked,
         balance_adjustment=tx.id in adjusted,
+        void=voids.describe(session, [tx.id]).get(tx.id),
     )
+
+
+def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
+    """The split's lines with each account line's state (decision 180):
+    unbacked, attached automatically, or waited on by an open card."""
+    from purser import split_backing
+
+    states = split_backing.line_states(session, tx)
+    out = []
+    for line in splits.describe_lines(session, tx):
+        if line["kind"] == "account":
+            state = states.get((line["target"], line["amount"]), {})
+            line = {
+                **line,
+                "unbacked": not line.get("backing_ids"),
+                "backed_automatically": state.get("backed_automatically")
+                if line.get("backing_ids")
+                else None,
+                "suggestion_id": state.get("suggestion_id")
+                if not line.get("backing_ids")
+                else None,
+            }
+        out.append(line)
+    return out
 
 
 def _trade_flags(
@@ -454,6 +581,7 @@ def create_transfer(
             to_account_ref=body.to_account,
             amount=body.amount,
             date=body.date,
+            payee_name=body.payee,
             description=body.description,
             requested_status=core.Status(body.status),
             token=token,
@@ -470,12 +598,13 @@ def create_transfer(
         disclose(
             Emits(
                 payee=True,
-                description=("items[].description", "did_you_mean"),
+                description=("items[].description", "items[].void.note", "did_you_mean"),
                 amount=(
                     "items[].amount",
                     "items[].remainder_amount",
                     "items[].value_change",
                     "items[].balance_adjustment",
+                    "items[].void.amount",
                 ),
                 balance=("items[].balance",),
             )
@@ -507,8 +636,29 @@ def search_transactions(
     ] = None,
     start: Annotated[date_type | None, Query()] = None,
     end: Annotated[date_type | None, Query()] = None,
-    status_in: Annotated[list[str] | None, Query(alias="status")] = None,
+    status_in: Annotated[
+        list[str] | None,
+        Query(
+            alias="status",
+            description=(
+                "statuses to return (default pending and posted): pending, posted, expected, "
+                "void, and hand_entered — the open expected rows no schedule made that a "
+                "person or an agent entered (origin human or agent), waiting for the bank's "
+                "row to match them (a manual import's uncleared rows are not among them). "
+                "status=pending&status=posted&status=hand_entered is the register with its "
+                "hand entries and status=hand_entered those alone. expected already includes "
+                "them."
+            ),
+        ),
+    ] = None,
     include_collapsed: Annotated[bool, Query()] = False,
+    include_voided: Annotated[
+        bool,
+        Query(
+            description="also list the zero rows voids left (the register's VOID rows, "
+            "decision 174); hidden by default because they move nothing"
+        ),
+    ] = False,
     with_category_provenance: Annotated[
         bool, Query(description="fill category_source from the audit trail (register badges)")
     ] = False,
@@ -546,6 +696,7 @@ def search_transactions(
             statuses=status_in,
             include_collapsed=include_collapsed,
             needs_review=needs_review,
+            include_voided=include_voided,
             limit=limit,
             offset=offset,
         )
@@ -601,7 +752,8 @@ def search_transactions(
                     AuditLog.replacement_id.in_(ids),
                 ),
             )
-            .order_by(AuditLog.at)  # latest wins
+            # Latest wins; two rows one transaction wrote share ``at``.
+            .order_by(*audit.oldest_first())
         ).scalars()
         for entry in entries:
             after = (entry.before_after or {}).get("after") or {}
@@ -614,6 +766,12 @@ def search_transactions(
             if target in id_strs:
                 provenance[target] = source
     locked, adjusted = _trade_flags(session, rows)
+    from purser import voids
+
+    void_info = voids.describe(session, [t.id for t in rows])
+    from purser import split_backing
+
+    waiting = split_backing.unbacked_waiting(session, rows)
     suggestion = None
     disclosure = getattr(request.state, "disclosure", None)
     withheld = disclosure.requested if disclosure is not None else frozenset()
@@ -632,6 +790,8 @@ def search_transactions(
                 balance=balances_map.get(t.id),
                 securities_trade_locked=t.id in locked,
                 balance_adjustment=t.id in adjusted,
+                void=void_info.get(t.id),
+                split_unbacked=t.id in waiting,
             )
             for t in rows
         ],
@@ -697,15 +857,14 @@ class ReviewBatchRow(BaseModel):
     status: str
     reason: ReviewReason
     category: str | None = Field(description="the category path; null for a split")
-    memories: list[dict[str, Any]] = Field(
-        description="financial notes linked to the row's account or payee, and global ones"
-    )
 
 
 class ReviewBatch(BaseModel):
-    total: int = Field(description="rows that need review (on the account, when given)")
+    total: int = Field(
+        description="rows that need review (on the account and for the reason, when given)"
+    )
     rows: list[ReviewBatchRow]
-    remaining: int
+    remaining: int = Field(description="rows after this page")
 
 
 @router.get(
@@ -726,14 +885,26 @@ def review_batch(
     session: DbSession,
     limit: Annotated[int, Query(ge=1, le=25)] = 10,
     account: Annotated[str | None, Query()] = None,
+    reason: Annotated[
+        ReviewReason | None,
+        Query(description="only the rows that need review for this reason"),
+    ] = None,
+    offset: Annotated[
+        int, Query(ge=0, description="skip the rows of earlier pages (same order)")
+    ] = 0,
 ) -> ReviewBatch:
     """The rows that need review, newest first, with their reason and what it
     takes to fix them — the same payload as the MCP tool `review_batch`, from
-    one service function."""
+    one service function. `reason` keeps one reason's rows and `offset` pages
+    on (`remaining` counts the rows after this page)."""
     from purser import review as review_service
 
     try:
-        return ReviewBatch(**review_service.batch(session, limit=limit, account_ref=account))
+        return ReviewBatch(
+            **review_service.batch(
+                session, limit=limit, account_ref=account, reason=reason, offset=offset
+            )
+        )
     except ledger.LedgerError as exc:  # unknown (404) or malformed (422, #214) account
         raise _handle(exc) from exc
 
@@ -796,7 +967,12 @@ def selection(
         disclose(
             Emits(
                 payee=True,
-                description=("description", "postings[].memo", "split.lines[].memo"),
+                description=(
+                    "description",
+                    "postings[].memo",
+                    "split.lines[].memo",
+                    "void.note",
+                ),
                 amount=(
                     "amount",
                     "postings[].amount",
@@ -804,6 +980,7 @@ def selection(
                     "remainder_amount",
                     "value_change",
                     "balance_adjustment",
+                    "void.amount",
                 ),
                 balance=("balance",),
             )
@@ -813,6 +990,50 @@ def selection(
 def get_transaction(tx_id: uuid.UUID, token: ReadToken, session: DbSession) -> TransactionDetail:
     try:
         return _detail(session, tx_id)
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+
+
+@router.get(
+    "/{transaction_id}/history",
+    # A change's detail quotes payees, descriptions and amounts ("Amount
+    # -62.00 -> -64.18"): rendered withhold-aware by the service, which names
+    # what it left out; payee names and narrative are scrubbed by value too.
+    dependencies=[disclose(history_service.HISTORY_EMITS)],
+)
+def transaction_history(
+    transaction_id: uuid.UUID,
+    request: Request,
+    token: ReadToken,
+    session: DbSession,
+    cursor: Annotated[
+        str | None, Query(description="next_cursor from the previous page; omit for the newest")
+    ] = None,
+    limit: Annotated[
+        int, Query(ge=1, le=history_service.MAX_LIMIT, description="changes per page")
+    ] = history_service.DEFAULT_LIMIT,
+) -> history_service.TransactionHistory:
+    """Who or what created this transaction, when, and every later change
+    across its correction chain, newest first (#981). Answers exactly when
+    `GET /transactions/{id}` does. Names follow existing access: a person's
+    name to every caller, a token's own name only to a caller who may
+    manage that token (decision 75). Changes older than `retention_days`
+    are pruned from the audit log; `may_be_incomplete` says when that can
+    have cut the list, or when the row was corrected more times than one
+    history follows (`created` is then null if its first row is not known)."""
+    disclosure = getattr(request.state, "disclosure", None)
+    withheld = set(disclosure.requested) if disclosure is not None else set()
+    try:
+        return history_service.transaction_history(
+            session,
+            tx_id=transaction_id,
+            caller=token,
+            cursor=cursor,
+            limit=limit,
+            withheld=withheld,
+        )
+    except history_service.BadCursor as exc:
+        raise HTTPException(422, str(exc)) from exc
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
 
@@ -924,7 +1145,10 @@ class SplitIn(BaseModel):
 class SplitResult(BaseModel):
     """What a split write did (or, with `dry_run`, would do)."""
 
-    transaction_id: uuid.UUID = Field(description="the split row now (a posted row's replacement)")
+    transaction_id: uuid.UUID = Field(
+        description="the split row now (a posted row's replacement; the same row when only "
+        "backing changed)"
+    )
     replaces_id: uuid.UUID | None = None
     dry_run: bool = False
     status: str | None = None
@@ -970,6 +1194,10 @@ def split_transaction(
     is counted twice; rows that backed it before and are not named again
     come back. A posted row becomes a reversal + replacement; a manual
     pending row changes in place; a bank pending is refused until it posts.
+    A request whose lines equal the split's current lines and differ only in
+    `backing_ids` attaches and detaches those rows without a correction pair
+    (`replaces_id` null, the split keeps its id; decision 180); a detach is
+    remembered, so the row is never attached again automatically.
     `dry_run` validates and writes nothing."""
     from purser import splits
 
@@ -1061,28 +1289,152 @@ def split_backing_candidates(
     return BackingCandidates(**found)
 
 
-@router.post("/{tx_id}/void")
-def void_transaction(tx_id: uuid.UUID, token: WriteToken, session: DbSession) -> TransactionDetail:
-    """Void an expected or pending row. A voided schedule instance keeps its
-    slot filled, so the occurrence is skipped. Voiding a pending that a match
-    names settles the match: a confirmed match is released and its instance
-    is expected again in its slot, override kept; a proposal is withdrawn. A
-    posted row cannot be voided directly — correct it or merge it."""
+class VoidIn(BaseModel):
+    """Why a row should not count (decision 174). Required on a posted row;
+    optional on a pending one; an expected row (a schedule instance) takes
+    no body and is skipped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: VoidReason | None = Field(
+        default=None,
+        description="duplicate (with duplicate_of), information_only (a row the bank lists "
+        "only for information, already counted in another row), or other (with a note)",
+    )
+    duplicate_of: uuid.UUID | None = Field(
+        default=None,
+        description="reason duplicate: the live row this one repeats (same account and "
+        "amount, dated within 7 days)",
+    )
+    note: str | None = Field(default=None, max_length=500)
+    dry_run: bool = Field(
+        default=False, description="check the void and answer what it would do; write nothing"
+    )
+
+
+class VoidResult(TransactionDetail):
+    """The row after the void: the zero row a posted void left (with `void`
+    set), or the voided pending or expected row itself. On a dry run, the row
+    as it is now."""
+
+    voided_id: uuid.UUID | None = Field(
+        description="the row that now stands for the voided one (the zero row of a posted "
+        "void, the void row of a pending); null on a dry run"
+    )
+    void_id: uuid.UUID | None = Field(
+        description="the void record restore undoes; null for an expected row and a dry run"
+    )
+    reconciliation_affected: bool = Field(
+        description="the row is dated on or before the account's reconciled-through day, so "
+        "that reconciliation now reads stale (decision 61); reconcile again to re-check it"
+    )
+    dry_run: bool = False
+
+
+_VOID_EMITS = Emits(
+    payee=True,
+    description=("description", "postings[].memo", "split.lines[].memo", "void.note"),
+    amount=(
+        "amount",
+        "postings[].amount",
+        "split.lines[].amount",
+        "remainder_amount",
+        "value_change",
+        "balance_adjustment",
+        "void.amount",
+    ),
+    balance=("balance",),
+)
+
+
+@router.post("/{tx_id}/void", dependencies=[disclose(_VOID_EMITS)])
+def void_transaction(
+    tx_id: uuid.UUID, token: WriteToken, session: DbSession, body: VoidIn | None = None
+) -> VoidResult:
+    """Void a row so it no longer counts (decision 174).
+
+    - **posted**: a correction to zero — the reversal plus a zero replacement
+      (the VOID row). The original stays in the ledger and keeps its bank
+      identity, so no sync, backfill or refetch brings it back. `reason` is
+      required. Refused (422, with what to do instead) on a transfer, a
+      split, a recorded trade's cash, a row marked as a securities trade, a
+      true-up, a starting balance, an asset value change, a reconciliation
+      adjustment, a corrected row (void the row that stands now), a row a
+      match settles (reject or unmatch it first) and a closed account's row.
+    - **pending**: voided; a match it held is settled as before. The reason
+      is optional.
+    - **expected**: skipped; the slot stays filled. No body.
+
+    Undo with `POST /transactions/{id}/restore`."""
+    from purser import voids
+
+    payload = body or VoidIn()
     try:
-        tx = ledger.transition_status(
-            session, tx_id=tx_id, new_status=core.Status.VOID, token=token
+        outcome = voids.void(
+            session,
+            tx_id=tx_id,
+            token=token,
+            reason=payload.reason,
+            duplicate_of=payload.duplicate_of,
+            note=payload.note,
+            dry_run=payload.dry_run,
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
+    if payload.dry_run:
+        session.rollback()
+    else:
+        session.commit()
+    detail = _detail(session, outcome.voided_id or outcome.original_id)
+    return VoidResult(
+        **detail.model_dump(),
+        voided_id=outcome.voided_id,
+        void_id=outcome.void_id,
+        reconciliation_affected=outcome.reconciliation_affected,
+        dry_run=outcome.dry_run,
+    )
+
+
+class RestoreResult(TransactionDetail):
+    """The row that counts again after a restore."""
+
+    restored_id: uuid.UUID = Field(description="the row that counts again")
+    original_id: uuid.UUID | None = Field(description="the row the void had taken out")
+    void_id: uuid.UUID = Field(description="the void record, now marked restored")
+
+
+@router.post("/{tx_id}/restore", dependencies=[disclose(_VOID_EMITS)])
+def restore_transaction(tx_id: uuid.UUID, token: WriteToken, session: DbSession) -> RestoreResult:
+    """Undo a void (decision 174). `tx_id` is the VOID row, the row it took
+    out, or the voided pending. A posted void is corrected back to the
+    original's amount and category (one more correction); a voided pending
+    comes back as a pending holding the bank's identity, so the next sync
+    sees it open. 422 when the row is not voided or was already restored."""
+    from purser import voids
+
+    try:
+        outcome = voids.restore(session, tx_id=tx_id, token=token)
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
     session.commit()
-    return _detail(session, tx.id)
+    assert outcome.restored_id is not None
+    detail = _detail(session, outcome.restored_id)
+    return RestoreResult(
+        **detail.model_dump(),
+        restored_id=outcome.restored_id,
+        original_id=outcome.original_id,
+        void_id=outcome.void_id,
+    )
 
 
 class AcceptAdjustmentIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     note: str | None = Field(
-        default=None, max_length=200, description="why the adjustment is right (audit only)"
+        default=None,
+        max_length=200,
+        description="why the adjustment is right: kept on the audit record and shown in the "
+        "row's history (GET /transactions/{id}/history) to every caller who may read the row",
     )
 
 

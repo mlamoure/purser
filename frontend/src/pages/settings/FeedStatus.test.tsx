@@ -1,7 +1,7 @@
 import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { apiMock, mockApi, ok } from "../../test/api";
-import { accountOut } from "../../test/fixtures";
+import { accountOut, plaidStatusOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { meQuery } from "../../lib/me";
 import Connections from "./Connections";
@@ -76,6 +76,7 @@ const INVENTORY = [
 const CONFIG = {
   values: { sync_schedule: { preset: "daily", hour: 6, minute: 30 }, feed_stale_days: 4 },
   sync_reschedule_live: true,
+  plaid_enabled: false,
 };
 
 function setup(extra: Record<string, ReturnType<typeof ok> | ((init: unknown) => unknown)> = {}) {
@@ -85,6 +86,7 @@ function setup(extra: Record<string, ReturnType<typeof ok> | ((init: unknown) =>
     "GET /config": ok(CONFIG),
     "GET /connections/{connection_id}/discovered": ok([]),
     "GET /connections/inventory": ok(INVENTORY),
+    "GET /plaid": ok(plaidStatusOut()),
     ...(extra as Record<string, ReturnType<typeof ok>>),
   });
   // An admin session: the sync schedule (GET /config) is admin-only (#542).

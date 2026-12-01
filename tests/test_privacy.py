@@ -19,6 +19,7 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -26,9 +27,11 @@ from typing import Any
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tests.conftest import today
+from tests import plaid_fake
+from tests.conftest import now, today
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
     live_server,
@@ -48,6 +51,7 @@ DESCRIPTIONS = [
     "CANARY-DESC-HOTEL",
     "CANARY-DESC-ORRERY",
     "CANARY-DESC-INDIA",
+    "CANARY-DESC-JULIET",
 ]
 RULE_TEXT = "CANARYMATCHTEXT"
 # A budget's name and notes are the user's text (#706): withheld with
@@ -78,10 +82,17 @@ SALE_ROW = ("418.27", "CANARY-DESC-INDIA")
 # The cash in lieu a record_split pays for a fractional share (#624): one
 # transaction's amount.
 SPLIT_CASH = "13.57"
+# The broker's own copy of a purchase's cash (#639): a record_buy dry run
+# linking the captured lot finds it (already_recorded).
+BUY_ROW = ("-236.41", "CANARY-DESC-JULIET")
+# A broker's lot references (account identifiers, never shown) and a plan
+# label (narrative, withheld with description) on the captured lots.
+LOT_REFS = ["CANARY-LOTREF-B", "CANARY-LOTREF-U1", "CANARY-LOTREF-U2"]
+LOT_PLAN = "Canary Plan Kestrel"
 SINGLE_AMOUNTS = (
     [r[2] for r in ROWS]
     + [a for _, a in CARD_ROWS]
-    + [LATE_BILL[2], *SCHEDULE_AMOUNTS, RULE_AMOUNT, SALE_ROW[0], SPLIT_CASH]
+    + [LATE_BILL[2], *SCHEDULE_AMOUNTS, RULE_AMOUNT, SALE_ROW[0], SPLIT_CASH, BUY_ROW[0]]
 )
 
 
@@ -307,15 +318,6 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         },
     )
     assert r.status_code in ok, r.text
-    r = c.post(
-        "/memories",
-        json={
-            "text": "Zephyrine Bakery is the office breakfast run.",
-            "payees": ["Zephyrine Bakery"],
-            "activate": True,
-        },
-    )
-    assert r.status_code in ok, r.text
     instance = c.get(f"/schedules/{schedules[0]}").json()["instances"][0]["transaction_id"]
     # A hand-tracked brokerage account holding 10 CNRY, whose feed already
     # shows a sale's cash (decision 103): record_sale's answer names it.
@@ -352,6 +354,7 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
     for amount, on, description in (
         ("2500.00", today() - timedelta(days=60), None),  # never a row's own balance
         (SALE_ROW[0], today() - timedelta(days=1), SALE_ROW[1]),
+        (BUY_ROW[0], today() - timedelta(days=1), BUY_ROW[1]),
     ):
         r = c.post(
             "/transactions",
@@ -365,6 +368,7 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
             },
         )
         assert r.status_code in ok, r.text
+    _seed_purchases(c, broker)
     # A hand-valued asset (#566): its purchase and one later change, which
     # the canary's reverse_value_change undoes.
     r = c.post("/accounts", json={"name": "House", "type": "property", "path": "assets.house"})
@@ -404,6 +408,376 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
     }
 
 
+# Split backing (#627, decision 180; release review M1): an automatic attach
+# that stays (Done for you lists it), one undone (a detach), and a card left
+# open on a feed-holdings brokerage while the broker takes a fee, so the
+# true-up posts the fee and holds the card's line back. The attach and
+# detach events carry the line's amount, which is the bank row's with the
+# sign turned, and the true-up's held amount is that one line's.
+BACKING_PAYEES = ("Larkspur Payroll", "Larkspur Bonus", "Larkspur Plan Feed")
+BACKING_TEXTS = ("CANARY-SB-PAY", "CANARY-SB-BONUS", "CANARY-SB-CONTRIB")
+BACKING_KEPT, BACKING_UNDONE, BACKING_CARD = "611.17", "297.64", "433.21"
+BACKING_FEE = "-27.38"
+BACKING_AMOUNTS = (BACKING_KEPT, BACKING_UNDONE, BACKING_CARD, BACKING_FEE)
+BACKING_HELD = ({"id": "h-1", "symbol": "CNRF", "shares": "1", "market_value": "100.00"},)
+
+
+@pytest.fixture
+def split_backing_seed(
+    seeded: dict[str, Any], admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, str]:
+    """Through the real sync of a mock SimpleFIN bridge: two paychecks split
+    with an [assets.sbplan] line each, both contributions attached
+    automatically and one of them undone; then, with automatic attach off,
+    a bonus split whose contribution is left as an open card while the
+    broker takes a fee from cash. ``{"kept": split id, "card": card id}``."""
+    import httpx
+
+    from purser.feed import service as feed_service
+    from purser.feed import simplefin
+    from tests.test_feed import SETUP_TOKEN, account_of, make_transport, multi_payload_of
+    from tests.test_splits_feed import _row
+
+    c = admin_client
+    monkeypatch.setattr(feed_service, "FIRST_SYNC_DAYS", simplefin.BRIDGE_PAGE_DAYS - 1)
+    stamp = int(now().timestamp())
+    pays = [
+        _row("sb-p1", 6, "2600.00", BACKING_PAYEES[0]),
+        _row("sb-p3", 5, "2450.00", BACKING_PAYEES[0]),
+        _row("sb-p2", 1, "1900.00", BACKING_PAYEES[1]),
+    ]
+    for row, text_ in zip(
+        pays, (BACKING_TEXTS[0], BACKING_TEXTS[0], BACKING_TEXTS[1]), strict=True
+    ):
+        row["description"] = text_
+    payload: dict[str, Any] = {}
+
+    def serve(rows: list[dict[str, Any]], balance: str) -> None:
+        broker = account_of(rows, account_id="SB-BRK", balance=balance, balance_date=stamp)
+        broker["holdings"] = list(BACKING_HELD)
+        payload.clear()
+        payload.update(
+            multi_payload_of([account_of(pays, account_id="SB-CHK", balance="6950.00"), broker])
+        )
+
+    real_client = httpx.Client
+
+    def patched(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = make_transport(payload)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", patched)
+    serve([], "100.00")
+    r = c.post("/connections", json={"setup_token": SETUP_TOKEN})
+    assert r.status_code == 201, r.text
+    cid = r.json()["id"]
+    assert c.post(f"/connections/{cid}/sync").status_code == 200
+    r = c.post(
+        "/categories", json={"name": "Pay", "type": "category_income", "path": "income.sbpay"}
+    )
+    assert r.status_code in (200, 201), r.text
+    for external_id, path, kind in (
+        ("SB-CHK", "assets.sbcheck", "checking"),
+        ("SB-BRK", "assets.sbplan", "brokerage"),
+    ):
+        r = c.post(
+            f"/connections/{cid}/map",
+            json={"external_id": external_id, "create": {"name": path, "type": kind, "path": path}},
+        )
+        assert r.status_code == 200, r.text
+    assert c.post(f"/connections/{cid}/sync").status_code == 200
+
+    def split(payee: str, gross: str, line: str, *, last: bool = False) -> str:
+        rows = c.get("/transactions", params={"account": "assets.sbcheck", "limit": 50}).json()[
+            "items"
+        ]
+        row = sorted((r for r in rows if r["payee"] == payee), key=lambda r: r["date"])
+        row = row[-1] if last else row[0]
+        r = c.put(
+            f"/transactions/{row['id']}/split",
+            json={
+                "lines": [
+                    {"category": "income.sbpay", "amount": gross},
+                    {"category": "[assets.sbplan]", "amount": f"-{line}"},
+                ]
+            },
+        )
+        assert r.status_code == 200, r.text
+        return str(r.json()["transaction_id"])
+
+    kept = split(BACKING_PAYEES[0], "3211.17", BACKING_KEPT)
+    split(BACKING_PAYEES[0], "2747.64", BACKING_UNDONE, last=True)
+    assert c.put("/config", json={"split_backing_auto_attach": True}).status_code == 200
+    contributions = [
+        _row("sb-c1", 6, BACKING_KEPT, BACKING_PAYEES[2]),
+        _row("sb-c3", 5, BACKING_UNDONE, BACKING_PAYEES[2]),
+    ]
+    for row in contributions:
+        row["description"] = BACKING_TEXTS[2]
+    serve(contributions, str(Decimal("100.00") + Decimal(BACKING_KEPT) + Decimal(BACKING_UNDONE)))
+    r = c.post(f"/connections/{cid}/sync")
+    assert r.status_code == 200 and r.json()["split_backing_attached"] == 2, r.text
+    cards = c.get("/suggestions", params={"kind": "split_backing", "status": "all"}).json()
+    undone = next(
+        card for card in cards if Decimal(card["draft"]["line_amount"]) == -Decimal(BACKING_UNDONE)
+    )
+    assert c.post(f"/suggestions/{undone['id']}/undo").status_code == 200
+    assert c.put("/config", json={"split_backing_auto_attach": False}).status_code == 200
+    split(BACKING_PAYEES[1], "2333.21", BACKING_CARD)
+    bonus = _row("sb-c2", 1, BACKING_CARD, BACKING_PAYEES[2])
+    bonus["description"] = BACKING_TEXTS[2]
+    # The broker's cash: both kept contributions, the open card's row, the
+    # undone row (back on its own), less a fee no row shows.
+    serve(
+        [*contributions, bonus],
+        str(
+            Decimal("100.00")
+            + Decimal(BACKING_KEPT)
+            + Decimal(BACKING_UNDONE)
+            + Decimal(BACKING_CARD)
+            + Decimal(BACKING_FEE)
+        ),
+    )
+    r = c.post(f"/connections/{cid}/sync")
+    assert r.status_code == 200, r.text
+    (open_card,) = c.get("/suggestions", params={"kind": "split_backing"}).json()
+    # The true-up adjusted the fee and the undone row's double count, holding
+    # the open card's line back.
+    from sqlalchemy import select
+
+    from purser import db
+    from purser.models import Event
+
+    with db.get_sessionmaker()() as session:
+        adjusted = [
+            e.payload
+            for e in session.execute(
+                select(Event).where(Event.type == "account.balance_adjusted")
+            ).scalars()
+        ]
+    assert [Decimal(p["held_for_split_cards"]) for p in adjusted] == [Decimal(BACKING_CARD)], (
+        adjusted
+    )
+    return {"kept": kept, "card": open_card["id"]}
+
+
+# A budget line gone over (#706's budget.threshold; #979): the seeded active
+# budget's groceries line (700.00) is overrun by one large row this month.
+# The event names the line's own target and what its schedules still expect,
+# which budget_status withholds per line; the actual is the category's
+# spending, an aggregate. The row is one transaction's amount.
+BUDGET_OVER_ROW = "-731.89"
+BUDGET_LINE_TARGET = "700.00"
+
+
+@pytest.fixture
+def budget_over(seeded: dict[str, Any], admin_client: TestClient) -> None:
+    from purser import budgets, db
+
+    resp = admin_client.post(
+        "/transactions",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.groceries",
+            "amount": BUDGET_OVER_ROW,
+            "date": today().replace(day=1).isoformat(),
+            "status": "posted",
+        },
+    )
+    assert resp.status_code in (200, 201), resp.text
+    with db.get_sessionmaker()() as session:
+        assert budgets.emit_thresholds(session) >= 1
+        session.commit()
+
+
+def _capture(c: TestClient, broker: str, symbol: str, as_of: date, rows: list, **kw: Any) -> None:
+    body = {
+        "as_of": as_of.isoformat(),
+        "captured_at": (now() - timedelta(minutes=len(rows) + as_of.toordinal() % 50)).isoformat(),
+        "completeness": kw.pop("completeness", "complete"),
+        "positions": [{"symbol": symbol, "lots": rows}],
+    }
+    r = c.post(f"/accounts/{broker}/lot-captures", json=body)
+    assert r.status_code == 200, r.text
+    r = c.post(
+        f"/accounts/{broker}/lot-captures",
+        json={**body, "dry_run": False, "expect_hash": r.json()["plan_hash"]},
+    )
+    assert r.status_code == 200, r.text
+
+
+def _seed_purchases(c: TestClient, broker: str) -> None:
+    """Purchases against captured lots (#639): CNRB's lot captured with a
+    reference and a plan label, whose purchase's cash the broker row
+    BUY_ROW already shows; CNRU, tracked in lots, with a sale between the
+    purchase and its capture recorded as unallocated before the link."""
+    _capture(
+        c,
+        broker,
+        "CNRB",
+        today() - timedelta(days=1),
+        [
+            {
+                "external_ref": LOT_REFS[0],
+                "acquired_on": (today() - timedelta(days=2)).isoformat(),
+                "quantity": "1",
+                "plan": LOT_PLAN,
+                "acquisition": "plan_purchase",
+            }
+        ],
+    )
+    r = c.post(
+        f"/accounts/{broker}/positions",
+        json={
+            "symbol": "CNRU",
+            "quantity": "15",
+            "as_of": (today() - timedelta(days=40)).isoformat(),
+        },
+    )
+    assert r.status_code == 201, r.text
+    position = r.json()["id"]
+    _capture(
+        c,
+        broker,
+        "CNRU",
+        today() - timedelta(days=35),
+        [
+            {
+                "external_ref": LOT_REFS[1],
+                "acquired_on": (today() - timedelta(days=40)).isoformat(),
+                "quantity": "10",
+                "basis_per_share": "5",
+                "plan": LOT_PLAN,
+            }
+        ],
+        completeness="partial",
+    )
+    r = c.post(
+        f"/positions/{position}/events",
+        json={
+            "kind": "set_quantity",
+            "occurred_on": (today() - timedelta(days=20)).isoformat(),
+            "quantity": "18",
+        },
+    )
+    assert r.status_code == 201, r.text
+    _capture(
+        c,
+        broker,
+        "CNRU",
+        today() - timedelta(days=20),
+        [
+            {
+                "external_ref": LOT_REFS[2],
+                "acquired_on": (today() - timedelta(days=25)).isoformat(),
+                "quantity": "3",
+                "plan": LOT_PLAN,
+            }
+        ],
+        completeness="partial",
+    )
+    r = c.post(
+        f"/positions/{position}/events",
+        json={
+            "kind": "sell",
+            "occurred_on": (today() - timedelta(days=23)).isoformat(),
+            "quantity": "1",
+            "price": "9",
+            "proceeds_to": "none",
+            "lots": [{"unallocated": True, "quantity": "1"}],
+        },
+    )
+    assert r.status_code == 201, r.text
+
+
+def _buy_calls() -> list[tuple[str, dict[str, Any]]]:
+    """record_buy (#639) in each answer shape: a dry run linking a captured
+    lot whose cash the account already shows (cash, already_recorded, lot,
+    basis_filled), a real link that names a sale before the capture
+    (unallocated_before_capture), and a first buy that starts lot tracking
+    (started_tracking)."""
+    return [
+        (
+            "record_buy",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRB",
+                "quantity": "1",
+                "price": BUY_ROW[0].lstrip("-"),
+                "trade_date": (today() - timedelta(days=2)).isoformat(),
+                "funded_from": "cash",
+                "lot": LOT_REFS[0],
+                "note": f"{DESCRIPTIONS[0]} {PAYEES[0]}",
+                "dry_run": True,
+            },
+        ),
+        (
+            "record_buy",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRU",
+                "quantity": "4",
+                "price": "7.13",
+                "trade_date": (today() - timedelta(days=25)).isoformat(),
+                "lot": LOT_REFS[2],
+                "note": DESCRIPTIONS[1],
+            },
+        ),
+        (
+            "record_buy",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRT",
+                "quantity": "2",
+                "price": "3.17",
+                "trade_date": (today() - timedelta(days=3)).isoformat(),
+                "plan": LOT_PLAN,
+                "lot_ref": "CANARY-LOTREF-T",
+                "start_lot_tracking": True,
+            },
+        ),
+        # The linked lot's linked_by, with plan labels and references.
+        ("list_lots", {"account": "assets.broker", "symbol": "CNRU", "status": "all"}),
+    ]
+
+
+def _force_cash_calls() -> list[tuple[str, dict[str, Any]]]:
+    """A purchase and a sale whose cash Purser posts over the broker's row of
+    the same amount (force_cash, #884): BUY_ROW and SALE_ROW, which the dry
+    runs above find as already_recorded. Each answer names the row it posted
+    over (cash_probe_overridden) with its amount; the notes are private
+    text. Run after those dry runs, which still find the rows (a forced post
+    links nothing)."""
+    trade_date = (today() - timedelta(days=2)).isoformat()
+    return [
+        (
+            "record_buy",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRF",
+                "quantity": "1",
+                "price": BUY_ROW[0].lstrip("-"),
+                "trade_date": trade_date,
+                "funded_from": "cash",
+                "force_cash": True,
+                "note": f"{DESCRIPTIONS[2]} {PAYEES[1]}",
+            },
+        ),
+        (
+            "record_sale",
+            {
+                "account": "assets.broker",
+                "symbol": "CNRY",
+                "quantity": "1",
+                "price": SALE_ROW[0],
+                "trade_date": trade_date,
+                "force_cash": True,
+                "note": f"{DESCRIPTIONS[3]} {PAYEES[2]}",
+            },
+        ),
+    ]
+
+
 def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     period = today().strftime("%Y-%m")
     return [
@@ -426,7 +800,6 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ("card_statement_cycle", {"account": "liabilities.card"}),
         ("list_recurring", {}),
         ("whats_new", {}),
-        ("list_memories", {}),
         ("review_batch", {}),
         ("list_rules", {}),
         (
@@ -478,6 +851,8 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ),
         ("override_instance", {"transaction_id": seeded["instance"], "amount": "-19.37"}),
         ("reset_instance", {"transaction_id": seeded["instance"]}),
+        # The instance's history (#981): an amount edit and its reset.
+        ("get_transaction_history", {"transaction_id": seeded["instance"]}),
         (
             "record_statement_balance",
             {
@@ -487,6 +862,8 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             },
         ),
         ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
+        # The matched bank row's history (#981): the settlement as a change.
+        ("get_transaction_history", {"transaction_id": seeded["tx_ids"][5]}),
         # A manual pending row splits in place (its id stays), then un-splits
         # (#590): the result's amounts, line amounts and memos are withheld.
         (
@@ -532,6 +909,8 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
                 "dry_run": True,
             },
         ),
+        *_buy_calls(),
+        *_force_cash_calls(),
         (
             "save_budget",
             {
@@ -550,37 +929,199 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
                 "cash_in_lieu": SPLIT_CASH,
             },
         ),
+        # A void (#637): its dry run and the void answer ids only; the
+        # voided row's detail carries the void's encrypted note and the
+        # amount it took out, and the voided rows' search lists the zero
+        # row: each withheld like the row's own description and amount.
+        (
+            "void_transaction",
+            {
+                "transaction_id": seeded["tx_ids"][6],
+                "reason": "other",
+                "note": f"{DESCRIPTIONS[1]} {PAYEES[0]}",
+                "dry_run": True,
+            },
+        ),
+        (
+            "void_transaction",
+            {
+                "transaction_id": seeded["tx_ids"][6],
+                "reason": "other",
+                "note": f"{DESCRIPTIONS[1]} {PAYEES[0]}",
+            },
+        ),
+        ("get_transaction", {"transaction_id": seeded["tx_ids"][6]}),
+        # The voided row's history (#981): the void's note is private text.
+        ("get_transaction_history", {"transaction_id": seeded["tx_ids"][6]}),
+        ("search_transactions", {"account": "assets.checking", "include_voided": True}),
     ]
 
 
-def _assert_clean(answers: list[dict[str, Any]]) -> None:
+def _assert_clean(
+    answers: list[dict[str, Any]],
+    extra_texts: tuple[str, ...] = (),
+    extra_amounts: tuple[str, ...] = (),
+) -> None:
     leaks = []
     secrets = (
         PAYEES
         + SCHEDULE_PAYEES
         + SCHEDULE_NAMES
         + DESCRIPTIONS
-        + [RULE_TEXT, BUDGET_NAME, BUDGET_NOTES]
+        + [RULE_TEXT, BUDGET_NAME, BUDGET_NOTES, LOT_PLAN, "CANARY-LOTREF-T"]
+        + LOT_REFS
+        + list(extra_texts)
     )
     for answer in answers:
         dumped = _dump(answer)
         for secret in secrets:
             if secret in dumped:
                 leaks.append((answer["tool"], secret))
-        for amount in SINGLE_AMOUNTS:
+        for amount in (*SINGLE_AMOUNTS, *extra_amounts):
             i = _amount_at(dumped, amount)
             if i >= 0:
                 leaks.append((answer["tool"], amount, dumped[max(0, i - 120) : i + 20]))
     assert not leaks, leaks
 
 
+# Free text that quotes its row's amount (#981): a history renders a
+# description edit and a void's note itself, so ``withhold=amount`` must
+# scrub the number from them and name ``amount`` in ``withheld``.
+QUOTED_AMOUNT = "-42.17"
+QUOTING_DESCRIPTION = "refund of 42.17 pending"
+QUOTING_NOTE = "charged 42.17 twice"
+
+
+@pytest.fixture
+def quoting(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
+    """Two rows of QUOTED_AMOUNT whose history quotes it in free text: one
+    whose description the agent token changed to QUOTING_DESCRIPTION, one
+    the person voided with QUOTING_NOTE. ``{"edited": the edited row's
+    head, "zero": the void row}``."""
+    out: dict[str, str] = {}
+    for key in ("edited", "voided"):
+        resp = admin_client.post(
+            "/transactions",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.groceries",
+                "amount": QUOTED_AMOUNT,
+                "date": (today() - timedelta(days=4)).isoformat(),
+                "status": "posted",
+            },
+        )
+        assert resp.status_code in (200, 201), resp.text
+        out[key] = resp.json()["id"]
+    resp = admin_client.patch(
+        f"/transactions/{out['edited']}",
+        json={"description": QUOTING_DESCRIPTION},
+        headers={"Authorization": f"Bearer {seeded['token']}"},
+    )
+    assert resp.status_code == 200, resp.text
+    out["edited"] = resp.json()["id"]
+    resp = admin_client.post(
+        f"/transactions/{out.pop('voided')}/void", json={"reason": "other", "note": QUOTING_NOTE}
+    )
+    assert resp.status_code == 200, resp.text
+    out["zero"] = resp.json()["voided_id"]
+    return out
+
+
+def assert_quoted_amount_withheld(history: dict[str, Any]) -> None:
+    """A history called with ``withhold=amount``: its free text kept, the
+    amount it quoted withheld, and ``amount`` named."""
+    [change] = history["changes"]
+    assert "42.17" not in json.dumps(history), history
+    assert "[withheld]" in change["detail"], change
+    assert ("refund of" in change["detail"]) or ("charged" in change["detail"]), change
+    assert "amount" in history["withheld"], history
+
+
+# A transaction's history whose change details quote everything a call can
+# withhold (#1003): an agent's edit of its amount, payee and description, the
+# new description quoting the new amount as a whole number, and a person's
+# void whose note quotes it too. Voided, so no aggregate holds its amounts.
+HISTORY_AMOUNTS = ("-2381.47", "-13579.00")
+HISTORY_WHOLE = ("13579", "13,579")
+HISTORY_PAYEES = ("Brindlewood Movers", "Cobaltine Storage")
+HISTORY_TEXTS = ("CANARY-HIST-LIMA", "CANARY-HIST-MIKE", "CANARY-HIST-NOTE")
+
+
+@pytest.fixture
+def history_row(seeded: dict[str, Any], admin_client: TestClient) -> str:
+    """The head of the seeded history (HISTORY_*)."""
+    resp = admin_client.post(
+        "/transactions",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.groceries",
+            "amount": HISTORY_AMOUNTS[0],
+            "date": max(today() - timedelta(days=2), today().replace(day=1)).isoformat(),
+            "payee": HISTORY_PAYEES[0],
+            "description": HISTORY_TEXTS[0],
+            "status": "posted",
+        },
+    )
+    assert resp.status_code in (200, 201), resp.text
+    resp = admin_client.patch(
+        f"/transactions/{resp.json()['id']}",
+        json={
+            "amount": HISTORY_AMOUNTS[1],
+            "payee": HISTORY_PAYEES[1],
+            "description": f"{HISTORY_TEXTS[1]} paid {HISTORY_WHOLE[0]}",
+        },
+        headers={"Authorization": f"Bearer {seeded['token']}"},
+    )
+    assert resp.status_code == 200, resp.text
+    head = str(resp.json()["id"])
+    resp = admin_client.post(
+        f"/transactions/{head}/void",
+        json={"reason": "other", "note": f"{HISTORY_TEXTS[2]} {HISTORY_WHOLE[0]} twice"},
+    )
+    assert resp.status_code == 200, resp.text
+    return head
+
+
+def assert_history_withheld(history: dict[str, Any], fields: list[str]) -> None:
+    """The seeded history (``history_row``) read withholding ``fields``: its
+    edit and void are there, and no detail repeats a withheld value, an
+    amount in any spelling included; ``withheld`` names each one."""
+    actions = [c["action"] for c in history["changes"]]
+    assert actions == ["voided", "edited"], history
+    details = json.dumps([c.get("detail") for c in history["changes"]], ensure_ascii=False)
+    leaks: list[str] = []
+    if "amount" in fields:
+        leaks += [a for a in HISTORY_AMOUNTS if _amount_at(details, a) >= 0]
+        leaks += [w for w in HISTORY_WHOLE if re.search(rf"(?<![\d.,]){w}(?![\d,])", details)]
+    if "payee" in fields:
+        leaks += [p for p in HISTORY_PAYEES if p in details]
+    if "description" in fields:
+        leaks += [t for t in HISTORY_TEXTS if t in details]
+    assert not leaks, (leaks, details)
+    assert set(fields) <= set(history["withheld"]), history
+    if fields == ["amount"]:
+        # The words stay: only the amount was asked for.
+        assert HISTORY_TEXTS[2] in details and HISTORY_TEXTS[1] in details, details
+
+
 class TestCanary:
     def test_no_tool_discloses_a_withheld_field(
-        self, seeded: dict[str, Any], live_server: LiveServer
+        self,
+        seeded: dict[str, Any],
+        history_row: str,
+        plaid_history: dict[str, Any],
+        live_server: LiveServer,
     ) -> None:
         from purser.mcp._registry import EMITS
 
-        calls = _read_calls(seeded) + _write_calls(seeded)
+        # The Plaid investment history (#688 slice 2) is in the ledger for
+        # every call, and its own rows, states and opening cash are read too.
+        calls = (
+            _read_calls(seeded)
+            + _plaid_read_calls(plaid_history)
+            + _write_calls(seeded)
+            + [("get_transaction_history", {"transaction_id": history_row})]
+        )
         emitting = {name for name, emits in EMITS.items() if emits.fields()}
         # read_series needs URIs another call hands out: TestSeries covers it.
         covered = {tool for tool, _ in calls} | {"read_series"}
@@ -588,13 +1129,139 @@ class TestCanary:
         answers = _call_all(live_server.url, seeded["token"], _private(calls))
         failed = [(a["tool"], a["text"]) for a in answers if a["error"]]
         assert not failed, "\n".join(f"{tool}: {text}" for tool, text in failed)
-        _assert_clean(answers)
+        _assert_clean(
+            answers,
+            extra_texts=(*PLAID_TEXTS, PLAID_NOTE, *PLAID_IDS),
+            extra_amounts=tuple(PLAID_AMOUNTS),
+        )
+        _assert_plaid_reached(answers, plaid_history)
+        # Control: without withhold the same Plaid reads carry the rows' text
+        # and amounts, so the clean answers above withheld them.
+        full = "\n".join(
+            _dump(a)
+            for a in _call_all(live_server.url, seeded["token"], _plaid_read_calls(plaid_history))
+        )
+        found_texts = {t for t in PLAID_TEXTS if t in full}
+        found_amounts = {a for a in PLAID_AMOUNTS if _amount_at(full, a) >= 0}
+        assert {PLAID_TEXTS[0], PLAID_TEXTS[1], PLAID_TEXTS[6]} <= found_texts, found_texts
+        assert {"38.17", "212.53", "18.37"} <= found_amounts, found_amounts
+
+        # list_unmatched's late flag (#824) was in the answer the canary read:
+        # the hand-entered bill, entered today twelve days after its date, is
+        # past the 7-day wait, and its row is still clean of withheld fields.
+        # The first list_unmatched call is direction=expected (_read_calls).
+        unmatched = next(a["structured"] for a in answers if a["tool"] == "list_unmatched")
+        rows = unmatched["result"] if isinstance(unmatched, dict) else unmatched
+        late = [r for r in rows if r["transaction_id"] == str(seeded["late_bill"])]
+        assert late and late[0].get("late") is True, rows
+
+        # record_buy's answers were exercised in every shape (#639).
+        dry, linked, started, forced_buy = (
+            a["structured"] for a in answers if a["tool"] == "record_buy"
+        )
+        assert dry["dry_run"] and dry["lot"]["linked"] and dry["lot"]["basis_filled"]
+        assert dry["already_recorded"] is not None and "amount" not in dry["already_recorded"]
+        assert "amount" not in dry["cash"] and "amount" in dry["withheld"]
+        assert [d["quantity"] for d in linked["unallocated_before_capture"]] == ["1"]
+        assert started["lot"]["opened"] and started["lot"]["started_tracking"]
+        lots_cnru = next(
+            a["structured"]
+            for a in answers
+            if a["tool"] == "list_lots" and a["structured"]["summary"]["symbol"] == "CNRU"
+        )
+        assert any(lot.get("linked_by") for lot in lots_cnru["lots"])
+        assert all("external_ref" not in lot for lot in lots_cnru["lots"])
+        # force_cash posted over the broker's rows (#884): each answer names
+        # the row with its amount withheld, so the path stays covered.
+        _, forced_sale = (a["structured"] for a in answers if a["tool"] == "record_sale")
+        for forced in (forced_buy, forced_sale):
+            overridden = forced["cash_probe_overridden"]
+            assert not forced["dry_run"] and overridden is not None, forced
+            assert overridden["date"] == (today() - timedelta(days=1)).isoformat(), overridden
+            assert "amount" not in overridden and "amount" not in forced["cash"], forced
+            assert "amount" in forced["withheld"], forced
+
+        # A transaction's history renders change details itself (#981): the
+        # void's private note is left out and named, and the matched row
+        # reads as settled.
+        histories = {
+            a["structured"]["transaction_id"]: a["structured"]
+            for a in answers
+            if a["tool"] == "get_transaction_history"
+        }
+        void_history = histories[str(seeded["tx_ids"][6])]
+        assert void_history["changes"][0]["action"] == "voided", void_history
+        assert void_history["changes"][0]["detail"] == "Other: note withheld", void_history
+        assert "description" in void_history["withheld"], void_history
+        matched = histories[str(seeded["tx_ids"][5])]["changes"]
+        assert [c["action"] for c in matched] == ["matched"], matched
+        # The seeded history's details, withholding everything and amounts
+        # alone (#1003): a whole-number amount in its free text is withheld.
+        assert_history_withheld(histories[history_row], ALL)
+        [amounts_only] = _call_all(
+            live_server.url,
+            seeded["token"],
+            [("get_transaction_history", {"transaction_id": history_row, "withhold": ["amount"]})],
+        )
+        assert not amounts_only["error"], amounts_only["text"]
+        assert_history_withheld(amounts_only["structured"], ["amount"])
 
         by_tool = {a["tool"]: a for a in answers}
         search = by_tool["search_transactions"]["structured"]
         assert search["withheld"] == ["amount", "payee"]
         assert all(i["payee"].startswith("py_") for i in search["items"] if i["payee"])
         assert all("amount" not in i for i in search["items"])
+
+    def test_trade_refusals_withhold_like_their_answers(
+        self, seeded: dict[str, Any], live_server: LiveServer
+    ) -> None:
+        """record_buy's refusals (#639) are scrubbed like its answers: a
+        possible_duplicate naming the captured lot, and a cash_already_recorded
+        naming the broker's row of the purchase's cash. That refusal named
+        the row's description, which no value scrub can know (it leaked from
+        record_sale's and record_split's refusals too): the tools leave it
+        out."""
+        buy = _buy_calls()[0][1]
+        sale = next(args for tool, args in _write_calls(seeded) if tool == "record_sale")
+        beside, copied, sold = _call_all(
+            live_server.url,
+            seeded["token"],
+            _private(
+                [
+                    ("record_buy", {k: v for k, v in buy.items() if k not in ("lot", "dry_run")}),
+                    ("record_buy", {k: v for k, v in buy.items() if k != "dry_run"}),
+                    ("record_sale", {k: v for k, v in sale.items() if k != "dry_run"}),
+                ]
+            ),
+        )
+        assert beside["error"] and "possible_duplicate" in beside["text"][0]
+        assert copied["error"] and "cash_already_recorded" in copied["text"][0]
+        assert sold["error"] and "cash_already_recorded" in sold["text"][0]
+        _assert_clean([beside, copied, sold])
+
+    def test_a_history_withholds_amounts_its_free_text_quotes(
+        self, seeded: dict[str, Any], quoting: dict[str, str], live_server: LiveServer
+    ) -> None:
+        """#981: a description edit and a void's note that quote the row's
+        amount lose it under ``withhold=amount``, and say so."""
+        answers = _call_all(
+            live_server.url,
+            seeded["token"],
+            [
+                ("get_transaction_history", {"transaction_id": tx, "withhold": ["amount"]})
+                for tx in (quoting["edited"], quoting["zero"])
+            ],
+        )
+        for answer in answers:
+            assert not answer["error"], answer["text"]
+            assert_quoted_amount_withheld(answer["structured"])
+            assert "42.17" not in _dump(answer)
+        full = _call_all(
+            live_server.url,
+            seeded["token"],
+            [("get_transaction_history", {"transaction_id": quoting["edited"]})],
+        )[0]["structured"]
+        assert QUOTING_DESCRIPTION in full["changes"][0]["detail"], full
 
     def test_withhold_leaves_out_exactly_its_field(
         self, seeded: dict[str, Any], live_server: LiveServer
@@ -896,6 +1563,37 @@ class TestErrors:
         assert "317.43" in plain["text"][0]
         assert "317.43" not in private["text"][0]
 
+    def test_the_starting_balance_reset_refusal_names_no_amount(
+        self, seeded: dict[str, Any], live_server: LiveServer
+    ) -> None:
+        """A refusal of a tool that takes no withhold is not scrubbed at all,
+        so the reset refusal on a reconciled account (#637) says the figure
+        would change without either figure."""
+        from purser import starting_balance
+        from purser.core import ledger as core
+        from purser.db import get_sessionmaker
+        from tests.test_starting_balance import _fed, _row
+
+        with get_sessionmaker()() as s:
+            account, category = _fed(
+                s, bank_balance="1500.00", rows=[(5, Decimal("100.00"), core.Status.POSTED)]
+            )
+            starting_balance.set_from_bank(s, account_id=account.id, actor_token_id=None)
+            account.reconciled_through = today()
+            _row(s, account, category, Decimal("-7.77"), today(), core.Status.POSTED)
+            path = account.path
+            s.commit()
+        [answer] = _call_all(
+            live_server.url,
+            seeded["token"],
+            [("set_starting_balance", {"account": path, "reset": True})],
+        )
+        assert answer["error"], answer
+        text = "\n".join(answer["text"])
+        assert "would change its figure" in text, text
+        for figure in ("1400", "1,400", "1407", "1,407", "1392", "1,392", "7.77"):
+            assert figure not in text, text
+
 
 class TestPresent:
     def test_present_links_the_rows_for_a_signed_in_user(
@@ -1046,6 +1744,12 @@ class TestScrubberUnits:
         forms = privacy.amount_forms("-1234.5")
         assert {"\u22121234.50", "\u22121,234.50", "-1,234.50", "1,234.50"} <= forms
         assert not any(f.startswith("\u2212") for f in privacy.amount_forms("1234.5"))
+        # Text a person writes drops the cents (#1003): "rent 1,200".
+        assert {"1200", "1,200", "-1,200", "1,200.00"} <= privacy.amount_forms("-1200.0000")
+        assert privacy.KnownAmounts(["-1200.0000"]).sub("rent 1200, $1,200 or 1200.00") == (
+            "rent [withheld], $[withheld] or [withheld]",
+            True,
+        )
         assert privacy.amount_forms("-0.00") == set()
 
     def test_nested_references_resolve_and_free_text_refuses(self) -> None:
@@ -1170,3 +1874,767 @@ def test_attention_latest_amount_respects_mcp_disclosure(
     )
     assert "73.19" not in _dump(hidden)
     assert "73.19" in _dump(included)
+
+
+def test_bank_logins_never_name_a_connection_or_provider_id(
+    seeded: dict[str, Any], live_server: LiveServer
+) -> None:
+    """A Needs attention bank-connection item (#688) names its login by an
+    opaque reference: neither the connection's id nor the provider's login id
+    (Plaid's Item id, SimpleFIN's connection id), which an agent's token never
+    sees anywhere else (decision 100), in its id, url or text."""
+    import purser.db
+    from purser import audit
+    from purser.models import Connection
+
+    item_id = "item-" + uuid.uuid4().hex
+    with purser.db.get_sessionmaker()() as session:
+        connection = Connection(provider="plaid", status="warning")
+        session.add(connection)
+        session.flush()
+        audit.record(
+            session,
+            actor_token_id=None,
+            action="connection.sync",
+            entity_type="connection",
+            entity_id=connection.id,
+            after={
+                "feed_health": {
+                    "logins": {
+                        item_id: {
+                            "institution": "Example Brokerage",
+                            "code": "con.auth",
+                            "message": "Sign in again.",
+                        }
+                    }
+                }
+            },
+        )
+        session.commit()
+        connection_id = str(connection.id)
+    try:
+        answers = _call_all(
+            live_server.url,
+            seeded["token"],
+            [("needs_attention", {"limit": 10, "kind": "bank_connections"}), ("feed_status", {})],
+        )
+    finally:
+        # Connections outlive reset_db: leave no login problem behind.
+        with purser.db.get_sessionmaker()() as session:
+            session.get(Connection, uuid.UUID(connection_id)).status = "disabled"  # type: ignore[union-attr]
+            session.commit()
+    assert not any(a["error"] for a in answers), answers
+    text = json.dumps([[a["text"], a["structured"]] for a in answers])
+    group = answers[0]["structured"]["groups"][0]
+    assert group["key"] == "bank_connections"
+    item = next(i for i in group["items"] if i["institution"] == "Example Brokerage")
+    assert item["id"].startswith("bl_") and item["action"] == "repair"
+    assert item_id not in text
+    assert connection_id not in text
+
+
+def test_plaid_investment_history_reaches_agents_without_ids_amounts_or_text(
+    seeded: dict[str, Any], live_server: LiveServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Plaid link's investment history (#688 slice 2) reaches an agent only
+    as reasons and counts: feed_status's history_pending, history_waiting
+    and movements to review, and Needs attention's check_history item. No
+    Plaid row id, security id, Item id or account id, no row description and
+    no amount (the waiting account's reported cash, a row's amount), whatever
+    the call withholds."""
+    from datetime import timedelta
+
+    import purser.db
+    from purser.feed import service
+    from purser.models import Connection
+    from tests import plaid_fake as fake
+    from tests.conftest import today
+    from tests.test_feed_plaid_sync import map_both, new_link, set_keys
+
+    plaid = fake.FakePlaid().standard().install(monkeypatch)
+    d = today() - timedelta(days=30)
+    plaid.history(
+        [
+            fake.inv_tx(
+                "itx-secret-buy",
+                "acct-ira",
+                on=d,
+                type_="buy",
+                amount="30",
+                quantity="3",
+                price="10",
+                security_id="sec-aaax",
+                name="BUY CANARY",
+            ),
+            fake.inv_tx(
+                "itx-secret-cancel",
+                "acct-ira",
+                on=d,
+                type_="cancel",
+                amount="-29.37",
+                security_id="sec-aaax",
+                name="CANCEL CANARY",
+                cancels="itx-nowhere",
+            ),
+            fake.inv_tx(
+                "itx-secret-401k",
+                "acct-401k",
+                on=d,
+                type_="cash",
+                subtype="deposit",
+                amount="-777.31",
+                name="DEPOSIT CANARY",
+            ),
+        ]
+    )
+    with purser.db.get_sessionmaker()() as session:
+        fake.clear_plaid(session)
+        set_keys(session)
+        connection = new_link(session, item_id="item-secret-canary")
+        service.sync_connection(session, connection_id=connection.id, actor_token_id=None)
+        session.commit()
+        map_both(session, connection)
+        service.sync_connection(session, connection_id=connection.id, actor_token_id=None)
+        session.commit()
+        connection_id = str(connection.id)
+    try:
+        answers = _call_all(
+            live_server.url,
+            seeded["token"],
+            [
+                ("feed_status", {}),
+                ("needs_attention", {"limit": 10, "kind": "bank_connections"}),
+                (
+                    "needs_attention",
+                    {
+                        "limit": 10,
+                        "kind": "bank_connections",
+                        "withhold": ["amount", "description", "payee"],
+                    },
+                ),
+            ],
+        )
+    finally:
+        with purser.db.get_sessionmaker()() as session:
+            session.get(Connection, uuid.UUID(connection_id)).status = "disabled"  # type: ignore[union-attr]
+            session.commit()
+    assert not any(a["error"] for a in answers), answers
+    status = answers[0]["structured"]
+    login = next(lg for lg in status["logins"] if lg["provider"] == "plaid")
+    assert login["action"] == "check_history" and login["history_pending"] is True
+    problems = sorted(p for a in status["attention"] for p in a["problems"])
+    assert "history_waiting cash_mismatch" in problems and "unresolved_cancel 1" in problems
+    group = answers[1]["structured"]["groups"][0]
+    item = next(i for i in group["items"] if i["code"] == "history.attention")
+    assert item["action"] == "check_history" and item["id"].startswith("bl_")
+    text = "\n".join(_dump(a) for a in answers)
+    for secret in (
+        "itx-secret",
+        "sec-aaax",
+        "item-secret-canary",
+        "acct-ira",
+        "acct-401k",
+        connection_id,
+        "CANARY",
+        "29.37",
+        "777.31",
+        "12345.67",
+    ):
+        assert secret not in text, secret
+
+
+# A Plaid link's investment history (#688 slice 2), for both canaries'
+# whole-surface walks. One Item, four investment accounts:
+#   - acct-ira: the broker's cash is trusted, so its history lands on the
+#     broker anchor (ordinary cash rows, marked buys and a sale, a row of no
+#     type held for review, a cancellation resolved with a note and then
+#     changed, so one resolution supersedes another, an unresolved one whose
+#     cash is held, and a dividend in another currency, a note);
+#   - acct-canary-ledger: its true-up is off, so it lands on the ledger anchor;
+#   - acct-401k (the standard one): its cash disagrees, so its rows wait with
+#     a Needs attention item (cash_mismatch);
+#   - acct-canary-unvested: unvested units, so its rows wait with a standing
+#     note (unvested_holdings); its buy's share movement is recorded anyway.
+# Every row is dated this month (clamped to the 1st, like ROWS), each text
+# group has two rows, and no aggregate an agent may see equals one row's
+# amount. Plaid's own ids and the masks below must never reach a token.
+PLAID_ITEM = "item-canary-history-7f3a"
+PLAID_ACCOUNTS = (
+    # (Plaid account id, Plaid's name, mask, the ledger name a person gives it)
+    ("acct-ira", "Example IRA", plaid_fake.IRA_MASK, "Canary Retirement"),
+    ("acct-401k", "Example 401k", plaid_fake.K401_MASK, "Canary Workplace Plan"),
+    ("acct-canary-ledger", "Example Taxable", "8M2Q", "Canary Taxable"),
+    ("acct-canary-unvested", "Example Stock Plan", "U7", "Canary Stock Plan"),
+)
+PLAID_IRA_CASH = "1287.39"
+PLAID_TEXTS = [
+    "CANARY-PLAID-DIV",
+    "CANARY-PLAID-BUY",
+    "CANARY-PLAID-SELL",
+    "CANARY-PLAID-ODD",
+    "CANARY-PLAID-CANCEL",
+    "CANARY-PLAID-CAD",
+    "CANARY-PLAID-LEDGER",
+    "CANARY-PLAID-WAITING",
+    "CANARY-PLAID-UNVESTED",
+    "CANARY-PLAID-UNREADABLE",
+]
+PLAID_NOTE = "CANARY-PLAID-RESOLUTION-NOTE the broker reversed it"
+PLAID_IDS = ["itx-canary-", "sec-canary-", PLAID_ITEM, "acct-canary-", "8M2Q"]
+# Securities with no ticker and no name (#1013): a holding of one and a
+# movement naming another (not in any catalog) take ``UNKNOWN`` and a tag as
+# their symbol, never Plaid's id, so the walks prove ``sec-canary-`` stays out.
+PLAID_ANON_HELD = "sec-canary-anon-held"
+PLAID_ANON_MOVED = "sec-canary-anon-moved"
+# Each Plaid row's own amount (Plaid's sign: positive leaves the account).
+# The two cancellation targets share one amount on purpose: both are
+# candidates, so the resolution can be changed from one to the other.
+PLAID_ROWS: list[tuple[str, str, str, str | None, str, str | None, str, str]] = [
+    # (id, account, type, subtype, amount, quantity, security, name)
+    ("itx-canary-div-1", "acct-ira", "cash", "dividend", "-38.17", None, "", PLAID_TEXTS[0]),
+    ("itx-canary-div-2", "acct-ira", "cash", "dividend", "-41.29", None, "", PLAID_TEXTS[0]),
+    ("itx-canary-buy-1", "acct-ira", "buy", "buy", "212.53", "2", "sec-aaax", PLAID_TEXTS[1]),
+    ("itx-canary-buy-2", "acct-ira", "buy", "buy", "97.61", "1", "sec-aaax", PLAID_TEXTS[1]),
+    ("itx-canary-buy-3", "acct-ira", "buy", "buy", "97.61", "1", "sec-aaax", PLAID_TEXTS[1]),
+    ("itx-canary-sell-1", "acct-ira", "sell", "sell", "-143.77", "-1", "sec-aaax", PLAID_TEXTS[2]),
+    ("itx-canary-sell-2", "acct-ira", "sell", "sell", "-61.53", "-0.5", "sec-aaax", PLAID_TEXTS[2]),
+    ("itx-canary-odd-1", "acct-ira", "", None, "-27.43", "2", "sec-aaax", PLAID_TEXTS[3]),
+    ("itx-canary-odd-2", "acct-ira", "", None, "-19.87", "1", "sec-aaax", PLAID_TEXTS[3]),
+    ("itx-canary-odd-3", "acct-ira", "", None, "-11.83", "1", PLAID_ANON_MOVED, PLAID_TEXTS[3]),
+    ("itx-canary-cancel-1", "acct-ira", "cancel", None, "-97.61", "1", "sec-aaax", PLAID_TEXTS[4]),
+    ("itx-canary-cancel-2", "acct-ira", "cancel", None, "-64.19", "1", "sec-aaax", PLAID_TEXTS[4]),
+    ("itx-canary-cad", "acct-ira", "cash", "dividend", "-9.83", None, "", PLAID_TEXTS[5]),
+    # A name longer than Purser reads: the row is skipped alone, a note.
+    ("itx-canary-long", "acct-ira", "cash", "dividend", "-3.97", None, "",
+     PLAID_TEXTS[9] + "-" + "X" * 1000),
+    ("itx-canary-ldiv", "acct-canary-ledger", "cash", "dividend", "-18.37", None, "",
+     PLAID_TEXTS[6]),
+    ("itx-canary-lbuy", "acct-canary-ledger", "buy", "buy", "106.47", "1", "sec-aaax",
+     PLAID_TEXTS[6]),
+    ("itx-canary-kdep", "acct-401k", "cash", "deposit", "-771.53", None, "", PLAID_TEXTS[7]),
+    ("itx-canary-kdiv", "acct-401k", "cash", "dividend", "-33.91", None, "", PLAID_TEXTS[7]),
+    ("itx-canary-udiv", "acct-canary-unvested", "cash", "dividend", "-12.71", None, "",
+     PLAID_TEXTS[8]),
+    ("itx-canary-ubuy", "acct-canary-unvested", "buy", "buy", "48.36", "1", "sec-bbbx",
+     PLAID_TEXTS[8]),
+]  # fmt: skip
+PLAID_AMOUNTS = sorted({row[4].lstrip("-") for row in PLAID_ROWS})
+
+
+def _plaid_history_holdings() -> dict[str, Any]:
+    """The standard holdings answer with the two canary accounts added: the
+    IRA's cash at PLAID_IRA_CASH (it reconciles), the 401(k) as standard (its
+    cash disagrees), a taxable account (its true-up is off) and a stock plan
+    holding unvested units."""
+    body = plaid_fake.holdings_body(PLAID_ITEM)
+    ira = next(a for a in body["accounts"] if a["account_id"] == "acct-ira")
+    ira["balances"]["current"] = Decimal("320.75") + Decimal(PLAID_IRA_CASH)
+    usd = next(
+        h
+        for h in body["holdings"]
+        if h["account_id"] == "acct-ira" and h["security_id"] == "sec-usd"
+    )
+    usd["quantity"] = usd["institution_value"] = Decimal(PLAID_IRA_CASH)
+    for account_id, name, mask, *_ in PLAID_ACCOUNTS[2:]:
+        account = json.loads(plaid_fake.dumps(ira))
+        account.update(account_id=account_id, name=name, mask=mask, subtype="brokerage")
+        body["accounts"].append(account)
+    taxable = body["accounts"][-2]
+    taxable["balances"]["current"] = Decimal("620.34")
+    plan = body["accounts"][-1]
+    plan["balances"]["current"] = Decimal("563.12")
+    body["securities"].append(plaid_fake.security(PLAID_ANON_HELD))
+    body["holdings"] += [
+        plaid_fake.holding("acct-canary-ledger", "sec-aaax", "1", "106.92", "106.92"),
+        plaid_fake.holding("acct-canary-ledger", "sec-usd", "500", "1", "500"),
+        plaid_fake.holding("acct-canary-ledger", PLAID_ANON_HELD, "2", "6.71", "13.42"),
+        plaid_fake.holding(
+            "acct-canary-unvested",
+            "sec-bbbx",
+            "10",
+            "50",
+            "500",
+            vested_quantity=Decimal("4"),
+            vested_value=Decimal("200"),
+        ),
+        plaid_fake.holding("acct-canary-unvested", "sec-usd", "63.12", "1", "63.12"),
+    ]
+    return body
+
+
+def _plaid_history_rows() -> list[dict[str, Any]]:
+    first = today().replace(day=1)
+    out = []
+    for n, (tx_id, account, type_, subtype, amount, quantity, security, name) in enumerate(
+        PLAID_ROWS
+    ):
+        out.append(
+            plaid_fake.inv_tx(
+                tx_id,
+                account,
+                # A cancellation after every trade it may name.
+                on=max(today() - timedelta(days=1 if "cancel" in tx_id else 2 + n % 5), first),
+                type_=type_ or None,
+                subtype=subtype,
+                amount=amount,
+                quantity=quantity or "0",
+                price="0" if quantity is None else "97.61",
+                security_id=security or None,
+                name=name,
+                currency="CAD" if tx_id == "itx-canary-cad" else "USD",
+            )
+        )
+    return out
+
+
+@pytest.fixture
+def plaid_history(
+    seeded: dict[str, Any], admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, Any]]:
+    """The Plaid investment history above, synced through tests/plaid_fake.py
+    and resolved by a person over REST; undone after the test (connections
+    outlive reset_db). Yields the ids a canary needs."""
+    import purser.db
+    from purser import appsettings
+    from purser.feed import movements, plaid_link, service
+    from purser.models import BrokerageOpeningCash, ShareMovement, Transaction
+
+    plaid = plaid_fake.FakePlaid().standard(item_id=PLAID_ITEM)
+    plaid.answer("/investments/holdings/get", _plaid_history_holdings())
+    plaid.history([])  # the first sync, before any account is mapped
+    plaid.install(monkeypatch)
+    with purser.db.get_sessionmaker()() as session:
+        plaid_fake.clear_plaid(session)
+        plaid_link.set_keys(
+            session,
+            client_id=plaid_fake.CLIENT_ID,
+            secret=plaid_fake.SECRET,
+            environment="sandbox",
+            actor_token_id=None,
+        )
+        session.commit()
+        appsettings.invalidate()
+        connection = plaid_link._create_connection(
+            session,
+            access_token=plaid_fake.ACCESS_TOKEN_MARK,
+            item_id=PLAID_ITEM,
+            institution_id=plaid_fake.INSTITUTION_ID,
+            institution_name=plaid_fake.INSTITUTION,
+            environment="sandbox",
+            actor_token_id=None,
+        )
+        session.commit()
+        service.sync_connection(session, connection_id=connection.id, actor_token_id=None)
+        session.commit()
+        accounts = {}
+        for external_id, _name, _mask, ledger_name in PLAID_ACCOUNTS:
+            accounts[external_id] = service.map_account(
+                session,
+                connection_id=connection.id,
+                external_id=external_id,
+                create={"name": ledger_name, "type": "brokerage"},
+                actor_token_id=None,
+            )
+        accounts["acct-canary-ledger"].balance_true_up = False
+        session.commit()
+        plaid.history(_plaid_history_rows())
+        result = service.sync_connection(session, connection_id=connection.id, actor_token_id=None)
+        session.commit()
+        connection_id = connection.id
+        ids = {key: account.id for key, account in accounts.items()}
+        paths = {key: account.path for key, account in accounts.items()}
+    try:
+        history = result["investment_history"]
+        assert {o["anchor"] for o in history["opening_cash"]} == {"broker", "ledger"}, history
+        assert {w["reason"] for w in history["waiting"]} == {
+            "cash_mismatch",
+            "unvested_holdings",
+        }, history
+        ira = ids["acct-ira"]
+        held = admin_client.get(f"/accounts/{ira}/share-movements/review").json()["items"]
+        assert sorted(i["review"] for i in held) == [
+            "type_missing",
+            "type_missing",
+            "type_missing",
+            "unresolved_cancel",
+            "unresolved_cancel",
+        ], held
+        cancel = next(
+            i for i in held if i["review"] == "unresolved_cancel" and i["amount"] == "97.6100"
+        )
+        first, second = (c for c in cancel["candidates"] if c["amount"] == "-97.6100")
+        resolved = admin_client.post(
+            f"/accounts/{ira}/share-movements/{cancel['id']}/resolve",
+            json={"action": "cancels", "cancels_id": first["id"], "note": PLAID_NOTE},
+        )
+        assert resolved.status_code == 200, resolved.text
+        changed = admin_client.post(
+            f"/accounts/{ira}/share-movements/{cancel['id']}/resolve",
+            json={
+                "action": "cancels",
+                "cancels_id": second["id"],
+                "note": PLAID_NOTE,
+                "change": True,
+            },
+        )
+        assert changed.status_code == 200 and changed.json()["supersedes_id"], changed.text
+        with purser.db.get_sessionmaker()() as session:
+            opening = {
+                key: str(session.get(BrokerageOpeningCash, ids[key]).transaction_id)  # type: ignore[union-attr]
+                for key in ("acct-ira", "acct-canary-ledger")
+            }
+            buy = (
+                session.execute(
+                    select(ShareMovement).where(
+                        ShareMovement.account_id == ira, ShareMovement.kind == "buy"
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            assert buy is not None
+            marked_buy = movements.cash_row_id(session, buy)
+            assert marked_buy is not None
+            assert session.get(Transaction, marked_buy) is not None
+            reviewed = (
+                session.execute(
+                    select(ShareMovement).where(
+                        ShareMovement.account_id == ira, ShareMovement.review.is_not(None)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(reviewed) == 5
+        yield {
+            "connection": str(connection_id),
+            "accounts": {key: str(value) for key, value in ids.items()},
+            "paths": paths,
+            "opening": opening,
+            "marked_buy": str(marked_buy),
+        }
+    finally:
+        with purser.db.get_sessionmaker()() as session:
+            plaid_fake.clear_plaid(session)
+
+
+def _plaid_read_calls(plaid_history: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The read calls that reach the Plaid history's own rows and states."""
+    paths = plaid_history["paths"]
+    return [
+        ("feed_status", {}),
+        ("needs_attention", {"limit": 10, "kind": "bank_connections"}),
+        ("search_transactions", {"account": paths["acct-ira"]}),
+        ("search_transactions", {"account": paths["acct-canary-ledger"]}),
+        ("get_transaction", {"transaction_id": plaid_history["opening"]["acct-ira"]}),
+        ("get_transaction", {"transaction_id": plaid_history["opening"]["acct-canary-ledger"]}),
+        ("get_transaction", {"transaction_id": plaid_history["marked_buy"]}),
+        ("balance_history", {"account": paths["acct-ira"], "period": "30d"}),
+        ("list_holdings", {"account": paths["acct-canary-ledger"]}),
+        ("list_accounts", {}),
+    ]
+
+
+def _assert_plaid_reached(answers: list[dict[str, Any]], plaid_history: dict[str, Any]) -> None:
+    """The withheld walk saw the Plaid history, so the leak check above
+    proved something: the waiting reasons, the held movements and the other
+    currency on feed_status, check_history in Needs attention, both opening
+    cash entries (labelled, their amounts gone) and the marked buy. No answer
+    names a mask or a Plaid id (#961)."""
+    paths = plaid_history["paths"]
+    status = next(a["structured"] for a in answers if a["tool"] == "feed_status")
+    problems = {
+        a["account"]: a["problems"]
+        for a in status["attention"]
+        if a.get("account") in paths.values()
+    }
+    assert "history_waiting cash_mismatch" in problems[paths["acct-401k"]], problems
+    assert "history_waiting unvested_holdings" in problems[paths["acct-canary-unvested"]]
+    ira = problems[paths["acct-ira"]]
+    assert {
+        "unresolved_cancel 1",
+        "type_missing 3",
+        "cash_other_currency 1",
+        "rows_unreadable 1",
+    } <= set(ira), ira
+    attention = next(
+        a["structured"]
+        for a in answers
+        if a["tool"] == "needs_attention"
+        and a["structured"].get("groups")
+        and a["structured"]["groups"][0]["key"] == "bank_connections"
+    )
+    assert any(i.get("action") == "check_history" for i in attention["groups"][0]["items"])
+    details = [
+        a["structured"]
+        for a in answers
+        if a["tool"] == "get_transaction"
+        and a["structured"].get("id")
+        in (*plaid_history["opening"].values(), plaid_history["marked_buy"])
+    ]
+    assert len(details) == 3, details
+    assert all("amount" not in leg for d in details for leg in d["postings"]), details
+    # The holding of a security with no ticker and no name, under its tag
+    # (#1013): the leak check proves Plaid's id for it stays out.
+    held = next(a for a in answers if a["tool"] == "list_holdings")
+    assert "UNKNOWN #" in _dump(held), _dump(held)[:500]
+    for answer in answers:
+        leaks = plaid_fake.mask_leaks(_dump(answer), item_id=PLAID_ITEM)
+        assert not leaks, (answer["tool"], leaks)
+
+
+def test_no_tool_gives_a_token_a_plaid_mask_or_account_id(
+    seeded: dict[str, Any], live_server: LiveServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Plaid link whose accounts have awkward masks (two digits, a letter,
+    empty, very long, two accounts sharing a name; #961). The agent reads
+    feed_status and Needs attention, asks map_feed_accounts for the plan and
+    applies it, then makes every read call of the canary: no answer holds a
+    mask (as a name suffix, in a ledger name or path, under a mask key), a
+    Plaid account id or the Item id."""
+    import purser.db
+
+    with purser.db.get_sessionmaker()() as session:
+        _connection_id, item_id = plaid_fake.seed_awkward_link(session, monkeypatch)
+    try:
+        (plan,) = _call_all(live_server.url, seeded["token"], [("map_feed_accounts", {})])
+        assert not plan["error"], plan["text"]
+        # This link's accounts (connections other tests left behind outlive
+        # reset_db): both standard ones and every awkward one wait.
+        refs = [
+            {"ref": line["ref"]}
+            for line in plan["structured"]["plan"]
+            if line["action"] == "map" and line["institution"] == plaid_fake.INSTITUTION
+        ]
+        assert len(refs) == 2 + len(plaid_fake.AWKWARD_ACCOUNTS), plan["structured"]
+        answers = [
+            plan,
+            *_call_all(
+                live_server.url,
+                seeded["token"],
+                [
+                    ("feed_status", {}),
+                    ("map_feed_accounts", {"accounts": refs}),
+                    ("feed_status", {}),
+                    ("needs_attention", {"limit": 10}),
+                    *_read_calls(seeded),
+                ],
+            ),
+        ]
+        failed = [(a["tool"], a["text"]) for a in answers if a["error"]]
+        assert not failed, failed
+        leaks = [
+            (a["tool"], found)
+            for a in answers
+            if (found := plaid_fake.mask_leaks(_dump(a), item_id=item_id))
+        ]
+        assert not leaks, leaks
+        # The walk reached the Plaid accounts, under their own names.
+        status = answers[1]["structured"]
+        waiting = {a["name"] for a in status["attention"]}
+        assert {name for _, name, _ in plaid_fake.AWKWARD_ACCOUNTS} <= waiting, status
+        listed = json.dumps(next(a for a in answers if a["tool"] == "list_accounts")["structured"])
+        assert "Canary Rollover" in listed and "assets.canary_rollover" in listed
+    finally:
+        with purser.db.get_sessionmaker()() as session:
+            plaid_fake.clear_plaid(session)
+
+
+# The split backing surfaces (#627): an automatic attach (whats_new
+# splits_backed, the Done for you item in needs_attention, the split's lines
+# in get_transaction) and open split_backing cards (list_suggestions'
+# drafts). Their own seed, so the canary above keeps its exact aggregates.
+SB_PAYEE = "Pellucid Payroll"
+SB_TEXTS = ["CANARY-SB-CONTRIB", "CANARY-SB-FUND-ONE", "CANARY-SB-FUND-TWO"]
+SB_AMOUNTS = ["611.17", "433.21"]
+
+
+def _sb_row(engine: Any, path: str, amount: str, on: date, payee: str, text: str) -> str:
+    from sqlalchemy import text as sql
+
+    from purser import crypto
+    from purser.core import ledger as core
+
+    with engine.begin() as conn:
+        payee_id = (
+            conn.execute(
+                sql("SELECT id FROM payees WHERE name_bidx = :b"),
+                {"b": crypto.blind_index(core.normalize_payee(payee))},
+            ).scalar()
+            or conn.execute(
+                sql("INSERT INTO payees (name_enc, name_bidx) VALUES (:n, :b) RETURNING id"),
+                {"n": crypto.encrypt(payee), "b": crypto.blind_index(core.normalize_payee(payee))},
+            ).scalar_one()
+        )
+        tx = conn.execute(
+            sql(
+                "INSERT INTO transactions (date, payee_id, description_enc, status, origin,"
+                " content_hash) VALUES (:d, :p, :t, 'posted', 'import', :h) RETURNING id"
+            ),
+            {"d": on, "p": payee_id, "t": crypto.encrypt(text), "h": uuid.uuid4().hex},
+        ).scalar_one()
+        conn.execute(
+            sql(
+                "INSERT INTO postings (transaction_id, account_id, amount, currency) SELECT"
+                " :t, id, CASE WHEN path = :real THEN :a ELSE -CAST(:a AS NUMERIC) END, 'USD'"
+                " FROM accounts WHERE path IN (:real, 'expenses.groceries')"
+            ),
+            {"t": tx, "real": path, "a": amount},
+        )
+    return str(tx)
+
+
+class TestBudgetThresholdCanary:
+    def test_whats_new_keeps_a_budget_lines_own_figures_back(
+        self, seeded: dict[str, Any], budget_over: None, live_server: LiveServer
+    ) -> None:
+        """whats_new's budget lines (from budget.threshold) drop the line's
+        target, what its schedules still expect and the overage (the actual,
+        an aggregate, less the target) with ``amount``, as budget_status does
+        per line; the actual stays (#979)."""
+        calls = [("whats_new", {})]
+        (plain,) = _call_all(live_server.url, seeded["token"], calls)
+        line = next(
+            item
+            for item in plain["structured"]["budget"]["lines"]
+            if item["category"] == "expenses.groceries"
+        )
+        assert Decimal(line["budget"]) == Decimal(BUDGET_LINE_TARGET)
+        (private,) = _call_all(live_server.url, seeded["token"], _private(calls, ["amount"]))
+        assert not private["error"], private["text"]
+        for item in private["structured"]["budget"]["lines"]:
+            assert not {"budget", "scheduled_remaining", "overage"} & set(item), item
+            assert "actual" in item, item
+        assert line["overage"] not in "\n".join(private["text"])
+        assert "amount" in private["structured"]["withheld"]
+
+
+class TestSplitBackingCanary:
+    def test_an_attach_a_detach_and_a_held_true_up_leave_nothing_behind(
+        self,
+        seeded: dict[str, Any],
+        split_backing_seed: dict[str, str],
+        live_server: LiveServer,
+    ) -> None:
+        """The canary's read walk over a ledger that also holds an automatic
+        attach, a detach and a true-up holding an open card's line back, with
+        the split backing surfaces named (#627 release review M1)."""
+        calls = [
+            *_read_calls(seeded),
+            ("get_transaction", {"transaction_id": split_backing_seed["kept"]}),
+            ("list_suggestions", {"kind": "split_backing"}),
+            ("needs_attention", {"kind": "confirmed_automatically"}),
+            ("needs_attention", {"kind": "possible_transfers"}),
+        ]
+        plain = _call_all(live_server.url, seeded["token"], calls)
+        # Without withhold the values are there (the scan below means something).
+        assert any(_amount_at(_dump(a), BACKING_KEPT) >= 0 for a in plain)
+        assert any(_amount_at(_dump(a), BACKING_CARD) >= 0 for a in plain)
+        assert any(BACKING_PAYEES[0] in _dump(a) for a in plain)
+        answers = _call_all(live_server.url, seeded["token"], _private(calls))
+        failed = [(a["tool"], a["text"]) for a in answers if a["error"]]
+        assert not failed, failed
+        _assert_clean(answers)
+        leaks = []
+        for answer in answers:
+            dumped = _dump(answer)
+            leaks += [(answer["tool"], s) for s in BACKING_PAYEES + BACKING_TEXTS if s in dumped]
+            leaks += [
+                (answer["tool"], amount)
+                for amount in BACKING_AMOUNTS
+                if _amount_at(dumped, amount) >= 0
+            ]
+        assert not leaks, leaks
+
+    def test_split_backing_surfaces_withhold_payees_texts_and_amounts(
+        self, admin_client: TestClient, live_server: LiveServer, migrated_engine: Any
+    ) -> None:
+        import purser.db
+        from purser import split_backing
+
+        c = admin_client
+        for path, name, kind in (
+            ("assets.checking", "Checking", "checking"),
+            ("assets.plan", "Plan", "brokerage"),
+        ):
+            assert c.post(
+                "/accounts", json={"name": name, "type": kind, "path": path}
+            ).status_code in (200, 201)
+        for path, name, kind in (
+            ("expenses.groceries", "Groceries", "category_expense"),
+            ("income.salary", "Salary", "category_income"),
+        ):
+            assert c.post(
+                "/categories", json={"name": name, "type": kind, "path": path}
+            ).status_code in (200, 201)
+        day = today() - timedelta(days=5)
+        pays = [
+            _sb_row(migrated_engine, "assets.checking", "2900.00", day, SB_PAYEE, "PAY ONE"),
+            _sb_row(
+                migrated_engine,
+                "assets.checking",
+                "2700.00",
+                day + timedelta(days=2),
+                SB_PAYEE,
+                "PAY TWO",
+            ),
+        ]
+        # The first line's one exact row is attached automatically; the
+        # second line has two exact rows, so two cards ask.
+        _sb_row(migrated_engine, "assets.plan", "611.17", day, "Plan Feed", SB_TEXTS[0])
+        for text in SB_TEXTS[1:]:
+            _sb_row(
+                migrated_engine, "assets.plan", "433.21", day + timedelta(days=2), "Plan Feed", text
+            )
+        heads = []
+        for pay, gross, line in zip(
+            pays, ("3511.17", "3133.21"), ("-611.17", "-433.21"), strict=True
+        ):
+            r = c.put(
+                f"/transactions/{pay}/split",
+                json={
+                    "lines": [
+                        {"category": "income.salary", "amount": gross},
+                        {"category": "[assets.plan]", "amount": line},
+                    ]
+                },
+            )
+            assert r.status_code == 200, r.text
+            heads.append(r.json()["transaction_id"])
+        assert c.put("/config", json={"split_backing_auto_attach": True}).status_code == 200
+        with purser.db.get_sessionmaker()() as session:
+            assert split_backing.attach_arrivals(session) == 1
+            split_backing.sync_cards(session)
+            session.commit()
+        token = c.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]}).json()[
+            "token"
+        ]
+        calls = [
+            ("get_transaction", {"transaction_id": heads[0]}),
+            ("list_suggestions", {"kind": "split_backing"}),
+            ("whats_new", {}),
+            ("needs_attention", {"kind": "confirmed_automatically"}),
+            ("needs_attention", {"kind": "possible_transfers"}),
+        ]
+        plain = _call_all(live_server.url, token, calls)
+        private = _call_all(live_server.url, token, _private(calls))
+        # Without withhold the values are there (the scan below means something).
+        assert any(_amount_at(_dump(a), "611.17") >= 0 for a in plain)
+        assert any("Pellucid Payroll" in _dump(a) for a in plain)
+        assert (
+            next(a for a in plain if a["tool"] == "whats_new")["structured"]["splits_backed"][
+                "count"
+            ]
+            == 1
+        )
+        leaks = []
+        for answer in private:
+            assert not answer["error"], answer["text"]
+            dumped = _dump(answer)
+            for secret in [SB_PAYEE, *SB_TEXTS]:
+                if secret in dumped:
+                    leaks.append((answer["tool"], secret))
+            for amount in SB_AMOUNTS:
+                if _amount_at(dumped, amount) >= 0:
+                    leaks.append((answer["tool"], amount))
+        assert not leaks, leaks

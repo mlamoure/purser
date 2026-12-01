@@ -4,6 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 import { mockApi, ok, resetApiMock } from "./api";
+import { attentionSummaryOut, categorizeStatus } from "./fixtures";
 
 // Swap the API client for the route-table mock in ./api in EVERY test file;
 // the module's other exports (errorDetail, setOnUnauthorized) stay real.
@@ -17,8 +18,17 @@ vi.mock("../lib/api", async (importOriginal) => ({
 // expected timestamps do not depend on the machine's zone — and a test
 // routes its own /clock to override it (mockApi replaces the key).
 export const DEFAULT_CLOCK = { ledger_today: "2026-11-17", timezone: "UTC" };
+// GET /attention/summary backs the main navigation's Needs attention count
+// on every page (#750): nothing needs attention unless a test routes its own.
+// GET /categorize/status decides whether the registers and the selection
+// page offer "Ask AI" (#776): AI categorization is off unless a test routes
+// its own.
 beforeEach(() => {
-  mockApi({ "GET /clock": ok(DEFAULT_CLOCK) });
+  mockApi({
+    "GET /clock": ok(DEFAULT_CLOCK),
+    "GET /attention/summary": ok(attentionSummaryOut()),
+    "GET /categorize/status": ok(categorizeStatus()),
+  });
 });
 
 afterEach(() => {

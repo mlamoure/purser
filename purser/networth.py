@@ -26,6 +26,7 @@ from purser.core import sampling
 from purser.holdings import overlay
 from purser.holdings.overlay import Holding
 from purser.ledger import LedgerError
+from purser.ledger.errors import refuse_out_of_range
 from purser.models import (
     Account,
     HoldingsSnapshot,
@@ -152,6 +153,7 @@ def record_valuation(
         raise LedgerError(_not_valued(account))
     if source not in ("manual", "statement", "api"):
         raise LedgerError("source must be manual | statement | api")
+    refuse_out_of_range(as_of, "as_of")
     value = ledger_signed_value(account, _storable_value(value), convention)
     valuation = Valuation(account_id=account.id, as_of=as_of, value=value, source=source)
     session.add(valuation)

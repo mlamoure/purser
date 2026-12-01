@@ -115,12 +115,15 @@ error text.
 | The server needs an API key / The server refused the API key | Enter the key the server expects, or check it. |
 | The server answered HTTP 404 | Check that the base URL ends in `/v1` and that the server has the model. |
 | The model answered, but not with the JSON Purser asks for | Choose an instruction-tuned model. |
+| The model did not answer (HTTP N) | The server refused the request for another reason. Check the model name; the server's own log or dashboard says why. |
+| ... refuses temperature 0, so Purser uses the model's default | Nothing to fix: the model answers without the setting. Purser normally asks for temperature 0 so a transaction gets the same category every time; choose another model if that matters to you. |
 
 ## What happens next
 
 With a provider saved, Purser categorizes after every bank sync: rules first,
 then your earlier choices for the same payee, then the model for what is
-left. Each answer is recorded with the model's name and confidence and can be
+left. Only transactions with no category are sent to the model this way.
+Each answer is recorded with the model's name and confidence and can be
 changed like any category. A failing server never breaks a sync: Purser stops
 asking it for the rest of that pass and leaves those rows uncategorized.
 
@@ -128,7 +131,56 @@ An answer below the confidence floor (`ai_min_confidence`, 0.7 by default;
 **Minimum confidence** on the same tab, as a percentage) is not applied
 either: the row stays uncategorized and, for a bank row,
 [needs review](../../how-to/review-new-transactions/). Raise the floor when
-a small model guesses too freely.
+a small model guesses too freely. An answer whose confidence is not a number
+from 0 to 1 (some small models answer 90 for 90 percent, or send `NaN`) counts
+as no usable answer: nothing is applied, whatever the floor. A number in quotes,
+such as `"0.9"`, is read as that number.
+
+### How many transactions are sent
+
+Purser sends the model at most a set number of transactions a day: 200
+unless you change **Daily limit** on the same tab (`ai_daily_limit`, 0 to
+10000; 0 sends none). The day is the household time zone's. The newest
+transactions go first, so today's bank rows are categorized before old
+imported history, and what the limit does not reach waits for a later day.
+With 5000 uncategorized transactions and the default limit, that is 200 a
+day for 25 days. Rules and your earlier choices for a payee are not limited.
+
+Each transaction is sent once per model. If the model could not place it (no
+usable answer, or one below the confidence floor), Purser does not send it
+again after every sync: the answer would be the same. It is sent again only
+when you change the model or the provider. A failed request is not an answer,
+so it does not count against the limit and the transaction is tried again.
+
+The tab shows where this stands: how many transactions were sent today out of
+the limit, how many are waiting and about how many days that is, and how many
+the model could not place. Before you save a hosted provider, it says how many
+transactions saving will send. Over the REST API, `GET /categorize/status`
+answers the same figures (`daily_limit`, `asked_today`, `remaining_today`,
+`waiting`, `unplaced`).
+
+### Ask about transactions you choose
+
+You can also ask the model about particular transactions, including ones that
+already have a category:
+
+- In an account's register, **Ask AI** on a transaction.
+- On a page of selected transactions (the link an agent gives you with
+  `present`), **Ask AI to categorize** for all of them.
+- Over the REST API, `POST /categorize/ask` with
+  `{"transaction_ids": ["..."], "dry_run": false}` (1 to 100 ids, write
+  scope). An agent uses the `recategorize_with_ai` tool.
+
+The buttons appear only when a provider is set up. The model is asked
+directly: rules and your earlier choices are not consulted, and the daily
+limit does not apply. Its answer is applied only at or above the confidence
+floor (85% for a transfer to one of your accounts), the same as after a sync.
+Purser then tells you, for each transaction, what happened: the category
+changed, the model agreed with the category it has, the model was not sure
+enough (with what it suggested), or the transaction is one this cannot apply
+to (a split, a transfer, a securities trade, a balance adjustment or starting
+balance, a transaction on a closed account). `"dry_run": true` asks and shows
+the answers without changing anything.
 
 ## Configure it with environment variables
 
@@ -146,6 +198,8 @@ services:
       PURSER_AI_TIMEOUT_SECONDS: "120"
 ```
 
+A provider API key can come from a file instead, with `PURSER_AI_API_KEY_FILE`
+([Secrets in files](../../reference/configuration/#secrets-in-files)).
 See [Configuration](../../reference/configuration/#runtime-editable) for
 every variable. Admins can also check a setup over the REST API with
 `POST /config/ai/models` and `POST /config/ai/test`.

@@ -32,6 +32,12 @@ type and its own apply:
   ``splits.split_transaction`` (``edit_then_accept`` with edited ``lines``);
   reject is remembered. A card whose row stopped being a plain bank row (split,
   linked, voided) is ``withdrawn``.
+- ``split_backing`` (#627, decision 180) — a :class:`SplitBackingDraft`: a
+  bank row (or one day's rows from one fetch) that may be the other side of
+  a split's unbacked ``[Account]`` line. Accept attaches it
+  (``splits.attach_rows``); reject is remembered, and so is a detach. An
+  exact, unique match is attached at import without asking, and its card
+  is written already accepted (source ``automatic``).
 
 Three rules keep the inbox from becoming noise:
 
@@ -93,6 +99,8 @@ KIND_TRANSFER_PAIR = "transfer_pair"
 KIND_SPLIT = "split"
 KIND_TRADE_RULE = "trade_rule"
 KIND_PRICE_CHANGE = "price_change"
+KIND_SIGN_CHANGE = "sign_change"
+KIND_SPLIT_BACKING = "split_backing"
 KINDS = (
     KIND_SCHEDULE,
     KIND_TRANSFER_LINK,
@@ -101,6 +109,8 @@ KINDS = (
     KIND_SPLIT,
     KIND_TRADE_RULE,
     KIND_PRICE_CHANGE,
+    KIND_SIGN_CHANGE,
+    KIND_SPLIT_BACKING,
 )
 SOURCE_MARK = "mark"
 TRADE_RULE_DETECTOR = "securities_trade_mark"
@@ -111,6 +121,12 @@ TRADE_RULE_DETECTOR = "securities_trade_mark"
 TRADE_RULE_PREFIX_WORDS = 2
 SOURCE_CONFIRM = "confirm"
 SOURCE_DETECTED = "detected"
+# An automatic attach at import, recorded as a split_backing card written
+# already accepted (#627, decision 180): the memory a detach rejects, and
+# the Done for you list's source.
+SOURCE_AUTOMATIC = "automatic"
+SPLIT_BACKING_PREFIX = "split_backing:"
+SPLIT_BACKING_DETECTOR = "split_backing"
 STATUS_OPEN = "open"
 STATUS_ACCEPTED = "accepted"
 STATUS_REJECTED = "rejected"
@@ -413,6 +429,91 @@ class SplitDraft(BaseModel):
 
 
 SPLIT_EDITABLE = frozenset({"lines"})
+
+
+class SplitBackingRow(BaseModel):
+    """One bank row a :class:`SplitBackingDraft` offers: its id, date, leg
+    on the line's account and status when the card was written."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    date: date_value_type
+    amount: Decimal
+    status: str
+
+
+class SplitBackingDraft(BaseModel):
+    """The typed draft a split_backing card carries (#627, decision 180): the
+    split (``split_transaction_id``, its own account and date), the unbacked
+    ``[Account]`` line (target and amount in the flat form's sign; the leg
+    it books on ``account`` is its negation) and the bank rows that would
+    back it, summing exactly to that leg. ``automatic`` marks the record of
+    an automatic attach. Nothing is editable: another row is chosen by
+    re-splitting with ``backing_ids``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    split_transaction_id: uuid.UUID
+    split_account: str
+    split_date: date_value_type
+    payee: str | None = None
+    line_target: str
+    line_amount: Decimal
+    account: str
+    rows: list[SplitBackingRow]
+    automatic: bool = False
+    # The automatic step attached it and its re-check took it back (the row
+    # turned out to be one side of a transfer): never attached on its own
+    # again, only by the person.
+    taken_back: bool = False
+
+    def stored(self) -> dict[str, Any]:
+        """JSON-safe form for the encrypted column (money as strings)."""
+        return {
+            "version": self.version,
+            "split_transaction_id": str(self.split_transaction_id),
+            "split_account": self.split_account,
+            "split_date": self.split_date.isoformat(),
+            "payee": self.payee,
+            "line_target": self.line_target,
+            "line_amount": str(self.line_amount),
+            "account": self.account,
+            "rows": [
+                {
+                    "id": str(r.id),
+                    "date": r.date.isoformat(),
+                    "amount": str(r.amount),
+                    "status": r.status,
+                }
+                for r in self.rows
+            ],
+            "automatic": self.automatic,
+            "taken_back": self.taken_back,
+        }
+
+
+# More rows than this in one backing set are named by a digest in the
+# fingerprint, so it stays well inside the unique index's key size.
+SPLIT_BACKING_FINGERPRINT_ROOTS = 8
+
+
+def split_backing_fingerprint(
+    split_root: uuid.UUID, account_id: uuid.UUID, line_amount: Decimal, row_keys: list[str]
+) -> str:
+    """``split_backing:<split's correction root>:<account>:<line amount>:
+    <sorted bank identities of the rows>`` in plain text: a re-split keeps
+    the split's correction root, and a row's bank identity (its content
+    hash, ``split_backing.bank_keys``) moves with a detached row's clone and
+    comes back after a purge and replay, so a rejection (or a detach)
+    outlives them. A set of more than ``SPLIT_BACKING_FINGERPRINT_ROOTS``
+    rows is named by its sha256."""
+    roots = ",".join(sorted(row_keys))
+    if len(row_keys) > SPLIT_BACKING_FINGERPRINT_ROOTS:
+        roots = "h:" + hashlib.sha256(roots.encode()).hexdigest()
+    amount = Decimal(line_amount).quantize(Decimal("0.0001"))
+    return f"{SPLIT_BACKING_PREFIX}{split_root}:{account_id}:{amount}:{roots}"
 
 
 def split_fingerprint(root_id: uuid.UUID) -> str:
@@ -1326,6 +1427,113 @@ def withdraw_price_change(
     amount was updated, its charges went back, or it stopped being a fixed
     schedule that alerts."""
     return _withdraw_orphan(session, row, actor_token_id=actor_token_id, reason="no_price_change")
+
+
+# --------------------------------------------------------------------------
+# sign_change — a bank re-sent rows with the opposite sign (#638, decision 165)
+# --------------------------------------------------------------------------
+
+SIGN_CHANGE_PREFIX = "sign_change:"
+SIGN_CHANGE_DETECTOR = "mirror_identity"
+# The mirrored pairs a card shows; ``count`` says how many there are in all.
+SIGN_CHANGE_PAIRS_CAP = 20
+
+
+def sign_change_reported(session: Session, account_id: uuid.UUID) -> set[str]:
+    """The identities of every original a ``sign_change`` card on the account
+    has reported, whatever the card's status: the memory that tells the
+    person of each original once. A handful of cards per account at most."""
+    reported: set[str] = set()
+    for evidence in session.execute(
+        select(Suggestion.evidence).where(
+            Suggestion.kind == KIND_SIGN_CHANGE, Suggestion.subject_account_id == account_id
+        )
+    ).scalars():
+        reported.update((evidence or {}).get("original_hashes") or [])
+    return reported
+
+
+def record_sign_change(
+    session: Session,
+    *,
+    account: Account,
+    pairs: list[dict[str, Any]],
+    original_hashes: list[str],
+) -> Suggestion:
+    """The account's episode card with ``pairs`` added (originals no card
+    reported yet, oldest first): the open card extended and shown again (a
+    snooze ends: a new original is news), or a new card when none is open.
+    The fingerprint names one of the new originals' identities, which no card
+    has reported (each card's evidence lists every identity it reported), so
+    a new episode never meets an old card's fingerprint; an original's id
+    would not do, since two bank lines merged into one transfer share it."""
+    open_card = session.execute(
+        select(Suggestion)
+        .where(
+            Suggestion.kind == KIND_SIGN_CHANGE,
+            Suggestion.subject_account_id == account.id,
+            Suggestion.status == STATUS_OPEN,
+        )
+        .order_by(Suggestion.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    skipped = sum(1 for pair in pairs if pair["outcome"] == "skipped")
+    if open_card is None:
+        draft = {
+            "version": 1,
+            "account": account.path,
+            "account_id": str(account.id),
+            "feed_invert": bool(account.feed_invert),
+            "count": len(pairs),
+            "skipped": skipped,
+            "imported": len(pairs) - skipped,
+            "first_date": pairs[0]["date"],
+            "last_date": pairs[-1]["date"],
+            "pairs": pairs[:SIGN_CHANGE_PAIRS_CAP],
+        }
+        return _create(
+            session,
+            kind=KIND_SIGN_CHANGE,
+            draft=draft,
+            source=SOURCE_DETECTED,
+            fingerprint=f"{SIGN_CHANGE_PREFIX}{account.id}:{min(original_hashes)}",
+            subject_account_id=account.id,
+            subject_payee_id=None,
+            counterparty_account_id=None,
+            evidence={"original_hashes": original_hashes},
+            confidence=None,
+            detector=SIGN_CHANGE_DETECTOR,
+            detector_version=1,
+            actor_token_id=None,
+            event_payload={"account": account.path, "count": len(pairs)},
+        )
+    draft = dict(open_card.draft)
+    shown = sorted(
+        [*(draft.get("pairs") or []), *pairs], key=lambda p: (p["date"], p["original_id"])
+    )
+    draft.update(
+        feed_invert=bool(account.feed_invert),
+        count=int(draft.get("count") or 0) + len(pairs),
+        skipped=int(draft.get("skipped") or 0) + skipped,
+        imported=int(draft.get("imported") or 0) + len(pairs) - skipped,
+        first_date=min(str(draft.get("first_date") or pairs[0]["date"]), pairs[0]["date"]),
+        last_date=max(str(draft.get("last_date") or pairs[-1]["date"]), pairs[-1]["date"]),
+        pairs=shown[:SIGN_CHANGE_PAIRS_CAP],
+    )
+    evidence = dict(open_card.evidence or {})
+    evidence["original_hashes"] = [*(evidence.get("original_hashes") or []), *original_hashes]
+    open_card.snooze_until = None
+    _refresh(
+        session,
+        open_card,
+        draft=draft,
+        evidence=evidence,
+        confidence=None,
+        detector=SIGN_CHANGE_DETECTOR,
+        detector_version=1,
+        actor_token_id=None,
+    )
+    return open_card
 
 
 def _match_slot_prefix(expected: Transaction) -> str:
@@ -2433,6 +2641,33 @@ def decide(
         row.result_entity_type = "transaction"
         row.result_entity_id = uuid.UUID(result["transaction_id"])
         row.draft = draft.stored()
+    elif row.kind == KIND_SPLIT_BACKING and decision != "snooze":
+        if decision == "edit_then_accept":
+            raise SuggestionError(
+                "a split_backing suggestion has nothing to edit — to back the line with other"
+                " rows, re-split with backing_ids (split_transaction)"
+            )
+        if decision == "reject" and reject_scope != "exact":
+            raise SuggestionError(
+                "a split_backing suggestion is rejected exactly (reject_scope=exact): it names"
+                " one line and its rows"
+            )
+        if decision == "accept":
+            from purser import split_backing  # function-local: it imports this module
+
+            # Locks the split, its rows, then this card, and re-reads the
+            # card's status under that lock (#627 release review L1).
+            backed = split_backing.accept_card(session, row, token=token)
+            row.status = STATUS_ACCEPTED
+            row.result_entity_type = "transaction"
+            row.result_entity_id = backed.id
+        else:
+            # Read under the card's lock: an attach or an accept that holds
+            # it is waited for, and a decision made meanwhile stands.
+            if not _still_open(session, row):
+                raise SuggestionError(f"suggestion is already {row.status}")
+            row.status = STATUS_REJECTED
+            row.reject_scope = "exact"
     elif row.kind == KIND_TRANSFER_PAIR and decision != "snooze":
         if decision == "edit_then_accept":
             raise SuggestionError(
@@ -2505,6 +2740,21 @@ def decide(
                 ).schedule
             else:
                 created = schedule
+        else:
+            row.status = STATUS_REJECTED
+            row.reject_scope = "exact"
+    elif row.kind == KIND_SIGN_CHANGE and decision != "snooze":
+        # Acknowledging is all there is (#638): accept or reject closes the
+        # episode; only an original no card has reported opens a new one.
+        if decision == "edit_then_accept":
+            raise SuggestionError(
+                "a sign change has nothing to edit — acknowledge it (accept), or change the"
+                " account's feed_invert"
+            )
+        if decision == "reject" and reject_scope != "exact":
+            raise SuggestionError("a sign change is acknowledged exactly (reject_scope=exact)")
+        if decision == "accept":
+            row.status = STATUS_ACCEPTED
         else:
             row.status = STATUS_REJECTED
             row.reject_scope = "exact"
@@ -2611,7 +2861,7 @@ def decide(
 def undo_match_decision(
     session: Session, *, suggestion_id: uuid.UUID, token: ApiToken
 ) -> Suggestion:
-    """Take back a person's decision on a match card (#705): an accepted
+    """Take back a decision on a match card (#705): an accepted
     card's match goes back to review (``matching.return_to_review``) and a
     rejected card's pair is proposed again, which also forgets the rejection.
     Either way the card is open again, its proposal marked ``returned`` so
@@ -2623,8 +2873,14 @@ def undo_match_decision(
     if not security.can_write(token.scopes):
         raise SuggestionError("undoing a decision requires write scope")
     row = get_suggestion(session, suggestion_id)
+    if row.kind == KIND_SPLIT_BACKING:
+        # An attach (automatic or accepted) is undone by detaching its rows,
+        # which is remembered; a rejection by opening the card again (#627).
+        from purser import split_backing  # function-local: it imports this module
+
+        return split_backing.undo_card(session, row, token=token)
     if row.kind != KIND_MATCH:
-        raise SuggestionError("only a match card's decision can be undone")
+        raise SuggestionError("only a match or split_backing card's decision can be undone")
     before = {"status": row.status}
     if row.status == STATUS_ACCEPTED:
         if row.result_entity_id is None:
@@ -2911,7 +3167,7 @@ def open_count(
 def path_leaf_label(path: str) -> str:
     """A path no account carries any more (a deleted category, a system
     account such as ``equity.securities``) as words: its last label,
-    humanized — the admin UI's ``pathLeafLabel``, so both read alike."""
+    humanized — the Purser UI's ``pathLeafLabel``, so both read alike."""
     leaf = next((label for label in reversed(path.split(".")) if label), path)
     words = re.sub(r"\s+", " ", re.sub(r"[_-]+", " ", leaf)).strip()
     return words[:1].upper() + words[1:] if words else path
@@ -2944,7 +3200,7 @@ ESTIMATE_MARK = "\u2248"
 def estimate_text(amount: Decimal) -> str:
     """An estimated amount in text (#556): "≈ 1200.00" — U+2248, a space,
     then the amount to the cent, a negative one with a real minus sign
-    (U+2212): the mark the admin SPA and the widgets show too.
+    (U+2212): the mark the Purser UI and the widgets show too.
     ``privacy.amount_forms`` knows the U+2212 spelling, so a withheld amount
     is still removed."""
     cents = amount.quantize(Decimal("0.01"))
@@ -2966,6 +3222,21 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
     scrubber removes when a call withholds amounts (``privacy.amount_forms``);
     an estimated schedule amount is marked as one (:func:`estimate_text`)."""
     draft = row.draft if draft is None else draft
+    if row.kind == KIND_SPLIT_BACKING:
+        rows = draft.get("rows") or []
+        total = sum((Decimal(str(r.get("amount"))) for r in rows), Decimal(0))
+        which = (
+            f"the {total.quantize(Decimal('0.01'))} row of {rows[0].get('date')}"
+            if len(rows) == 1
+            else f"{len(rows)} rows of {rows[0].get('date') if rows else '?'}"
+            f" ({total.quantize(Decimal('0.01'))} together)"
+        )
+        verb = "Attached" if draft.get("automatic") else "Attach"
+        return (
+            f"{verb} {which} on {names(draft.get('account'))} to the split of"
+            f" {draft.get('split_date')} on {names(draft.get('split_account'))}"
+            f" (its line to {names(draft.get('account'))})"
+        )
     if row.kind == KIND_SPLIT:
         row_amount = Decimal(str(draft.get("amount"))).quantize(Decimal("0.01"))
         return (
@@ -3002,6 +3273,13 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
         return (
             f"{draft.get('label')} on {names(draft.get('account'))}: the price changed from"
             f" {was} to {now} (the last {draft.get('occurrences')} charges)"
+        )
+    if row.kind == KIND_SIGN_CHANGE:
+        count = int(draft.get("count") or 0)
+        rows = "1 transaction" if count == 1 else f"{count} transactions"
+        return (
+            f"The bank re-sent {rows} on {names(draft.get('account'))} with the opposite sign:"
+            " it may have changed how it signs amounts"
         )
     if row.kind == KIND_TRADE_RULE:
         # The text predicate stays in the draft (withheld like other bank

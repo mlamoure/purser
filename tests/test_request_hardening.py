@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
-from tests.conftest import ADMIN_CREDENTIALS
+from tests.conftest import ADMIN_SETUP
 
 
 @pytest.fixture
@@ -62,7 +62,7 @@ class TestBodyLimit:
     def test_a_body_inside_the_limit_reaches_the_route(
         self, small_limit_client: TestClient
     ) -> None:
-        resp = small_limit_client.post("/auth/setup", json=ADMIN_CREDENTIALS)
+        resp = small_limit_client.post("/auth/setup", json=ADMIN_SETUP)
         assert resp.status_code == 201
         resp = small_limit_client.post(
             "/accounts", json={"name": "Small", "type": "checking", "path": "assets.small"}

@@ -31,6 +31,16 @@ export function useLedgerToday(): string {
   return useClock().data?.ledger_today ?? localToday();
 }
 
+/** The ledger day once GET /clock has answered (the browser's day if it
+ * failed), null before. A page whose reads are dated (a month, a window
+ * around today) waits for it rather than read around the browser's day
+ * first and then again (the Overview #826, Spending #828). */
+export function useSettledToday(): string | null {
+  const clock = useClock();
+  if (clock.data) return clock.data.ledger_today;
+  return clock.isError ? localToday() : null;
+}
+
 /** Formats a timestamp in the household time zone (see dates.ts). Until
  * GET /clock answers (or if it fails) the browser's zone stands in, which is
  * the same zone for a household browsing at home. */

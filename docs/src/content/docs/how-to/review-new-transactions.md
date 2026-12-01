@@ -51,6 +51,14 @@ as a percentage). A guess below the floor is not applied: the row stays
 uncategorized, so it needs review. See
 [Configuration](../../reference/configuration/).
 
+The AI categorizer is sent at most a set number of transactions a day (200
+by default, **Daily limit** on the same tab), newest first, and each
+transaction once per model. So after importing years of history, older rows
+with no category wait their turn, and a row the model could not place stays
+uncategorized until you file it. To get the model's answer for a particular
+row, with or without a category, use **Ask AI** on the row in its register.
+See [Use a local model](../../how-to/local-model/#how-many-transactions-are-sent).
+
 ## Reconciliation adjustments
 
 When a reconcile posts an adjustment to
@@ -65,18 +73,38 @@ with it in one of two ways:
   app, **Accept…** on the row in the account's register. The
   acceptance is recorded on the reconciliation, with who accepted it and when,
   and in the audit log (`reconciliation.adjustment_accepted`), with your note
-  if you give one.
+  if you give one. The row's history shows the acceptance and the note to
+  everyone who can read the row.
 
 A change in a hand-valued asset's value (a reconcile of a property account) is
 never flagged.
 
 ## Finding them
 
-In the web app, a row that needs review carries a **needs review** badge in
-its register with the reason beneath it (**no category** or **reconciliation
-adjustment**), and **Needs review only** narrows the register to those rows.
-The dashboard's **Needs attention** counts them by reason and account, and
-links each account to its register narrowed that way.
+In the web app, a row that needs review carries a **Needs review** tag in
+its register, its reason (**no category** or **reconciliation adjustment**)
+in the tag's tooltip, and the **Needs review** button, which shows how many
+rows need it, narrows the register to those rows.
+The **Needs attention** page lists them as two types, **Uncategorized
+transactions** and **Reconciliation adjustments**, by account, and links each
+account to its register narrowed that way.
+
+A row you add yourself never needs review. **Add transaction** in a register
+enters a row before the bank reports it; on an account a bank feed fills, it
+is tagged **Manual entry** and stays out of the balance until the bank's
+row matches it, and the status filter **Manual entry, not matched yet**
+lists those rows. How such a row settles:
+[Manual entry](../../explanation/matching/#manual-entry).
+
+To see where a row came from, use the **History** button beside its **More
+actions** menu (it shows when you point at or tab into the row, and always on
+a touch screen). Resting the pointer on it previews the history; clicking it
+keeps it open until you close it. It says who created the row, how and when:
+a person signed in to Purser, an API token by its name (or, for a token you
+may not manage, whose token it is), the bank feed and its connection, a file
+import, or Purser itself. Under that come the changes since, newest first, as
+far back as the audit log keeps them; an admin can open each change in the
+**Audit log**. Over REST it is `GET /transactions/{transaction_id}/history`.
 
 Over the REST API:
 
@@ -84,28 +112,112 @@ Over the REST API:
 | --- | --- |
 | Is this row flagged, and why | `needs_review` and `review_reason` (`uncategorized` or `reconciliation_adjustment`, else null) on every row from `GET /transactions` and `GET /transactions/{id}` |
 | Only the flagged rows | `GET /transactions?needs_review=true` (`false` is every other row) |
-| The same in a search | `is:needs-review` (see [Search transactions](../../how-to/search-transactions/)) |
+| The same in a search | `is:needs-review` (see [Transactions and search](../../how-to/search-transactions/)) |
 | Counts by reason and account | `GET /transactions/review-summary` |
-| The rows with what it takes to fix them | `GET /transactions/review-batch` |
+| The rows with what it takes to fix them | `GET /transactions/review-batch`, newest first, at most 25 a call: `reason` keeps one reason, `offset` pages on, and `remaining` counts the rows after this page |
 | Accept an adjustment | `POST /transactions/{id}/accept-adjustment`, optionally with `{"note": "..."}` (write scope; repeating it changes nothing) |
+| Ask the AI categorizer about chosen rows | `POST /categorize/ask` with `{"transaction_ids": ["..."]}` (write scope; 1 to 100 ids; `"dry_run": true` changes nothing). Needs a provider set up. |
 
 Read `needs_review` rather than working it out yourself: the server applies the
 one rule above, and every count uses the same rule.
 
+## In Needs attention
+
+A reconciliation adjustment is a problem: it counts toward the number beside
+**Needs attention** in the navigation for as long as it waits. A transaction
+with no category is a decision, and it counts only while it is recent: its
+transaction date is within the look-back window, the last 90 days unless an
+admin changes it under **Settings -> Advanced**. Older ones still need review and
+stay listed under **Uncategorized transactions**, which shows how many there
+are in all; they just do not add to the number. That keeps the number about
+what is new after a first sync brings in years of history. See
+[What the number counts](../../how-to/suggestions/#what-the-number-counts)
+and [Change the look-back window](../../how-to/suggestions/#change-the-look-back-window).
+
+## Void a duplicate or information-only row
+
+Some bank rows should not count at all:
+
+- **A duplicate.** The bank delivered one charge twice, the second copy a day
+  later or with a store number added, so Purser could not tell it from a
+  second purchase. Only you can.
+- **An information-only row.** Some lenders list each month's interest as its
+  own row beside a payment that already includes it. Once you record the
+  payment as principal plus interest, the interest row counts it twice.
+
+In its account's register, open the row's **More actions** menu, pick
+**Void…**, choose why (a duplicate
+names the row it repeats: same account and amount, within 7 days; anything
+else that is not "information only" needs a short note), and confirm. The row
+is not deleted. A posted row is corrected to zero, so it stays in the ledger
+as history, every balance counts it once, and no later sync, backfill or
+refetch brings it back. Voided rows are hidden from the register; turn on
+**Show voided** in the register's toolbar to see them, each with a **VOID**
+tag under its payee. **Restore** in the row's **More actions** menu undoes
+the void.
+A voided row settles no bill, whichever row of its history a match names,
+and a row a bill's match holds is not voided until you unmatch it. Two voids,
+or two restores, of one row sent at the same moment do it once: the second is
+refused as already voided or already restored.
+
+Void only a row that should not exist. A real row in the wrong category is
+recategorized, and a balance that differs from the bank with no wrong row is
+a reconciliation (see [Reconcile an account](../../how-to/reconcile-an-account/)),
+never a void. A transfer, a split, a securities trade's cash and Purser's own
+entries (a starting balance, a balance true-up, a reconciliation adjustment)
+are not voided; the refusal says what to do instead.
+
+A voided pending is listed with **Show voided** on too, and can be restored
+while the bank has not posted it. Voiding a pending never holds back the
+charge the bank later posts: if the bank posts it under the same identity,
+the posted row comes in and counts, the void ends, and Purser says so once
+(`whats_new` and the `transaction.void_posted` event). If that posted row
+should not count either, void it, as a duplicate of the other posted row if
+it is one. If the bank posted the charge under another description, a
+restore names that row instead.
+
+If an account's starting balance was set from the bank and a row it counted
+was imported again since (a purge and replay), Purser cannot tell what the
+starting balance counted for it, so the void is refused until you set the
+starting balance again in place: one call, `POST
+/accounts/{id}/starting-balance` with `{"reset": true}` (or the agent's
+`set_starting_balance` with `reset=true`), then void. On an account
+reconciled since, that call changes nothing and says why when it would
+move the reconciled balance.
+
+Over REST: `POST /transactions/{id}/void` with
+`{"reason": "duplicate", "duplicate_of": "<id>"}` (or `information_only`, or
+`other` with a `note`; `dry_run` checks without writing) and
+`POST /transactions/{id}/restore`. `GET /transactions?include_voided=true`
+lists the voided rows, each with `void`. Each void and restore emits
+`transaction.voided` or `transaction.restored`.
+
 ## With an agent
 
-`describe` and `whats_new` say how many transactions need review and why.
-`review_batch` lists them, newest first, each with its reason, account, payee,
-description, amount, category and the financial notes that apply. Your agent
+`describe` and `whats_new` say how many transactions need review and why,
+and `needs_attention` lists them as its `uncategorized` and
+`reconciliation_adjustments` types, with the look-back window in `days`.
+`review_batch` lists them, newest first and at most 25 a call (`reason` keeps
+one reason, `offset` pages on), each with its reason, account, payee,
+description, amount and category. Your agent
 categorizes a row with no category with `update_transaction` (and proposes a
 rule for a payee that keeps coming back), and either recategorizes, splits or
 accepts a reconciliation adjustment (`accept_reconciliation_adjustment`).
-Nothing needs to be marked afterwards: a fixed row drops off the list.
+Nothing needs to be marked afterwards: a fixed row drops off the list. A row
+that should not count at all is voided with `void_transaction` (and restored
+with `restore=true`); a voided row never needs review, even when it had no
+category.
+
+If you have set up the AI categorizer and want its answer rather than your
+agent's, the agent can ask it about the rows you name with
+`recategorize_with_ai`.
 
 ## See also
 
 - [Reconcile an account](../../how-to/reconcile-an-account/)
 - [Write deterministic rules](../../how-to/rules/)
 - [Use a local model](../../how-to/local-model/)
+- [What needs your attention](../../how-to/suggestions/#what-needs-your-attention)
 - [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-  section 4 (transactions that need review) and decision 141
+  section 4 (transactions that need review, and voiding a row) and decisions
+  141 and 174

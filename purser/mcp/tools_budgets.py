@@ -46,7 +46,7 @@ BUDGET_CHARS = 1900
 # answer stays inside the target.
 STATUS_CHARS = 3400
 # How much of a budget's notes a listing or a save echoes; the whole note is
-# the user's own text and stays in the admin app and REST.
+# the user's own text and stays in the Purser UI and REST.
 NOTES_ECHO = 160
 NOTES_MAX = 4000  # as POST /budgets
 UNBUDGETED_SHOWN = 3
@@ -504,6 +504,13 @@ async def budget_status(
                 "category_count": unbudgeted["category_count"],
             },
         }
+        adjustments = out.get("balance_adjustments")
+        if adjustments is not None and adjustments["transaction_count"]:
+            # Never spending (decision 182): beside the totals, never in them.
+            tail["balance_adjustments"] = {
+                "total": str(adjustments["total"]),
+                "transactions": adjustments["transaction_count"],
+            }
         if out["warnings"]:
             tail["warnings"] = _warnings(out["warnings"])
             tail["warning_count"] = len(out["warnings"])

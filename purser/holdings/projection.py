@@ -129,6 +129,8 @@ def event_fact(row: PositionEvent) -> core.Event:
             if row.split_numerator is not None and row.split_denominator is not None
             else None
         ),
+        links_lot=row.links_lot_id,
+        absorbed_by=row.link_absorbed_by,
     )
 
 
@@ -160,12 +162,34 @@ def position_events(
                 PositionEvent.split_numerator,
                 PositionEvent.split_denominator,
                 PositionEvent.in_lieu_of,
+                PositionEvent.links_lot_id,
             )
         )
         .where(PositionEvent.position_id.in_(position_ids))
     ).scalars():
         out[row.position_id].append(row)
+    _link_days(session, [r for rows in out.values() for r in rows if r.links_lot_id is not None])
     return out
+
+
+def _link_days(session: Session, linked: list[PositionEvent]) -> None:
+    """What a buy linked to a captured lot carries into the timeline
+    (decision 167): the day the capture counted its lot, by which a recount
+    must absorb the buy's shares and on which a buy dated that day goes first
+    (``core.Event.absorbed_by``)."""
+    if not linked:
+        return
+    from purser.models import Lot
+
+    found = dict(
+        session.execute(
+            select(PositionEvent.id, Lot.effective_on)
+            .join(Lot, Lot.id == PositionEvent.links_lot_id)
+            .where(PositionEvent.id.in_([r.id for r in linked]))
+        ).all()
+    )
+    for row in linked:
+        row.link_absorbed_by = found[row.id]
 
 
 def in_transit(
@@ -466,6 +490,27 @@ def manual_spans(session: Session, account_id: uuid.UUID) -> ManualSpans:
     return ManualSpans(tuple(gaps))
 
 
+def first_feed_snapshot(session: Session, account_id: uuid.UUID) -> date | None:
+    """The date of the account's first FEED snapshot (None when the feed
+    never snapshotted it): from that day on its holdings are the feed's."""
+    first: date | None = session.execute(
+        select(func.min(HoldingsSnapshot.as_of)).where(
+            HoldingsSnapshot.account_id == account_id, HoldingsSnapshot.source == "feed"
+        )
+    ).scalar_one_or_none()
+    return first
+
+
+def spans_before_feed(session: Session, account_id: uuid.UUID) -> ManualSpans | None:
+    """The one period ``project_account(before_feed=True)`` writes: every
+    date before the account's first feed snapshot (decision 170). None when
+    the feed never snapshotted the account: it has no "before the feed"."""
+    first = first_feed_snapshot(session, account_id)
+    if first is None:
+        return None
+    return ManualSpans(((None, first - timedelta(days=1)),))
+
+
 def computed_rows(
     session: Session,
     account: Account,
@@ -473,6 +518,7 @@ def computed_rows(
     today: date,
     start: date | None = None,
     books: Mapping[str, core.PriceBook] | None = None,
+    spans: ManualSpans | None = None,
 ) -> tuple[list[core.Row], ManualSpans]:
     """The account's manual rows as the facts give them now (one projection
     per manual period, so each starts with a full set), and those periods.
@@ -482,8 +528,11 @@ def computed_rows(
     from the closes a book needs from then on (``price_books``), so a write
     dated near today costs its window, not the account's history. ``books``
     are closes a caller already loaded for several accounts (``record_price``):
-    full books, or books loaded with a start no later than ``start``."""
-    spans = manual_spans(session, account.id)
+    full books, or books loaded with a start no later than ``start``.
+    ``spans`` replaces the account's own manual periods
+    (``spans_before_feed``)."""
+    if spans is None:
+        spans = manual_spans(session, account.id)
     positions = position_facts(session, account.id)
     first = core.first_event_date(positions)
     if first is None:
@@ -534,6 +583,7 @@ def project_account(
     today: date | None = None,
     books: Mapping[str, core.PriceBook] | None = None,
     mark_dirty: bool = True,
+    before_feed: bool = False,
 ) -> ProjectionResult:
     """Bring ``account``'s manual snapshot rows dated on or after
     ``from_date`` in line with its events and prices, outside the feed's
@@ -548,11 +598,27 @@ def project_account(
     ``net_worth_daily`` from there (decision 38). ``mark_dirty=False`` leaves
     that to a caller projecting several accounts, which marks once after the
     last (``record_price``): the watermark row lock is then held for one
-    statement, not across the projections. ``books``: ``computed_rows``."""
-    if account.holdings_source != "manual":
-        return ProjectionResult(None, 0, 0)
+    statement, not across the projections. ``books``: ``computed_rows``.
+
+    ``before_feed`` (decision 170) is the history import's: it writes the
+    hand-tracked rows of the days before the feed's first snapshot and
+    nothing from that day on, also on an account whose holdings come from
+    the FEED. The result is the state a manual account switched to the feed
+    is left in (manual rows, then the feed's), so every reader and a later
+    switch back to manual treat it as that, and once those rows exist the
+    ordinary projection keeps them as a manual period (``manual_spans``).
+    Without a feed snapshot it writes nothing."""
     today = today or clock.ledger_today()
-    rows, spans = computed_rows(session, account, today=today, start=from_date, books=books)
+    only: ManualSpans | None = None
+    if before_feed:
+        only = spans_before_feed(session, account.id)
+        if only is None:
+            return ProjectionResult(None, 0, 0)
+    elif account.holdings_source != "manual":
+        return ProjectionResult(None, 0, 0)
+    rows, spans = computed_rows(
+        session, account, today=today, start=from_date, books=books, spans=only
+    )
 
     write_from = from_date
     if write_from is not None:

@@ -1,5 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
+import { ATTENTION_KEY } from "../../lib/attention";
+import { CATEGORIZE_STATUS_KEY } from "../../lib/categorize";
 import type { components } from "../../api/schema";
 
 /* What the Settings sections that edit GET/PUT /config share (#542): each
@@ -27,6 +29,18 @@ export function useSaveConfig(onError: (message: string) => void) {
       if (body.review_uncategorized !== undefined)
         for (const key of ["needs-review", "register", "search"])
           qc.invalidateQueries({ queryKey: [key] });
+      // Whether "Ask AI" is offered, and the daily limit's figures, follow
+      // the provider, the model and the limit (#776).
+      if (
+        body.ai_provider !== undefined ||
+        body.ai_model !== undefined ||
+        body.ai_daily_limit !== undefined
+      )
+        qc.invalidateQueries({ queryKey: CATEGORIZE_STATUS_KEY });
+      // Needs attention's counts follow both (#750): which rows need review,
+      // and how far back uncategorized ones count.
+      if (body.review_uncategorized !== undefined || body.attention_uncategorized_days !== undefined)
+        qc.invalidateQueries({ queryKey: ATTENTION_KEY });
     },
     onError: (e) => onError(e.message),
   });

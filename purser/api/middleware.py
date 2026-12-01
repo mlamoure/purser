@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl
 
 import anyio
 
-from purser import audit
+from purser import audit, privacy
 
 Scope = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
@@ -39,7 +39,15 @@ _SKIP_PREFIXES = (
 )
 
 # POST endpoints that are semantically reads (no ledger effect).
-_READ_POSTS = frozenset({"/import/qif/preview", "/import/csv/preview", "/transactions/present"})
+_READ_POSTS = frozenset(
+    {
+        "/import/qif/preview",
+        "/import/csv/preview",
+        "/import/quicken/preview",
+        "/import/quicken/investments/preview",
+        "/transactions/present",
+    }
+)
 
 _BODY_CAP = 256 * 1024  # responses are token-budgeted; anything bigger, skip rows count
 
@@ -100,6 +108,11 @@ class AuditMiddleware:
             return
         request_id = uuid.uuid4()
         reset = audit.current_request_id.set(request_id)
+        # What the route's own rendered text returned or left out (#981);
+        # the route runs in a worker thread with a copy of this context, so it
+        # fills this same object.
+        notes = privacy.CallNotes()
+        notes_reset = privacy.current_notes.set(notes)
         started = time.monotonic()
         response_start: MutableMapping[str, Any] | None = None
         chunks: list[bytes] = []
@@ -127,6 +140,8 @@ class AuditMiddleware:
             query = dict(parse_qsl(raw_query.decode("latin-1")))
             body = b"".join(chunks)
             summary = sharing.summarize(body, requested={**query, **path_params})
+            if status_code < 400:
+                sharing.note_observed(summary, notes.observed)
             if oversized:
                 summary = {
                     "version": 1,
@@ -264,6 +279,7 @@ class AuditMiddleware:
                 with contextlib.suppress(Exception):
                     event = await capture(500, strict=False)
                     await anyio.to_thread.run_sync(audit.record_receipt, event, "interrupted")
+            privacy.current_notes.reset(notes_reset)
             audit.current_request_id.reset(reset)
 
 
@@ -282,15 +298,39 @@ class BodyLimitMiddleware:
     unauthenticated client could make the process buffer any amount of
     memory before its 401. A declared Content-Length over the limit is
     refused before anything is read; a chunked body is counted as it
-    arrives and refused once it passes the limit. ``limit`` 0 turns it off."""
+    arrives and refused once it passes the limit. ``limit`` 0 turns it off.
 
-    def __init__(self, app: Callable[[Scope, Receive, Send], Awaitable[None]], limit: int) -> None:
+    ``upload_limits`` (path -> bytes) gives a file-upload route its own, larger
+    limit, for ``multipart/form-data`` bodies only (issue #810): such a route
+    declares no body, so FastAPI reads nothing before it has authenticated the
+    caller, and the route then spools the upload to disk instead of holding it
+    in memory. Any other content type on the same path keeps ``limit``, since
+    a JSON body is buffered before routing."""
+
+    def __init__(
+        self,
+        app: Callable[[Scope, Receive, Send], Awaitable[None]],
+        limit: int,
+        upload_limits: dict[str, int] | None = None,
+    ) -> None:
         self.app = app
         self.limit = limit
+        self.upload_limits = upload_limits or {}
 
-    async def _refuse(self, send: Send) -> None:
+    def _limit_for(self, scope: Scope) -> int:
+        upload = self.upload_limits.get(scope.get("path", ""))
+        if upload is None or scope.get("method") != "POST":
+            return self.limit
+        for name, value in scope.get("headers", []):
+            if name == b"content-type":
+                if value.split(b";")[0].strip().lower() == b"multipart/form-data":
+                    return upload
+                break
+        return self.limit
+
+    async def _refuse(self, send: Send, limit: int) -> None:
         body = json.dumps(
-            {"detail": f"request body too large: the limit is {self.limit} bytes"}
+            {"detail": f"request body too large: the limit is {limit} bytes"}
         ).encode()
         await send(
             {
@@ -306,7 +346,11 @@ class BodyLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or self.limit <= 0:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self._limit_for(scope)
+        if limit <= 0:
             await self.app(scope, receive, send)
             return
         for name, value in scope.get("headers", []):
@@ -315,8 +359,8 @@ class BodyLimitMiddleware:
                     declared = int(value)
                 except ValueError:
                     declared = 0
-                if declared > self.limit:
-                    await self._refuse(send)
+                if declared > limit:
+                    await self._refuse(send, limit)
                     return
         received = 0
         started = False
@@ -329,11 +373,11 @@ class BodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.limit and not started:
+                if received > limit and not started:
                     # Answer now and tell the app the client went away: the
                     # body parser would turn an exception into a 400.
                     refused = True
-                    await self._refuse(send)
+                    await self._refuse(send, limit)
                     return {"type": "http.disconnect"}
             return message
 
@@ -350,3 +394,79 @@ class BodyLimitMiddleware:
         except Exception:
             if not refused:
                 raise
+
+
+# The scope key ForwardedHeaders records the connecting peer's trust under.
+PEER_TRUSTED = "purser.peer_trusted"
+
+
+class ForwardedHeaders:
+    """Apply a proxy's ``X-Forwarded-For`` / ``X-Forwarded-Proto`` only from
+    the proxies ``FORWARDED_ALLOW_IPS`` lists (#784, decision 163).
+
+    The work is uvicorn's own ``ProxyHeadersMiddleware`` with the operator's
+    list, run here instead of by uvicorn (``purser serve`` passes
+    ``proxy_headers=False``), for two reasons: with the list unset nothing
+    is applied from any address, where uvicorn's default trusts 127.0.0.1
+    and ::1; and the connecting peer is known before it is replaced, so
+    whether it was on the list is recorded in the scope (``PEER_TRUSTED``)
+    for Settings -> General, which cannot tell it from the client address
+    alone. The first request whose forwarded headers were not applied is
+    logged once per instance, naming the variable and never an address or a
+    header value: without a proxy, the header is a client's own."""
+
+    def __init__(
+        self, app: Callable[[Scope, Receive, Send], Awaitable[None]], trusted: str | None
+    ) -> None:
+        from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+        self.app = app
+        # uvicorn types its middleware with its own ASGI event types; it is
+        # called with the same three arguments as every middleware here.
+        self.proxy: Any = (
+            ProxyHeadersMiddleware(app, trusted_hosts=trusted)  # type: ignore[arg-type]
+            if trusted is not None
+            else None
+        )
+        self.configured = trusted is not None
+        self.noticed = False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        peer = client[0] if client else None
+        trusted = self.proxy is not None and peer in self.proxy.trusted_hosts
+        scope[PEER_TRUSTED] = trusted
+        if not trusted and not self.noticed:
+            self._notice(scope)
+        if trusted and self.proxy is not None:
+            await self.proxy(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+    def _notice(self, scope: Scope) -> None:
+        from purser import network
+        from purser.logging import get_logger
+
+        names = {name for name, _ in scope.get("headers", [])}
+        if not names & {b"x-forwarded-for", b"x-forwarded-proto"}:
+            return
+        self.noticed = True
+        get_logger(__name__).warning(
+            "forwarded headers ignored",
+            reason=(
+                f"the request did not come from an address in {network.TRUST_SETTING}"
+                if self.configured
+                else f"{network.TRUST_SETTING} is not set, so no proxy is trusted"
+            ),
+            consequence=(
+                "behind a reverse proxy every visitor appears as the proxy: sign-in "
+                "throttling counts them together and the audit log records the proxy's address"
+            ),
+            fix=(
+                f"set {network.TRUST_SETTING} to the address the proxy connects from "
+                "(Settings -> General shows it) and restart Purser"
+            ),
+        )

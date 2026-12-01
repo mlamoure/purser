@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { HashRouter } from "react-router-dom";
 import App from "./App";
 import { hashRouteFor } from "./lib/hashRoute";
+// Inter, bundled with the app (#818): no font host is reached at run time.
+import "@fontsource-variable/inter";
 import "./index.css";
 
 // A path-style link (/selection?id=…) opens its hash route (lib/hashRoute.ts).

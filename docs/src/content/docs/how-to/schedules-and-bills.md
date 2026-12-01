@@ -11,7 +11,7 @@ you when a bill is late or its price changed.
 ## Create a schedule
 
 Recurrence is an RFC 5545 `RRULE` (the same syntax calendars use). Create a
-schedule on the admin UI's **Scheduled transactions** page (its cadence picker writes the
+schedule on the Purser UI's **Bills & forecast** page (its cadence picker writes the
 rule for you), over REST (`POST /schedules`) or MCP with `create_schedule` — an
 agent that parses a statement email calls this tool directly (Purser never
 parses email server-side). The schedule is created active. An agent acting on
@@ -45,7 +45,7 @@ their amount from confirmed matches (`estimate_basis`: `last`, `rolling_avg_3`,
 Once two settled amounts differ, the forecast shows an estimated occurrence
 with its range — the lowest and highest of the last six together with the
 estimate (see [Estimate range](../../explanation/forecasting/#estimate-range)).
-The admin UI marks an estimated amount `≈ −$95.00`, muted, with its basis on
+The Purser UI marks an estimated amount `≈ −$95.00`, muted, with its basis on
 hover, and a screen reader hears "estimated −$95.00"; the forecast, the
 overdue bills and the forecast widget mark an estimated occurrence the same
 way. A fixed amount carries no mark.
@@ -62,8 +62,8 @@ between two of your accounts, not a bill against a category. Give the schedule
 a `counterparty_account` instead of a `category`:
 
 ```json
-{ "name": "Citi card payment", "account": "assets.checking",
-  "counterparty_account": "liabilities.citicard",
+{ "name": "Example Card payment", "account": "assets.checking",
+  "counterparty_account": "liabilities.card",
   "rrule": "FREQ=MONTHLY;BYMONTHDAY=5", "dtstart": "2026-09-05",
   "amount_type": "estimated", "estimate_basis": "counterparty_balance" }
 ```
@@ -91,14 +91,14 @@ A card payment estimated from the card's current balance usually runs high:
 you pay the **statement balance** from the last close, and the card has new
 charges since. Purser cannot read statements (SimpleFIN carries no statement
 figure), so you or your agent record it against the payment it is due on —
-on the Scheduled transactions page (**Statement** on a card payment's instance), over
+on the Bills & forecast page (**Statement** on a card payment's instance), over
 REST, or with MCP `record_statement_balance`. An agent reading a statement
 email ("statement balance 8,347.00, payment due October 19") makes one call
 (add `"minimum_due"` when the statement prints one and the schedule pays the
 minimum):
 
 ```json
-{ "account": "liabilities.citicard", "statement_balance": "8347.00",
+{ "account": "liabilities.card", "statement_balance": "8347.00",
   "due_date": "2026-10-19", "statement_date": "2026-09-22" }
 ```
 
@@ -127,8 +127,8 @@ credits or payments posted after it closed. Purser can size each card
 payment that way once it knows the card's **closing day**. Without one, a
 card payment keeps following its estimate basis, as above.
 
-1. **Set the card's closing day.** On the card's register page, **Set
-   closing day…** (it also offers the day the card's history suggests), or
+1. **Set the card's closing day.** On the card's register page, **Account
+   options -> Statement closing day…** (it also offers the day the card's history suggests), or
    `PATCH /accounts/{id}` with `statement_close_day`, or MCP
    `update_account(statement_close_day=…)`. Days run 1 to 31; a month
    shorter than the day closes on its last day. `GET
@@ -194,7 +194,7 @@ Instances are yours to edit; the rule never overrides what you touched:
   transfer schedule both legs move: the amount is the schedule account's leg
   in the schedule's sign (`-8067.37` for a card payment from checking), or the
   leg of the account a PATCH names in `account` (`{"amount": "8067.37",
-  "account": "liabilities.citicard"}` from the card's side). An amount whose
+  "account": "liabilities.card"}` from the card's side). An amount whose
   sign would reverse the transfer is refused. A card's statement balance has
   its own path, which keeps the statement on the instance (see
   [Card statement balances](#card-statement-balances)).
@@ -202,7 +202,7 @@ Instances are yours to edit; the rule never overrides what you touched:
   an override: the instance stays un-pinned and keeps following the estimate.
 - **Reset** an overridden occurrence (`POST /transactions/{id}/reset-instance`,
   MCP `reset_instance`, write scope; the **Reset** button on a pinned row in
-  the Scheduled transactions page). The pin is cleared and the instance takes the rule's
+  the Bills & forecast page). The pin is cleared and the instance takes the rule's
   date (its slot), name, payee and current estimate again, and a recorded
   card statement is removed. If the rule no longer has that slot, or
   estimates nothing, the instance is dropped instead.
@@ -229,10 +229,10 @@ un-pinned instances are dropped and come back on **resume**); **end** is
 terminal and keeps history (`POST /schedules/{id}/pause`, `/resume`, `/end`;
 MCP `end_schedule` with `action` set to `pause`, `resume` or `end`). `GET /schedules/{id}` lists the live instances with
 their slot, pinned and overdue flags; `next_due` is always the earliest live
-instance — an overdue one counts, because it is still due. In the admin UI the
-same actions live on the Scheduled transactions page (expand a schedule for its instances;
-pinned rows carry Reset) and on the account register, where a materialized row carries a `scheduled`
-badge with Override, Mark paid and Skip.
+instance — an overdue one counts, because it is still due. In the Purser UI the
+same actions live on the Bills & forecast page (expand a schedule for its instances;
+pinned rows carry Reset) and on the account register, where a materialized row is marked `scheduled`
+and its more-actions menu (**⋯**) offers Override, Mark paid and Skip.
 
 ## Expected instances and matching
 
@@ -297,18 +297,27 @@ nor the rule confirms that occurrence again; it is yours to decide.
 
 ## Late bills
 
-When an expected instance passes its window unmatched, Purser emits a
-`bill.late` event. Late bills surface three ways: the event stream (and any
-webhook), the `whats_new` MCP digest, and the Dashboard's **Needs attention**
-card, which collects late bills alongside the suggestions awaiting your
-decision. A late bill the matcher has proposed a bank row for shows as that
-proposal's match card instead: accept it to mark the bill paid, or reject it
+When an expected instance passes its date unmatched, Purser emits a
+`bill.late` event. A purchase you (or an agent) entered in a register after
+the fact, dated on or before the day it was entered, is the exception: the
+bank usually posts it a day or more later, so it is late only once its date
+is more than 7 days back (the matcher's 5-day date window plus 2 days for the
+bank row to reach the feed) and its bank row has still not settled it. An
+entry dated ahead of the day it was entered, such as a one-off bill recorded
+in advance, and a manual import's uncleared rows are late from the day after
+their date, like a schedule's instance. Late bills surface three ways: the event stream (and any
+webhook), the `whats_new` MCP digest, and **Late bills** at the top of the
+[Needs attention](../../how-to/suggestions/#what-needs-your-attention) page
+(and its preview on the Overview), where they count as problems. A late bill
+the matcher has proposed a bank row for shows as that proposal's match card
+under **Payment variations** instead: accept it to mark the bill paid, or reject it
 so that row is never proposed for the bill again.
 
 ## Low-balance warnings
 
-To be warned before an account runs low, give it a floor: in the app, **Set
-floor** in the account's register header; over REST, `PATCH /accounts/{id}`
+To be warned before an account runs low, give it a floor: in the Purser UI,
+**Account options -> Set minimum balance…** on the account's register page;
+over REST, `PATCH /accounts/{id}`
 with `{"min_balance": "500.00"}`; or have your agent call
 `update_account(account, min_balance="500.00")`. Each night Purser projects the
 next 30 days of every account with a floor, schedules included, and emits a
@@ -362,7 +371,7 @@ bank's amount is what the ledger keeps). Its **If the amount changes** setting
 
 | `on_price_change` | When a charge posts at a different amount |
 | --- | --- |
-| `alert` (default) | Once the latest charges agree on the new price, a **Price changes** card in Needs attention offers **Update the schedule** (its amount becomes the new price) or **Dismiss** (that price is not raised again), and `recurring.price_changed` is emitted. |
+| `alert` (default) | Once the latest charges agree on the new price, a price-change card under **Payment variations** in Needs attention offers **Update the schedule** (its amount becomes the new price) or **Dismiss** (that price is not raised again), and `recurring.price_changed` is emitted. |
 | `ask` | The match waits as a card to confirm instead of settling on its own; confirming it offers to update the amount. |
 | `ignore` | Nothing: the charge is matched and recorded. |
 
@@ -397,8 +406,8 @@ the history, whether the correction was made by a person, an agent or a rule.
 ## Estimate certainty on one occurrence
 
 An **Estimate** badge identifies an uncertain amount, date, or both. Open its
-accessible details in Scheduled transactions or the forecast to see the basis, evidence and
-original estimate. **Confirmed upcoming** is still scheduled; it is not posted
+accessible details on the **Bills & forecast** page (on a schedule's occurrence
+or in the forecast) to see the basis, evidence and original estimate. **Confirmed upcoming** is still scheduled; it is not posted
 cash. **Match awaiting review** is a proposal, while **Matched actual** identifies
 a linked posted transaction. A link to a pending bank entry is labelled separately.
 

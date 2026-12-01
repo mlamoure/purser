@@ -319,7 +319,7 @@ class TestMachineryLeavesTradeCashAlone:
         monkeypatch.setattr(
             categorize.appsettings,
             "effective",
-            lambda: real().model_copy(update={"ai_provider": "openai"}),
+            lambda: real().model_copy(update={"ai_provider": "openai", "ai_model": "example"}),
         )
         from purser.feed import importer
 

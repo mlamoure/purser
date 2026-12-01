@@ -10,7 +10,49 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from purser import event_registry
+from purser.logging import get_logger
 from purser.models import Event
+
+log = get_logger(__name__)
+
+# Every event type and payload key is declared in ``event_registry`` (#979).
+# What a key outside its declaration does depends on where it runs:
+#
+# - In the test suite (STRICT, which tests/conftest.py turns on), it is
+#   refused: an unregistered type, an undeclared payload key, or a decimal
+#   under a key declared neither an amount nor a kept decimal raises, and is
+#   also recorded in VIOLATIONS, so a test fails even when its emitter runs
+#   inside a savepoint that never fails a sync.
+# - In a running instance, the write never fails over it: the event is
+#   recorded as emitted and the problem is logged once per process at error
+#   level, naming the type and the key. Privacy fails safe instead: GET
+#   /events gives a token without admin scope only what the registry declares
+#   (an unregistered type's payload is left out whole) and names what it left
+#   out (``event_registry.declared_only``); MCP events/poll and agent webhooks
+#   serve only the catalog's closed projections of registered types; admin
+#   webhooks carry the stored payload, as they always have.
+STRICT = False
+VIOLATIONS: list[str] = []
+_LOGGED: set[tuple[str, str]] = set()
+
+
+def _undeclared(type_: str, payload: dict[str, Any]) -> list[str]:
+    declared = event_registry.REGISTRY.get(type_)
+    if declared is None:
+        return [f"event type {type_!r} is not declared in purser/event_registry.py"]
+    return declared.problems(payload)
+
+
+def _log_once(type_: str, problems: list[str]) -> None:
+    fresh = [p for p in problems if (type_, p) not in _LOGGED]
+    if fresh:
+        _LOGGED.update((type_, p) for p in fresh)
+        log.error(
+            "event not declared: recorded, and left out for tokens without admin scope",
+            event_type=type_,
+            problems=fresh,
+        )
 
 
 def emit(
@@ -25,7 +67,17 @@ def emit(
     """Append an event. ``payload`` is encrypted at rest (#137); ``dedup_key``
     is a plaintext structural id (transfer pair key, forecast shortfall key)
     that the once-only emit guards filter on — a JSONB path over the encrypted
-    payload can no longer serve that lookup."""
+    payload can no longer serve that lookup. The type and its payload keys
+    are declared in ``event_registry``: refused in tests (``STRICT``),
+    logged and recorded in a running instance (see above)."""
+    problems = _undeclared(type_, payload or {})
+    if problems:
+        if STRICT:
+            VIOLATIONS.extend(problems)
+            if type_ not in event_registry.REGISTRY:
+                raise event_registry.UnregisteredEvent("; ".join(problems))
+            raise event_registry.UndeclaredPayload("; ".join(problems))
+        _log_once(type_, problems)
     session.add(
         Event(
             type=type_,

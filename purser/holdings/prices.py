@@ -22,6 +22,7 @@ ticker) is asked for once, while a gap between answered ranges still is.
 
 import re
 import uuid
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -171,6 +172,147 @@ def record_price(
         previous=Decimal(previous) if previous is not None else None,
         accounts=len(accounts),
         feed_accounts=len(feed_accounts),
+    )
+
+
+@dataclass(frozen=True)
+class ClosesRecorded:
+    """What ``record_closes`` stored: closes that were new, closes that
+    replaced a different manual close of the same date, the ones already
+    stored as given, and per symbol the earliest date it wrote."""
+
+    new: int
+    changed: int
+    unchanged: int
+    earliest: dict[str, date]
+    accounts: int  # manual accounts re-projected
+
+
+def manual_closes(session: Session, symbols: Iterable[str]) -> dict[str, dict[date, Decimal]]:
+    """The manual closes stored for these (normalized) symbols, by date."""
+    wanted = sorted(set(symbols))
+    out: dict[str, dict[date, Decimal]] = {symbol: {} for symbol in wanted}
+    if not wanted:
+        return out
+    for symbol, price_date, close in session.execute(
+        select(SecurityPrice.symbol, SecurityPrice.price_date, SecurityPrice.close).where(
+            SecurityPrice.symbol.in_(wanted), SecurityPrice.source == core.SOURCE_MANUAL
+        )
+    ):
+        out[symbol][price_date] = Decimal(close)
+    return out
+
+
+def record_closes(
+    session: Session,
+    closes: Mapping[str, Mapping[date, Decimal]],
+    *,
+    token: ApiToken | None,
+    source_note: str,
+    today: date | None = None,
+    project: bool = True,
+) -> ClosesRecorded:
+    """Record many manual closes at once: a price history a person brings
+    (issue #811, decision 170). Each is what ``record_price`` stores, an
+    upsert of that symbol and date, so a close already stored as given writes
+    nothing and running it again changes nothing. One ``price.import`` audit
+    row per symbol that changed says how many closes it took and over which
+    dates, and ``source_note`` where they came from; the closes themselves
+    are in ``security_prices``.
+
+    Every manual account holding one of the symbols is re-projected once,
+    from the earliest date written, and net worth is marked dirty once
+    (``project=False`` leaves both to a caller that projects anyway and
+    reads ``earliest``). The caller holds the lock of every account it wrote
+    positions on; the symbols are locked here, in order, before the holders
+    are read (#415)."""
+    today = today or clock.ledger_today()
+    wanted: dict[str, dict[date, Decimal]] = {}
+    for raw, by_date in closes.items():
+        symbol = symbol_of(raw)
+        for price_date, close in by_date.items():
+            if price_date > today:
+                raise LedgerError(
+                    f"a close cannot be dated in the future ({price_date.isoformat()})"
+                )
+            wanted.setdefault(symbol, {})[price_date] = checked(core.check_price, close, "close")
+    for symbol in sorted(wanted):
+        projection.lock_symbol(session, symbol)
+    stored = manual_closes(session, wanted)
+    new = changed = unchanged = 0
+    earliest: dict[str, date] = {}
+    for symbol in sorted(wanted):
+        have = stored[symbol]
+        fresh = {d: c for d, c in wanted[symbol].items() if d not in have}
+        differing = {d: c for d, c in wanted[symbol].items() if d in have and have[d] != c}
+        unchanged += len(wanted[symbol]) - len(fresh) - len(differing)
+        rows = sorted({**fresh, **differing}.items())
+        if not rows:
+            continue
+        new += len(fresh)
+        changed += len(differing)
+        earliest[symbol] = rows[0][0]
+        for offset in range(0, len(rows), _INSERT_BATCH):
+            stmt = pg_insert(SecurityPrice).values(
+                [
+                    {
+                        "symbol": symbol,
+                        "price_date": price_date,
+                        "source": core.SOURCE_MANUAL,
+                        "close": close,
+                    }
+                    for price_date, close in rows[offset : offset + _INSERT_BATCH]
+                ]
+            )
+            session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["symbol", "price_date", "source"],
+                    set_={"close": stmt.excluded.close, "fetched_at": func.now()},
+                )
+            )
+        audit.record(
+            session,
+            actor_token_id=token.id if token else None,
+            action="price.import",
+            entity_type="price",
+            after={
+                "symbol": symbol,
+                "closes": len(fresh),
+                "replaced": len(differing),
+                "first": rows[0][0].isoformat(),
+                "last": rows[-1][0].isoformat(),
+                "source_note": source_note,
+            },
+        )
+    accounts: list[Account] = []
+    if project and earliest:
+        start = min(earliest.values())
+        holders: set[uuid.UUID] = set()
+        for symbol in sorted(earliest):
+            holders.update(projection.manual_accounts_holding(session, symbol))
+        accounts = projection.lock_accounts(session, holders)
+        books = projection.price_books(
+            session,
+            projection.symbols_of(session, [a.id for a in accounts]),
+            upper=today,
+            start=start,
+        )
+        dirty = []
+        for account in accounts:
+            result = projection.project_account(
+                session, account, from_date=start, today=today, books=books, mark_dirty=False
+            )
+            if result.changed_from is not None:
+                dirty.append(result.changed_from)
+        # A feed row the feed values at 0 is valued from a stored close on
+        # read (decision 92): net worth heals from the first such date.
+        revalued = overlay.first_revalued(session, earliest)
+        if revalued is not None:
+            dirty.append(revalued)
+        if dirty:
+            balances.mark_dirty(session, min(dirty), networth_only=True)
+    return ClosesRecorded(
+        new=new, changed=changed, unchanged=unchanged, earliest=earliest, accounts=len(accounts)
     )
 
 

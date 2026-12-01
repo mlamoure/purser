@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 
 from purser import appsettings, audit, clock, crypto, events
 from purser import ledger as ledger_service
-from purser.feed import drift, envelope, health, importer, reconcile, simplefin
+from purser.feed import drift, envelope, health, importer, providers, reconcile, simplefin
+from purser.feed.providers import plaid as plaid_provider
+from purser.feed.providers import simplefin as simplefin_provider
 from purser.logging import get_logger
 from purser.models import (
     Account,
@@ -70,7 +72,9 @@ def create_connection(
     """Claim the one-time setup token and store the access URL encrypted."""
     crypto.ensure_key()  # before the claim: claiming consumes the token
     access_url = simplefin.claim_access_url(setup_token, client=client)
-    connection = Connection(access_url_enc=crypto.encrypt(access_url))
+    connection = Connection(
+        provider=simplefin_provider.NAME, credential_enc=crypto.encrypt(access_url)
+    )
     session.add(connection)
     session.flush()
     audit.record(
@@ -79,7 +83,7 @@ def create_connection(
         action="connection.create",
         entity_type="connection",
         entity_id=connection.id,
-        after={"provider": "simplefin"},  # never the URL or token
+        after={"provider": connection.provider},  # never the URL or token
     )
     return connection
 
@@ -92,12 +96,30 @@ def get_connection(session: Session, connection_id: uuid.UUID) -> Connection:
 
 
 def _fetches_today(session: Session, connection_id: uuid.UUID) -> int:
+    """The syncs the daily limit counts in the last 24 hours: archived
+    fetches, and for a Plaid link also the syncs that failed (#996): a
+    failed Plaid sync archives nothing, yet it called Plaid (``/item/get`` at
+    least) and wrote a ``sync.failed`` event."""
+    from purser.models import Event
+
     since = datetime.now(UTC) - timedelta(days=1)
-    return session.execute(
+    count: int = session.execute(
         select(func.count())
         .select_from(RawFetch)
         .where(RawFetch.connection_id == connection_id, RawFetch.fetched_at >= since)
     ).scalar_one()
+    connection = session.get(Connection, connection_id)
+    if connection is not None and connection.provider == plaid_provider.NAME:
+        count += session.execute(
+            select(func.count())
+            .select_from(Event)
+            .where(
+                Event.type == "sync.failed",
+                Event.entity_id == connection_id,
+                Event.at >= since,
+            )
+        ).scalar_one()
+    return count
 
 
 def _archive_payload(
@@ -106,10 +128,13 @@ def _archive_payload(
     """Archive a fetched payload verbatim in raw_fetches (append-only) before
     anything interprets it. content_hash is SHA-256 over the canonical
     (sort_keys) plaintext; payload_enc is Fernet over that same string, so
-    idempotency is independent of the key. Shared by sync and backfill."""
+    idempotency is independent of the key. Shared by sync and backfill.
+    ``source`` is the connection's provider: the provider that reads the
+    payload back (``envelope.load``, #688)."""
     canonical = json.dumps(payload, sort_keys=True)
     raw = RawFetch(
         connection_id=connection_id,
+        source=get_connection(session, connection_id).provider,
         content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
         payload_enc=crypto.encrypt(canonical),
     )
@@ -175,8 +200,22 @@ def sync_connection(
     committed — callers own the commit (and must commit to persist them).
     """
     connection = get_connection(session, connection_id)
+    # One daily limit for every provider, checked before the dispatch (#961):
+    # every sync appends a raw_fetches row no code path may trim, and Plaid
+    # rate-limits /item/get per Item. A Plaid sync archives one fetch, so 24
+    # fetches are 24 syncs.
     if _fetches_today(session, connection.id) >= simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
+        if connection.provider == plaid_provider.NAME:
+            raise FeedError(
+                f"Plaid sync limit reached ({simplefin.BRIDGE_MAX_FETCHES_PER_DAY} syncs/day "
+                "for this link); try later"
+            )
         raise FeedError("Bridge rate limit reached (24 fetches/day); try later")
+    if connection.provider == plaid_provider.NAME:
+        # Plaid's sync has its own shape: one bundle, no date window (#688).
+        return _sync_plaid(
+            session, connection=connection, actor_token_id=actor_token_id, client=client
+        )
 
     # The fetch window lives in the Bridge's frame, not the ledger day
     # (decision 105): imported rows are dated by their epoch's UTC date and the
@@ -193,16 +232,15 @@ def sync_connection(
     if pending_start is not None and pending_start < start:
         start = pending_start
 
-    if connection.access_url_enc is None:
+    if connection.credential_enc is None:
         raise FeedError("connection has no access URL to sync")
-    access_url = crypto.decrypt(connection.access_url_enc)
+    provider = providers.of_connection(connection)
+    access_url = provider.credential(connection)
 
     def _fetch(window_start: date, window_end: date | None) -> dict[str, Any]:
         try:
-            return simplefin.fetch_accounts(
-                access_url, start=window_start, end=window_end, client=client
-            )
-        except simplefin.SimpleFinError as exc:
+            return provider.fetch(access_url, start=window_start, end=window_end, client=client)
+        except provider.error as exc:
             connection.status = "error"
             events.emit(
                 session,
@@ -238,6 +276,9 @@ def sync_connection(
         )
     gap_stats: dict[str, int] = {}
     gap_raw_ids: list[str] = []
+    # Rows the sign-change guard saw on every page (#638): the person hears
+    # of them once per sync, summed per account, after the last page.
+    sign_changes: list[dict[str, str]] = []
     for gap_start, gap_end in gap_windows:
         if _fetches_today(session, connection.id) >= simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
             raise FeedError("Bridge rate limit reached (24 fetches/day); try later")
@@ -246,24 +287,40 @@ def sync_connection(
         gap_raw_ids.append(str(gap_raw.id))
         # A gap window is overlap territory, never widened: tail_before keeps
         # the importer's re-description check off it (#331).
-        for key, value in importer.import_fetch(
-            session, gap_raw, window_start=None, tail_before=overlap_start
-        ).items():
+        gap_import = importer.import_fetch(
+            session,
+            gap_raw,
+            window_start=None,
+            tail_before=overlap_start,
+            notify_sign_changes=False,
+        )
+        sign_changes.extend(gap_import["sign_changes"])
+        for key, value in gap_import.items():
             if isinstance(value, int):
                 gap_stats[key] = gap_stats.get(key, 0) + value
 
-    payload = _fetch(start, None)
+    fetched = _fetch(start, None)
 
-    raw = _archive_payload(session, connection.id, payload)
+    raw = _archive_payload(session, connection.id, fetched)
+    payload = provider.account_set(fetched)  # what every check below reads (#688)
 
-    stats = importer.import_fetch(session, raw, window_start=start, tail_before=overlap_start)
+    stats = importer.import_fetch(
+        session, raw, window_start=start, tail_before=overlap_start, notify_sign_changes=False
+    )
     redescribed = stats.pop("redescribed")
+    sign_changes.extend(stats.pop("sign_changes"))
+    if sign_changes:
+        from purser.feed import sign_changes as sign_change_alerts
+
+        sign_change_alerts.notify(session, sign_changes)
     # The sync's counts cover every page it fetched (#490): a first sync is
     # paged too, so counting only the final page would report its history as
     # nothing imported. Per-fetch account counts are not summed.
     for key, value in gap_stats.items():
         if key in stats and key not in _PER_FETCH_COUNTS:
             stats[key] += value
+        elif key == "split_backing_attached" and value:
+            stats[key] = value  # reported only when nonzero (#627)
     # Post-import, pre-audit: the check compares against the just-imported
     # ledger, and the audit lookup inside it must still see the PREVIOUS
     # sync's row (its observation block is the consecutive-sync gate memory).
@@ -324,6 +381,9 @@ def sync_connection(
             "overlap_start": overlap_start.isoformat(),
             **stats,
             **({"redescribed": redescribed} if redescribed else {}),
+            # Rows the bank re-sent with the opposite sign (#638), each with
+            # its account, date, original_id and whether it was skipped.
+            **({"sign_changes": sign_changes} if sign_changes else {}),
             **(
                 {
                     "gap_windows": len(gap_windows),
@@ -364,6 +424,258 @@ def sync_connection(
     return result
 
 
+def _sync_plaid(
+    session: Session,
+    *,
+    connection: Connection,
+    actor_token_id: uuid.UUID | None,
+    client: httpx.Client | None,
+) -> dict[str, Any]:
+    """One Plaid sync (#688 slice 1b, DESIGN §7.7): fetch one bundle
+    (``/item/get`` once, then the holdings; when they do not come, the
+    accounts from ``/accounts/get`` or from what Purser last knew, so they
+    stay listed and go stale), archive it as ONE raw fetch
+    before anything reads it, import it, then the same post-import checks a
+    SimpleFIN sync runs (drift, feed health, the true-up, the starting
+    balance) and the same ``connection.sync`` audit row.
+
+    Holdings and balances are as of now, so there is no window: the import
+    runs with ``window_start=None`` (nothing to reconcile: a Plaid account set
+    carries no rows in slice 1b), there are no gap pages and no outage
+    repair; the daily limit (24 syncs) is checked before the dispatch, as for
+    SimpleFIN (#961). A refusal that is no answer about the Item fails the
+    sync without archiving anything: rejected keys, unsendable keys, a
+    transport failure or an answer Purser cannot read (a body that is no JSON
+    object, a malformed error, a number out of the columns' range, #961) set
+    the status to ``error``; a rate limit (``/item/get`` is limited per Item)
+    backs off to the next sync and leaves the status alone. Either way
+    ``sync.failed`` is emitted, flushed and not committed, as for SimpleFIN.
+    An exception nothing words while the answer is archived, read or
+    imported fails it the same way, with nothing of it kept
+    (``_plaid_import_failed``)."""
+    from purser import starting_balance
+    from purser.feed import plaid, plaid_link, trueup
+
+    if connection.credential_enc is None or connection.status == "disabled":
+        raise FeedError("this Plaid link was removed; it no longer syncs")
+    from purser.models import PlaidItem
+
+    provider = providers.of_connection(connection)
+    credential = provider.credential(connection)
+    item_row = session.get(PlaidItem, connection.id)
+    try:
+        keys = plaid_link.keys()
+        if keys is None:
+            raise plaid.PlaidError(
+                plaid_provider.ITEM_GET,
+                status=None,
+                error_type="PURSER",
+                error_code="NO_PLAID_KEYS",
+            )
+        fetched_at = datetime.now(UTC)
+        bundle = plaid_provider.fetch_bundle(
+            keys,
+            credential,
+            fetched_at=fetched_at,
+            known=list(item_row.accounts or []) if item_row is not None else None,
+            transactions_window=plaid_transactions_window(item_row, fetched_at),
+            client=client,
+        )
+    except plaid.PlaidError as exc:
+        if not exc.rate_limited:
+            connection.status = "error"
+        events.emit(
+            session,
+            type_="sync.failed",
+            entity_type="connection",
+            entity_id=connection.id,
+            payload={
+                "error": str(exc),
+                "provider": plaid_provider.NAME,
+                **({"deferred": "rate_limited"} if exc.rate_limited else {}),
+            },
+        )
+        session.flush()
+        if exc.rate_limited:
+            raise FeedError(
+                f"Plaid asked Purser to slow down; the next sync tries again ({exc})"
+            ) from None
+        if exc.keys_rejected:
+            raise FeedError(f"Plaid refused the keys in Settings; check them ({exc})") from None
+        raise FeedError(f"sync failed: {exc}") from None
+
+    try:
+        # Archived, read and imported as one: an answer Purser cannot import
+        # leaves nothing half-written (the archive included, as for an
+        # answer it cannot read, #961) and fails the sync on the worded path.
+        with session.begin_nested():
+            raw = _archive_payload(session, connection.id, bundle)
+            payload = provider.account_set(bundle)
+            plaid_link.record_item_facts(session, connection, bundle)
+            # No vanished-pending sweep (window_start=None): Plaid's investment
+            # rows are never pending, and each is identified by Plaid's own id.
+            stats = importer.import_fetch(
+                session, raw, window_start=None, notify_sign_changes=False
+            )
+    except Exception as exc:
+        _plaid_import_failed(session, connection, item_row, bundle, fetched_at, exc)
+        raise FeedError(f"sync failed: {PLAID_IMPORT_FAILED}") from None
+    stats.pop("redescribed")
+    stats.pop("sign_changes")
+    drift_obs = drift.check_after_sync(
+        session, connection=connection, payload=payload, raw_fetch=raw
+    )
+    feed_health = health.check_after_sync(
+        session,
+        connection=connection,
+        payload=payload,
+        raw_fetch=raw,
+        today=clock.ledger_today(),
+        stale_days=appsettings.effective().feed_stale_days,
+        window_start=None,
+    )
+    true_ups = trueup.run_after_sync(
+        session,
+        connection=connection,
+        payload=payload,
+        raw_fetch=raw,
+        stale_days=appsettings.effective().feed_stale_days,
+    )
+    reseated = starting_balance.reseat_all(session, connection_id=connection.id)
+    connection.last_fetch_at = datetime.now(UTC)
+    connection.status = "warning" if envelope.needs_attention(payload) else "active"
+    issues = [issue.as_dict() for issue in envelope.issues(payload)]
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="connection.sync",
+        entity_type="connection",
+        entity_id=connection.id,
+        after={
+            "raw_fetch_id": str(raw.id),
+            "provider": plaid_provider.NAME,
+            "calls": [call["endpoint"] for call in bundle["calls"]],
+            **stats,
+            "errors": envelope.messages(payload),
+            "issues": issues,
+            "protocol_version": envelope.version(payload),
+            "balance_drift": drift_obs,
+            health.BLOCK_KEY: feed_health,
+            **({"balance_true_up": true_ups} if true_ups else {}),
+            **({"starting_balances": reseated} if reseated else {}),
+        },
+    )
+    result: dict[str, Any] = {
+        "raw_fetch_id": raw.id,
+        **stats,
+        "errors": envelope.messages(payload),
+        "issues": issues,
+    }
+    if plaid_link.history_pending(item_row, stats.get("investment_history")):
+        result["history_pending"] = True
+    adjusted = [t for t in true_ups if t["status"] == trueup.ADJUSTED]
+    if adjusted:
+        result["balance_true_ups"] = adjusted
+    return result
+
+
+# What a sync.failed event and the caller hear when a Plaid answer could not
+# be imported: Purser's own words, never the exception's or Plaid's text.
+PLAID_IMPORT_FAILED = (
+    "Purser could not import Plaid's answer; nothing from it was stored and the "
+    "investment history waits before it is asked again (the server log says why)"
+)
+
+
+def _plaid_import_failed(
+    session: Session,
+    connection: Connection,
+    item_row: Any,
+    bundle: dict[str, Any],
+    fetched_at: datetime,
+    exc: Exception,
+) -> None:
+    """The outer net under a Plaid sync's import (L1 of the 2026.12.0
+    review): an exception nothing words, raised while the answer was
+    archived, read or imported (its savepoint is rolled back). The sync
+    fails as a refused answer does: status ``error``, ``sync.failed`` in
+    Purser's words, the history backed off (the same answer would fail the
+    same way on the next sync while Plaid lists it; the holdings come
+    without it meanwhile). Never silent: the exception and its traceback
+    are logged at error level, and a database integrity error (a constraint
+    Purser's own code should never break) under its own message."""
+    from sqlalchemy.exc import IntegrityError
+
+    from purser.feed import plaid_link
+
+    if isinstance(exc, IntegrityError):
+        log.error(
+            "plaid sync refused by a database constraint (a bug in Purser's import)",
+            connection_id=str(connection.id),
+            error_class=type(exc).__name__,
+            exc_info=exc,
+        )
+    else:
+        log.error(
+            "plaid sync could not import the answer",
+            connection_id=str(connection.id),
+            error_class=type(exc).__name__,
+            exc_info=exc,
+        )
+    connection.status = "error"
+    asked_history = any(
+        call.get("endpoint") == plaid_provider.TRANSACTIONS_GET for call in bundle["calls"]
+    )
+    if item_row is not None and asked_history:
+        plaid_link.back_off_history(item_row, fetched_at)
+    events.emit(
+        session,
+        type_="sync.failed",
+        entity_type="connection",
+        entity_id=connection.id,
+        payload={"error": PLAID_IMPORT_FAILED, "provider": plaid_provider.NAME},
+    )
+    session.flush()
+
+
+def plaid_transactions_window(item_row: Any, fetched_at: datetime) -> tuple[date, date] | None:
+    """The window of investment transactions one Plaid sync asks for (#688
+    slice 2): the whole 24 months while ``history_pull_until`` lasts (seven
+    days after linking, or after an account of the Item is mapped) or until
+    a whole answer has ever come, since Plaid may still be gathering the
+    history and says so only by webhook, which a home install cannot
+    receive; afterwards the overlap behind the last whole answer. A polling
+    policy, never a statement that the history is whole. None while backing
+    off after answers that were not whole (``history_retry_after``)."""
+    end = fetched_at.astimezone(UTC).date()
+    whole = end - timedelta(days=plaid_provider.HISTORY_DAYS)
+    if (
+        item_row is not None
+        and item_row.history_retry_after is not None
+        and fetched_at < item_row.history_retry_after
+    ):
+        # The last answers were not whole: back off (no call this sync).
+        return None
+    if (
+        item_row is None
+        or item_row.transactions_through is None
+        or fetched_at < item_row.history_pull_until
+    ):
+        return whole, end
+    since = item_row.transactions_through.astimezone(UTC).date() - timedelta(
+        days=plaid_provider.OVERLAP_DAYS
+    )
+    return max(whole, since), end
+
+
+def _refuse_plaid(connection: Connection, what: str) -> None:
+    if connection.provider == plaid_provider.NAME:
+        raise FeedError(
+            f"a Plaid link has no {what}: its holdings and balances arrive with every sync"
+        )
+
+
 def pages(start: date, end: date) -> list[tuple[date, date]]:
     """``start``..``end`` (inclusive) in windows of at most
     ``BRIDGE_PAGE_DAYS`` days, oldest first, each overlapping the previous by
@@ -399,8 +711,9 @@ def _refetch_window(
     the summed import counts."""
     raws: list[RawFetch] = []
     totals: dict[str, Any] = {}
+    provider = providers.of_connection(connection)
     for page_start, page_end in pages(start, end):
-        payload = simplefin.fetch_accounts(
+        payload = provider.fetch(
             access_url,
             start=page_start,
             end=page_end + timedelta(days=1),  # end-date is exclusive in the protocol
@@ -465,6 +778,7 @@ def _repair_outages(
     if _fetches_today(session, connection.id) + needed > simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
         report["deferred"] = "rate_budget"
         return report
+    provider = providers.of_connection(connection)
     try:
         with session.begin_nested():
             raws, stats = _refetch_window(
@@ -476,7 +790,7 @@ def _repair_outages(
                 external_ids=external_ids,
                 client=client,
             )
-    except simplefin.SimpleFinError as exc:
+    except provider.error as exc:
         log.warning("gap repair fetch failed", connection_id=str(connection.id), error=str(exc))
         report["deferred"] = "fetch_error"
         return report
@@ -492,10 +806,14 @@ def _repair_outages(
                 "skipped_before_feed_start",
                 "skipped_masked_duplicate",
                 "skipped_redescribed",
+                "sign_changed",
+                "skipped_sign_changed",
                 "linked_trade_cash",
             )
         }
     )
+    if stats.get("split_backing_attached"):
+        report["split_backing_attached"] = stats["split_backing_attached"]
     return report
 
 
@@ -518,7 +836,8 @@ def refetch_connection(
     archive first, idempotent import. Never touches ``last_fetch_at``, the
     status or the backfill cursor."""
     connection = get_connection(session, connection_id)
-    if connection.access_url_enc is None:
+    _refuse_plaid(connection, "date-range refetch")
+    if connection.credential_enc is None:
         raise FeedError("connection has no access URL to fetch")
     # The user's dates are ledger days: "today" is the household's (#471).
     today = clock.ledger_today()
@@ -555,7 +874,8 @@ def refetch_connection(
             f"Bridge rate limit: this range needs {needed} fetch(es) and the day's "
             f"{simplefin.BRIDGE_MAX_FETCHES_PER_DAY} would be exceeded; try later"
         )
-    access_url = crypto.decrypt(connection.access_url_enc)
+    provider = providers.of_connection(connection)
+    access_url = provider.credential(connection)
     try:
         raws, stats = _refetch_window(
             session,
@@ -566,7 +886,7 @@ def refetch_connection(
             external_ids=sorted(str(a.external_id) for a in chosen),
             client=client,
         )
-    except simplefin.SimpleFinError as exc:
+    except provider.error as exc:
         raise FeedError(f"refetch failed: {exc}") from exc
     raw = raws[-1]
     result: dict[str, Any] = {
@@ -583,9 +903,16 @@ def refetch_connection(
                 "skipped_before_feed_start",
                 "skipped_masked_duplicate",
                 "skipped_redescribed",
+                "sign_changed",
+                "skipped_sign_changed",
                 "linked_trade_cash",
             )
         },
+        **(
+            {"split_backing_attached": stats["split_backing_attached"]}
+            if stats.get("split_backing_attached")
+            else {}
+        ),
     }
     from purser import starting_balance
 
@@ -684,6 +1011,7 @@ def backfill_connection(
     SimpleFinError — partial result, cursor kept, status untouched).
     """
     connection = get_connection(session, connection_id)
+    _refuse_plaid(connection, "older history to backfill in this version")
 
     if connection.backfill_complete:
         return {
@@ -695,14 +1023,17 @@ def backfill_connection(
             "skipped_before_feed_start": 0,
             "skipped_masked_duplicate": 0,
             "skipped_redescribed": 0,
+            "sign_changed": 0,
+            "skipped_sign_changed": 0,
             "linked_trade_cash": 0,
+            "split_backing_attached": 0,
             "empty_windows": 0,
             "backfill_complete": True,
             "stopped_because": "complete",
             "qif_overlap": {},
         }
 
-    if connection.access_url_enc is None:
+    if connection.credential_enc is None:
         raise FeedError("connection has no access URL to backfill")
 
     cursor = connection.backfill_cursor
@@ -727,7 +1058,8 @@ def backfill_connection(
         )
     n = min(requested, budget)
 
-    access_url = crypto.decrypt(connection.access_url_enc)
+    provider = providers.of_connection(connection)
+    access_url = provider.credential(connection)
     floor = target_date or date.min
 
     windows_fetched = 0
@@ -736,7 +1068,10 @@ def backfill_connection(
     skipped_before_feed_start = 0
     skipped_masked_duplicate = 0
     skipped_redescribed = 0
+    sign_changed = 0
+    skipped_sign_changed = 0
     linked_trade_cash = 0
+    split_backing_attached = 0
     empty_windows = 0
     empty_streak = 0
     coverage_start: date | None = None
@@ -749,7 +1084,7 @@ def backfill_connection(
         end = cursor + timedelta(days=BACKFILL_WINDOW_OVERLAP_DAYS)
         start = max(end - timedelta(days=simplefin.BRIDGE_PAGE_DAYS), floor)
         try:
-            payload = simplefin.fetch_accounts(
+            payload = provider.fetch(
                 access_url,
                 start=start,
                 end=end,
@@ -757,7 +1092,7 @@ def backfill_connection(
                 accounts=accounts,
                 client=client,
             )
-        except simplefin.SimpleFinError:
+        except provider.error:
             # Partial result: keep the cursor where it is, do NOT raise, touch
             # status, emit an event, or move last_fetch_at.
             stopped_because = "fetch_error"
@@ -770,7 +1105,10 @@ def backfill_connection(
         skipped_before_feed_start += stats["skipped_before_feed_start"]
         skipped_masked_duplicate += stats["skipped_masked_duplicate"]
         skipped_redescribed += stats["skipped_redescribed"]
+        sign_changed += stats["sign_changed"]
+        skipped_sign_changed += stats["skipped_sign_changed"]
         linked_trade_cash += stats["linked_trade_cash"]
+        split_backing_attached += stats.get("split_backing_attached", 0)
 
         windows_fetched += 1
         if coverage_end is None:
@@ -782,7 +1120,7 @@ def backfill_connection(
 
         payload_txns = sum(
             len(sf_account.get("transactions", []) or [])
-            for sf_account in payload.get("accounts", [])
+            for sf_account in provider.account_set(payload).get("accounts", [])
         )
         if payload_txns == 0:
             empty_windows += 1
@@ -816,7 +1154,10 @@ def backfill_connection(
         "skipped_before_feed_start": skipped_before_feed_start,
         "skipped_masked_duplicate": skipped_masked_duplicate,
         "skipped_redescribed": skipped_redescribed,
+        "sign_changed": sign_changed,
+        "skipped_sign_changed": skipped_sign_changed,
         "linked_trade_cash": linked_trade_cash,
+        "split_backing_attached": split_backing_attached,
         "empty_windows": empty_windows,
         "backfill_complete": connection.backfill_complete,
         "stopped_because": stopped_because,
@@ -995,7 +1336,7 @@ def discover_accounts(session: Session, connection_id: uuid.UUID) -> list[dict[s
         raise FeedError("no fetches yet; sync the connection first")
 
     blocks = drift.recent_blocks(session, connection.id)  # basis history, read once
-    payload = crypto.decrypt_json(latest.payload_enc)
+    payload = envelope.load(latest)
     ambiguous = envelope.duplicate_account_ids(payload)
     ignored = ignored_external_ids(session, connection.id)
     # What the map form starts from (decision 126): one proposal per account
@@ -1042,6 +1383,15 @@ def discover_accounts(session: Session, connection_id: uuid.UUID) -> list[dict[s
                 "drift_basis": comp.basis if comp else None,
                 "drift_basis_pinned": comp.pinned if comp else False,
                 "drift_basis_learned": comp.learned_basis if comp else None,
+                # A provider that states the account number's last characters
+                # apart from the name (Plaid, #961); the route keeps it for an
+                # administrator's own browser sign-in. A SimpleFIN account has
+                # none, and its row is unchanged.
+                **(
+                    {"mask": sf_account[plaid_provider.MASK]}
+                    if sf_account.get(plaid_provider.MASK)
+                    else {}
+                ),
             }
         )
     return discovered
@@ -1090,7 +1440,7 @@ def set_ignored(
     row."""
     connection = get_connection(session, connection_id)
     latest = latest_sync_fetch(session, connection.id)
-    payload = crypto.decrypt_json(latest.payload_enc) if latest else {}
+    payload = envelope.load(latest) if latest else {}
     delivered = next(
         (
             a
@@ -1256,6 +1606,12 @@ def map_account(
         after={"external_id": external_id, "connection_id": str(connection.id)},
     )
 
+    if connection.provider == plaid_provider.NAME:
+        # The account's investment history may lie beyond the latest fetch's
+        # window: the next week's syncs ask for the whole of it (#688).
+        from purser.feed import plaid_link
+
+        plaid_link.extend_history_pull(session, connection.id)
     # The latest sync's every page (#490), oldest first: its older pages are
     # gap windows (no pending reconciliation), its final page as before.
     for gap_raw in latest_sync_gap_fetches(session, connection.id):
@@ -1290,7 +1646,7 @@ def connection_health(session: Session) -> list[dict[str, Any]]:
     out = []
     for c in rows:
         latest = latest_sync_fetch(session, c.id)
-        payload = crypto.decrypt_json(latest.payload_enc) if latest else {}
+        payload = envelope.load(latest) if latest else {}
         out.append(
             {
                 "id": c.id,

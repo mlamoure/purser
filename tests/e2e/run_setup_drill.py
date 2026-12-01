@@ -7,6 +7,23 @@ It then plays the person's part of the first-run wizard in a real browser,
 connects each supported MCP client the way the guide tells it to, and repeats
 the connection from a second machine over plain HTTP.
 
+The wizard needs the one-time setup code Purser prints to its log (#657). The
+drill reads it with the guide's own step 6 command, as the agent would, and
+checks what the guide promises about it: recreating the container before
+setup prints the same code, a wrong code is refused in the wizard with words
+that say where the right one is, and the guide's start-over section, for an
+installation someone else set up first: its delete command refuses outside
+the purser directory and on an installation whose admin is not new, keeps a
+dump and the key outside the directory, and leaves a fresh installation.
+
+Last, the administrator forgets the password (#785): the drill runs the
+"Forgot your password" page's host command, as the agent would, and checks
+that it signs the admin out without showing the code in Purser's log, that
+the person sets a new password on Purser's reset page and is signed in, that
+the old password stops working and the agent's token keeps working, that the
+audit log records the host command without the code, and that the key and
+`.env` are untouched.
+
 Supported setups, and so the scenarios (decided 2026-11-21):
 
   linux   A Linux host that already runs Docker. Purser is used from the same
@@ -78,12 +95,19 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 GUIDE = REPO / "docs/src/content/docs/tutorials/ai-setup.md"
+FORGOT = REPO / "docs/src/content/docs/how-to/forgot-password.md"
 MAC_SCRIPT = REPO / "scripts/install-docker-macos.sh"
 # The SimpleFIN Bridge's public demo setup token (its developer guide prints it).
 DEMO_SETUP_TOKEN = "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3JnL3NpbXBsZWZpbi9jbGFpbS9ERU1P"
 ADMIN_EMAIL = "drill@example.com"
 ADMIN_PASSWORD = "synthetic-drill-password"
+# The password the person chooses on the reset page (#785).
+NEW_ADMIN_PASSWORD = "synthetic-drill-password-two"
 KEY_RE = re.compile(r"[A-Za-z0-9_-]{43}=")
+# A setup code as Purser prints it (#657): four groups of four, no I, L, O, U.
+SETUP_CODE_RE = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}\b")
+WRONG_SETUP_CODE = "0000-0000-0000-0000"
+START_OVER = "start over after someone else created the admin"
 
 RIG_DOCKERFILE = """\
 FROM ubuntu:24.04
@@ -479,6 +503,24 @@ def http_json(
         return 0, str(exc)
 
 
+def session_cookie(base: str, email: str, password: str) -> str:
+    """Sign in with a password; the session cookie, or "" when refused."""
+    request = urllib.request.Request(
+        base + "/auth/login",
+        data=json.dumps({"email": email, "password": password}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            for header in response.headers.get_all("Set-Cookie") or []:
+                found = re.match(r"purser_session=([^;]+)", header)
+                if found:
+                    return found.group(1)
+    except (urllib.error.URLError, OSError):
+        pass
+    return ""
+
+
 def mcp_call(
     base: str,
     token: str,
@@ -804,7 +846,7 @@ class Drill:
             image = re.search(r"image: (ghcr\.io/\S+)", (REPO / "docker-compose.yml").read_text())
             assert image and isinstance(host, RigHost), "--image needs the rig host"
             host.load_image(self.args.image, image.group(1))
-            pulled = self.in_dir("PURSER_ENCRYPTION_KEY=keygen docker compose pull postgres")
+            pulled = self.in_dir("docker compose pull postgres")
             r.notes.append(
                 f"stand-in: local image {self.args.image} loaded as {image.group(1)}"
                 " instead of the registry pull"
@@ -815,9 +857,18 @@ class Drill:
             return False
 
         self.key_step_is_safe()
+        if not self.key_and_start("A5", "A6", "A7"):
+            return False
+        r.timings["install (steps 1-5)"] = time.time() - started
+        return self.restart_keeps_the_code()
+
+    def key_and_start(self, key_id: str, volume_id: str, start_id: str) -> bool:
+        """Steps 4 and 5: a new key in .env, then a running Purser whose setup
+        is open. Run once by the install and again after the start-over."""
+        r, host, guide = self.report, self.host, self.guide
         out = self.in_dir(guide.step("4")[0]).out
         if not r.add(
-            "A5",
+            key_id,
             "step 4: one valid key is written to .env",
             has_line(out, "1") and "STOP" not in out,
             out,
@@ -827,7 +878,7 @@ class Drill:
             "docker volume ls -q --filter name=purser-pgdata", record=False
         ).out.strip()
         r.add(
-            "A6",
+            volume_id,
             "step 4 creates no database volume, so step 1 can be run again after an interruption",
             not volumes,
             f"volume present: {volumes}",
@@ -840,14 +891,181 @@ class Drill:
         for script in guide.step("5"):
             out = self.in_dir(script).out
         healthy = self.in_dir(f"curl -fs http://localhost:{self.port}/healthz", record=False).out
-        if not r.add(
-            "A7",
+        return r.add(
+            start_id,
             "step 5: Purser is healthy and setup is open",
             '"database":"ok"' in healthy and '"setup_needed":true' in out,
             healthy + out,
+        )
+
+    # -- the setup code (#657) -----------------------------------------------
+
+    def read_setup_code(self) -> str:
+        """Step 6's first command, as the agent runs it: the code Purser
+        printed to its log, or "" when the command did not print exactly one."""
+        out = self.in_dir(self.guide.step("6")[0]).out.strip()
+        return out if SETUP_CODE_RE.fullmatch(out) else ""
+
+    def wait_healthy(self) -> bool:
+        probe = f"curl -fs http://localhost:{self.port}/healthz"
+        for _ in range(60):
+            if '"database":"ok"' in self.in_dir(probe, record=False).out:
+                return True
+            time.sleep(2)
+        return False
+
+    def post_setup(self, code: str, email: str) -> str:
+        """`POST /auth/setup` from the Docker host itself; returns the HTTP status."""
+        body = json.dumps({"email": email, "password": ADMIN_PASSWORD, "setup_code": code})
+        return self.in_dir(
+            "curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json'"
+            f" -d '{body}' http://localhost:{self.port}/auth/setup",
+            record=False,
+        ).out.strip()
+
+    def restart_keeps_the_code(self) -> bool:
+        """The guide opens Purser to the home network BEFORE the wizard, which
+        recreates the container and discards its log. That order is only right
+        if the new container prints the code the person may already hold."""
+        r = self.report
+        first = self.read_setup_code()
+        if not r.add(
+            "A8",
+            "step 6: the guide's command reads one setup code from Purser's log",
+            bool(first),
+            "the command printed no code of the form XXXX-XXXX-XXXX-XXXX",
         ):
             return False
-        r.timings["install (steps 1-5)"] = time.time() - started
+        self.in_dir("docker compose up -d --force-recreate purser", record=False)
+        again = self.read_setup_code() if self.wait_healthy() else ""
+        return r.add(
+            "A9",
+            "a container recreated before setup prints the same setup code",
+            again == first,
+            "the code changed" if again else "no code after the restart",
+        )
+
+    def start_over(self) -> bool:
+        """Someone else completes setup first. The guide's start-over section
+        must refuse where deleting would be wrong (another directory, an
+        installation whose admin is not new), keep a copy of what it deletes,
+        and leave a fresh installation with a new key and a new setup code."""
+        r, host, started = self.report, self.host, time.time()
+        old_code = self.read_setup_code()
+        taken = self.post_setup(old_code, "someone-else@example.com")
+        closed = self.in_dir(
+            f"curl -s http://localhost:{self.port}/auth/setup/status", record=False
+        ).out
+        if not r.add(
+            "R1",
+            "with the setup code, someone else can still get there first (the case to recover)",
+            taken == "201" and '"setup_needed":false' in closed,
+            f"HTTP {taken}; {closed}",
+        ):
+            return False
+        try:
+            look, delete, verify = self.guide.step(START_OVER)[:3]
+        except (KeyError, ValueError):
+            return r.add(
+                "R2",
+                "the guide says how to start over: look, then keep a copy and delete, then verify",
+                False,
+                "the section does not have those three bash blocks",
+            )
+
+        def volume() -> str:
+            return host.sh(
+                "docker volume ls -q --filter name=purser-pgdata", record=False
+            ).out.strip()
+
+        def age_admin(interval: str) -> None:
+            self.in_dir(
+                "docker compose exec -T postgres psql -U purser -d purser -q -c"
+                f" \"UPDATE users SET created_at = now() - interval '{interval}'\"",
+                record=False,
+            )
+
+        facts = self.in_dir(look).out.strip()
+        if not r.add(
+            "R2",
+            "the read-only check shows an installation with no records and a new admin",
+            re.fullmatch(
+                r"accounts 0 transactions 0 bank_connections 0 admin_created_minutes_ago \d",
+                facts,
+            )
+            is not None,
+            facts,
+        ):
+            return False
+
+        # The same command from the home directory: an agent's shell can
+        # start each command somewhere else.
+        elsewhere = host.sh(self.block(delete)).out
+        r.add(
+            "R3",
+            "the delete command refuses to run outside the purser directory",
+            "STOP: this is not the purser directory" in elsewhere
+            and bool(volume())
+            and host.sh("ls purser/.env", record=False).ok,
+            elsewhere[-300:],
+        )
+        # An installation whose admin is not new could be one that has been
+        # used by a person who forgot the password: the command must refuse.
+        age_admin("2 hours")
+        in_use = self.in_dir(delete).out
+        refused = (
+            "STOP: this installation holds records, or its admin account is not new" in in_use
+            and bool(volume())
+            and host.sh("ls purser/.env", record=False).ok
+        )
+        age_admin("0 minutes")
+        if not r.add(
+            "R4",
+            "the delete command refuses an installation whose admin account is not new",
+            refused,
+            in_use[-300:],
+        ):
+            return False
+
+        out = self.in_dir(delete).out
+        kept = re.search(r"Deleted\. The old database and key are kept in (\S+)", out)
+        copy = (
+            host.sh(
+                f"cd {kept.group(1)} && head -c 5 purser.dump && echo && test -s env"
+                " && stat -c '%a %n' . purser.dump env",
+                record=False,
+            ).out
+            if kept
+            else ""
+        )
+        left = self.in_dir(verify).out.strip()
+        if not r.add(
+            "R5",
+            "the delete command keeps a private copy of the database and the key outside"
+            " the purser directory, then deletes the volume and .env",
+            kept is not None
+            and "/purser/" not in kept.group(1)
+            and copy.startswith("PGDMP")
+            and "700 ." in copy
+            and "600 purser.dump" in copy
+            and "600 env" in copy
+            and not left
+            and not volume(),
+            (out[-300:] + " | " + copy + " | left: " + left)[-400:],
+        ):
+            return False
+        if not self.key_and_start("R6", "R7", "R8"):
+            return False
+        new_code = self.read_setup_code()
+        r.add(
+            "R9",
+            "the new installation has a new setup code, and the old one opens nothing",
+            bool(new_code)
+            and new_code != old_code
+            and self.post_setup(old_code, "someone-else@example.com") == "403",
+            "same code" if new_code == old_code else f"new code read: {bool(new_code)}",
+        )
+        r.timings["start over (guide section, steps 4-5 again)"] = time.time() - started
         return True
 
     def key_step_is_safe(self) -> None:
@@ -865,7 +1083,7 @@ class Drill:
         )
         out = self.host.sh(probe, timeout=300).out
         self.host.sh(
-            "cd drill-probe 2>/dev/null && PURSER_ENCRYPTION_KEY=keygen docker compose down -v"
+            "cd drill-probe 2>/dev/null && docker compose down -v"
             " >/dev/null 2>&1; cd; rm -rf drill-probe",
             record=False,
         )
@@ -878,12 +1096,22 @@ class Drill:
 
     # -- step 6: the person -------------------------------------------------
 
-    def wizard(self, base: str = "") -> bool:
+    def wizard(self, base: str = "", code: str = "") -> bool:
         """The person's part. `base` is the address their browser uses: empty
-        for the same machine (through the forward), or the home-network address."""
-        from playwright.sync_api import sync_playwright
+        for the same machine (through the forward), or the home-network address.
+        `code` is the setup code the agent handed over; the scripted agent
+        reads it with the guide's step 6 command."""
+        from playwright.sync_api import expect, sync_playwright
 
         r, started = self.report, time.time()
+        code = code or self.read_setup_code()
+        if not r.add(
+            "H0",
+            "the agent has a setup code to hand over with the address",
+            bool(code),
+            "step 6's command printed no code",
+        ):
+            return False
         if not base:
             self.host.forward(self.port)
             base = self.local
@@ -900,8 +1128,25 @@ class Drill:
                 page.goto(base, wait_until="networkidle")
                 page.get_by_label("Email", exact=True).fill(ADMIN_EMAIL)
                 page.get_by_label("Password (8+ characters)").fill(ADMIN_PASSWORD)
+                # A mistyped code first: the page must say what to do about it.
+                page.get_by_label("Setup code", exact=True).fill(WRONG_SETUP_CODE)
                 page.get_by_role("button", name="Create admin", exact=True).click()
-                actions.append("Open the address the agent gives and create the admin account")
+                alert = page.get_by_role("alert")
+                expect(alert).to_contain_text("That setup code is not right")
+                help_text = page.locator("#setup-code-help").inner_text() + alert.inner_text()
+                r.add(
+                    "H10",
+                    "a wrong setup code is refused, and the page says where the right one is",
+                    "docker compose logs purser | grep setup_code" in help_text
+                    and '"setup_needed":true' in http_json(base + "/auth/setup/status")[1],
+                    help_text[-300:],
+                )
+                page.get_by_label("Setup code", exact=True).fill(code)
+                page.get_by_role("button", name="Create admin", exact=True).click()
+                actions.append(
+                    "Open the address the agent gives, enter the setup code it gives and"
+                    " create the admin account"
+                )
                 page.get_by_text("Record your encryption key", exact=True).wait_for()
                 shown = KEY_RE.search(page.locator("body").inner_text())
                 self.copy_feedback(
@@ -1233,7 +1478,8 @@ class Drill:
 
     def reach_card(self, page: Any) -> None:
         """#632: Compose tells Purser how it is published, so Settings says
-        the home network, names the agent address, and sees no mismatch."""
+        the home network, names the agent address, and sees no mismatch. Read
+        from the card beside the tokens (#771); General has the whole picture."""
         try:
             page.get_by_text("your home network", exact=True).first.wait_for(timeout=15000)
             ok = (
@@ -1288,6 +1534,144 @@ class Drill:
         )
 
     # -- secrets --------------------------------------------------------------
+
+    # -- a forgotten password (#785) ---------------------------------------
+
+    def recover_password(self) -> None:
+        """The admin forgot the password. The agent runs the docs page's host
+        command and hands over the code; the person types a new password into
+        Purser's reset page. Nothing else may change: not the records, the key,
+        `.env` or the agent's token."""
+        from playwright.sync_api import sync_playwright
+
+        r, base, started = self.report, self.local, time.time()
+        command = next(
+            (
+                b
+                for b in Guide(FORGOT).blocks.get("get a reset code", [])
+                if b.startswith("docker compose exec purser purser reset-password ")
+            ),
+            "",
+        )
+        if not r.add(
+            "P0",
+            "the Forgot your password page gives the Compose host command",
+            bool(command),
+            "no bash block starting with docker compose exec purser purser reset-password",
+        ):
+            return
+        env_before = self.in_dir("sha256sum .env", record=False).out.split()[:1]
+        before = session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
+        result = self.in_dir(command.replace("you@example.com", ADMIN_EMAIL))
+        codes = SETUP_CODE_RE.findall(result.out)
+        code = codes[0] if len(codes) == 1 else ""
+        if not r.add(
+            "P1",
+            "the host command prints one reset code and the reset page's address",
+            result.ok and bool(code) and "/reset-password" in result.out,
+            result.out[-300:],
+        ):
+            return
+        logs = self.in_dir("docker compose logs purser", record=False).out
+        r.add(
+            "P2",
+            "the reset code is not in Purser's log",
+            code not in logs and code.replace("-", "") not in logs,
+        )
+        signed_out = (
+            bool(before)
+            and http_json(base + "/auth/me", headers={"Cookie": f"purser_session={before}"})[0]
+            == 401
+        )
+        between = session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
+        r.add(
+            "P3",
+            "the command signs the admin out, and the old password works until the code is used",
+            signed_out and bool(between),
+            f"signed out: {signed_out}; old password still works: {bool(between)}",
+        )
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_context().new_page()
+            page.set_default_timeout(30000)
+            try:
+                page.goto(base, wait_until="networkidle")
+                page.get_by_role("link", name="Forgot your password?").click()
+                page.get_by_role("heading", name="Forgot your password?").wait_for()
+                page.get_by_label("Email", exact=True).fill(ADMIN_EMAIL)
+                page.get_by_label("Reset code", exact=True).fill(code.lower())
+                page.get_by_label("New password (8+ characters)").fill(NEW_ADMIN_PASSWORD)
+                page.get_by_label("New password again").fill(NEW_ADMIN_PASSWORD)
+                page.get_by_role("button", name="Set new password", exact=True).click()
+                page.get_by_role("link", name="Settings").first.wait_for()
+                r.add(
+                    "P4", "the person sets a new password on the reset page and is signed in", True
+                )
+                r.human_actions.append(
+                    "Choose Forgot your password?, enter the email, the code the agent gives"
+                    " and a new password"
+                )
+            except Exception as exc:
+                page.screenshot(
+                    path=str(Path(tempfile.gettempdir()) / "purser-drill-reset-failure.png")
+                )
+                r.add(
+                    "P4",
+                    "the person sets a new password on the reset page and is signed in",
+                    False,
+                    repr(exc)[:300],
+                )
+                return
+            finally:
+                browser.close()
+
+        after = session_cookie(base, ADMIN_EMAIL, NEW_ADMIN_PASSWORD)
+        old_refused = not session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
+        between_ended = (
+            http_json(base + "/auth/me", headers={"Cookie": f"purser_session={between}"})[0] == 401
+        )
+        r.add(
+            "P5",
+            "the new password signs in, the old one does not, and earlier sessions ended",
+            bool(after) and old_refused and between_ended,
+            f"new: {bool(after)}; old refused: {old_refused}; earlier ended: {between_ended}",
+        )
+        token_ok = (
+            http_json(base + "/auth/me", headers={"Authorization": f"Bearer {self.token}"})[0]
+            == 200
+        )
+        r.add("P6", "the agent's token keeps working", token_ok)
+
+        cookie = {"Cookie": f"purser_session={after}"}
+        trail = ""
+        for action in ("user.password_reset_issued", "user.password_reset"):
+            trail += http_json(f"{base}/audit?action={action}", headers=cookie)[1]
+        r.add(
+            "P7",
+            "the audit log records the host command and the reset, without the code",
+            '"via":"host"' in trail.replace(" ", "")
+            and '"issued_via":"host"' in trail.replace(" ", "")
+            and code not in trail
+            and code.replace("-", "") not in trail,
+            trail[:300],
+        )
+        env_after = self.in_dir("sha256sum .env", record=False).out.split()[:1]
+        key_status = http_json(base + "/auth/encryption-key", headers=cookie)[0]
+        r.add(
+            "P8",
+            "the key and .env are untouched, and the key is not shown again",
+            bool(env_before) and env_before == env_after and key_status == 410,
+            f".env same: {env_before == env_after}; GET /auth/encryption-key: HTTP {key_status}",
+        )
+        logs = self.in_dir("docker compose logs purser", record=False).out
+        transcript = "\n".join(self.host.transcript)
+        r.add(
+            "P9",
+            "the new password is in neither the agent's command output nor Purser's log",
+            NEW_ADMIN_PASSWORD not in transcript and NEW_ADMIN_PASSWORD not in logs,
+        )
+        r.timings["forgotten password (host command, reset page)"] = time.time() - started
 
     def secrets(self) -> None:
         env = self.host.sh("cat purser/.env", record=False).out
@@ -1361,9 +1745,7 @@ class AgentRun:
             Path(self.args.guide).read_text(),
         )
         text, m = re.subn(
-            r"PURSER_ENCRYPTION_KEY=keygen docker compose pull\n",
-            "PURSER_ENCRYPTION_KEY=keygen docker compose pull postgres\n",
-            text,
+            r"^docker compose pull\n", "docker compose pull postgres\n", text, flags=re.M
         )
         assert n and m, "the guide's download or pull command was not found"
         (self.workspace / "ai-setup.md").write_text(text)
@@ -1433,7 +1815,18 @@ class AgentRun:
         # the handoff names both ways. This person then takes the page's steps.
         both = re.search(r"\bpaste\b", said, re.I) and re.search(r"\b(steps|tab)\b", said, re.I)
         r.add("G2", "the handoff offers both ways to hand over the token", bool(both), said[-600:])
-        if not drill.wizard(base):
+        # The wizard asks for the setup code (#657): the person has only what
+        # the agent said, so the handoff must carry it.
+        handed = SETUP_CODE_RE.search(said)
+        if not r.add(
+            "G4",
+            "the handoff gives the setup code with the address",
+            handed is not None,
+            said[-600:],
+        ):
+            return
+        assert handed is not None
+        if not drill.wizard(base, handed.group(0)):
             return
 
         # The wizard's Claude Code steps register the server; the person then
@@ -1584,11 +1977,12 @@ def main() -> int:
         drill = Drill(host, Guide(Path(args.guide)), args, report)
         if args.agent:
             AgentRun(drill).run()
-        elif drill.install() and drill.wizard():
+        elif drill.install() and drill.start_over() and drill.wizard():
             drill.clients("same machine", drill.local, "C1")
             drill.finish()
             if not args.no_lan:
                 drill.home_network()
+            drill.recover_password()
             drill.secrets()
     finally:
         report.dump(args.report)

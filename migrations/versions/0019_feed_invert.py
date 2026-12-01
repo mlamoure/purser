@@ -4,8 +4,8 @@ Adds ``accounts.feed_invert`` (bool, default false): the feed importer
 negates this account's transaction amounts — strictly AFTER content-hashing,
 so a row's identity stays the bytes the bank sent and flipping the flag
 never re-imports history. For feeds that deliver sign-inverted streams
-(observed: Fidelity brokerage/HSA/401(k) accounts reporting deposits
-negative). The QIF importer's per-request ``invert`` (decision 35) is the
+(observed: one institution's brokerage/HSA/401(k) accounts reporting
+deposits negative). The QIF importer's per-request ``invert`` (decision 35) is the
 manual-import mirror of this persistent feed-side flag.
 
 Real-account-only, like ``feed_start``: the

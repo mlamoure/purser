@@ -42,7 +42,7 @@ from tests.test_schedules import (  # noqa: F401 (fixture re-export)
     with_card,
 )
 
-CARD = "liabilities.citicard"
+CARD = "liabilities.card"
 
 
 def _instances(client: TestClient, schedule_id: str) -> list[dict[str, Any]]:
@@ -69,7 +69,12 @@ def _statement_rows(engine: Engine) -> dict[str, Any]:
 
 
 def _card_schedule(
-    client: TestClient, *, rrule: str, dtstart: date, card: str = CARD, name: str = "Citi payment"
+    client: TestClient,
+    *,
+    rrule: str,
+    dtstart: date,
+    card: str = CARD,
+    name: str = "Example Card payment",
 ) -> str:
     resp = client.post(
         "/schedules",
@@ -369,8 +374,8 @@ class TestRecordStatement:
                 account_path="assets.checking",
                 amount="-300.00",
                 on=today(),
-                payee="Citi Autopay",
-                description="CITI AUTOPAY",
+                payee="Example Autopay",
+                description="EXAMPLE AUTOPAY",
                 status="pending",
             )
             live = {i["occurrence_date"]: i for i in _instances(client, sid)}[slot]
@@ -483,7 +488,7 @@ def test_the_exact_statement_lets_the_card_payment_vouch_for_its_bank_pair(
             to_account_ref=CARD,
             amount=Decimal("412.33"),
             date=date(2026, 6, 20),
-            description="Citi payment",
+            description="Example Card payment",
             requested_status=core.Status.EXPECTED,
             origin=core.Origin.RULE,
             token=None,
@@ -641,13 +646,13 @@ class TestStatementInvariants:
 def _mcp_card(client: TestClient, *, owed: str = "412.00") -> tuple[str, list[dict[str, Any]]]:
     resp = client.post(
         "/accounts",
-        json={"name": "Amex Platinum", "type": "credit_card", "path": "liabilities.amex"},
+        json={"name": "Rewards Card", "type": "credit_card", "path": "liabilities.rewards"},
     )
     assert resp.status_code == 201, resp.text
     client.post(
         "/transactions",
         json={
-            "account": "liabilities.amex",
+            "account": "liabilities.rewards",
             "category": "expenses.groceries",
             "amount": f"-{owed}",
             "date": today().isoformat(),
@@ -657,9 +662,9 @@ def _mcp_card(client: TestClient, *, owed: str = "412.00") -> tuple[str, list[di
     created = client.post(
         "/schedules",
         json={
-            "name": "Amex payment",
+            "name": "Rewards Card payment",
             "account": "assets.checking",
-            "counterparty_account": "liabilities.amex",
+            "counterparty_account": "liabilities.rewards",
             "rrule": "FREQ=WEEKLY",
             "dtstart": (today() + timedelta(days=2)).isoformat(),
             "amount_type": "estimated",
@@ -679,7 +684,7 @@ class TestMcp:
         closed = (today() - timedelta(days=21)).isoformat()
         args = {
             "statement_balance": "347.00",
-            "account": "liabilities.amex",
+            "account": "liabilities.rewards",
             "due_date": due,
             "statement_date": closed,
         }
@@ -693,7 +698,7 @@ class TestMcp:
         )
         assert recorded == {
             "transaction_id": first["transaction_id"],
-            "schedule": "Amex payment",
+            "schedule": "Rewards Card payment",
             "date": first["date"],
             "amount": "-347.0000",
             "previous_amount": "-412.0000",
@@ -744,7 +749,7 @@ class TestMcp:
                     "record_statement_balance",
                     {
                         "statement_balance": "347.00",
-                        "account": "liabilities.amex",
+                        "account": "liabilities.rewards",
                         "due_date": first["date"],
                     },
                 ),

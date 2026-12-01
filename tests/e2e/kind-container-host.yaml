@@ -1,0 +1,15 @@
+# For `run_helm_drill.py --kind-config` on a Docker host that is itself a
+# container (an LXC, say). Such a host has no /dev/kmsg, which the kubelet
+# opens for its out-of-memory watcher, so the node never becomes ready; give
+# it /dev/null there. A normal host or VM does not need this file.
+#
+# If kube-proxy then fails with "too many open files", the kernel's
+# fs.inotify.max_user_instances is too low for the host's containers (the
+# default is 128): raise it on the machine that owns the kernel.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: /dev/null
+        containerPath: /dev/kmsg

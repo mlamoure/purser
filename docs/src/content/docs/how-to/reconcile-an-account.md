@@ -132,6 +132,10 @@ rejected.
   as it is, accept it (`POST /transactions/{id}/accept-adjustment`, MCP
   `accept_reconciliation_adjustment`). Either way the account balance does
   not change. A hand-valued asset's change in value never needs review.
+  The category is the one for every balance correction, and it is **never
+  spending or income**: no spending total or budget counts it, and reports
+  show it on its own line (see
+  [Categories](../../explanation/categories/#balance-adjustments)).
 - **A clean reconcile too.** When the ledger already matches, nothing is
   posted, and the reconciliation is still recorded with an adjustment of 0.
 - **The marker.** The account's `reconciled_through` moves to the statement
@@ -165,6 +169,17 @@ the reconciliation reads `in_balance` again. If it is real, the adjustment
 posted at the time was probably standing in for it. Reconcile the next
 statement: its adjustment nets the difference out, and the older
 reconciliation stays visible as out of balance.
+
+### Undo an adjustment you made for a duplicate
+
+If you reconciled while a duplicate bank row was in the ledger, the
+adjustment absorbed it. Void the duplicate itself (see
+[Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
+The void answers `reconciliation_affected: true` when the row is dated in the
+reconciled period, and the reconciliation then reads out of balance by the
+duplicate's amount. Reconcile again to the same statement: the new
+adjustment takes the old one back, and the ledger says what happened. An
+adjustment itself is never voided.
 
 ## Retries and conflicts
 

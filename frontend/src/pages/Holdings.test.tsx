@@ -96,7 +96,7 @@ describe("Holdings (#684)", () => {
     const trust = rows.find((r) => r.textContent?.includes("TRUSTX"))!;
     expect(within(trust).getByText("no price")).toBeInTheDocument();
 
-    expect(screen.getByText("$1,000.00", { selector: "dd" })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Totals" })).getByText("$1,000.00")).toBeInTheDocument();
     expect(screen.getByRole("note")).toHaveTextContent(
       "1 holding(s) with a stale price. 1 holding(s) with no price.",
     );

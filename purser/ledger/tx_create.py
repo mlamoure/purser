@@ -9,7 +9,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, events
+from purser import audit, balances, events, hand_entries
 from purser.core import ledger as core
 from purser.ledger.accounts import (
     _assert_accounts_open,
@@ -114,6 +114,7 @@ def create_transfer(
     content_hash: str | None = None,
     schedule_id: uuid.UUID | None = None,
     occurrence_date: date_type | None = None,
+    payee_name: str | None = None,
 ) -> Transaction:
     from_account = resolve_account(session, from_account_ref)
     to_account = resolve_account(session, to_account_ref)
@@ -125,6 +126,16 @@ def create_transfer(
         raise LedgerError("currency mismatch (v1 has no FX)")
     if amount <= 0:
         raise LedgerError("transfer amount must be positive (direction is from -> to)")
+    if (origin or _actor_origin(token)).value in hand_entries.HAND_ENTRY_ORIGINS:
+        # A hand entry that would lose a side (#824): a bank feed on one of
+        # its accounts only. A file import's uncleared transfer (origin
+        # import) and a schedule's instance are not hand entries.
+        hand_entries.refuse_one_sided_transfer(
+            status=requested_status.value,
+            schedule_id=schedule_id,
+            from_account=from_account,
+            to_account=to_account,
+        )
 
     specs = core.expand_transfer(
         from_account_id=from_account.id,
@@ -136,7 +147,7 @@ def create_transfer(
         session,
         specs=specs,
         date=date,
-        payee_name=None,
+        payee_name=payee_name,
         description=description or f"Transfer {from_account.name} -> {to_account.name}",
         requested_status=requested_status,
         origin=origin,
@@ -297,6 +308,17 @@ def _persist_transaction(
 ) -> Transaction:
     if not core.is_balanced(specs):
         raise LedgerError("postings do not balance")  # unreachable via public forms
+    if (
+        reverses_id is None
+        and (origin or _actor_origin(token)).value in hand_entries.HAND_ENTRY_ORIGINS
+        and (problem := core.date_range_problem(date)) is not None
+    ):
+        # A person's or an agent's new row, on every path that enters one
+        # (REST, MCP, a transfer, a split): a date no ledger row may carry.
+        # File imports bound their own dates; a correction keeps the date of
+        # the row it corrects, so a row stored before this check can still
+        # be voided or edited.
+        raise LedgerError(problem)
     # Read-only chokepoint (DESIGN §3.4): no new posting lands on a closed
     # account. The INSERT trigger is the structural backstop; this is the
     # friendly 422. Categories never close, so virtual legs are skipped.

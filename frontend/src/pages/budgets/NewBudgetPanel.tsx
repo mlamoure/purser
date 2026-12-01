@@ -306,7 +306,7 @@ export function NewBudgetPanel({
                                   </Td>
                                   <Td className="px-2 text-right sm:px-3">
                                     <Input
-                                      className="ml-auto h-8 w-20 px-2 text-right font-mono sm:w-24"
+                                      className="ml-auto h-8 w-20 px-2 text-right sm:w-24"
                                       inputMode="decimal"
                                       aria-label={`Amount for ${label}`}
                                       value={d.amount}

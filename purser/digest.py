@@ -38,7 +38,56 @@ UNPRICED_HOLDINGS_CAP = 3
 OPEN_PERIODS_CAP = 3
 STALE_ASSETS_CAP = 10
 BUDGET_CAP = 3
+SPLITS_BACKED_CAP = 3
 FEED_PROBLEMS_CAP = 5  # per list: logins needing the user, failing, stale
+SIGN_CHANGES_CAP = 3
+VOID_POSTED_CAP = 3
+SUSPECT_TRUE_UPS_CAP = 3
+
+
+def _sign_change_lines(event_rows: list[Event]) -> list[dict[str, Any]]:
+    """``feed.sign_changed`` (#638): one line per account and sync, the rows
+    the bank re-sent with the opposite sign that nobody was told of before."""
+    return [
+        {
+            "account": e.payload.get("account") or str(e.entity_id),
+            "rows": int(e.payload.get("count") or 0),
+            "skipped": int(e.payload.get("skipped") or 0),
+            "first_date": e.payload.get("first_date"),
+            "suggestion_id": e.payload.get("suggestion_id"),
+        }
+        for e in event_rows
+    ]
+
+
+def _void_posted_lines(event_rows: list[Event]) -> list[dict[str, Any]]:
+    """``transaction.void_posted`` (#637, decision 174): a charge a person
+    voided while it was pending has posted, and the posted row counts. One
+    line per posted row; void it if it should not count."""
+    return [
+        {
+            "transaction_id": str(e.entity_id),
+            "voided_pending_id": e.payload.get("original_id"),
+            "date": e.payload.get("date"),
+        }
+        for e in event_rows
+    ]
+
+
+def _suspect_true_up_lines(event_rows: list[Event]) -> list[dict[str, Any]]:
+    """``account.balance_adjusted`` events whose adjustment is exactly what
+    rows imported with the wrong sign produce (``suspect_sign``, #638): the
+    adjustment posted; the rows it names may be backwards."""
+    return [
+        {
+            "account": e.payload.get("path") or str(e.entity_id),
+            "amount": e.payload.get("amount"),
+            "as_of": e.payload.get("as_of"),
+            "transaction_ids": list(e.payload.get("suspect_sign") or []),
+        }
+        for e in event_rows
+        if e.payload.get("suspect_sign")
+    ]
 
 
 def _drift_line(event: Event) -> dict[str, Any]:
@@ -78,6 +127,10 @@ def _tx_lines(session: Session, event_rows: list[Event], materiality: Decimal) -
     count = 0
     total = Decimal(0)
     notable: list[dict[str, Any]] = []
+    # A row a void took out of the books, or its zero head (decision 174).
+    from purser import voids
+
+    voided = voids.voided_ids(session, txs.keys())
     for event in event_rows:
         tx = txs.get(event.entity_id) if event.entity_id else None
         if tx is None:
@@ -88,7 +141,7 @@ def _tx_lines(session: Session, event_rows: list[Event], materiality: Decimal) -
         amount = Decimal(leg.amount) if leg is not None else Decimal(0)
         total += abs(amount)
         # voided/superseded rows still count, but they aren't notable lines
-        if tx.status == "void" or tx.superseded_by is not None:
+        if tx.status == "void" or tx.superseded_by is not None or tx.id in voided:
             continue
         if abs(amount) > materiality:
             notable.append(
@@ -175,6 +228,54 @@ def _overage(payload: dict[str, Any]) -> Decimal:
     if payload.get("level") == "projected_over":
         actual += scheduled
     return actual - budget
+
+
+def _splits_backed(event_rows: list[Event]) -> dict[str, Any]:
+    """Bank rows the import attached on its own to the split line they were
+    the other side of (``transaction.split_backing_added`` with
+    ``automatic``; #627, decision 180): counted, the largest itemized with
+    the split's id, so an agent can say what it did and detach one with
+    split_transaction if it is wrong."""
+    lines = sorted(
+        (
+            {
+                "transaction_id": e.payload.get("transaction_id"),
+                "row_id": e.payload.get("to_id"),
+                "account": str(e.payload.get("line") or "[?]")[1:-1],
+                "amount": e.payload.get("amount"),
+                "date": e.payload.get("date"),
+            }
+            for e in event_rows
+            if e.payload.get("automatic")
+        ),
+        key=lambda line: (-abs(Decimal(str(line["amount"] or 0))), str(line["row_id"])),
+    )
+    return {
+        "count": len(lines),
+        "lines": lines[:SPLITS_BACKED_CAP],
+        "truncated": len(lines) > SPLITS_BACKED_CAP,
+    }
+
+
+def _splits_unattached(event_rows: list[Event]) -> dict[str, Any]:
+    """Automatic attaches the import took back because the transfer planner
+    would now pair the row (``transaction.split_backing_removed`` with reason
+    ``transfer_counterpart``; #627 review): the row is back as it was and its
+    card waits in the inbox. Counted, the first few itemized."""
+    lines = [
+        {
+            "transaction_id": e.payload.get("transaction_id"),
+            "row_id": e.payload.get("restored_id"),
+            "account": str(e.payload.get("line") or "[?]")[1:-1],
+        }
+        for e in event_rows
+        if e.payload.get("reason") == "transfer_counterpart"
+    ]
+    return {
+        "count": len(lines),
+        "lines": lines[:SPLITS_BACKED_CAP],
+        "truncated": len(lines) > SPLITS_BACKED_CAP,
+    }
 
 
 def _budget_lines(event_rows: list[Event]) -> dict[str, Any]:
@@ -522,6 +623,10 @@ def whats_new(
         for e in by_type.get("holding.period_open", [])
     ]
 
+    sign_changes = _sign_change_lines(by_type.get("feed.sign_changed", []))
+    voided_posted = _void_posted_lines(by_type.get("transaction.void_posted", []))
+    suspect_true_ups = _suspect_true_up_lines(by_type.get("account.balance_adjusted", []))
+
     return {
         "cursor": str(events[-1].id) if events else since_cursor,
         "transactions": _tx_lines(session, by_type.get("transaction.posted", []), materiality),
@@ -541,6 +646,12 @@ def whats_new(
         "unpriced_holdings_truncated": len(unpriced_holdings) > UNPRICED_HOLDINGS_CAP,
         "open_manual_periods": open_periods[:OPEN_PERIODS_CAP],
         "open_manual_periods_truncated": len(open_periods) > OPEN_PERIODS_CAP,
+        "sign_changes": sign_changes[:SIGN_CHANGES_CAP],
+        "sign_changes_truncated": len(sign_changes) > SIGN_CHANGES_CAP,
+        "voided_pendings_posted": voided_posted[:VOID_POSTED_CAP],
+        "voided_pendings_posted_truncated": len(voided_posted) > VOID_POSTED_CAP,
+        "suspect_true_ups": suspect_true_ups[:SUSPECT_TRUE_UPS_CAP],
+        "suspect_true_ups_truncated": len(suspect_true_ups) > SUSPECT_TRUE_UPS_CAP,
         "upcoming": _upcoming(session, clock.ledger_today()),
         "review": _review_block(session),
         "suggestions": _suggestions_block(session),
@@ -548,5 +659,9 @@ def whats_new(
         "feed": _feed_block(session),
         "stale_assets": _stale_assets_block(session),
         "budget": _budget_lines(by_type.get("budget.threshold", [])),
+        "splits_backed": _splits_backed(by_type.get("transaction.split_backing_added", [])),
+        "splits_unattached": _splits_unattached(
+            by_type.get("transaction.split_backing_removed", [])
+        ),
         "events_truncated": len(events) == scan_limit,
     }

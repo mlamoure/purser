@@ -421,7 +421,6 @@ class TestDisclosure:
                 "expenses.sentinel": "CATEGORY-DESC-SENTINEL",
                 "[assets.sentinel]": "transfer to/from the ACCOUNT-NAME-SENTINEL account",
             },
-            memories=["MEMORY-SENTINEL"],
         )
         for sentinel in (
             "PAYEE-SENTINEL",
@@ -431,15 +430,22 @@ class TestDisclosure:
             "CATEGORY-DESC-SENTINEL",
             "[assets.sentinel]",
             "ACCOUNT-NAME-SENTINEL",
-            "MEMORY-SENTINEL",
         ):
             assert sentinel in prompt
 
     def test_the_docs_state_the_same_wording(self) -> None:
-        page = PRIVACY_PAGE.read_text()
+        page = " ".join(PRIVACY_PAGE.read_text().split())  # the page wraps its lines
         for disclosure in ai_providers.DISCLOSURES:
+            # The occasions too (#776): the automatic pass, and a request for
+            # chosen transactions.
+            assert disclosure.when in page, disclosure.when
             for sent in disclosure.sends:
                 assert sent.text in page, sent.text
+
+    def test_categorize_names_both_occasions(self) -> None:
+        when = _disclosure("categorize").when
+        assert "no rule or earlier choice covers" in when
+        assert "when you ask it to re-categorize transactions you choose" in when
 
     def test_config_serves_the_wording(self, admin_client: TestClient) -> None:
         body = admin_client.get("/config").json()

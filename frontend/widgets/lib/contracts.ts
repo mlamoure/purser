@@ -353,7 +353,7 @@ export interface BudgetStatusResult {
   withheld?: string[];
 }
 
-/* needs_attention (#719, decision 148; purser/mcp/tools_attention.py). */
+/* needs_attention (#719, #750; decisions 148 and 154; purser/mcp/tools_attention.py). */
 
 /** One decision an item accepts: a complete call of an existing tool, with
  * `needs` naming arguments the person still supplies. */
@@ -368,6 +368,8 @@ export interface AttentionItem {
   id: string;
   url: string;
   actions: AttentionAction[];
+  /** Suggestion items: the kind, within the type. */
+  kind?: string;
   headline?: string;
   payee?: string;
   description?: string;
@@ -385,22 +387,47 @@ export interface AttentionItem {
   variance?: string | null;
 }
 
+export type AttentionLevelKey = "problem" | "decide" | "recommended" | "done";
+
+/** A level (#750, decision 154): order, colour and whether its types count. */
+export interface AttentionLevel {
+  key: AttentionLevelKey;
+  title: string;
+  /** One short line: what the level means for the person (#770). */
+  help: string;
+  count: number;
+  counted: number;
+}
+
+/** A type (#750): the heading a person reads, with its level. */
 export interface AttentionGroup {
   key: string;
   title: string;
+  help: string;
+  level: AttentionLevelKey;
+  /** Every item of the type. */
   count: number;
+  /** What it adds to `total`: 0 for recommended and done; for
+   * uncategorized, its rows inside the window. */
+  counted: number;
   url: string;
   items: AttentionItem[];
   more?: { tool: string; arguments: Record<string, unknown> };
-  by_reason?: { uncategorized: number; reconciliation_adjustments: number };
-  agent_pending?: number;
-  accounts?: { id: string; name: string; count: number; url?: string; agent_pending?: number; proposals_url?: string }[];
+  /** A suggestion type's kinds and their counts, in the type's order. */
+  kinds?: Record<string, number>;
+  /** Uncategorized only: the window, in days. */
+  days?: number;
+  /** The review types and agent proposals: accounts with rows, each linked. */
+  accounts?: { id: string; name: string; count: number; url: string }[];
   account_count?: number;
 }
 
 export interface NeedsAttentionResult {
+  /** Counted: problems and decisions, uncategorized inside its window. */
   total: number;
-  agent_pending: number;
+  /** Only levels with something in them, in order. */
+  levels: AttentionLevel[];
+  /** Only types with something in them, in order. */
   groups: AttentionGroup[];
   truncated: boolean;
   withheld?: string[];

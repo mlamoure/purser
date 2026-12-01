@@ -3,13 +3,13 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Column, ColumnElement, and_, delete, func, literal, or_, select, update
+from sqlalchemy import Column, ColumnElement, Row, and_, delete, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from purser import appsettings, audit
 from purser.admin import oidc, security
 from purser.logging import get_logger
-from purser.models import ApiToken, AuditLog, Base, User
+from purser.models import ApiToken, AuditLog, Base, SetupCode, User
 
 log = get_logger(__name__)
 
@@ -62,6 +62,10 @@ def create_user(
     )
     session.add(user)
     session.flush()
+    # First-run setup is over once any user exists (#657, decision 157): the
+    # setup code goes with the first one, whether setup created it or SSO
+    # provisioning did, so the row is present only while there is no user.
+    session.execute(delete(SetupCode))
     audit.record(
         session,
         actor_token_id=actor_token_id,
@@ -216,9 +220,48 @@ def login_with_password(session: Session, *, email: str, password: str) -> tuple
     if user is None or not user.password_hash:
         security.verify_password(security.dummy_password_hash(), password)
         return None
-    if not security.verify_password(user.password_hash, password):
+    verified = user.password_hash
+    if not security.verify_password(verified, password):
+        return None
+    # Verified without a lock, so sign-ins to one account never queue behind
+    # each other's argon2. Before the session exists, the password must still
+    # be the one verified (#870): see ``lock_password_hash``. A sign-in whose
+    # password was changed or reset meanwhile is refused like a wrong one.
+    locked = lock_password_hash(session, user.id, for_write=False)
+    if locked is None or locked.password_hash != verified:
         return None
     return user, _mint_session(session, user, "password")
+
+
+def lock_password_hash(
+    session: Session, user_id: uuid.UUID, *, for_write: bool
+) -> Row[str | None] | None:
+    """Lock a user's row and return its password hash as committed now
+    (``None`` for no such user). The lock lasts until the transaction ends.
+
+    Every path that creates a session from a password or writes a password
+    hash takes it (#870, decision 164), always before any other row of the
+    user's, so the paths cannot deadlock:
+
+    - **Sign-in** (``for_write=False``) takes ``FOR SHARE`` after argon2 has
+      verified the password and compares the hash it verified with this one.
+      Shared locks do not conflict, so sign-ins never wait for each other.
+    - **Change, redemption and issuing a code** (``for_write=True``) take
+      ``FOR NO KEY UPDATE``, the lock an ``UPDATE users`` takes anyway,
+      before they write the hash or end sessions; a change checks under it
+      that its own session is live and the hash is the one it verified.
+
+    The two conflict, so a sign-in either commits its session before a
+    change or reset locks the row, and that change's ``end_sessions`` (a
+    later statement, so a later snapshot under READ COMMITTED) ends it; or it
+    waits, reads the hash the change committed and is refused. A plain
+    ``INSERT`` into ``api_tokens`` takes only ``FOR KEY SHARE`` on the user,
+    which does not conflict with an update of the hash: that gap is what
+    this lock closes. No lock is ever held across an argon2 verification;
+    the writers hash the new password before they lock."""
+    stmt = select(User.password_hash).where(User.id == user_id)
+    # Writers: FOR NO KEY UPDATE (key_share alone). Sign-in: FOR SHARE (read alone).
+    return session.execute(stmt.with_for_update(read=not for_write, key_share=for_write)).first()
 
 
 def record_refused_login(

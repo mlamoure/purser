@@ -249,7 +249,6 @@ def world(admin_client: TestClient, migrated_engine: Engine) -> Iterator[dict[st
             },
         )
     )
-    memory = created(admin_client.post("/memories", json={"text": "synthetic note"}))
     agent = created(
         admin_client.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]})
     )
@@ -274,7 +273,6 @@ def world(admin_client: TestClient, migrated_engine: Engine) -> Iterator[dict[st
         "wallet": wallet_id,
         "tx": tx["id"],
         "schedule": schedule["id"],
-        "memory": memory["id"],
         "suggestion": suggestion["suggestion_id"],
         "connection": str(connection_id),
     }
@@ -462,21 +460,6 @@ BOUNDARIES = [
         "segment 2 is empty",
         id="decide-suggestion-category",
     ),
-    # memories
-    pytest.param(
-        "post",
-        "/memories",
-        {"json": {"text": "synthetic note", "accounts": ["[assets..checking]"]}},
-        "segment 2 is empty",
-        id="create-memory-account-link",
-    ),
-    pytest.param(
-        "patch",
-        "/memories/{memory}",
-        {"json": {"accounts": ["assets checking"]}},
-        "contains ' '",
-        id="update-memory-account-link",
-    ),
     # imports and feed mapping
     pytest.param(
         "post",
@@ -545,13 +528,11 @@ def test_unknown_but_wellformed_references_keep_their_404(
     world: dict[str, str], client: TestClient
 ) -> None:
     """Validation only changes the malformed case: a well-formed path that
-    names nothing is still a 404 (review-batch and memories used to 500)."""
+    names nothing is still a 404 (review-batch used to 500)."""
     missing = "assets.no_such_account"
     assert client.get("/transactions", params={"account": missing}).status_code == 404
     review = client.get("/transactions/review-batch", params={"account": missing})
     assert review.status_code == 404
-    memory = client.post("/memories", json={"text": "synthetic", "accounts": [missing]})
-    assert memory.status_code == 404
 
 
 def test_uuid_references_bypass_path_validation(world: dict[str, str], client: TestClient) -> None:
@@ -642,7 +623,6 @@ def test_mcp_tools_reject_malformed_paths(
             "segment 2 is empty",
         ),
         ("propose_rule", {"type": "categorize", "category": "expenses.."}, "segment 2 is empty"),
-        ("propose_memory", {"text": "synthetic", "accounts": ["assets checking"]}, "contains ' '"),
     ]
     results = _mcp_call(
         live_server.url,

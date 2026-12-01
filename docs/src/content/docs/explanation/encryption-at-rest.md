@@ -16,14 +16,15 @@ Encryption is required. Purser uses
 [Fernet](https://github.com/fernet/spec/blob/master/Spec.md): AES-128 in CBC
 mode for confidentiality, with an HMAC-SHA256 tag so that altered ciphertext is
 rejected rather than decrypted. The key is `PURSER_ENCRYPTION_KEY`, generated
-with `purser keygen`.
+with `purser keygen`, or the content of the file `PURSER_ENCRYPTION_KEY_FILE`
+names (see [Secrets in files](../../reference/configuration/#secrets-in-files)).
 
 - **Every role command needs it.** `purser serve`, `purser worker` and
   `purser migrate` refuse to start when the key is missing or malformed.
-- **It is never stored in the database or in a backup.** Purser holds it only
-  in the process environment. The setup wizard shows it once so that you can
-  record it; store it apart from your backups, for example in a password
-  manager.
+- **It is never stored in the database or in a backup.** Purser reads it at
+  startup, from the environment or from the key file, and holds it only in
+  memory. The setup wizard shows it once so that you can record it; store it
+  apart from your backups, for example in a password manager.
 - **It can hold several keys.** Separate them with commas: the first key
   encrypts everything new, and any listed key can decrypt. This is how
   rotation works (below).
@@ -46,12 +47,23 @@ read or, worse, writing new data under a different key.
 
 Purser encrypts each value in the application before it reaches PostgreSQL,
 and decrypts it only when a request or job needs it. Encrypted values are never
-written to logs.
+written to logs. Nor are the plaintext ones by way of an error: when a
+database statement fails, the log line names the statement, the error's
+code and the constraint or column it broke, but never the values the
+statement carried or the database's detail about it, which can quote the
+refused row (an amount, a quantity, a bank's own id for a security). The
+database's one-line message is kept where it names a thing and not a value:
+a connection that failed, a wrong password or a missing database, a
+constraint, a missing table or column, a deadlock, a timeout, a full disk.
+It is left out for an error about a value itself (text that is not a number
+or a date, a number too large), whose message quotes the value, and for any
+kind of error not on that list.
 
 - **Bank data:** the archive of every payload received from the bank feed, and
-  the SimpleFIN access URLs, which are the credentials to your bank data.
+  the bank-feed credentials: SimpleFIN access URLs, which are the
+  credentials to your bank data.
 - **Descriptive text (the "narrative layer"):** payee names, transaction
-  descriptions, posting memos, schedule names, financial notes,
+  descriptions, posting memos, schedule names,
   rules' match text, payee names and notes, suggestion drafts, evidence and
   decision notes, the notes and history on bill estimates, and the notes,
   plans and references on holdings entered in Purser, tax lots and equity awards.
@@ -127,10 +139,16 @@ all the time it runs.
 ## Rotating the key
 
 Rotate with the guarded `purser admin rotate-key` command, run with the new key
-first and the old key second in `PURSER_ENCRYPTION_KEY`. It re-encrypts every
+first and the old key second in `PURSER_ENCRYPTION_KEY` (or in the key file). It re-encrypts every
 encrypted value under the new key in one transaction, without exposing the
-plaintext, and moves the canary to the new key. Then remove the old key from
-the variable. See
+plaintext, and moves the canary to the new key. Every running Purser process
+has to hold both keys before the command runs (restart them with the two-key
+value first, or stop them): one that still holds only the old key can read
+nothing afterwards, until it is restarted; its deliveries are held and
+resume after the restart. Restart the processes close together: while one
+holds both keys and another only the old one, the second cannot read what the
+first writes, and an event delivery it cannot read is given up after 24
+hours. Then remove the old key from the variable and restart once more. See
 [Rotate the encryption key](../../how-to/backup-restore/#rotate-the-encryption-key)
 and the [CLI reference](../../reference/cli/#purser-admin-rotate-key).
 
@@ -141,7 +159,12 @@ database files. It does not protect against:
 
 - **Someone with the key.** Anyone who can read your `.env` file or the
   container's environment (for example with `docker inspect`) holds the key.
-  Restrict who can administer the host.
+  Keeping the key in a file (`PURSER_ENCRYPTION_KEY_FILE`) takes it out of the
+  environment, so `docker inspect`, `docker compose config` and tools with
+  read-only access to the Docker API see only the file's path. It does not
+  stop someone who administers the host: root, or anyone who can run `docker
+  exec`, can read the file or the running process. Restrict who can
+  administer the host.
 - **A token or a signed-in session.** Purser decrypts data for whoever is
   authorized to read it. What an agent receives is governed by its token's
   [scopes](../security/) and by what the agent asks Purser to `withhold` on

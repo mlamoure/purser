@@ -12,8 +12,8 @@ from typing import Literal
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from purser import appsettings, clock, crypto
-from purser.feed import drift
+from purser import appsettings, clock
+from purser.feed import drift, envelope
 from purser.feed.service import latest_sync_fetch
 from purser.models import Account, Connection
 
@@ -53,7 +53,8 @@ class BankSnapshot(BaseModel):
         "balance_missing",
         "balance_invalid",
     ]
-    source: Literal["simplefin"] | None = None
+    # The bank-feed provider the snapshot came from (#688: SimpleFIN or Plaid).
+    source: Literal["simplefin", "plaid"] | None = None
     fetched_at: datetime | None = None
     balance: Decimal | None = None
     available_balance: Decimal | None = None
@@ -137,8 +138,11 @@ def account_snapshot(session: Session, account: Account) -> BankSnapshot:
     if account.connection_id is None or account.external_id is None:
         return BankSnapshot(status="not_connected", comparison_unavailable="not_connected")
     connection = session.get(Connection, account.connection_id)
-    if connection is None or connection.provider != "simplefin":
+    if connection is None or connection.provider not in ("simplefin", "plaid"):
         return BankSnapshot(status="not_connected", comparison_unavailable="not_connected")
+    source: Literal["simplefin", "plaid"] = (
+        "plaid" if connection.provider == "plaid" else "simplefin"
+    )
     if connection.status == "disabled":
         return BankSnapshot(
             status="connection_disabled", comparison_unavailable="connection_disabled"
@@ -146,10 +150,10 @@ def account_snapshot(session: Session, account: Account) -> BankSnapshot:
     raw = latest_sync_fetch(session, connection.id)
     if raw is None:
         return BankSnapshot(
-            status="no_snapshot", source="simplefin", comparison_unavailable="no_snapshot"
+            status="no_snapshot", source=source, comparison_unavailable="no_snapshot"
         )
-    result = BankSnapshot(status="ok", source="simplefin", fetched_at=raw.fetched_at)
-    payload = crypto.decrypt_json(raw.payload_enc)
+    result = BankSnapshot(status="ok", source=source, fetched_at=raw.fetched_at)
+    payload = envelope.load(raw)
     matches = [
         item
         for item in (payload.get("accounts") or [])

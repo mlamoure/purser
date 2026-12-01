@@ -327,4 +327,27 @@ describe("Audit Log", () => {
       screen.getByText(/Audit capture or completion failed 1 time/),
     ).toBeInTheDocument();
   });
+
+  it("names an event webhook's completion as the receiver's acceptance", async () => {
+    mockApi({
+      "GET /audit/options": ok(options),
+      "GET /audit/activity": ok(
+        page([
+          {
+            ...entry,
+            action: "mcp.events/deliver",
+            channel: "mcp",
+            completion_point: "events_webhook",
+          },
+        ]),
+      ),
+    });
+    const { user } = renderWithProviders(<AuditLog />);
+    await user.click(
+      await screen.findByText("Budget Assistant", { selector: "span" }),
+    );
+    expect(
+      screen.getByText(/Event webhook accepted by the receiver/),
+    ).toBeVisible();
+  });
 });

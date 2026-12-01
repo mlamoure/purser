@@ -30,7 +30,7 @@ def seeded(admin_client: TestClient) -> None:
     )
     admin_client.post(
         "/accounts",
-        json={"name": "Citi Card", "type": "credit_card", "path": "liabilities.citicard"},
+        json={"name": "Example Card", "type": "credit_card", "path": "liabilities.card"},
     )
     admin_client.post(
         "/categories",
@@ -346,7 +346,7 @@ class TestInbox:
             "account": "assets.checking",
             "rrule": "FREQ=MONTHLY;BYMONTHDAY=20",
             "amount": "-500.00",
-            "counterparty_account": "liabilities.citicard",
+            "counterparty_account": "liabilities.card",
         }
         made = {}
         for body in (internet, card):
@@ -373,10 +373,12 @@ class TestInbox:
         assert "assets.checking already has a schedule for EXAMPLE FIBER" in detail
         assert f"'Internet' (active, id {made['Internet']})" in detail
         transfer = client.post(
-            "/schedules", json={**card, "name": "Citi autopay", "propose": True}, headers=headers
+            "/schedules",
+            json={**card, "name": "Example Card autopay", "propose": True},
+            headers=headers,
         )
         assert transfer.status_code == 422, transfer.text
-        assert "already has a schedule for liabilities.citicard" in transfer.json()["detail"]
+        assert "already has a schedule for liabilities.card" in transfer.json()["detail"]
         assert f"'Card payment' (active, id {made['Card payment']})" in transfer.json()["detail"]
         assert client.get("/suggestions").json() == []
         assert client.get("/audit", params={"action": "suggestion.create"}).json()["items"] == []
@@ -437,7 +439,7 @@ class TestHeadlineNames:
             json={
                 "name": "Card payment",
                 "account": "assets.checking",
-                "counterparty_account": "liabilities.citicard",
+                "counterparty_account": "liabilities.card",
                 "rrule": "FREQ=MONTHLY;BYMONTHDAY=20",
                 "amount": "-500.00",
                 "propose": True,
@@ -445,15 +447,15 @@ class TestHeadlineNames:
             headers={"Authorization": f"Bearer {agent.json()['token']}"},
         )
         assert proposed.status_code == 201, proposed.text
-        expected = "Card payment: monthly -500.00 on Checking with Citi Card"
+        expected = "Card payment: monthly -500.00 on Checking with Example Card"
         assert proposed.json()["headline"] == expected
         (row,) = client.get("/suggestions").json()
         assert row["headline"] == expected
-        assert row["draft"]["counterparty_account"] == "liabilities.citicard"
+        assert row["draft"]["counterparty_account"] == "liabilities.card"
 
     def test_only_an_estimated_amount_is_marked(self, seeded: None, client: TestClient) -> None:
         """#556: an estimate reads "≈ 95.00" with U+2212 for its minus (U+2248,
-        a space, then the amount with a real minus sign), the mark the admin UI and the widgets
+        a space, then the amount with a real minus sign), the mark the Purser UI and the widgets
         show; a fixed amount stays a plain decimal string."""
         agent = client.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]})
         headers = {"Authorization": f"Bearer {agent.json()['token']}"}
@@ -482,7 +484,7 @@ class TestHeadlineNames:
 
     def test_a_path_no_account_carries_reads_as_words(self, db_session: Session) -> None:
         """A path with no account behind it (a deleted category, a system
-        account) reads as its last label, never raw — like the admin UI."""
+        account) reads as its last label, never raw — like the Purser UI."""
         names = service.AccountNames(db_session)
         assert names("equity.securities") == "Securities"
         assert names("expenses.home_repair") == "Home repair"
@@ -658,11 +660,11 @@ class TestDetectionV2:
                 account_path="assets.checking",
                 amount=f"-{amount}",
                 on=on,
-                payee="CITI AUTOPAY",
+                payee="EXAMPLE AUTOPAY",
             )
             in_id = _one_sided(
                 migrated_engine,
-                account_path="liabilities.citicard",
+                account_path="liabilities.card",
                 amount=amount,
                 on=on,
                 payee="PAYMENT THANK YOU",
@@ -677,7 +679,7 @@ class TestDetectionV2:
         sid = result["suggestions"][0]["suggestion_id"]  # type: ignore[index]
         row = client.get(f"/suggestions/{sid}").json()
         assert row["draft"]["account"] == "assets.checking"
-        assert row["draft"]["counterparty_account"] == "liabilities.citicard"
+        assert row["draft"]["counterparty_account"] == "liabilities.card"
         assert row["draft"]["category"] is None
         assert row["draft"]["rrule"] == "FREQ=MONTHLY;BYMONTHDAY=5"
         assert row["draft"]["amount_type"] == "estimated"
@@ -705,7 +707,7 @@ class TestDetectionV2:
                 account_path="assets.checking",
                 amount="-1455.48",
                 on=_month_day(months_ago, 22),
-                payee="AMEX EPAYMENT",
+                payee="REWARDS EPAYMENT",
             )
             _one_sided(  # unrelated recurring inflow that must NOT be swept in
                 migrated_engine,
@@ -717,7 +719,7 @@ class TestDetectionV2:
         # Adding the card is the trigger: its payments already sit on checking.
         created = admin_client.post(
             "/accounts",
-            json={"name": "Amex Bonvoy", "type": "credit_card", "path": "liabilities.amex"},
+            json={"name": "Rewards Card", "type": "credit_card", "path": "liabilities.rewards"},
         )
         assert created.status_code == 201, created.text
         inbox = admin_client.get("/suggestions").json()
@@ -725,7 +727,7 @@ class TestDetectionV2:
         row = inbox[0]
         assert row["source"] == "account_added"
         assert row["draft"]["account"] == "assets.checking"
-        assert row["draft"]["counterparty_account"] == "liabilities.amex"
+        assert row["draft"]["counterparty_account"] == "liabilities.rewards"
         assert row["draft"]["amount_type"] == "fixed"
         assert Decimal(row["draft"]["amount"]) == Decimal("-1455.48")
         # A checking account added later scans nothing (not a liability),
@@ -811,9 +813,7 @@ class TestAttentionLifecycle:
 
         _seed_recurring(migrated_engine, "Example Membership")
         sid = _detect(client)["suggestions"][0]["suggestion_id"]
-        schedules.detect_schedules(
-            db_session, account_ref="liabilities.citicard", actor_token_id=None
-        )
+        schedules.detect_schedules(db_session, account_ref="liabilities.card", actor_token_id=None)
         db_session.commit()
         assert client.get(f"/suggestions/{sid}").json()["status"] == "open"
 

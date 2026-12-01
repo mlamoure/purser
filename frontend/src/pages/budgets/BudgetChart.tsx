@@ -92,7 +92,7 @@ export function BudgetChart({
             y={13}
             fontSize={12}
             textAnchor="end"
-            className={over ? "fill-destructive font-mono" : "fill-muted-foreground font-mono"}
+            className={over ? "fill-destructive" : "fill-muted-foreground"}
           >
             {amounts}
           </text>

@@ -6,7 +6,7 @@ SimpleFIN is valued by the bank, any other by Market data. Only a price
 entered by hand (a ``manual`` close, decision 89, including one that values a
 feed row with no value, decision 92) is flagged, as ``manual_price``. A line
 the bank values carries its implied price (market value / shares), computed
-here in Decimal so the admin UI only formats strings (guardrail 1).
+here in Decimal so the Purser UI only formats strings (guardrail 1).
 """
 
 import uuid

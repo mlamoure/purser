@@ -21,7 +21,7 @@ from sqlalchemy import Engine, select, text
 
 from purser.feed import drift, service, simplefin
 from purser.feed.reconcile import PENDING_MATCH_WINDOW_DAYS
-from tests.conftest import ADMIN_CREDENTIALS, now, today
+from tests.conftest import ADMIN_SETUP, now, today
 
 RealHttpxClient = httpx.Client
 ACCESS_URL = "https://user:secret@bridge.example.com/simplefin"
@@ -272,7 +272,7 @@ class FeedHarness:
         # paging: the harness keeps a first sync to one page. Paging has its
         # own tests (test_feed_paging.py) with a bank that honours windows.
         monkeypatch.setattr(service, "FIRST_SYNC_DAYS", simplefin.BRIDGE_PAGE_DAYS - 1)
-        assert client.post("/auth/setup", json=ADMIN_CREDENTIALS).status_code == 201
+        assert client.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
 
     def use_payload(self, payload: dict) -> None:
         self.use_transport(make_transport(payload))
@@ -342,7 +342,7 @@ class TestClaimAndSecrets:
         connection_id = harness.connect()
         with migrated_engine.connect() as conn:
             enc = conn.execute(
-                text("SELECT access_url_enc FROM connections WHERE id = :id"),
+                text("SELECT credential_enc FROM connections WHERE id = :id"),
                 {"id": connection_id},
             ).scalar_one()
         assert ACCESS_URL.encode() not in bytes(enc)
@@ -2743,11 +2743,14 @@ class TestBackfill:
             "skipped_before_feed_start",
             "skipped_masked_duplicate",
             "skipped_redescribed",
+            "sign_changed",
+            "skipped_sign_changed",
             "empty_windows",
             "backfill_complete",
             "stopped_because",
             "qif_overlap",
             "linked_trade_cash",
+            "split_backing_attached",
         }
         assert body["windows_fetched"] == 2
         assert harness.health_of(cid)["backfill_cursor"] == body["coverage_start"]
@@ -3816,7 +3819,7 @@ class TestFeedInvert:
 
     def test_inverted_import_flips_amounts_and_classification(self, harness: FeedHarness) -> None:
         rows = [
-            # The Fidelity shape: money received reported negative.
+            # The inverted shape: money received reported negative.
             {
                 "id": "t-dep",
                 "posted": _recent_epoch(5),

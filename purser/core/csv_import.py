@@ -40,6 +40,7 @@ import re
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
 
+from purser.core import ledger as core_ledger
 from purser.core import qif as core_qif
 from purser.core.qif import DEFAULT_ACCOUNT, QifFile, QifTransaction
 
@@ -167,16 +168,27 @@ def _parse_date(raw: str, date_format: str) -> date_type:
     text = raw.strip()
     if not text:
         raise CsvParseError("empty date cell")
+    parsed: date_type | None
     if _ISO_DATE.match(text):
         year, month, day = (int(part) for part in text.split("-"))
         try:
-            return date_type(year, month, day)
+            parsed = date_type(year, month, day)
         except ValueError as exc:
             raise CsvParseError(f"invalid date: {raw!r}") from exc
-    try:
-        return core_qif.parse_date(text, date_format=date_format)
-    except core_qif.QifParseError as exc:
-        raise CsvParseError(f"unparseable date: {raw!r}") from exc
+    else:
+        try:
+            parsed = core_qif.parse_date(text, date_format=date_format)
+        except core_qif.DateOutOfRange:
+            parsed = None
+        except core_qif.QifParseError as exc:
+            # The QIF parser reads the slashed forms; its words name QIF.
+            raise CsvParseError(f"unparseable date: {raw!r}") from exc
+    if parsed is None or not core_ledger.date_in_range(parsed):
+        raise CsvParseError(
+            f"date {raw!r} is outside {core_ledger.EARLIEST_DATE.year} to "
+            f"{core_ledger.LATEST_DATE.year}"
+        )
+    return parsed
 
 
 def _parse_amount(raw: str) -> Decimal:
@@ -221,8 +233,15 @@ def parse_csv(
     *,
     date_format: str = "mdy",
     column_map: dict[str, str] | None = None,
+    max_lines: int | None = None,
+    max_accounts: int | None = None,
+    max_categories: int | None = None,
 ) -> QifFile:
-    """Parse a CSV bank export into a :class:`QifFile`.
+    """Parse a CSV bank export into a :class:`QifFile`. With ``max_lines``,
+    raise ``core.qif.TooManyLines`` at the first data row past it, while
+    the file is read (#970; a CSV row is one line); with ``max_accounts`` or
+    ``max_categories``, ``core.qif.TooManyNames`` at the first account
+    (account column or ``[Account]`` transfer) or category past it (#975).
 
     ``column_map`` (``{date, amount, payee, memo?, category?, account?,
     cleared?, scheduled?}`` → header names) overrides auto-detection; when it is
@@ -230,7 +249,15 @@ def parse_csv(
     carrying the header columns.
     """
     reader = csv.reader(io.StringIO(content))
-    rows = [row for row in reader if any(cell.strip() for cell in row)]
+    rows: list[list[str]] = []
+    line_numbers: list[int] = []  # each kept row's last line in the file
+    for row in reader:
+        if not any(cell.strip() for cell in row):
+            continue
+        rows.append(row)
+        line_numbers.append(reader.line_num)
+        if max_lines is not None and len(rows) - 1 > max_lines:  # the header is no line
+            raise core_qif.TooManyLines(max_lines)
     if not rows:
         raise CsvParseError("CSV is empty")
 
@@ -244,11 +271,17 @@ def parse_csv(
 
     result = QifFile()
     account_types: dict[str, str] = {}
-    for row in rows[1:]:
+    accounts_named = core_qif.NameCounter("accounts", max_accounts)
+    categories_named = core_qif.NameCounter("categories", max_categories)
+    for line_number, row in zip(line_numbers[1:], rows[1:], strict=True):
         account_name = DEFAULT_ACCOUNT
         if has_account:
             account_name = _cell(row, indices, "account").strip() or DEFAULT_ACCOUNT
-        when = _parse_date(_cell(row, indices, "date"), date_format)
+        try:
+            when = _parse_date(_cell(row, indices, "date"), date_format)
+        except CsvParseError as exc:
+            # Name the row (#1013): its line in the file.
+            raise CsvParseError(f"CSV line {line_number}: {exc}") from None
         amount = _parse_amount(_cell(row, indices, "amount"))
         payee = _cell(row, indices, "payee").strip() or None
         memo = _cell(row, indices, "memo").strip() or None
@@ -267,6 +300,9 @@ def parse_csv(
             cleared=_parse_cleared(_cell(row, indices, "cleared")) if has_cleared else False,
             scheduled=_is_scheduled(_cell(row, indices, "scheduled")),
         )
+        accounts_named.add(account_name)
+        accounts_named.add(transfer)
+        categories_named.add(category)
         result.transactions.setdefault(account_name, []).append(txn)
         # CSV carries no account type; default to checking. The sign diagnostic
         # keys on the MAPPED Purser account's type once mapping is chosen, so

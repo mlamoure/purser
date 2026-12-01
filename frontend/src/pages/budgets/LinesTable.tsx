@@ -47,7 +47,7 @@ const WIDE = "hidden sm:table-cell";
 /** The period column needs the most room and the least: yearly lines have
  * their own section in month view, so it shows from lg up only. */
 const PERIOD_COL = "hidden lg:table-cell";
-const MONEY = "whitespace-nowrap px-2 text-right font-mono text-xs sm:px-3 sm:text-sm";
+const MONEY = "whitespace-nowrap px-2 text-right text-xs sm:px-3 sm:text-sm";
 
 /** Below sm the Actual column folds under the budget, so a phone shows
  * category, budget (with actual), left and the expander without scrolling. */
@@ -301,7 +301,7 @@ export function LinesTable({
                 <Input
                   autoFocus
                   inputMode="decimal"
-                  className="h-8 w-24 text-right font-mono"
+                  className="h-8 w-24 text-right"
                   aria-label={`${PERIOD_LABELS[own.period as Period]} budget for ${label}`}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
@@ -318,7 +318,7 @@ export function LinesTable({
             ) : editable ? (
               <button
                 type="button"
-                className="rounded px-0.5 font-mono underline sm:px-1 decoration-dotted decoration-muted-foreground underline-offset-4 hover:bg-muted"
+                className="rounded px-0.5 underline sm:px-1 decoration-dotted decoration-muted-foreground underline-offset-4 hover:bg-muted"
                 aria-label={`Edit the budget for ${label}: ${formatMoney(line.budget)}`}
                 onClick={() => startEdit(own)}
               >
@@ -558,6 +558,13 @@ export function LinesTable({
       {!anyLines && (
         <p className="mt-3 text-sm text-muted-foreground">No lines for this period yet. Add a category below.</p>
       )}
+      {status.balance_adjustments && status.balance_adjustments.transaction_count > 0 && (
+        <p className="mt-3 text-sm text-muted-foreground" data-testid="budget-balance-adjustments">
+          Balance adjustments, never spending and in no line or total: {formatMoney(status.balance_adjustments.total)} (
+          {status.balance_adjustments.transaction_count}{" "}
+          {status.balance_adjustments.transaction_count === 1 ? "transaction" : "transactions"})
+        </p>
+      )}
 
       <form
         className="mt-5 flex flex-wrap items-end gap-2 border-t border-border pt-4"
@@ -603,7 +610,7 @@ export function LinesTable({
           <option value="yearly">Yearly</option>
         </select>
         <Input
-          className="h-8 w-28 text-right font-mono"
+          className="h-8 w-28 text-right"
           inputMode="decimal"
           aria-label="Amount"
           placeholder="Amount"
@@ -669,7 +676,7 @@ export function SeasonalEditor({
           <label key={month} className="text-xs text-muted-foreground">
             {month}
             <Input
-              className="mt-0.5 h-8 px-2 text-right font-mono text-foreground"
+              className="mt-0.5 h-8 px-2 text-right text-foreground"
               inputMode="decimal"
               value={values[i]}
               onChange={(e) => setValues(values.map((v, j) => (j === i ? e.target.value : v)))}

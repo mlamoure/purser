@@ -4,50 +4,61 @@ import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api, setOnUnauthorized } from "./lib/api";
 import { meQuery } from "./lib/me";
 import { useDocumentTitle } from "./lib/useDocumentTitle";
+import { ATTENTION_PAGE, useAttentionFollowsMutations } from "./lib/attention";
 import SourceFooter from "./components/SourceFooter";
-import MainNav from "./components/MainNav";
+import { AppShell } from "./components/Sidebar";
 import Login from "./pages/Login";
+import ResetPassword from "./pages/ResetPassword";
 import Wizard from "./pages/Wizard";
 import Dashboard from "./pages/Dashboard";
+import NeedsAttentionPage from "./pages/NeedsAttention";
 import Accounts from "./pages/Accounts";
 import AccountRegister from "./pages/AccountRegister";
-import Search from "./pages/Search";
+import Transactions from "./pages/Transactions";
+import Spending from "./pages/Spending";
 import Schedules from "./pages/Schedules";
 import Budgets from "./pages/Budgets";
 import ImportQif from "./pages/ImportQif";
 import Selection from "./pages/Selection";
 import SettingsLayout, {
-  SettingsIndex,
   SettingsTabs,
   settingsSection,
   settingsTab,
 } from "./pages/settings/Layout";
+import SettingsOverview from "./pages/settings/Overview";
 import General from "./pages/settings/General";
 import Connections from "./pages/settings/Connections";
 import Categories from "./pages/settings/Categories";
 import Rules from "./pages/settings/Rules";
 import AiCategorization from "./pages/settings/AiCategorization";
-import Memories from "./pages/settings/Memories";
 import MarketData from "./pages/settings/MarketData";
 import Holdings from "./pages/Holdings";
 import AgentsApi from "./pages/settings/AgentsApi";
+import AskBefore from "./pages/settings/AskBefore";
+import AdminWebhooks from "./pages/settings/AdminWebhooks";
+import EventSubscriptions from "./pages/settings/EventSubscriptions";
+import Tokens from "./pages/settings/Tokens";
 import Security from "./pages/settings/Security";
 import Users from "./pages/settings/Users";
 import AuditLog from "./pages/settings/AuditLog";
+import Advanced from "./pages/settings/Advanced";
 
-// Browser-tab names. Account registers name their own tab after the account
-// (AccountRegister), so only the list at exactly /accounts is named here.
+// Browser-tab names, the sidebar's labels (#818). Account registers name
+// their own tab after the account (AccountRegister), so only the list at
+// exactly /accounts is named here.
 const PAGE_TITLES: [string, string][] = [
-  ["/holdings", "Holdings"],
-  ["/search", "Search"],
-  ["/schedules", "Scheduled transactions"],
+  [ATTENTION_PAGE, "Needs attention"],
+  ["/transactions", "Transactions"],
+  ["/spending", "Spending"],
+  ["/holdings", "Investments"],
+  ["/schedules", "Bills & forecast"],
   ["/budgets", "Budgets"],
   ["/import", "Import"],
   ["/selection", "Selected transactions"],
 ];
 
-function pageTitle(pathname: string): string | null {
-  if (pathname === "/") return "Dashboard";
+export function pageTitle(pathname: string): string | null {
+  if (pathname === "/") return "Overview";
   if (pathname === "/accounts") return "Accounts";
   if (pathname === "/settings" || pathname.startsWith("/settings/")) {
     const section = settingsSection(pathname);
@@ -70,7 +81,6 @@ const MOVED_ROUTES: [string, string][] = [
   ["/config/simplefin", "/settings/connections"],
   ["/config/categories", "/settings/categories"],
   ["/config/rules", "/settings/categories/rules"],
-  ["/config/memories", "/settings/agent-memory"],
   ["/config/prices", "/settings/market-data"],
   // Settings, Prices was renamed Market data (#678).
   ["/settings/prices", "/settings/market-data"],
@@ -83,6 +93,8 @@ const MOVED_ROUTES: [string, string][] = [
   ["/audit", "/settings/audit"],
   // The review queue dissolved into the registers (issue #112).
   ["/review", "/"],
+  // Search across every account became Transactions (#818).
+  ["/search", "/transactions"],
 ];
 
 function Moved({ to }: { to: string }) {
@@ -99,6 +111,8 @@ export default function App() {
     setOnUnauthorized(() => queryClient.invalidateQueries({ queryKey: meQuery.queryKey }));
     return () => setOnUnauthorized(null);
   }, [queryClient]);
+  // The Needs attention count follows every write (#750).
+  useAttentionFollowsMutations();
   const setup = useQuery({
     queryKey: ["setup-status"],
     queryFn: async () => (await api.GET("/auth/setup/status")).data,
@@ -111,7 +125,9 @@ export default function App() {
       : setup.data?.setup_needed
         ? "Setup"
         : !me.data
-          ? "Sign in"
+          ? location.pathname === "/reset-password"
+            ? "Reset password"
+            : "Sign in"
           : pageTitle(location.pathname),
   );
 
@@ -130,6 +146,10 @@ export default function App() {
     return (
       <div className="relative">
         <Routes>
+          <Route
+            path="/reset-password"
+            element={<ResetPassword onReset={() => me.refetch()} />}
+          />
           <Route path="*" element={<Login onLogin={() => me.refetch()} />} />
         </Routes>
         <SourceFooter className="absolute inset-x-0 bottom-0" />
@@ -138,42 +158,53 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen">
-      <MainNav />
-      <main className="mx-auto min-w-0 max-w-6xl p-3 sm:p-6">
-        <Routes>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/accounts" element={<Accounts />} />
-          <Route path="/accounts/:accountId" element={<AccountRegister />} />
-          <Route path="/holdings" element={<Holdings />} />
-          <Route path="/search" element={<Search />} />
-          <Route path="/schedules" element={<Schedules />} />
-          <Route path="/budgets" element={<Budgets />} />
-          <Route path="/import" element={<ImportQif />} />
-          <Route path="/selection" element={<Selection />} />
-          <Route path="/settings" element={<SettingsLayout />}>
-            <Route index element={<SettingsIndex />} />
-            <Route path="general" element={<General />} />
-            <Route path="connections" element={<Connections />} />
-            <Route path="categories" element={<SettingsTabs />}>
-              <Route index element={<Categories />} />
-              <Route path="rules" element={<Rules />} />
-              <Route path="ai" element={<AiCategorization />} />
-            </Route>
-            <Route path="agent-memory" element={<Memories />} />
-            <Route path="market-data" element={<MarketData />} />
-            <Route path="agents" element={<AgentsApi />} />
-            <Route path="security" element={<Security />} />
-            <Route path="users" element={<Users />} />
-            <Route path="audit" element={<AuditLog />} />
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<Dashboard />} />
+        <Route path={ATTENTION_PAGE} element={<NeedsAttentionPage />} />
+        <Route path="/accounts" element={<Accounts />} />
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+        <Route path="/holdings" element={<Holdings />} />
+        <Route path="/transactions" element={<Transactions />} />
+        <Route path="/spending" element={<Spending />} />
+        <Route path="/schedules" element={<Schedules />} />
+        <Route path="/budgets" element={<Budgets />} />
+        <Route path="/import" element={<ImportQif />} />
+        <Route path="/selection" element={<Selection />} />
+        <Route path="/settings" element={<SettingsLayout />}>
+          <Route index element={<SettingsOverview />} />
+          <Route path="general" element={<General />} />
+          <Route path="connections" element={<Connections />} />
+          <Route path="categories" element={<SettingsTabs />}>
+            <Route index element={<Categories />} />
+            <Route path="rules" element={<Rules />} />
+            <Route path="ai" element={<AiCategorization />} />
           </Route>
-          {MOVED_ROUTES.map(([from, to]) => (
-            <Route key={from} path={from} element={<Moved to={to} />} />
-          ))}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </main>
-      <SourceFooter />
-    </div>
+          <Route path="market-data" element={<MarketData />} />
+          <Route path="agents" element={<SettingsTabs />}>
+            <Route index element={<AgentsApi />} />
+            <Route path="sign-ins" element={<Tokens part="sessions" />} />
+            <Route
+              path="events"
+              element={
+                <div className="space-y-6">
+                  <EventSubscriptions />
+                  <AdminWebhooks />
+                </div>
+              }
+            />
+            <Route path="ask-before" element={<AskBefore />} />
+          </Route>
+          <Route path="security" element={<Security />} />
+          <Route path="users" element={<Users />} />
+          <Route path="audit" element={<AuditLog />} />
+          <Route path="advanced" element={<Advanced />} />
+        </Route>
+        {MOVED_ROUTES.map(([from, to]) => (
+          <Route key={from} path={from} element={<Moved to={to} />} />
+        ))}
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </AppShell>
   );
 }

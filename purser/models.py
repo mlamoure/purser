@@ -11,14 +11,10 @@ from datetime import date as date_type
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ForeignKey, Numeric, SmallInteger, UniqueConstraint, text
-
-# Aliased: the Memory model maps a column literally named `text`, which would
-# otherwise shadow sqlalchemy.text() inside that class body.
-from sqlalchemy import text as sa_text
+from sqlalchemy import BigInteger, ForeignKey, Numeric, SmallInteger, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, DATEMULTIRANGE, JSONB, TEXT
 from sqlalchemy.dialects.postgresql import UUID as UUIDType
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, synonym
 from sqlalchemy.types import UserDefinedType
 
 from purser.crypto import EncryptedJSON, EncryptedText
@@ -88,6 +84,31 @@ class WebhookSubscription(Base):
     # so a pass never re-walks the whole events table and a NEW subscription
     # (DEFAULT now()) receives no historical backlog.
     cursor_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # A judged subscription's position is the (cursor_at, cursor_id) keyset
+    # on events (#1014, migration 0088); the zero id means "from the start
+    # of cursor_at", which is all an unjudged one keeps.
+    cursor_id: Mapped[uuid.UUID] = mapped_column(
+        server_default=text("'00000000-0000-0000-0000-000000000000'")
+    )
+    # When it started watching: created, or last turned back on (#1014). A
+    # correction of a row first posted before this is never news to it.
+    watching_since: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # An event type added by an edit starts at the edit (#1014 review):
+    # {type: ISO instant, or null for no limit}; "*" holds the instant for
+    # every type not named, when "*" was added to a list of types.
+    event_type_starts: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    # Filters, corrections, an authorization header and the OpenClaw preset
+    # (#1014, migration 0088, decision 184). The encrypted values are raw
+    # Fernet bytes the code opens itself (``webhooks``), so a value that does
+    # not decrypt never fails loading the row; rotate-key lists them.
+    kind: Mapped[str] = mapped_column(server_default="generic")  # generic | openclaw
+    filters_enc: Mapped[bytes | None] = mapped_column(BYTEA)  # JSON: webhook_data.Filters
+    include_corrections: Mapped[bool] = mapped_column(server_default=text("false"))
+    auth_header_name: Mapped[str | None]
+    auth_header_value_enc: Mapped[bytes | None] = mapped_column(BYTEA)
+    openclaw_enc: Mapped[bytes | None] = mapped_column(BYTEA)  # JSON: agent, channel, to, ...
 
 
 class EventSubscription(Base):
@@ -124,8 +145,34 @@ class EventSubscription(Base):
     last_delivery_at: Mapped[datetime | None]
     last_error: Mapped[str | None]
     failed_since: Mapped[datetime | None]
+    # When the delivery job first could not read or judge this row (#735):
+    # held (nothing fanned out or sent) while set, ended ``faulted`` after
+    # event_subscriptions.UNREADABLE_GRACE, cleared when it reads again.
+    unreadable_since: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
     refreshed_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class EventCallbackRequest(Base):
+    """A webhook receiver an agent asked for that is not on the allowlist
+    (#781, decision 159): one row per (token, origin), recorded when
+    ``events/subscribe`` is refused, so a person can allow it with one click
+    instead of typing the origin. ``status`` is ``pending`` or ``dismissed``;
+    an allowed request is deleted (the allowlist and the audit log are its
+    record). A row nobody asked for again in 30 days lapses."""
+
+    __tablename__ = "event_callback_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    token_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_tokens.id", ondelete="CASCADE"))
+    # An exact https origin as the allowlist compares it: ASCII, no path.
+    origin: Mapped[str]
+    status: Mapped[str] = mapped_column(server_default="pending")
+    asks: Mapped[int] = mapped_column(server_default=text("1"))
+    first_asked_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    last_asked_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
 class WebhookDelivery(Base):
@@ -149,6 +196,19 @@ class WebhookDelivery(Base):
     last_attempt_at: Mapped[datetime | None]
     response_status: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # When the delivery first could not be built because a stored value did
+    # not decrypt under a key that matches the database (#757): retried, and
+    # passed (``failed``) only after event_subscriptions.UNREADABLE_GRACE and
+    # MAX_ATTEMPTS tries. Cleared when it reads again; kept on a passed row.
+    unreadable_since: Mapped[datetime | None]
+    # When it was passed that way (#757): set on exactly the rows the skip
+    # path failed, with its audit row; a replay that queues it again clears it.
+    skipped_at: Mapped[datetime | None]
+    # A delivery queued before its subscription's filters could be applied
+    # (the event's payload did not decrypt at fan-out, #757; an admin
+    # webhook's too since #1014): the delivery applies them once the event
+    # reads.
+    match_pending: Mapped[bool] = mapped_column(server_default=text("false"))
 
 
 class AuditLog(Base):
@@ -158,6 +218,12 @@ class AuditLog(Base):
         primary_key=True, server_default=text("gen_random_uuid()")
     )
     at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # The order rows were written in (migration 0083): ``at`` is the writing
+    # transaction's start, shared by every row it writes, and ``id`` is
+    # random. NULL on rows from before 0083. Order by ``audit.latest_first``.
+    seq: Mapped[int | None] = mapped_column(
+        BigInteger, server_default=text("nextval('audit_log_seq')")
+    )
     actor_token_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
     action: Mapped[str]
     entity_type: Mapped[str]
@@ -206,8 +272,15 @@ class Connection(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True, server_default=text("gen_random_uuid()")
     )
+    # The bank-feed provider (feed/providers, #688); CHECKed to the known ones.
     provider: Mapped[str] = mapped_column(server_default="simplefin")
-    access_url_enc: Mapped[bytes | None] = mapped_column(BYTEA)
+    # The connection's credential, Fernet-encrypted (0084, #688): SimpleFIN's
+    # access URL or a Plaid Item's access token. Decrypted only by the
+    # connection's provider, at the moment of a call.
+    credential_enc: Mapped[bytes | None] = mapped_column(BYTEA)
+    # The column's name until 0084, kept as an ORM alias so SimpleFIN code and
+    # tests that name the access URL keep working; it is the same attribute.
+    access_url_enc = synonym("credential_enc")
     status: Mapped[str] = mapped_column(server_default="active")
     last_fetch_at: Mapped[datetime | None]
     # Historical backfill (issue #126): raw_fetches doesn't store request
@@ -217,6 +290,72 @@ class Connection(Base):
     backfill_cursor: Mapped[date | None]
     backfill_complete: Mapped[bool] = mapped_column(server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class PlaidItem(Base):
+    """One Plaid Item, the Plaid side of a connection with ``provider =
+    'plaid'`` (#688 slice 1b, migration 0084). Kept when the link is removed
+    (``removed_at``), so Purser's count of the Items it created stays true:
+    on a Trial plan a removed Item still counts."""
+
+    __tablename__ = "plaid_items"
+
+    connection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("connections.id"), primary_key=True)
+    item_id: Mapped[str]
+    institution_id: Mapped[str | None]
+    institution_name: Mapped[str | None]
+    environment: Mapped[str]
+    products: Mapped[list[str]] = mapped_column(ARRAY(TEXT))
+    billed_products: Mapped[list[str] | None] = mapped_column(ARRAY(TEXT))
+    # The accounts Purser last knew for the Item: account_id, name, mask,
+    # type, subtype, currency, balance_date (ISO). The duplicate-login check
+    # compares them; a sync that gets no account list from Plaid carries them.
+    accounts: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    consent_expires_at: Mapped[datetime | None]
+    linked_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    removed_at: Mapped[datetime | None]
+    # Slice 2 (migration 0087): every sync asks for the whole 24-month window
+    # of investment transactions until this moment (seven days after linking,
+    # or after an account of the Item is mapped); afterwards the overlap
+    # behind ``transactions_through``, the bundle time of the last whole
+    # answer. A polling policy, never a statement that history is whole.
+    history_pull_until: Mapped[datetime] = mapped_column(
+        server_default=text("now() + interval '7 days'")
+    )
+    transactions_through: Mapped[datetime | None]
+    # Back-off after answers that were not whole (#688 slice 2).
+    history_partial_count: Mapped[int] = mapped_column(server_default=text("0"))
+    history_retry_after: Mapped[datetime | None]
+
+
+class PlaidLinkSession(Base):
+    """A Plaid Hosted Link session Purser started (#688 slice 1b): a new link
+    or a repair, and how it ended. The link token and the hosted URL are
+    bearer values, held encrypted only while the session waits (CHECK)."""
+
+    __tablename__ = "plaid_link_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    purpose: Mapped[str]
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("connections.id"))
+    environment: Mapped[str]
+    state: Mapped[str] = mapped_column(server_default="waiting")
+    link_token: Mapped[str | None] = mapped_column("link_token_enc", EncryptedText)
+    hosted_url: Mapped[str | None] = mapped_column("hosted_url_enc", EncryptedText)
+    expires_at: Mapped[datetime]
+    institution_id: Mapped[str | None]
+    institution_name: Mapped[str | None]
+    accounts: Mapped[int | None]
+    outcome: Mapped[str | None]
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("api_tokens.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    finished_at: Mapped[datetime | None]
 
 
 class IgnoredFeedAccount(Base):
@@ -243,8 +382,9 @@ class RawFetch(Base):
     manual QIF/CSV imports (#127, decision 53) — and ``content_hash`` is
     SHA-256 over that same plaintext, so idempotency is independent of the
     key. ``source`` discriminates; manual rows have no ``connection_id``
-    (CHECK-enforced both ways). Read feed rows via ``crypto.decrypt_json``,
-    manual rows via ``crypto.decrypt``.
+    (CHECK-enforced both ways). Read a feed row's account set via
+    ``envelope.load``, which dispatches on ``source`` (#688); manual rows via
+    ``crypto.decrypt``.
     """
 
     __tablename__ = "raw_fetches"
@@ -270,6 +410,40 @@ class EncryptionCanary(Base):
     sentinel_enc: Mapped[bytes] = mapped_column(BYTEA)
     key_fingerprint: Mapped[str]
     key_acknowledged_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class SetupCode(Base):
+    """The one-time code first-run setup needs (#657, decision 157). At most
+    one row (id is CHECKed true), present only while no user exists: ``purser
+    serve`` creates it at start and prints the code to its log, and the
+    transaction that creates the first user deletes it. The code is
+    Fernet-encrypted rather than hashed so that every start, and every API
+    replica, prints the same code until setup is done."""
+
+    __tablename__ = "setup_code"
+
+    id: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    code: Mapped[str] = mapped_column("code_enc", EncryptedText)
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class PasswordReset(Base):
+    """An outstanding one-time password reset code (#785, decision 164): at
+    most one per user. An administrator issues it from Settings, Users, or
+    ``purser reset-password`` on the host; the person redeems it with a new
+    password at ``POST /auth/password/reset``, which deletes the row. Only a
+    SHA-256 digest of the normalized code is kept: the code is shown once, when
+    it is issued, and never read back."""
+
+    __tablename__ = "password_resets"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    code_hash: Mapped[str]
+    issued_via: Mapped[str]  # admin | host
+    expires_at: Mapped[datetime]
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
@@ -443,6 +617,11 @@ class Transaction(Base):
     reverses_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    # The ledger day a hand entry was first entered (migration 0083, #824
+    # round 4): set only on the copy an undone match leaves of one, so the
+    # late rule keeps the entry's age while ``created_at`` stays the copy's
+    # real creation time (the search text cache scans new rows by it).
+    entered_on: Mapped[date_type | None]
     # A split transaction's marker (#590, decision 118): its OWN account, the
     # real leg that keeps the bank's amount. Set on every split (QIF-imported
     # or user-made, migration 0057 backfilled the former) and on a split's
@@ -451,6 +630,49 @@ class Transaction(Base):
 
     postings: Mapped[list["Posting"]] = relationship(back_populates="transaction")
     payee: Mapped[Payee | None] = relationship()
+
+
+class TransactionVoid(Base):
+    """A void of a pending or posted row (#637, decision 174, migration
+    0082): ``original_id`` is the row taken out of the books, ``head_id`` the
+    zero row its correction wrote (None for a voided pending, whose status
+    turned void). Live while ``restored_at`` is None — ``purser.voids`` holds
+    THE predicate every pool reads. A guarded purge NULLs the row ids and
+    keeps ``account_id`` and ``content_hash``, so a replay re-applies it."""
+
+    __tablename__ = "transaction_voids"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    original_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
+    head_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
+    # The bank line's first row: where the voided row's correction chain
+    # starts (the import row pools of bank rows read). None after a purge.
+    bank_row_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    content_hash: Mapped[str | None]
+    prior_status: Mapped[str]  # pending | posted
+    reason: Mapped[str | None]  # duplicate | information_only | other (required when posted)
+    duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
+    # The kept copy's bank hash: the refusal to void it too survives a purge.
+    duplicate_of_hash: Mapped[str | None]
+    note: Mapped[str | None] = mapped_column("note_enc", EncryptedText)
+    # What the void took out of the starting balance's stored posted and
+    # pending-inclusive sums, and what its restore put back (decision 123;
+    # ``starting_balance.counted_for_line`` reads them). None for nothing.
+    starting_given_posted: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    starting_given_pending: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    starting_taken_posted: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    starting_taken_pending: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    restored_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    restored_at: Mapped[datetime | None]
+    # A pending's void closed because the bank posted the charge under the
+    # voided pending's identity: the posted row (it counts; restored_at is
+    # when, restored_by None).
+    posted_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
 
 
 class Posting(Base):
@@ -564,6 +786,15 @@ class PositionEvent(Base):
     split_denominator: Mapped[int | None]
     # A sell that is a split's cash in lieu of a fractional share names it.
     in_lieu_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("position_events.id"))
+    # A buy that is the purchase of a lot the position already holds (#639,
+    # decision 167): that lot, adopted from a capture. Set at insert; a
+    # reversal releases it (and carries none, CHECK).
+    links_lot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lots.id"))
+    # Not a column (``__allow_unmapped__``): for a linked buy, the day its lot
+    # starts counting in the capture; filled by
+    # ``holdings.projection.position_events`` (decision 167).
+    __allow_unmapped__ = True
+    link_absorbed_by: date | None = None
 
 
 class HoldingsCapture(Base):
@@ -997,6 +1228,109 @@ class AssetValueChange(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
+class ShareMovement(Base):
+    """APPEND-ONLY (trigger-enforced): one share movement a provider states
+    (#688 slice 2, migration 0087): Plaid's investment transactions. Not a
+    ``position_events`` row: those belong to accounts whose holdings are
+    entered in Purser (decision 88). A cancellation is a new row naming the
+    movement it cancels (``cancels_id``), its quantity the negation of that
+    movement's, so the two sum to nothing; an unresolved one names none and
+    moves nothing (``review = 'unresolved_cancel'``). ``quantity`` is signed
+    (a buy positive, a sale negative); ``amount`` is the provider's cash
+    amount in the account's ledger sign, as stated (fees separate);
+    ``security_ref`` the provider's security id, an external id."""
+
+    __tablename__ = "share_movements"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
+    kind: Mapped[str]
+    occurred_on: Mapped[date]
+    occurred_at: Mapped[datetime | None]
+    posted_on: Mapped[date]
+    symbol: Mapped[str]
+    security_ref: Mapped[str | None]
+    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+    price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    fees: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    currency: Mapped[str | None]
+    provider_type: Mapped[str | None]
+    provider_subtype: Mapped[str | None]
+    # The identity of its cash row (``transactions.content_hash`` of the row
+    # Plaid's id gives), so the link is read, never stored as a pointer that
+    # a purge would cut: a cash row that lands later, or is purged and
+    # replayed, is still found.
+    cash_identity: Mapped[str]
+    cancels_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("share_movements.id"))
+    review: Mapped[str | None]
+    source: Mapped[str]
+    identity_hash: Mapped[str]
+    raw_fetch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("raw_fetches.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("clock_timestamp()"))
+
+
+class ShareMovementResolution(Base):
+    """APPEND-ONLY: a person's resolution of a share movement held for
+    review (#688 slice 2): ``cancels`` (an unresolved cancellation names the
+    movement it cancels), ``cash_only`` (it cancels none: its cash row
+    imports as stated) or ``acknowledged`` (an adjustment with no type or no
+    security, or a trade whose cash sign disagrees with its type, seen)."""
+
+    __tablename__ = "share_movement_resolutions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    movement_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("share_movements.id", ondelete="CASCADE")
+    )
+    action: Mapped[str]
+    cancels_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("share_movements.id", ondelete="CASCADE")
+    )
+    # The resolution this one replaces (a person changed their mind); the
+    # current one is the head of the chain.
+    supersedes_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("share_movement_resolutions.id", ondelete="CASCADE")
+    )
+    note: Mapped[str | None] = mapped_column("note_enc", EncryptedText)
+    actor_token_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("clock_timestamp()"))
+
+
+class BrokerageOpeningCash(Base):
+    """A feed-holdings brokerage account's cash before its first delivered
+    row (#688 slice 2, migration 0087): the broker's cash on
+    ``balance_date`` (``target_cash`` = ``reported`` - ``holdings_value``,
+    agreeing with the provider's reported cash) less every row dated on or
+    before that day. ``transaction_id`` is the system entry against
+    ``equity.opening_balances`` (None while it is zero and nothing was ever
+    posted); ``amount`` what it says now."""
+
+    __tablename__ = "brokerage_opening_cash"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    transaction_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL")
+    )
+    raw_fetch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("raw_fetches.id"))
+    # ``broker`` (the true-up's trusted figure) or ``ledger`` (Purser's own
+    # cash on B before the rows landed: no trusted figure, true-up off).
+    anchor: Mapped[str]
+    balance_date: Mapped[date]
+    reported: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    holdings_value: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    target_cash: Mapped[Decimal] = mapped_column(Numeric(20, 4))
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
 class BrokerageTrueUp(Base):
     """One balance true-up of a feed-holdings brokerage account (#591,
     decision 119): the system adjustment ``transaction_id`` (account vs
@@ -1017,6 +1351,39 @@ class BrokerageTrueUp(Base):
     reported: Mapped[Decimal] = mapped_column(Numeric(20, 4))
     holdings_value: Mapped[Decimal] = mapped_column(Numeric(20, 4))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class AiCategoryAsk(Base):
+    """One answer the AI provider gave about one transaction's category
+    (#776, decision 161). The automatic categorization pass reads it two
+    ways: a row already asked with the current ``provider`` and ``model`` is
+    not sent again, and the ``auto`` rows of a ledger day are that day's
+    count against ``ai_daily_limit``. ``trigger`` is ``auto`` (the pass) or
+    ``request`` (a person or an agent asked about chosen rows, which the
+    limit does not cover). ``outcome``: ``applied``, ``unchanged`` (the
+    answer was the category the row already had), ``below_confidence``,
+    ``no_answer`` (unparseable or outside the offered list) or ``refused``
+    (currency, "not a transfer", a row that changed meanwhile). A provider
+    failure is not an answer and writes no row. ``suggested_path`` is the
+    offered entry the model chose (a category path, or ``[account.path]``).
+    No payee, description or amount is stored here."""
+
+    __tablename__ = "ai_category_asks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    transaction_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("transactions.id", ondelete="CASCADE")
+    )
+    asked_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    ledger_day: Mapped[date]
+    provider: Mapped[str]
+    model: Mapped[str]
+    trigger: Mapped[str]
+    outcome: Mapped[str]
+    suggested_path: Mapped[str | None]
+    confidence: Mapped[float | None]
 
 
 class AccountStartingBalance(Base):
@@ -1128,10 +1495,6 @@ class Rule(Base):
     payee_scope_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
 
     note: Mapped[str | None] = mapped_column("note_enc", EncryptedText)
-    # The #176 interlock (added by migration 0022): the memory that motivated
-    # this rule. One-directional — memories know nothing about rules except
-    # through this reverse lookup.
-    memory_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("memories.id"))
     applied_count: Mapped[int] = mapped_column(server_default=text("0"))
     last_applied_at: Mapped[datetime | None]
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
@@ -1246,53 +1609,6 @@ class SlotCertainty(Base):
     date_set_at: Mapped[datetime | None]
 
 
-class Memory(Base):
-    """User-owned financial context served to agents (#176, DESIGN §3.6).
-
-    NON-EXECUTABLE by construction: no code path parses `text`. A nuance that
-    should act graduates into a rule (`Rule.memory_id`); the memory stays as
-    the rationale, and archiving it never disables those rules.
-    """
-
-    __tablename__ = "memories"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=sa_text("gen_random_uuid()")
-    )
-    text: Mapped[str] = mapped_column("text_enc", EncryptedText)
-    # A draft is NEVER served — not in describe(), not in list_memories, not
-    # to the reviewer or the classifier. That is what stops an agent (or
-    # Purser's own optional authoring tiers) writing its own future context.
-    state: Mapped[str] = mapped_column(server_default="active")
-    pinned: Mapped[bool] = mapped_column(server_default=sa_text("false"))
-    archived_at: Mapped[datetime | None]
-    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
-    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
-
-    links: Mapped[list["MemoryLink"]] = relationship(
-        back_populates="memory", cascade="all, delete-orphan"
-    )
-
-
-class MemoryLink(Base):
-    """Exactly one target per row. `accounts` covers both real accounts and
-    categories (categories ARE virtual accounts, §3.2), so one nullable pair
-    covers all three link kinds the feature needs."""
-
-    __tablename__ = "memory_links"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=sa_text("gen_random_uuid()")
-    )
-    memory_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("memories.id"))
-    account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
-    payee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
-
-    memory: Mapped[Memory] = relationship(back_populates="links")
-
-
 class Budget(Base):
     """A tracking budget (#706, DESIGN §3.8, decision 143): a named set of
     targets on categories, measured against the ledger. It never assigns
@@ -1302,21 +1618,21 @@ class Budget(Base):
     __tablename__ = "budgets"
 
     id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=sa_text("gen_random_uuid()")
+        primary_key=True, server_default=text("gen_random_uuid()")
     )
     name: Mapped[str]
     notes: Mapped[str | None]
     # The first day of a month: monthly lines have no budget before it.
     starts_on: Mapped[date]
-    is_active: Mapped[bool] = mapped_column(server_default=sa_text("false"))
+    is_active: Mapped[bool] = mapped_column(server_default=text("false"))
     archived_at: Mapped[datetime | None]
     copied_from_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("budgets.id", ondelete="SET NULL")
     )
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
 class BudgetLine(Base):
@@ -1332,7 +1648,7 @@ class BudgetLine(Base):
     __table_args__ = (UniqueConstraint("budget_id", "account_id", "effective_from"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=sa_text("gen_random_uuid()")
+        primary_key=True, server_default=text("gen_random_uuid()")
     )
     budget_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("budgets.id", ondelete="CASCADE"))
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
@@ -1342,5 +1658,5 @@ class BudgetLine(Base):
     month_amounts: Mapped[list[Decimal | None] | None] = mapped_column(ARRAY(Numeric(20, 4)))
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(server_default=sa_text("now()"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))

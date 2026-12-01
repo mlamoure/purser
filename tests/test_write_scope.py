@@ -2,8 +2,8 @@
 """The write scope (issue #436): the agent acts with the user's authority.
 
 `propose` and `commit` are one `write` scope; a write principal's requested
-status is honoured; proposing is a per-call choice (`activate` on rules and
-memories, `propose` on schedules), with drafts as the default.
+status is honoured; proposing is a per-call choice (`activate` on rules,
+`propose` on schedules), with drafts as the default.
 """
 
 from fastapi.testclient import TestClient
@@ -84,27 +84,6 @@ class TestAgentWrites:
         assert draft["note"].startswith("draft")
         assert active["state"] == "active", active
         assert active["note"].startswith("active")
-
-    def test_propose_memory_is_a_draft_unless_activated(
-        self, seeded_tokens: dict[str, str], live_server: LiveServer
-    ) -> None:
-        draft, active, listed = _mcp_call(
-            live_server.url,
-            seeded_tokens["agent"],
-            [
-                ("propose_memory", {"text": "The checking account is the household float."}),
-                (
-                    "propose_memory",
-                    {"text": "Dining over 100.00 is a client dinner.", "activate": True},
-                ),
-                ("list_memories", {}),
-            ],
-        )
-        assert draft["state"] == "draft", draft
-        assert active["state"] == "active", active
-        assert active["note"].startswith("active")
-        served = {m["id"] for m in listed["memories"]}
-        assert active["id"] in served and draft["id"] not in served
 
     def test_create_schedule_is_active_unless_proposed(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient

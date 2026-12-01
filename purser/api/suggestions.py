@@ -11,6 +11,7 @@ never by hand.
 
 import uuid
 from datetime import date as date_type
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -34,7 +35,15 @@ DbSession = Annotated[Session, Depends(get_session)]
 router = APIRouter(prefix="/suggestions", tags=["suggestions"])
 
 SuggestionKind = Literal[
-    "schedule", "transfer_link", "match", "transfer_pair", "split", "trade_rule", "price_change"
+    "schedule",
+    "transfer_link",
+    "match",
+    "transfer_pair",
+    "split",
+    "trade_rule",
+    "price_change",
+    "sign_change",
+    "split_backing",
 ]
 SuggestionStatus = Literal["open", "accepted", "rejected", "withdrawn"]
 
@@ -57,7 +66,16 @@ class SuggestionOut(BaseModel):
             "rule that marks rows like it on that brokerage account as a securities trade). "
             "price_change: a fixed-amount schedule's latest charges posted at a new price "
             "(draft = schedule_id, from_amount, to_amount; accept sets the schedule's amount, "
-            "reject dismisses that price)."
+            "reject dismisses that price). "
+            "sign_change: a problem, not an offer — the bank re-sent transactions the ledger "
+            "holds with the opposite sign, so it may have changed how it signs amounts on that "
+            "account (draft = account, count, skipped, imported, pairs; accept acknowledges it, "
+            "and only a newly re-sent transaction opens it again). "
+            "split_backing: a bank row (or one day's rows from one fetch) that may be the other "
+            "side of a split's unbacked [Account] line (draft = the split, the line and the rows; "
+            "accept attaches them, reject remembers they are not its backing). Only when the "
+            "household turns automatic attach on is a certain row attached at import, recorded "
+            "already accepted, source automatic."
         )
     )
     status: str = Field(
@@ -66,7 +84,10 @@ class SuggestionOut(BaseModel):
         "stopped being a candidate or was linked automatically; a detected schedule "
         "pattern is no longer supported by current history)"
     )
-    source: str = Field(description="detected | agent | account_added | confirm | mark")
+    source: str = Field(
+        description="detected | agent | account_added | confirm | mark | automatic (an "
+        "automatic split attach, recorded already accepted)"
+    )
     confidence: str | None
     headline: str = Field(
         description=(
@@ -86,7 +107,14 @@ class SuggestionOut(BaseModel):
             "incoming_date, date_gap_days, outgoing_description, incoming_description. split: "
             "transaction_id, template_id, account, date, amount, template_amount, payee, lines "
             "({target, amount, memo, backing_ids}). trade_rule: account, account_id, "
-            "match_field, match_mode, match_text, direction."
+            "match_field, match_mode, match_text, direction. sign_change: account, account_id, "
+            "feed_invert (the account's setting when last seen), count, skipped, imported, "
+            "first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the "
+            "line was one a person voided}: what the bank "
+            "sent before and now, raw, before feed_invert; at most 20). split_backing: "
+            "split_transaction_id, split_account, split_date, payee, line_target, line_amount "
+            "(flat-form sign; the leg on account is its negation), account, rows ({id, date, "
+            "amount, status}), automatic."
         )
     )
     evidence_summary: dict[str, Any]
@@ -165,6 +193,27 @@ class PriceChangeOfferOut(BaseModel):
     to_amount: Decimal = Field(description="what the bank posted, from the schedule's account")
 
 
+class SplitBackingDecisionOut(BaseModel):
+    transaction_id: uuid.UUID
+    backing_ids: list[uuid.UUID]
+
+
+class AttachedAutomaticallyOut(BaseModel):
+    """One row the split attach step attached at import (decision 180)."""
+
+    suggestion_id: uuid.UUID = Field(description="POST /suggestions/{id}/undo detaches it")
+    split_transaction_id: uuid.UUID
+    label: str = Field(description="the split's payee, else its account")
+    account_id: uuid.UUID | None = Field(description="the line's account")
+    account_name: str
+    line_target: str
+    split_date: date_type
+    posted_date: date_type = Field(description="the bank row's date (the first, for several)")
+    posted_amount: Decimal = Field(description="its leg on the line's account (their sum)")
+    rows: int
+    decided_at: datetime
+
+
 class DecisionOut(BaseModel):
     suggestion: SuggestionOut
     schedule: ScheduleOut | None = Field(
@@ -207,6 +256,11 @@ class DecisionOut(BaseModel):
     )
     split_transaction_id: uuid.UUID | None = Field(
         default=None, description="split accepts: the split row (a posted row's replacement)"
+    )
+    split_backing: SplitBackingDecisionOut | None = Field(
+        default=None,
+        description="split_backing accepts: the split the rows were attached to (it keeps its "
+        "id: attaching writes no correction pair) and the rows",
     )
     price_change_offer: PriceChangeOfferOut | None = Field(
         default=None,
@@ -270,6 +324,11 @@ def suggestion_out(
                     "[].draft.to_amount",
                     "[].draft.template_amount",
                     "[].draft.lines[].amount",
+                    # A sign change's pairs: what the bank sent before and now.
+                    "[].draft.pairs[].was",
+                    "[].draft.pairs[].now",
+                    "[].draft.line_amount",
+                    "[].draft.rows[].amount",
                     "[].evidence_summary.amount_range",
                     "[].evidence_summary.latest_amount",
                 ),
@@ -321,6 +380,38 @@ def list_suggestions(
     return [suggestion_out(session, r, names=names) for r in rows]
 
 
+@router.get(
+    "/attached-automatically",
+    dependencies=[
+        disclose(Emits(payee=True, description=("[].label",), amount=("[].posted_amount",)))
+    ],
+)
+def attached_automatically(
+    token: ReadToken,
+    session: DbSession,
+    days: Annotated[
+        int, Query(ge=1, le=90, description="how far back, by when the row was attached")
+    ] = 7,
+    account: Annotated[str | None, Query(description="account id or path (either side)")] = None,
+) -> list[AttachedAutomaticallyOut]:
+    """What the import attached to a split's unbacked [Account] line on its
+    own (an exact, unique match; decision 180) and still backs it, newest
+    first: Done for you lists it beside what schedules' rules confirmed.
+    POST /suggestions/{suggestion_id}/undo detaches one, exactly and for
+    good."""
+    from purser import ledger as ledger_service
+    from purser import split_backing
+
+    try:
+        account_id = (
+            ledger_service.resolve_account(session, account).id if account is not None else None
+        )
+        rows = split_backing.list_attached_automatically(session, days=days, account_id=account_id)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    return [AttachedAutomaticallyOut(**r) for r in rows]
+
+
 class SuggestionCountsOut(BaseModel):
     """Open suggestions the inbox shows, snoozed ones left out: the total
     and each kind's count."""
@@ -333,6 +424,8 @@ class SuggestionCountsOut(BaseModel):
     split: int
     trade_rule: int = 0
     price_change: int = 0
+    sign_change: int = 0
+    split_backing: int = 0
 
 
 @router.get("/counts", dependencies=[disclose(NOTHING)])
@@ -383,6 +476,10 @@ def suggestion_counts(
                     "draft.to_amount",
                     "draft.template_amount",
                     "draft.lines[].amount",
+                    "draft.pairs[].was",
+                    "draft.pairs[].now",
+                    "draft.line_amount",
+                    "draft.rows[].amount",
                     "evidence_summary.amount_range",
                     "evidence_summary.latest_amount",
                     # Every kind's occurrences carry one row's amount; a
@@ -439,11 +536,15 @@ def _price_change_offer(session: Session, match: Match) -> dict[str, Any] | None
 
 @router.post("/{suggestion_id}/undo")
 def undo(suggestion_id: uuid.UUID, token: WriteToken, session: DbSession) -> SuggestionOut:
-    """Take back a decision on a match card (write scope, #705): accepted →
-    the match goes back to review; rejected → the pair is proposed again and
-    the rejection forgotten. Returns the open card — the same one for a
-    schedule occurrence. 422 when the rows moved on since, or for any other
-    kind or status."""
+    """Take back a decision on a match or split_backing card (write scope).
+    A match card (#705): accepted → the match goes back to review; rejected
+    → the pair is proposed again and the rejection forgotten; returns the
+    open card — the same one for a schedule occurrence. A split_backing card
+    (decision 180): accepted (by a person, or automatically at import) → its
+    rows are detached exactly, which is remembered (the card is returned
+    rejected, and nothing attaches them again); rejected → the card is open
+    again. 422 when the rows moved on since, or for any other kind or
+    status."""
     try:
         row = service.undo_match_decision(session, suggestion_id=suggestion_id, token=token)
     except LedgerError as exc:
@@ -475,7 +576,12 @@ def decide(
     to edit, and a pair whose rows moved on withdraws it with a 422. A split
     suggestion's accept splits the row with the draft's lines (or the
     edited `lines`, edit_then_accept) through PUT /transactions/{id}/split;
-    a row that stopped being splittable answers 422."""
+    a row that stopped being splittable answers 422. A sign_change
+    suggestion's accept (or reject) acknowledges it; nothing else changes. A
+    split_backing suggestion's accept attaches its rows to the split line
+    without rewriting the split (`split_backing`), reject remembers they are
+    not its backing (exactly); nothing to edit, and rows that moved on
+    withdraw it with a 422."""
     try:
         row, created = service.decide(
             session,
@@ -506,6 +612,11 @@ def decide(
         out.match = MatchOut.from_model(created)
     if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
         out.split_transaction_id = row.result_entity_id
+    if row.kind == service.KIND_SPLIT_BACKING and row.result_entity_id is not None:
+        out.split_backing = SplitBackingDecisionOut(
+            transaction_id=row.result_entity_id,
+            backing_ids=[r["id"] for r in (row.draft or {}).get("rows", [])],
+        )
     if (
         row.kind == service.KIND_MATCH
         and isinstance(created, Match)

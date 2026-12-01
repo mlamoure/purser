@@ -154,6 +154,49 @@ class Emits:
 # it, so read_series honours the same choice as the call that wraps it.
 current_withheld: ContextVar[set[str] | None] = ContextVar("current_withheld", default=None)
 
+
+@dataclass
+class CallNotes:
+    """What one call's answer says in its own rendered text (#981): a
+    transaction history's change detail ("Amount: -62.00 -> -64.18") is
+    rendered withhold-aware by the service, so neither the declared paths nor
+    the key inventory see it. ``observed`` are the fields its text returned
+    with real values, ``left_out`` the ones it left out because the call
+    withheld them. The MCP wrapper and the REST middleware open one per call
+    and fold it into the answer's ``withheld`` and the call row's privacy
+    record."""
+
+    observed: set[str] = field(default_factory=set)
+    left_out: set[str] = field(default_factory=set)
+
+
+current_notes: ContextVar[CallNotes | None] = ContextVar("current_call_notes", default=None)
+
+
+def note(*, observed: Iterable[str] = (), left_out: Iterable[str] = ()) -> None:
+    """Record what the running call's rendered text returned or left out; a
+    no-op outside a call (a CLI or a test calling the service directly)."""
+    notes = current_notes.get()
+    if notes is None:
+        return
+    notes.observed |= set(observed) & set(WITHHOLDABLE)
+    notes.left_out |= set(left_out) & set(WITHHOLDABLE)
+
+
+def with_left_out(value: Any, left_out: Iterable[str]) -> Any:
+    """A scrubbed dict answer with ``left_out`` merged into its ``withheld``."""
+    extra = set(left_out)
+    if extra and isinstance(value, dict):
+        value["withheld"] = sorted(set(value.get("withheld") or []) | extra)
+    return value
+
+
+def scrub_amounts(value: str) -> str:
+    """Free text with every amount-shaped number withheld, as errors lose
+    them: a note can quote the row's amount."""
+    return _AMOUNTISH_RE.sub(WITHHELD_TEXT, value)
+
+
 NOTHING = Emits()
 # Errors are scrubbed as if every narrative surface could appear in them.
 EVERYTHING = Emits(payee=True, narrative=True, rule_text=True)
@@ -354,6 +397,13 @@ def _build_dictionary(session: Any) -> Dictionary:
         for key in _SUGGESTION_AMOUNT_KEYS:
             if draft.get(key) is not None:
                 out.item_amounts.add(str(draft[key]))
+        # A split_backing card's headline quotes its rows' amount (one row's,
+        # or a day's rows together, which is the line's amount; #627).
+        if draft.get("line_amount") is not None:
+            out.item_amounts.add(str(draft["line_amount"]))
+        for row in draft.get("rows") or []:
+            if isinstance(row, dict) and row.get("amount") is not None:
+                out.item_amounts.add(str(row["amount"]))
     # Forecast events and bill labels name live expected and pending rows by
     # their description when they have one; that set is small (what is
     # still to come), unlike the whole ledger's descriptions, which only
@@ -548,7 +598,7 @@ class Scrubber:
                     amounts |= self.dictionary.rule_amounts
                 if self.emits.narrative:
                     amounts |= self.dictionary.item_amounts
-            forms = {form for v in amounts for form in amount_forms(v)}
+            forms = amount_spellings(amounts)
             return names, {k.casefold(): v for k, v in names.items()}, _Replacer(names, forms)
 
         built: tuple[dict[str, str], dict[str, str], _Replacer] = self.dictionary.replacer(
@@ -563,11 +613,7 @@ class Scrubber:
                 if DESCRIPTION in self.withheld
                 else {}
             )
-            forms = (
-                {form for v in self.dropped_amounts for form in amount_forms(v)}
-                if AMOUNT in self.withheld
-                else set()
-            )
+            forms = amount_spellings(self.dropped_amounts) if AMOUNT in self.withheld else set()
             self._call_replacer = _Replacer(texts, forms)
         return self._call_replacer
 
@@ -724,9 +770,11 @@ def _drop(value: Any, path: list[str]) -> bool:
 
 
 def amount_forms(value: str) -> set[str]:
-    """The spellings a headline may use for one amount: as stored, unsigned,
-    to the cent, with thousands separators, and a negative one with a real
-    minus sign (U+2212) too, as an estimate in a headline spells it (#556)."""
+    """The spellings a headline, or text a person wrote, may use for one
+    amount: as stored, unsigned, to the cent, without trailing zeros
+    (``1200``, ``12.5``), with thousands separators either way (``1,200.00``,
+    ``1,200``), and a negative one with a real minus sign (U+2212) too, as an
+    estimate in a headline spells it (#556)."""
     try:
         d = Decimal(value)
     except InvalidOperation:
@@ -734,9 +782,30 @@ def amount_forms(value: str) -> set[str]:
     forms: set[str] = set()
     for x in (d, abs(d)):
         cents = x.quantize(Decimal("0.01"))
-        forms |= {str(x), str(cents), f"{cents:,}", format(x.normalize(), "f")}
+        bare = x.normalize()
+        forms |= {str(x), str(cents), f"{cents:,}", format(bare, "f"), format(bare, ",f")}
     forms |= {MINUS_SIGN + f[1:] for f in forms if f.startswith("-")}
     return {f for f in forms if f.lstrip("-" + MINUS_SIGN) not in {"0", "0.00", "0E-4", "0.0000"}}
+
+
+def amount_spellings(amounts: Iterable[Any]) -> set[str]:
+    """Every :func:`amount_forms` spelling of each of ``amounts``."""
+    return {form for v in amounts for form in amount_forms(str(v))}
+
+
+class KnownAmounts:
+    """Withholds known amounts from text in every spelling
+    :func:`amount_forms` knows, by value: the scrub :class:`Scrubber` gives
+    every string with the amounts a call dropped, for a caller that renders
+    text itself (``purser.history``, #1003). ``sub`` returns the text and
+    whether it withheld anything."""
+
+    def __init__(self, amounts: Iterable[Any]) -> None:
+        self._replacer = _Replacer({}, amount_spellings(amounts))
+
+    def sub(self, value: str) -> tuple[str, bool]:
+        out, kinds = self._replacer.sub(value)
+        return out, AMOUNT in kinds
 
 
 def scrub(value: Any, scrubber: Scrubber) -> Any:

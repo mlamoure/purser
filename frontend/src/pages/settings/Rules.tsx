@@ -29,6 +29,16 @@ const STATE_VARIANT: Record<RuleState, "default" | "green" | "amber" | "red"> = 
   archived: "default",
 };
 
+/** GET /rules (read scope), shared with the Settings overview. */
+export const rulesQuery = {
+  queryKey: ["rules"],
+  queryFn: async () => {
+    const { data, error } = await api.GET("/rules", {});
+    if (error) throw new Error(errorDetail(error));
+    return data as Rule[];
+  },
+};
+
 /**
  * Settings -> Categories -> Rules (a section of its own until #694). Drafts are banded at the top: a draft never executes, so
  * the only thing standing between a proposed rule and a live one is this
@@ -39,14 +49,7 @@ export default function Rules() {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
 
-  const rules = useQuery({
-    queryKey: ["rules"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/rules", {});
-      if (error) throw new Error(errorDetail(error));
-      return data as Rule[];
-    },
-  });
+  const rules = useQuery(rulesQuery);
 
   const setState = useMutation({
     mutationFn: async (vars: { id: string; state: RuleState; confirmLinks?: number }) => {

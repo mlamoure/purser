@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { overrideBody } from "../lib/utils";
@@ -202,7 +202,7 @@ const forecast = (banded: boolean): ForecastOut => {
         ...day("2026-11-02", "100.0000", "-200.0000", "400.0000"),
         events: [
           {
-            label: "Citi payment",
+            label: "Example Card payment",
             amount: "-1200.0000",
             transaction_id: "tx-1",
             projected: false,
@@ -224,7 +224,7 @@ describe("ForecastChart range band (#247)", () => {
     mockApi({ "GET /forecast": ok(forecast(true)) });
     const { container } = renderWithProviders(<ForecastChart accountPath="assets.checking" />);
     expect(await screen.findByText(/Could dip to/)).toBeInTheDocument();
-    const band = container.querySelector('[data-testid="forecast-band"]');
+    const band = container.querySelector('[data-testid="chart-band"]');
     expect(band?.getAttribute("fill")).toBe("var(--chart-band)");
     expect(container.querySelector("circle title")?.textContent).toContain("3-payment average");
   });
@@ -237,16 +237,57 @@ describe("ForecastChart range band (#247)", () => {
     expect(await screen.findByText(/Low \$100\.00 on Nov 2, 2026\./)).toBeInTheDocument();
     expect(screen.getByText(/Could dip to -\$200\.00 on Nov 2, 2026/)).toBeInTheDocument();
     // The extremes are picked from the strings (band high 1300, band low
-    // -200) and shown as they are, never as a float turned back into money.
+    // -200), never as a float turned back into money; the axis is not
+    // forced down to zero or a floor the account does not have.
     const labels = [...container.querySelectorAll("svg text")].map((t) => t.textContent);
-    expect(labels).toEqual(["$1,300.00", "-$200.00", "Nov 1, 2026", "Nov 3, 2026"]);
+    expect(labels).toEqual(["$1.3k", "-$200", "Nov 1", "Nov 2", "Nov 3"]);
+  });
+
+  it("is drawn by the shared chart: low marked, today first, a range switch (#829)", async () => {
+    mockApi({ "GET /forecast": ok(forecast(false)) });
+    const { container, user } = renderWithProviders(
+      <ForecastChart accountPath="assets.checking" currency="USD" />,
+    );
+    await screen.findByText(/Low \$100\.00 on Nov 2, 2026\./);
+    expect(screen.getByTestId("chart-line")).toHaveAttribute("stroke", "var(--color-primary)");
+    // Nothing projected: no dashed part, and no floor line without a floor.
+    expect(screen.queryByTestId("chart-projected")).toBeNull();
+    expect(screen.queryByTestId("chart-floor")).toBeNull();
+    const titles = [...container.querySelectorAll("circle title")].map((t) => t.textContent);
+    expect(titles).toContain("Low $100.00 · Nov 2, 2026");
+    expect(screen.getByRole("button", { name: "30d" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "90d" }));
+    expect(screen.getByRole("button", { name: "90d" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() =>
+      expect(apiMock.GET).toHaveBeenLastCalledWith("/forecast", {
+        params: { query: { account: "assets.checking", days: 90 } },
+      }),
+    );
+  });
+
+  it("dashes the line from the first projected occurrence and draws the floor (#829)", async () => {
+    const base = forecast(false);
+    base.min_balance = "50.0000";
+    base.days[2] = {
+      ...base.days[2],
+      balance: "1100.0000",
+      events: [{ ...base.days[1].events[0], label: "Paycheck", amount: "1000.0000", projected: true, transaction_id: null }],
+    };
+    mockApi({ "GET /forecast": ok(base) });
+    const { container } = renderWithProviders(<ForecastChart accountPath="assets.checking" currency="USD" />);
+    await screen.findByText(/Low \$[0-9,.]+ on /);
+    expect(screen.getByTestId("chart-projected")).toHaveAttribute("stroke-dasharray", "5 5");
+    expect(screen.getByTestId("chart-floor")).toHaveTextContent("Floor $50");
+    const hollow = [...container.querySelectorAll("circle")].find((c) => c.textContent?.startsWith("Paycheck"));
+    expect(hollow?.getAttribute("fill")).toBe("var(--color-card)");
+    expect(hollow?.textContent).toContain("projected");
   });
 
   it("draws no band without one", async () => {
     mockApi({ "GET /forecast": ok(forecast(false)) });
     const { container } = renderWithProviders(<ForecastChart accountPath="assets.checking" />);
-    await screen.findByText(/Low /);
-    expect(container.querySelector('[data-testid="forecast-band"]')).toBeNull();
+    await screen.findByText(/Low \$[0-9,.]+ on /);
+    expect(container.querySelector('[data-testid="chart-band"]')).toBeNull();
     expect(screen.queryByText(/Could dip to/)).not.toBeInTheDocument();
   });
 });
@@ -269,6 +310,8 @@ describe("Schedules page — suggestions awaiting a decision (#386)", () => {
     renderWithProviders(<Schedules />);
 
     expect(await screen.findByText(/31 suggestions await a decision/)).toBeInTheDocument();
+    // Suggestions are decided on the Needs attention page, not the Overview.
+    expect(screen.getByRole("link", { name: "Needs attention" })).toHaveAttribute("href", "/needs-attention");
     const paths = apiMock.GET.mock.calls.map(([path]) => path);
     expect(paths).not.toContain("/suggestions");
   });
@@ -292,7 +335,7 @@ const listed = (over: Partial<ScheduleDetail>): ScheduleDetail => ({ ...schedule
 const pageRoutes = (schedules: ScheduleDetail[]) => ({
   "GET /accounts": ok([
     acct("a-1", "Checking", "assets.checking"),
-    acct("a-2", "Citi Card", "liabilities.citi", "credit_card"),
+    acct("a-2", "Example Card", "liabilities.card", "credit_card"),
   ]),
   "GET /schedules": ok(schedules),
   "GET /suggestions/counts": ok({ total: 0, match: 0, schedule: 0, transfer_link: 0, transfer_pair: 0 }),
@@ -320,11 +363,11 @@ describe("Scheduled transactions page (#535)", () => {
     );
     renderWithProviders(<Schedules />);
 
-    expect(await screen.findByRole("heading", { name: "Scheduled transactions" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Bills & forecast" })).toBeInTheDocument();
     // Scoped to the desktop table: the phone list renders the same rows.
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    const card = within(screen.getByRole("region", { name: "Citi Card" })).getByRole("table");
-    expect(within(checking).getByText("Transfer to Citi Card")).toBeInTheDocument();
+    const card = within(screen.getByRole("region", { name: "Example Card" })).getByRole("table");
+    expect(within(checking).getByText("Transfer to Example Card")).toBeInTheDocument();
     expect(within(checking).getByText("Acme Gym")).toBeInTheDocument();
     // The category by name, never its path (#541).
     expect(within(checking).getByText("Fitness")).toBeInTheDocument();
@@ -339,7 +382,7 @@ describe("Scheduled transactions page (#535)", () => {
   it("renders a stacked list for phones beside the table", async () => {
     mockApi(pageRoutes([listed({ amount_type: "fixed", amount: "-250.0000", estimate_basis: null, memo: "Autopay" })]));
     renderWithProviders(<Schedules />);
-    const card = await screen.findByRole("region", { name: "Citi Card" });
+    const card = await screen.findByRole("region", { name: "Example Card" });
     const item = within(card).getByRole("listitem");
     expect(within(item).getByText("Transfer from Checking")).toBeInTheDocument();
     expect(within(item).getByText("$250.00")).toBeInTheDocument();
@@ -351,12 +394,12 @@ describe("Scheduled transactions page (#535)", () => {
     const { user } = renderWithProviders(<Schedules />);
 
     const picker = await screen.findByRole("combobox", { name: "Forecast account" });
-    const card = await screen.findByRole("region", { name: "Citi Card" });
+    const card = await screen.findByRole("region", { name: "Example Card" });
     // The forecast precedes the groups in document order.
     expect(picker.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(picker).toHaveValue("assets.checking");
     await user.click(within(card).getByRole("button", { name: "Show forecast" }));
-    expect(picker).toHaveValue("liabilities.citi");
+    expect(picker).toHaveValue("liabilities.card");
     expect(within(card).getByText("Shown in the forecast")).toBeInTheDocument();
   });
 
@@ -576,13 +619,13 @@ describe("Estimated amounts (#556)", () => {
     base.days[1].events = [{ ...event, certainty }, fixed];
     mockApi({ "GET /forecast": ok(base) });
     const { container } = renderWithProviders(<ForecastChart accountPath="assets.checking" currency="USD" />);
-    await screen.findByText(/Low /);
+    await screen.findByText(/Low \$[0-9,.]+ on /);
     const titles = [...container.querySelectorAll("circle title")].map((t) => t.textContent);
-    expect(titles[0]).toMatch(/^Citi payment \u2248 \u2212\$1,200\.00 · /);
+    expect(titles[0]).toMatch(/^Example Card payment \u2248 \u2212\$1,200\.00 · /);
     expect(titles[1]).toMatch(/^Rent -\$800\.00 · /);
-    const listed = screen.getByText(/Citi payment/, { selector: "span" });
-    expect(shownText(listed)).toContain("Citi payment · \u2248 \u2212$1,200.00");
-    expect(spokenText(listed)).toContain("Citi payment · estimated \u2212$1,200.00");
+    const listed = screen.getByText(/Example Card payment/, { selector: "span" });
+    expect(shownText(listed)).toContain("Example Card payment · \u2248 \u2212$1,200.00");
+    expect(spokenText(listed)).toContain("Example Card payment · estimated \u2212$1,200.00");
   });
 });
 

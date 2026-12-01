@@ -22,7 +22,7 @@ from purser import ledger, matching, networth, transfers
 from purser.core import ledger as core
 from purser.feed import service as feed_service
 from purser.models import Account, ApiToken, AuditLog, Connection, User, Valuation
-from tests.conftest import today
+from tests.conftest import now, today
 
 # --------------------------------------------------------------------------
 # API-level fixture (mirrors tests/test_ledger_api.py)
@@ -632,6 +632,155 @@ class TestNetWorthCutoff:
         # History before the close date is untouched.
         historical = networth.net_worth_at(db_session, close_date - timedelta(days=1))
         assert account.id in {b["account_id"] for b in historical["breakdown"]}
+
+
+class TestCloseOnAPastDay:
+    """``closed_on`` (issue #810): an import closes an account on the day its
+    source says it was closed, not on the day of the import."""
+
+    def _account(self, session: Session) -> tuple[Account, ApiToken]:
+        suffix = uuid.uuid4().hex[:10]
+        token = _commit_token(session, suffix)
+        account = ledger.create_account(
+            session,
+            name="Example Old Loan",
+            type_="loan",
+            path=f"liabilities.old_loan_{suffix}",
+            actor_token_id=token.id,
+        )
+        return account, token
+
+    def test_the_stamp_is_that_ledger_day_and_net_worth_follows_it(
+        self, db_session: Session
+    ) -> None:
+        account, token = self._account(db_session)
+        db_session.add(
+            Valuation(
+                account_id=account.id,
+                as_of=today() - timedelta(days=400),
+                value=Decimal("-9000"),
+                source="manual",
+            )
+        )
+        db_session.flush()
+        closed_on = today() - timedelta(days=200)
+        ledger.close_account(
+            db_session,
+            account_id=account.id,
+            adjustment_category=None,
+            token=token,
+            closed_on=closed_on,
+        )
+        assert account.closed_at is not None
+        assert account.closed_at.date() == closed_on
+        counted = networth.net_worth_at(db_session, closed_on - timedelta(days=1))
+        assert account.id in {b["account_id"] for b in counted["breakdown"]}
+        dropped = networth.net_worth_at(db_session, closed_on)
+        assert account.id not in {b["account_id"] for b in dropped["breakdown"]}
+        audit_row = db_session.execute(
+            select(AuditLog).where(
+                AuditLog.action == "account.close", AuditLog.entity_id == account.id
+            )
+        ).scalar_one()
+        assert audit_row.before_after["after"]["closed_at"].startswith(closed_on.isoformat())
+
+    def test_today_is_allowed_and_never_stamps_the_future(self, db_session: Session) -> None:
+        account, token = self._account(db_session)
+        ledger.close_account(
+            db_session,
+            account_id=account.id,
+            adjustment_category=None,
+            token=token,
+            closed_on=today(),
+        )
+        assert account.closed_at is not None
+        assert account.closed_at.date() == today()
+        assert account.closed_at <= now()
+
+    def test_a_future_day_and_a_day_before_the_last_transaction_are_refused(
+        self, db_session: Session
+    ) -> None:
+        account, token = self._account(db_session)
+        category = ledger.ensure_category_path(
+            db_session, "expenses.interest", actor_token_id=token.id
+        )
+        for offset, amount in ((90, "-50.00"), (30, "50.00")):
+            ledger.create_flat_transaction(
+                db_session,
+                account_ref=str(account.id),
+                category_ref=str(category.id),
+                amount=Decimal(amount),
+                date=today() - timedelta(days=offset),
+                requested_status=core.Status.POSTED,
+                token=token,
+            )
+        with pytest.raises(ledger.LedgerError, match="in the future"):
+            ledger.close_account(
+                db_session,
+                account_id=account.id,
+                adjustment_category=None,
+                token=token,
+                closed_on=today() + timedelta(days=1),
+            )
+        with pytest.raises(ledger.LedgerError, match="after closed_on"):
+            ledger.close_account(
+                db_session,
+                account_id=account.id,
+                adjustment_category=None,
+                token=token,
+                closed_on=today() - timedelta(days=60),
+            )
+        assert account.closed_at is None
+        # An operator command has no token: the close is audited with no actor.
+        ledger.close_account(
+            db_session,
+            account_id=account.id,
+            adjustment_category=None,
+            token=None,
+            closed_on=today() - timedelta(days=30),
+        )
+        assert account.closed_at is not None
+        audit_row = db_session.execute(
+            select(AuditLog).where(
+                AuditLog.action == "account.close", AuditLog.entity_id == account.id
+            )
+        ).scalar_one()
+        assert audit_row.actor_token_id is None
+
+    def test_the_close_endpoint_takes_a_past_day(
+        self, seeded: dict[str, str], client: TestClient
+    ) -> None:
+        """``as_of`` on ``POST /accounts/{id}/close`` (#857): closed as of
+        that day, its closing adjustment dated that day too; a future day and
+        a day before the last transaction are refused."""
+        account = seeded["checking"]
+        resp = client.post(
+            "/transactions",
+            json={
+                "account": account,
+                "category": seeded["dining"],
+                "amount": "-25.00",
+                "date": (today() - timedelta(days=40)).isoformat(),
+                "payee": "Seed",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        assert client.post(f"/transactions/{resp.json()['id']}/post").status_code == 200
+        body = {"adjustment_category": "expenses.adjustments"}
+        for refused in (today() + timedelta(days=1), today() - timedelta(days=41)):
+            resp = client.post(
+                f"/accounts/{account}/close", json={**body, "as_of": refused.isoformat()}
+            )
+            assert resp.status_code == 422, resp.text
+        closed_on = today() - timedelta(days=10)
+        resp = client.post(
+            f"/accounts/{account}/close", json={**body, "as_of": closed_on.isoformat()}
+        )
+        assert resp.status_code == 200, resp.text
+        out = resp.json()
+        assert out["closed_at"].startswith(closed_on.isoformat())
+        adjustment = client.get(f"/transactions/{out['adjustment_tx_id']}").json()
+        assert adjustment["date"] == closed_on.isoformat()
 
 
 # --------------------------------------------------------------------------

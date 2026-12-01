@@ -89,7 +89,7 @@ jobs:
       - name: Upgrade from the previous public release and restore its backup
         run: |
           uv run --group e2e python tests/e2e/run_upgrade.py \
-            --old-image ghcr.io/mlamoure/purser:v2026.11.7 --new-image purser:qualification
+            --old-image ghcr.io/mlamoure/purser:v2026.11.8 --new-image purser:qualification
 
   build:
     needs: qualify
@@ -118,6 +118,7 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version" || { echo "::error::tag $GITHUB_REF_NAME != v$version"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "BUILD_TIME=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -133,6 +134,10 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
+          # GET /healthz and `purser --version` report the commit and build time.
+          build-args: |
+            PURSER_BUILD_COMMIT=${{ github.sha }}
+            PURSER_BUILD_TIME=${{ env.BUILD_TIME }}
           labels: |
             org.opencontainers.image.title=Purser
             org.opencontainers.image.description=The finance backend for the personal agent stack

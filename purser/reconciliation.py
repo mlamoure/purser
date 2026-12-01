@@ -41,6 +41,7 @@ from purser.admin import security
 from purser.assets import ASSET_TYPES
 from purser.core import ledger as core
 from purser.feed.drift import ELIGIBLE_TYPES as _DRIFT_TYPES
+from purser.ledger.errors import refuse_out_of_range
 from purser.models import Account, AccountReconciliation, ApiToken, Transaction
 
 BASIS_POSTED = "posted"
@@ -63,7 +64,7 @@ LIABILITY_TYPES = frozenset({"credit_card", "loan"})
 # The one place adjustments land, so "how much did reconciling plug this
 # year" is a category rollup. Auto-created on first use, like close's
 # expenses.adjustments.
-CATEGORY_PATH = "expenses.reconciliation_adjustments"
+CATEGORY_PATH = ledger.BALANCE_ADJUSTMENTS_PATH
 CATEGORY_NAME = "Reconciliation Adjustments"
 CATEGORY_DESCRIPTION = (
     "System category: the balancing entry Purser posts when an account is "
@@ -339,6 +340,7 @@ def reconcile(
         raise ledger.LedgerError(f"basis must be one of: {', '.join(BASES)}")
     statement_balance = _validated_amount(statement_balance)
     today = today or clock.ledger_today()
+    refuse_out_of_range(as_of, "as_of")
     if as_of > today:
         raise ledger.LedgerError(
             f"as_of {as_of} is in the future; reconcile a statement date on or before {today}"

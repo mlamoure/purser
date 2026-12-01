@@ -77,18 +77,24 @@ def _reset_settings():
 
 class TestAiOff:
     def test_fully_usable_with_no_provider(self, seeded: None, client: TestClient) -> None:
+        _pending(client, "Mystery Shop")
         assert client.get("/categorize/status").json() == {
             "provider": "none",
             "model": "",
             "configured": False,
+            "daily_limit": 200,
+            "asked_today": 0,
+            "remaining_today": 200,
+            "waiting": 1,
+            "unplaced": 0,
         }
-        _pending(client, "Mystery Shop")
         stats = client.post("/categorize/run").json()
         assert stats == {
             "rule": 0,
             "deterministic": 0,
             "ai": 0,
             "unresolved": 1,
+            "deferred": 0,
         }
 
 
@@ -251,6 +257,7 @@ class TestCorrectionsFeedback:
             "deterministic": 0,
             "ai": 0,
             "unresolved": 1,
+            "deferred": 0,
         }
         detail = client.get(f"/transactions/{third}").json()
         assert detail["category_path"] == "expenses.uncategorized"
@@ -294,18 +301,28 @@ class TestConfidenceFloor:
         self, seeded: None, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _ai_env(monkeypatch, "openai")
+        seen: list[dict] = []
         _patch_http(
             monkeypatch,
-            _mock_ai_transport('{"category": "expenses.groceries", "confidence": 0.8}', []),
+            _mock_ai_transport('{"category": "expenses.groceries", "confidence": 0.8}', seen),
         )
         resp = client.put("/config", json={"ai_min_confidence": 0.9})
         assert resp.status_code == 200, resp.text
         assert resp.json()["values"]["ai_min_confidence"] == 0.9
         assert client.put("/config", json={"ai_min_confidence": 1.5}).status_code == 422
-        _pending(client, "Synthetic Market")
+        held = _pending(client, "Synthetic Market")
         assert client.post("/categorize/run").json()["unresolved"] == 1
         assert client.delete("/config/ai_min_confidence").status_code == 200
-        assert client.post("/categorize/run").json()["ai"] == 1
+        # The new floor applies to rows asked from now on. The row already
+        # asked is not sent again (#776): the model's answer would be the same.
+        fresh = _pending(client, "Synthetic Grocer")
+        stats = client.post("/categorize/run").json()
+        assert (stats["ai"], stats["unresolved"]) == (1, 1)
+        assert len(seen) == 2
+        paths = {
+            tx: client.get(f"/transactions/{tx}").json()["category_path"] for tx in (held, fresh)
+        }
+        assert paths == {held: "expenses.uncategorized", fresh: "expenses.groceries"}
 
     def test_a_floor_above_the_bracket_bar_raises_it(
         self, seeded: None, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -372,6 +389,7 @@ class TestProviderFailures:
             "deterministic": 1,
             "ai": 0,
             "unresolved": 1,
+            "deferred": 0,
         }
         self._assert_deterministic_survived(client, migrated_engine, deterministic_tx)
 
@@ -400,6 +418,7 @@ class TestProviderFailures:
             "deterministic": 1,
             "ai": 0,
             "unresolved": 2,
+            "deferred": 0,
         }
         # A down provider costs ONE failed call, not one per transaction.
         assert len(calls) == 1
@@ -426,6 +445,7 @@ class TestProviderFailures:
             "deterministic": 1,
             "ai": 0,
             "unresolved": 1,
+            "deferred": 0,
         }
         self._assert_deterministic_survived(client, migrated_engine, deterministic_tx)
 

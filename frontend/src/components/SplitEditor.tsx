@@ -3,7 +3,10 @@
  * row's amount. The row keeps the bank's amount; the editor shows how much
  * is left to assign and saves only when nothing is. An account line can be
  * backed by that account's own bank rows (checkboxes), which the server
- * merges into the split so the money is counted once.
+ * merges into the split so the money is counted once. Each saved account
+ * line says whether it is waiting for a row, backed by rows you chose, or
+ * backed automatically when its row arrived (#627, decision 180), with
+ * Detach for that one.
  *
  * Money stays a decimal string throughout: sums are exact integer
  * arithmetic on ten-thousandths (NUMERIC(20,4)), never a float. */
@@ -14,10 +17,13 @@ import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { formatDate } from "../lib/dates";
 import { formatMoney, moneyEditText, negateMoney } from "../lib/money";
+import { usePathNames } from "../lib/names";
 import CategorySelect from "./CategorySelect";
+import { Link } from "react-router-dom";
 import { Button, ErrorText, Input } from "./ui";
 
 type SplitLineIn = components["schemas"]["SplitLineIn"];
+type SplitLineOut = components["schemas"]["SplitLineOut"];
 
 export type EditorLine = {
   /** Category path, or `[account path]` for an account line. */
@@ -117,7 +123,7 @@ function BackingCandidates({
                 }
               />
               <span>{formatDate(c.date)}</span>
-              <span className="font-mono">{formatMoney(c.amount, { currency })}</span>
+              <span>{formatMoney(c.amount, { currency })}</span>
               <span className="max-w-48 truncate">{c.payee ?? c.description ?? ""}</span>
               <span className="text-muted-foreground">{c.backing ? "backing" : c.status}</span>
             </label>
@@ -125,6 +131,73 @@ function BackingCandidates({
         ))}
       </ul>
     </fieldset>
+  );
+}
+
+/** What a saved account line's state is (#627, decision 180): waiting for
+ * the other account's row, backed by rows you chose, or backed
+ * automatically when the row arrived — with Detach, which brings the row
+ * back as it was and is remembered. Shown only while the line is as saved. */
+export function LineState({
+  saved,
+  account,
+  onDetached,
+}: {
+  saved: SplitLineOut;
+  account: string;
+  onDetached: () => void;
+}) {
+  const pathName = usePathNames();
+  const [error, setError] = useState<string | null>(null);
+  const auto = saved.backed_automatically;
+  const detach = useMutation({
+    mutationFn: async () => {
+      const { error: err } = await api.POST("/suggestions/{suggestion_id}/undo", {
+        params: { path: { suggestion_id: auto!.suggestion_id } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      onDetached();
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+  const count = saved.backing_ids?.length ?? 0;
+  return (
+    <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      {saved.unbacked ? (
+        <>
+          <span>Waiting for a row on {pathName(account)}.</span>
+          {saved.suggestion_id && (
+            <Link
+              className="underline"
+              to={`/needs-attention?type=possible_transfers&card=${saved.suggestion_id}`}
+            >
+              A row may be its other side
+            </Link>
+          )}
+        </>
+      ) : auto ? (
+        <>
+          <span>Backed automatically on {formatDate(auto.at.slice(0, 10))}.</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={detach.isPending}
+            title="The row comes back as it was and is never attached to this line again automatically"
+            onClick={() => detach.mutate()}
+          >
+            Detach
+          </Button>
+        </>
+      ) : (
+        <span>
+          Backed by {count} bank row{count === 1 ? "" : "s"} on {pathName(account)}.
+        </span>
+      )}
+      {error && <ErrorText>{error}</ErrorText>}
+    </p>
   );
 }
 
@@ -207,6 +280,18 @@ export default function SplitEditor({
       );
     }
   }, [isSplit, loaded, initialLines]);
+
+  /** The saved line a line still is (same target, amount and backing), whose
+   * state the editor shows. */
+  const savedAs = (l: Line, i: number): SplitLineOut | null => {
+    const saved = loaded?.lines[i];
+    if (!saved || initialLines?.length) return null;
+    const same =
+      saved.target === l.category &&
+      toUnits(saved.amount) === toUnits(l.amount) &&
+      [...(saved.backing_ids ?? [])].sort().join() === [...l.backing].sort().join();
+    return same ? saved : null;
+  };
 
   const rowAmount = isSplit ? (detail.data?.amount ?? null) : (amount ?? null);
   const ownAccount = isSplit ? (loaded?.account_path ?? accountPath ?? "") : (accountPath ?? "");
@@ -305,7 +390,7 @@ export default function SplitEditor({
                 />
               </div>
               <Input
-                className="h-8 w-28 font-mono text-xs"
+                className="h-8 w-28 text-xs"
                 inputMode="decimal"
                 aria-label={`Line ${i + 1} amount`}
                 aria-invalid={l.amount !== "" && parsed[i] === null}
@@ -329,6 +414,17 @@ export default function SplitEditor({
                 ✕
               </Button>
             </div>
+            {isAccountLine(l.category) && savedAs(l, i) && (
+              <LineState
+                saved={savedAs(l, i)!}
+                account={l.category.slice(1, -1)}
+                onDetached={() => {
+                  for (const key of ["transaction", "register", "accounts", "account", "auto-confirmed", "suggestions"])
+                    qc.invalidateQueries({ queryKey: [key] });
+                  update(l.key, { backing: [] });
+                }}
+              />
+            )}
             {isAccountLine(l.category) && parsed[i] !== null && parsed[i] !== 0n && (
               <BackingCandidates
                 txId={txId}

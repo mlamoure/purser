@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
+from tests.conftest import TEST_SETUP_CODE
+
 # A database lock, not a process-local mutex: multiple API replicas share it.
 LOCK_NAMESPACE = 1347773011
 
@@ -21,7 +23,11 @@ def test_simultaneous_setup_has_exactly_one_administrator(
             pool.submit(
                 client.post,
                 "/auth/setup",
-                json={"email": f"admin{i}@example.com", "password": "synthetic-setup-password"},
+                json={
+                    "email": f"admin{i}@example.com",
+                    "password": "synthetic-setup-password",
+                    "setup_code": TEST_SETUP_CODE,
+                },
             )
             for i in range(2)
         ]

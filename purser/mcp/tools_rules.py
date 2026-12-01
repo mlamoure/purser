@@ -15,6 +15,14 @@ from purser.privacy import Emits
 _LIST_CAP = 50
 _SAMPLE_CAP = 10
 
+# propose_rule's own words for the rule fields a refusal names (#728).
+_ARGUMENTS = {
+    "category_id": "category",
+    "pair_account_a": "pair_accounts",
+    "pair_account_b": "pair_accounts",
+    "account_ids": "account",
+}
+
 
 @audited_tool(kind="read", entity="rule", scope="read", emits=Emits(payee=True, rule_text=True))
 async def list_rules(state: str | None = None, type: str | None = None) -> dict[str, Any]:
@@ -181,14 +189,27 @@ async def propose_rule(
     own idea (a pattern you noticed), so the user decides. A transfer_link
     rule is always a draft: the user activates it after confirming how many
     historical pairs it would link.
-    type is categorize | rename | transfer_link. For categorize, `category`
-    may be a category path OR one of the user's own account paths, which makes
-    the rule declare a transfer. A transfer_link names pair_accounts (two
-    account references) and may set window_days, 0 to 14 (default 3): how
-    many days apart the pair's two legs may post and still link. Keep it as
-    narrow as the bank's actual delay — a wider window reaches more history.
+    type is categorize | rename | transfer_link. Each type takes its own
+    arguments, and one that belongs to another type is refused:
+    - categorize: `category` (or securities_trade=true) and a row predicate.
+    - rename: `payee_name` (the friendly name to show) and a row predicate.
+    - transfer_link: `pair_accounts` (two account references), optionally
+      window_days. No row predicate: only amount_exact and effective_from
+      narrow it.
+    A row predicate picks the rows a categorize or rename rule acts on:
+    match_field (payee | description | payee_or_description), match_mode
+    (equals | prefix | contains) and match_text, the three together, and
+    optionally `account`, amount_exact, direction (debit | credit) and
+    effective_from (YYYY-MM-DD). To categorize a payee's rows, match on the
+    payee (match_field='payee'): payee_name is what a rename shows and
+    selects nothing. note and priority fit every type.
+    For categorize, `category` may be a category path OR one of the user's
+    own account paths, which makes the rule declare a transfer.
+    window_days, 0 to 14 (default 3), is how many days apart a transfer_link
+    pair's two legs may post and still link. Keep it as narrow as the bank's
+    actual delay: a wider window reaches more history.
     securities_trade=true (categorize, in place of category) marks matching
-    rows as a securities trade — a buy or sell, never spending or income —
+    rows as a securities trade (a buy or sell, never spending or income)
     and needs `account`: a brokerage account whose holdings come from the
     feed. Purser never decides by itself which rows are trades; brokers word
     them differently ("YOU BOUGHT", "Buy", "Reinvestment"), so match on the
@@ -202,10 +223,39 @@ async def propose_rule(
         from purser.api.rules import _Accounts, _render_action, _render_predicate, window_of
 
         token = _token_row(session, _principal())
+        if securities_trade and category:
+            return {"error": "securities_trade replaces category: send one or the other"}
+        # Which arguments were sent, checked against the type before anything
+        # is resolved or written: a wrong combination answers in the tool's
+        # own words, never as the database's refusal of the INSERT (#728).
+        sent: dict[str, object] = {
+            "category_id": category or securities_trade,
+            "payee_name": payee_name,
+            "pair_account_a": pair_accounts,
+            "pair_account_b": pair_accounts,
+            "account_ids": account,
+            "match_field": match_field,
+            "match_mode": match_mode,
+            "match_text": match_text,
+            "direction": direction,
+            "amount_exact": amount_exact,
+        }
+        try:
+            if securities_trade and type in (
+                rules_service.TYPE_RENAME,
+                rules_service.TYPE_TRANSFER_LINK,
+            ):
+                raise rules_service.RuleError(
+                    "securities_trade is for type='categorize': "
+                    + rules_service.takes(type, _ARGUMENTS)
+                )
+            rules_service.check_fields_for_type(
+                type, {field for field, value in sent.items() if value}, names=_ARGUMENTS
+            )
+        except rules_service.RuleError as exc:
+            return {"error": str(exc)}
         fields: dict[str, Any] = {"type": type, "priority": priority}
         if securities_trade:
-            if category:
-                return {"error": "securities_trade replaces category: send one or the other"}
             fields["category_id"] = ledger_service.securities_account(session).id
         elif category:
             fields["category_id"] = ledger_service.resolve_account(session, category.strip("[]")).id

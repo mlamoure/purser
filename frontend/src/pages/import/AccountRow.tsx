@@ -20,7 +20,7 @@ function CountCell({ counts }: { counts: Counts }) {
     </span>
   );
   return (
-    <div className="flex flex-col gap-0.5 font-mono text-xs">
+    <div className="flex flex-col gap-0.5 text-xs">
       <span>{cell("in", counts.in_file)}</span>
       <span className="space-x-2">
         {cell("import", counts.would_import, true)}

@@ -1,6 +1,11 @@
 # Reviewed 2026-11-16; re-reviewed 2026-11-27 for 2026.11.7 and 2026-11-28 for 2026.11.8 (same
 # package versions, Debian has no fixed version, no new dependency; the new outbound event
 # webhooks use TLS over TCP through httpx, and nothing new in Purser reaches the affected code).
+# Re-reviewed 2026-11-29 for 2026.12.0: the Quicken for Mac import (#810) is Purser's first use
+# of SQLite (Python's sqlite3, on a file a person supplies), so the three libsqlite3 entries now
+# state why that reader (and the investment reader, #811, which opens the file through it) does
+# not reach them, after its hardening (#878); nothing else changed.
+# Confirmed 2026-11-30 on the release candidate's image: same package versions, no new ID.
 # Re-review reachability on code/image changes; never extend dates automatically.
 # Raw scan artifacts retain all findings. New versions and new IDs fail closed.
 vulnerabilities:
@@ -38,19 +43,19 @@ vulnerabilities:
   - id: CVE-2026-119373
     expired_at: 2026-12-31
     statement: >-
-      Purser uses PostgreSQL only, with no SQLite database, FTS5, changeset ingestion, or sqlite3 imports. SQLite remains a Python base-image library.
+      Reviewed 2026-11-29 (#878). Heap overflow in FTS5's fts5MergeRowidLists; needs a prefix full-text query on a detail=none FTS5 table. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, which opens the file through quicken_mac's same hardened connection). Every route and command reads the file in a separate process under kernel limits (purser.quicken_reader) that bound its memory, CPU, file size, processes and time; that process is a resource limit, not a sandbox, and what follows does not rest on it. The file is opened read-only (mode=ro or immutable=1, query_only on), and views and triggers are disabled on the connection (SQLITE_DBCONFIG_ENABLE_VIEW and ENABLE_TRIGGER off). Before any table is read, the reader reads the file's catalog (the catalog table itself, never an index on it: a plain read that compiles nothing the file defines) and refuses a catalog not written exactly as SQLite writes it (a type other than table, index, view or trigger as lower-case text, a name or definition that is not text, a NUL in any of them, an index or trigger on one of SQLite's own tables, another object named like SQLite's own), a file that defines any view, or one in which a name the reader reads is not a plain table (a virtual table, or a name held twice); it then refuses a computed column in those plain tables, and asks SQLite about no other table. Only then do the readers' fixed SELECTs run, on those plain tables, under a deny-by-default authorizer that allows only the reader's own reads of the columns it names, in the tables the catalog check found plain, and no function but coalesce. No full-text query is issued, and no virtual table the file defines is opened (tests/test_quicken_mac.py, tests/test_quicken_mac_investments.py). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-119374
     expired_at: 2026-12-31
     statement: >-
-      Purser uses PostgreSQL only, with no SQLite database, FTS5, changeset ingestion, or sqlite3 imports. SQLite remains a Python base-image library.
+      Reviewed 2026-11-29 (#878). Heap overflow in FTS5's fts5DoSecureDelete; needs a DELETE on an FTS5 table with secure-delete on. Purser's only SQLite use is reading a supplied Quicken for Mac data file (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection), in a separate process whose resources are limited (purser.quicken_reader; a resource limit, not a sandbox): the file is opened read-only (mode=ro or immutable=1, query_only on) and only SELECTs, pragmas and its read transaction run, nothing that writes. The authorizer denies every write, triggers are disabled and never fire, and no virtual table the file defines is opened: a file in which a name the reader reads is a virtual table, or whose catalog is not written exactly as SQLite writes it, is refused from its catalog first (tests/test_quicken_mac.py). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-119379
     expired_at: 2026-12-31
     statement: >-
-      Purser uses PostgreSQL only, with no SQLite database, FTS5, changeset ingestion, or sqlite3 imports. SQLite remains a Python base-image library.
+      Reviewed 2026-11-29 (#878). Heap overflow in the session extension's sqlite3changeset_apply(), a C API. Purser reaches SQLite only through Python's sqlite3 module, in the Quicken for Mac reader (purser.core.quicken_mac, #810; purser.core.quicken_mac_investments, #811, opens the file through it), which has no binding to the session extension; no SQL function applies a changeset, extension loading is disabled on the connection, and the reader's authorizer allows no function call but coalesce. No other SQLite binding is installed. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-16742

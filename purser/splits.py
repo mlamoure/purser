@@ -32,7 +32,7 @@ from typing import Any
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import audit, balances, events, matching
+from purser import audit, balances, events, matching, voids
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import rules as rules_service
@@ -61,6 +61,25 @@ MAX_BACKING_ROWS = 50  # named across all of a split's lines
 EVENT_SPLIT = "transaction.split"
 EVENT_UNSPLIT = "transaction.unsplit"
 EVENT_BACKING_POSTED = "transaction.split_backing_posted"
+# A bank row attached to an unbacked [Account] line without rewriting the
+# split, and one detached from it again (#627, decision 180).
+EVENT_BACKING_ADDED = "transaction.split_backing_added"
+EVENT_BACKING_REMOVED = "transaction.split_backing_removed"
+_BACKING_EVENTS = (EVENT_SPLIT, EVENT_BACKING_POSTED, EVENT_BACKING_ADDED, EVENT_BACKING_REMOVED)
+
+# LOCK ORDER (#627 review): every writer that changes a split's backing —
+# split and re-split (``_plan``), un-split, the pending carry
+# (``carry_posted_backers``), the automatic attach and its re-check, a
+# split_backing card's accept and undo — locks the split row FIRST, then
+# reads the backing rows, then locks them. Reading the backing before the
+# split's lock lets a concurrent attach or detach commit in between, so the
+# writer would restore, keep or detach rows that are no longer what backs
+# the split; taking the locks in one order means two such writers queue
+# instead of deadlocking. A writer that decides a split_backing card (the
+# automatic attach and its re-check, a card's accept and undo) locks the
+# card LAST, after the rows, and reads its decision under that lock; a
+# person's reject locks only the card. The automatic passes take every one
+# of these locks with SKIP LOCKED and never wait for a person (#977).
 
 
 class SplitError(LedgerError):
@@ -174,9 +193,7 @@ def _split_events(session: Session, head_id: uuid.UUID) -> list[Event]:
     """The split's events in the order they were written: ``seq`` orders
     the events one database transaction wrote (they share ``at``)."""
     found = session.execute(
-        select(Event).where(
-            Event.entity_id == head_id, Event.type.in_([EVENT_SPLIT, EVENT_BACKING_POSTED])
-        )
+        select(Event).where(Event.entity_id == head_id, Event.type.in_(_BACKING_EVENTS))
     ).scalars()
     return sorted(found, key=lambda e: (e.at, int((e.payload or {}).get("seq", 0))))
 
@@ -187,9 +204,10 @@ def _next_seq(session: Session, head_id: uuid.UUID) -> int:
 
 def _prior_statuses(session: Session, head_id: uuid.UUID) -> dict[str, str]:
     """backing row id -> its status before it was merged, from the split's
-    events: the ``transaction.split`` that merged it, then any
+    events: the ``transaction.split`` that merged it, any
+    ``transaction.split_backing_added`` that attached it later, then any
     ``transaction.split_backing_posted`` that handed a pending's place to its
-    posted successor."""
+    posted successor; a ``transaction.split_backing_removed`` forgets it."""
     prior: dict[str, str] = {}
     for event in _split_events(session, head_id):
         payload = event.payload or {}
@@ -197,6 +215,8 @@ def _prior_statuses(session: Session, head_id: uuid.UUID) -> dict[str, str]:
             for line in payload.get("lines", []):
                 for backer in line.get("backing", []):
                     prior[backer["id"]] = backer["status"]
+        elif event.type == EVENT_BACKING_REMOVED:
+            prior.pop(payload.get("from_id", ""), None)
         else:
             prior.pop(payload.get("from_id", ""), None)
             prior[payload["to_id"]] = payload.get("to_status", "posted")
@@ -205,12 +225,27 @@ def _prior_statuses(session: Session, head_id: uuid.UUID) -> dict[str, str]:
 
 def _event_lines(session: Session, head_id: uuid.UUID) -> list[dict[str, Any]]:
     """The lines of the latest ``transaction.split`` on ``head_id`` (their
-    order and backing ids), with backing handed on by later events."""
+    order and backing ids), with backing handed on, attached or detached by
+    later events."""
     lines: list[dict[str, Any]] = []
     for event in _split_events(session, head_id):
         payload = event.payload or {}
         if event.type == EVENT_SPLIT:
             lines = [dict(line) for line in payload.get("lines", [])]
+            continue
+        if event.type == EVENT_BACKING_ADDED:
+            line_of = _recorded_line(lines, payload.get("line"), payload.get("line_amount"))
+            if line_of is not None:
+                line_of["backing"] = [
+                    *line_of.get("backing", []),
+                    {"id": payload["to_id"], "status": payload.get("to_status", "posted")},
+                ]
+            continue
+        if event.type == EVENT_BACKING_REMOVED:
+            for line in lines:
+                line["backing"] = [
+                    b for b in line.get("backing", []) if b["id"] != payload.get("from_id")
+                ]
             continue
         for line in lines:
             backing = [
@@ -219,6 +254,22 @@ def _event_lines(session: Session, head_id: uuid.UUID) -> list[dict[str, Any]]:
             ]
             line["backing"] = backing
     return lines
+
+
+def _recorded_line(lines: list[dict[str, Any]], target: Any, amount: Any) -> dict[str, Any] | None:
+    """The recorded line an attach names (target and amount): the first one
+    still unbacked, else the first one at all (two equal lines on one
+    account are interchangeable). None for a split with no recorded lines
+    (a QIF import's), whose backers ``describe_lines`` places by account."""
+    if target is None or amount is None:
+        return None
+    same = [
+        line
+        for line in lines
+        if line.get("target") == target
+        and core.quantize(Decimal(str(line["amount"]))) == core.quantize(Decimal(str(amount)))
+    ]
+    return next((line for line in same if not line.get("backing")), same[0] if same else None)
 
 
 def describe_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
@@ -362,11 +413,126 @@ def _load_rows(session: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, Transa
     }
 
 
+STARTING_BALANCE_REMEDY = (
+    "remove the account's starting balance (DELETE /accounts/{account}/starting-balance, or "
+    "set_starting_balance with remove=true), back the line, then set the starting balance "
+    "again (POST /accounts/{account}/starting-balance, or set_starting_balance), which counts "
+    "the ledger as it is then"
+)
+
+
+def _starting_balance_refusal(
+    session: Session, rows: list[Transaction], *, account: Account, split: Transaction
+) -> dict[uuid.UUID, str]:
+    """The rows whose attach the account's starting balance cannot follow
+    (#627 release review M3). The starting balance is derived from sums
+    taken when it was set (``starting_balance``, decision 123): it gives way
+    to rows dated before its horizon and keeps what it counted then. An
+    attach takes the row out of the ledger and keeps the split line's leg,
+    so it is right only when the starting balance treats the two alike:
+    both dated before the horizon, or both on or after it with the line not
+    yet in the ledger when it was set. Otherwise (the two on either side of
+    the horizon, or a line it already counted beside the row) the account
+    would read the line's amount short of, or over, the bank's balance for
+    good, so the row backs nothing. No amounts in the words: a refusal is
+    not scrubbed by a call's withhold."""
+    from purser import starting_balance  # function-local: no cycle through the feed layer
+
+    held = starting_balance.get(session, account.id)
+    if held is None or not rows:
+        return {}
+    remedy = STARTING_BALANCE_REMEDY.format(account=account.id)
+    line_before = split.date < held.horizon
+    out: dict[uuid.UUID, str] = {}
+    counted: bool | None = None
+    for row in rows:
+        if (row.date < held.horizon) != line_before:
+            out[row.id] = (
+                f"is dated {row.date} and the split {split.date}, on either side of "
+                f"{held.horizon}, the day {account.path}'s starting balance starts from: it "
+                "counts one of them as history from before that day, so attaching the row "
+                "would leave the account off the bank's balance by the line's amount. To "
+                f"back the line with it, {remedy}"
+            )
+            continue
+        if line_before:
+            continue
+        if counted is None:
+            try:
+                counted = starting_balance.counted_for_line(session, account.id, split) is not None
+            except starting_balance.StartingBalanceError:
+                counted = True  # it cannot tell: as if it did
+        if counted:
+            # Said of the LINE, which is all that is known: the row may have
+            # been in the ledger then, or attached then and detached since
+            # (#979). Either way the starting balance holds the line.
+            out[row.id] = (
+                f"cannot back this split line: the line was already in the ledger when "
+                f"{account.path}'s starting balance was set ({held.created_at.date()}), so the "
+                "starting balance counts its amount, and Purser cannot tell that attaching a "
+                "row to it now keeps the account at the bank's balance. To back the line with "
+                f"it, {remedy}"
+            )
+    return out
+
+
+def backer_refusals(
+    session: Session, rows: list[Transaction], *, account: Account, split: Transaction
+) -> dict[uuid.UUID, str]:
+    """THE rule for whether a bank line is free to back an ``[Account]``
+    line of ``split`` on ``account``, beyond the row's own shape: row id ->
+    why not, for the ``rows`` that may not. A row that carries no bank line
+    backs nothing; a bank line that settles something — a live match on ANY
+    row of its correction chain (``matching.rows_holding_a_match``: settling
+    a hand entry or a bill corrects the bank row and leaves the match on the
+    corrected original) — backs nothing; nor does a row whose attach the
+    account's starting balance cannot follow (``_starting_balance_refusal``),
+    nor one dated after the day a broker-anchored opening cash describes when
+    the split is dated on or before it (``opening_cash.splits_across``).
+    One lineage walk for many rows. Every place that decides what may back
+    a line reads it: the explicit backing and a card's accept
+    (``_check_backer``), the editor's candidates (``backing_candidates``)
+    and the split_backing survey (``split_backing.eligible_rows``: the
+    automatic step, the cards, their re-check and withdrawal, and the
+    true-up's hold through the open cards) (#627 release review M2)."""
+    if not rows:
+        return {}
+    out: dict[uuid.UUID, str] = {}
+    banked = matching.bank_line_ids(session, rows)
+    for row in rows:
+        if row.id not in banked:
+            out[row.id] = (
+                "is not a bank row: a backing row is one the bank (or an import) delivered"
+            )
+    held = matching.rows_holding_a_match(session, [r for r in rows if r.id not in out])
+    for row_id in held:
+        out[row_id] = "settles a scheduled transaction; unmatch it first"
+    free = [r for r in rows if r.id not in out]
+    out.update(_starting_balance_refusal(session, free, account=account, split=split))
+    # A Plaid account's opening cash (#688 slice 2) already counts a line
+    # dated on or before its day B: a row dated after B is not that money's
+    # other side as far as the ledger can tell, so it never backs that line
+    # (attaching it would take real cash out of the balance from B on).
+    from purser.feed import opening_cash
+
+    for row in rows:
+        if row.id not in out and opening_cash.splits_across(
+            session, split, row, account_id=account.id
+        ):
+            out[row.id] = (
+                f"is dated after the day {account.path}'s opening cash describes, and this "
+                "split is dated on or before it: the opening cash already counts the line, "
+                "so this row cannot back it"
+            )
+    return out
+
+
 def _check_backer(session: Session, row: Transaction, line: _Line, split: Transaction) -> None:
     """A bank row may back an [Account] line when it is a live one-sided row
     on that account that carries a bank line (an import row, or one whose
     lineage starts at one), is neither a transfer nor a split nor trade cash,
-    and no live match holds it."""
+    and passes ``backer_refusals`` (no live match on its bank line, and an
+    attach the account's starting balance can follow)."""
     where = f"row {row.id}"
     if row.id == split.id:
         raise SplitError(f"{where} is the row being split")
@@ -383,12 +549,9 @@ def _check_backer(session: Session, row: Transaction, line: _Line, split: Transa
         raise SplitError(f"{where} is on {real[0].account.path}, not on {line.account.path}")
     if ledger_service.has_system_leg(row.postings):
         raise SplitError(f"{where} moves with a securities trade or an asset's value")
-    if row.id not in matching.bank_line_ids(session, [row]):
-        raise SplitError(
-            f"{where} is not a bank row: a backing row is one the bank (or an import) delivered"
-        )
-    if matching.live_match_on(session, row) is not None:
-        raise SplitError(f"{where} settles a scheduled transaction; unmatch it first")
+    refusal = backer_refusals(session, [row], account=line.account, split=split).get(row.id)
+    if refusal is not None:
+        raise SplitError(f"{where} {refusal}")
 
 
 @dataclass
@@ -404,6 +567,11 @@ class _Plan:
 
 
 def _plan(session: Session, tx: Transaction, requested: list[LineInput]) -> _Plan:
+    # The split row first, and its backing read under that lock: every
+    # backing writer (this, the automatic attach, a card's accept, an undo)
+    # takes the split before its rows, so a backing committed meanwhile is
+    # seen here rather than kept beside the rows this request names.
+    ledger_service.lock_rows(session, [tx])
     _refuse_row(session, tx)
     own = own_leg(tx)
     if own is None:
@@ -448,9 +616,9 @@ def _plan(session: Session, tx: Transaction, requested: list[LineInput]) -> _Pla
     if missing:
         raise SplitError(f"backing row not found: {', '.join(missing)}")
     added = [rows[i] for ids in resolved for i in ids if i not in existing_ids]
-    # Rows first (``ledger.lock_rows``): a concurrent correction or merge of
-    # a backing row waits for this split, or this split for it.
-    ledger_service.lock_rows(session, [tx, *existing, *added])
+    # Then the rows (``ledger.lock_rows``): a concurrent correction or merge
+    # of a backing row waits for this split, or this split for it.
+    ledger_service.lock_rows(session, [*existing, *added])
     for line, ids in zip(lines, resolved, strict=True):
         line.backers = [rows[i] for i in ids]
         for row in line.backers:
@@ -647,6 +815,241 @@ def _withdraw_pair_cards(session: Session, rows: list[Transaction], token: ApiTo
             )
 
 
+# ---------------------------------------------------------------------------
+# Attach and detach without rewriting the split (#627, decision 180)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LineRef:
+    """One ``[Account]`` line as the attach events and the split_backing
+    cards name it: its target (``[account path]``) and its amount in the
+    flat form's sign. Two equal lines on one account are interchangeable."""
+
+    target: str
+    amount: Decimal
+
+    @property
+    def leg(self) -> Decimal:
+        return -core.quantize(self.amount)
+
+
+def _real_leg_amount(row: Transaction) -> Decimal:
+    return core.quantize(Decimal(next(p.amount for p in row.postings if not p.account.is_virtual)))
+
+
+def attach_rows(
+    session: Session,
+    *,
+    head: Transaction,
+    line: LineRef,
+    rows: list[Transaction],
+    token: ApiToken | None,
+    automatic: bool,
+    suggestion_id: uuid.UUID | None = None,
+) -> None:
+    """Merge bank rows into the live split ``head`` as the backing of
+    ``line`` without rewriting the split: a backing row changes no posting
+    of the split (the line's leg on that account is the same whether a bank
+    row backs it or not), so each row is voided into the split with lineage
+    — the one mutation the posted guard allows — and no correction pair is
+    written. Each row writes a ``transaction.split_backing_added`` event
+    (which ``_prior_statuses`` and ``_event_lines`` read, so un-split
+    restores it with its prior status and hash) and a
+    ``transaction.split_attach`` audit row. The caller has validated the
+    rows (``_check_backer``) and their sum, and locked them."""
+    for row in rows:
+        prior = row.status
+        _merge_backer(session, row, head)
+        events.emit(
+            session,
+            type_=EVENT_BACKING_ADDED,
+            entity_type="transaction",
+            entity_id=head.id,
+            payload={
+                "seq": _next_seq(session, head.id),
+                "transaction_id": str(head.id),
+                "line": line.target,
+                "line_amount": str(core.quantize(line.amount)),
+                "to_id": str(row.id),
+                "to_status": prior,
+                "date": row.date.isoformat(),
+                "amount": str(_real_leg_amount(row)),
+                "automatic": automatic,
+                **({"suggestion_id": str(suggestion_id)} if suggestion_id else {}),
+            },
+        )
+        audit.record(
+            session,
+            actor_token_id=token.id if token else None,
+            action="transaction.split_attach",
+            entity_type="transaction",
+            entity_id=row.id,
+            before={"status": prior},
+            after={
+                "status": core.Status.VOID.value,
+                "superseded_by": str(head.id),
+                "line": line.target,
+                "line_amount": str(core.quantize(line.amount)),
+                "automatic": automatic,
+                "suggestion_id": str(suggestion_id) if suggestion_id else None,
+            },
+        )
+    _withdraw_pair_cards(session, rows, token)
+    # A Plaid account's opening cash absorbs a row dated on or before its
+    # day: the row just left the postings (#688 slice 2).
+    from purser.feed import opening_cash
+
+    session.flush()
+    opening_cash.follow(session, [*rows, head])
+
+
+def detach_rows(
+    session: Session,
+    *,
+    head: Transaction,
+    rows: list[Transaction],
+    token: ApiToken | None,
+    reason: str,
+    suggestion_id: uuid.UUID | None = None,
+    remember: bool = True,
+) -> list[Transaction]:
+    """The exact mirror of :func:`attach_rows`: each backing row comes back
+    as a clone carrying its prior status and its content hash
+    (``transfers.resurrect_original``, as un-split restores it), the split
+    is untouched, and each writes a ``transaction.split_backing_removed``
+    event and a ``transaction.split_detach`` audit row. A detach is
+    remembered: the split_backing card for that line and those rows is
+    marked rejected (created rejected when none exists), so nothing
+    attaches them again (``split_backing.remember_detach``); ``remember``
+    false is the automatic step taking back its own attach, which reopens
+    the card instead. Returns the clones, in ``rows`` order."""
+    from purser import split_backing  # function-local: it imports this module
+
+    if not rows:
+        return []
+    # Every row must still back this split, read now under the caller's
+    # locks: a concurrent detach (an undo, the automatic re-check, a
+    # re-split) may have restored it since the caller read it, and a second
+    # restore would make a second live copy of the bank row.
+    backing_now = {b.id for b in current_backers(session, head)}
+    stale = [str(r.id) for r in rows if r.id not in backing_now]
+    if stale:
+        raise SplitError(
+            f"row {', '.join(stale)} no longer backs this split; it was detached meanwhile"
+        )
+    line_of: dict[uuid.UUID, LineRef] = {}
+    for described in describe_lines(session, head):
+        for backer_id in described.get("backing_ids", []):
+            line_of[backer_id] = LineRef(described["target"], described["amount"])
+    keys = split_backing.bank_keys(session, [r.id for r in rows])
+    prior = _prior_statuses(session, head.id)
+    clones = _restore(session, rows, prior, token)
+    for row, clone in zip(rows, clones, strict=True):
+        ref = line_of.get(row.id)
+        events.emit(
+            session,
+            type_=EVENT_BACKING_REMOVED,
+            entity_type="transaction",
+            entity_id=head.id,
+            payload={
+                "seq": _next_seq(session, head.id),
+                "transaction_id": str(head.id),
+                "line": ref.target if ref else None,
+                "line_amount": str(core.quantize(ref.amount)) if ref else None,
+                "from_id": str(row.id),
+                "restored_id": str(clone.id),
+                "status": clone.status,
+                "reason": reason,
+            },
+        )
+        audit.record(
+            session,
+            actor_token_id=token.id if token else None,
+            action="transaction.split_detach",
+            entity_type="transaction",
+            entity_id=row.id,
+            before={"status": core.Status.VOID.value, "superseded_by": str(head.id)},
+            after={
+                "restored_id": str(clone.id),
+                "status": clone.status,
+                "line": ref.target if ref else None,
+                "reason": reason,
+                "suggestion_id": str(suggestion_id) if suggestion_id else None,
+            },
+        )
+    from purser.feed import opening_cash
+
+    session.flush()
+    opening_cash.follow(session, [*clones, head])
+    if not remember:
+        return clones
+    by_line: dict[LineRef, list[int]] = {}
+    for index, row in enumerate(rows):
+        found = line_of.get(row.id)
+        if found is not None:
+            by_line.setdefault(found, []).append(index)
+    for ref_line, indexes in by_line.items():
+        split_backing.remember_detach(
+            session,
+            head=head,
+            line=ref_line,
+            rows=[clones[i] for i in indexes],
+            keys=[keys[rows[i].id] for i in indexes],
+            token=token,
+            reason=reason,
+        )
+    return clones
+
+
+def _same_lines(session: Session, tx: Transaction, plan: "_Plan") -> bool:
+    """Whether a re-split asks for exactly the lines the split has now
+    (target, amount and memo, in order): then only its backing can differ."""
+    if tx.split_account_id is None:
+        return False
+    current = [
+        (line["target"], core.quantize(line["amount"]), line["memo"] or None)
+        for line in describe_lines(session, tx)
+    ]
+    asked = [(line.target, core.quantize(line.amount), line.memo) for line in plan.lines]
+    return current == asked
+
+
+def _rebacking(
+    session: Session,
+    *,
+    tx: Transaction,
+    plan: "_Plan",
+    token: ApiToken,
+    out: dict[str, Any],
+) -> dict[str, Any]:
+    """A re-split whose lines equal the current ones: attach the rows it adds
+    and detach the rows it drops, with no correction pair — the split keeps
+    its id and the register gains no correction noise (decision 180)."""
+    from purser import split_backing  # function-local: it imports this module
+
+    restored = detach_rows(
+        session, head=tx, rows=plan.dropped, token=token, reason="transaction.split"
+    )
+    added = {row.id for row in plan.added}
+    for line in plan.lines:
+        new_rows = [row for row in line.backers if row.id in added]
+        if not new_rows:
+            continue
+        ref = LineRef(line.target, line.amount)
+        attach_rows(session, head=tx, line=ref, rows=new_rows, token=token, automatic=False)
+        split_backing.accept_named(session, head=tx, line=ref, rows=new_rows, token=token)
+    split_backing.withdraw_stale(session, actor_token_id=token.id)
+    session.expire(tx, ["postings"])
+    return {
+        "transaction_id": str(tx.id),
+        "replaces_id": None,
+        "status": tx.status,
+        **out,
+        "restored_ids": [str(c.id) for c in restored],
+    }
+
+
 def _plan_out(plan: _Plan) -> dict[str, Any]:
     return {
         "account": str(plan.own.account.path),
@@ -693,7 +1096,16 @@ def split_transaction(
     out = _plan_out(plan)
     if dry_run:
         return {"dry_run": True, "transaction_id": str(tx.id), **out}
+    if _same_lines(session, tx, plan):
+        return _rebacking(session, tx=tx, plan=plan, token=token, out=out)
+    from purser import split_backing  # function-local: it imports this module
+
     was_split = tx.split_account_id is not None
+    line_of_dropped: dict[uuid.UUID, LineRef] = {}
+    for current in describe_lines(session, tx) if was_split else []:
+        for backer_id in current.get("backing_ids", []):
+            line_of_dropped[backer_id] = LineRef(current["target"], current["amount"])
+    dropped_keys = split_backing.bank_keys(session, [b.id for b in plan.dropped])
     prior = _prior_statuses(session, tx.id)
     for row in plan.added:
         prior[str(row.id)] = row.status
@@ -730,6 +1142,30 @@ def split_transaction(
     _close_split_cards(
         session, [tx.id], token=token, reason="transaction.split", via_suggestion=via_suggestion
     )
+    # Card memory (decision 180): a row this re-split dropped is remembered
+    # as detached from its line; a row it names accepts any open card for it.
+    by_line: dict[LineRef, list[int]] = {}
+    for index, row in enumerate(plan.dropped):
+        dropped_line = line_of_dropped.get(row.id)
+        if dropped_line is not None:
+            by_line.setdefault(dropped_line, []).append(index)
+    for dropped_line, indexes in by_line.items():
+        split_backing.remember_detach(
+            session,
+            head=head,
+            line=dropped_line,
+            rows=[restored[i] for i in indexes],
+            keys=[dropped_keys[plan.dropped[i].id] for i in indexes],
+            token=token,
+            reason="transaction.split",
+        )
+    added_ids = {row.id for row in plan.added}
+    for line in plan.lines:
+        named = [row for row in line.backers if row.id in added_ids]
+        if named:
+            split_backing.accept_named(
+                session, head=head, line=LineRef(line.target, line.amount), rows=named, token=token
+            )
     events.emit(
         session,
         type_=EVENT_SPLIT,
@@ -745,6 +1181,11 @@ def split_transaction(
             "restored_ids": [str(c.id) for c in restored],
         },
     )
+    split_backing.withdraw_stale(session, actor_token_id=token.id)
+    from purser.feed import opening_cash
+
+    session.flush()
+    opening_cash.follow(session, [tx, head, *restored])
     session.expire(head, ["postings"])
     return {
         "transaction_id": str(head.id),
@@ -790,8 +1231,14 @@ def unsplit_transaction(
         from purser.feed.importer import _uncategorized
 
         category = _uncategorized(session, income=Decimal(own.amount) > 0)
+    # The split first, then its backing read under that lock (LOCK ORDER).
+    ledger_service.lock_rows(session, [tx])
+    if tx.split_account_id is None or tx.status not in matching.MATCHABLE_STATUSES:
+        raise SplitError("this split changed while waiting; read it again")
+    if tx.status == core.Status.POSTED.value:
+        ledger_service.refuse_corrected(session, tx)
     backers = current_backers(session, tx)
-    ledger_service.lock_rows(session, [tx, *backers])
+    ledger_service.lock_rows(session, backers)
     specs = core.expand_flat(
         account_id=own.account_id,
         category_id=category.id,
@@ -817,6 +1264,13 @@ def unsplit_transaction(
         audit_extra={"backing_restored": out["backing_restored"]},
     )
     restored = _restore(session, backers, prior, token)
+    from purser import split_backing  # function-local: it imports this module
+
+    split_backing.withdraw_stale(session, actor_token_id=token.id if token else None)
+    from purser.feed import opening_cash
+
+    session.flush()
+    opening_cash.follow(session, [tx, head, *restored])
     events.emit(
         session,
         type_=EVENT_UNSPLIT,
@@ -912,21 +1366,27 @@ def backing_candidates(
                 Transaction.date >= tx.date - window,
                 Transaction.date <= tx.date + window,
                 bank_lineage.chain_head_clause(),
+                # A void's zero head backs no split line (decision 174).
+                ~voids.voided_clause(),
             )
             .distinct()
         ).scalars()
     )
-    eligible: list[Transaction] = []
-    for row in rows:
-        real = [p for p in row.postings if not p.account.is_virtual]
-        virtual = [p for p in row.postings if p.account.is_virtual]
-        if len(real) != 1 or len(virtual) != 1 or ledger_service.has_system_leg(row.postings):
-            continue
-        if matching.live_match_on(session, row) is not None:
-            continue
-        eligible.append(row)
-    banked = matching.bank_line_ids(session, eligible)
-    eligible = [row for row in eligible if row.id in banked]
+    single = [
+        row
+        for row in rows
+        if sum(1 for p in row.postings if not p.account.is_virtual) == 1
+        and sum(1 for p in row.postings if p.account.is_virtual) == 1
+        and not ledger_service.has_system_leg(row.postings)
+        # A zero row (one voided to nothing) backs nothing (#627).
+        and core.quantize(Decimal(next(p.amount for p in row.postings if not p.account.is_virtual)))
+        != 0
+    ]
+    # One lineage walk for the whole list: THE rule (a bank line that settles
+    # a bill on any row of its correction chain backs nothing, nor a row the
+    # starting balance cannot follow).
+    refused = backer_refusals(session, single, account=account, split=tx)
+    eligible = [row for row in single if row.id not in refused]
     backing = [
         b
         for b in current_backers(session, tx)
@@ -1051,7 +1511,19 @@ def carry_posted_backers(
             continue
         head = session.get(Transaction, head_id)
         assert head is not None
-        ledger_service.lock_rows(session, [successor, pending, head])
+        # The split first, then its rows (LOCK ORDER); then what was read is
+        # checked again under the locks.
+        ledger_service.lock_rows(session, [head])
+        ledger_service.lock_rows(session, [successor, pending])
+        if (
+            head.superseded_by is not None
+            or head.status not in matching.MATCHABLE_STATUSES
+            or pending.superseded_by != head.id
+            or pending.status != core.Status.VOID.value
+            or successor.superseded_by is not None
+            or successor.status not in matching.MATCHABLE_STATUSES
+        ):
+            continue
         _merge_backer(session, successor, head)
         pending.superseded_by = successor.id
         session.flush()
@@ -1216,6 +1688,7 @@ def _splittable_bank_rows(session: Session, since: Any) -> list[Transaction]:
                     (core.Origin.IMPORT.value, core.Origin.RULE.value, core.Origin.SYSTEM.value)
                 ),
                 bank_lineage.chain_head_clause(),
+                ~voids.voided_clause(),
             )
             .order_by(Transaction.date, Transaction.created_at, Transaction.id)
         ).scalars()

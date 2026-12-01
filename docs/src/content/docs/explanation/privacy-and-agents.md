@@ -126,7 +126,7 @@ unknown and might try to fix it. A response that left nothing out has no
 
 Payee references and transaction ids work as inputs everywhere a payee or a
 row is named: `search_transactions(payee=...)`, `update_transaction`,
-`propose_rule`, `match`, links on financial notes, and the REST equivalents
+`propose_rule`, `match`, and the REST equivalents
 (`GET /transactions?payee=py_8k2mq4x7ra`, a `payee` field in a JSON body).
 Purser resolves them on the server. A payee name you typed yourself is still
 accepted as a filter, because you disclosed it, not Purser.
@@ -157,21 +157,26 @@ not what the agent or provider did with it.
 ## What Purser itself sends to a model provider
 
 Purser has an optional AI feature of its own, off by default: categorizing
-new transactions. It runs on the server, separately from any agent, and sends
+transactions. It runs on the server, separately from any agent, and sends
 data to the provider you choose in **Settings -> Categories -> AI
 categorization**. Each request carries one transaction.
 
-To categorize a transaction that no rule or earlier choice covers, Purser
-sends:
+To categorize a transaction that no rule or earlier choice covers, and when
+you ask it to re-categorize transactions you choose, Purser sends:
 
 - its payee, description and amount
 - your categories and their descriptions
 - the names and paths of your open accounts, offered as transfer targets
-- your financial notes that apply everywhere, and the ones linked to its account or payee
 
 Nothing else is sent: no balances, no other transactions, and never your bank
 login or Purser's encryption key. The settings card shows the same list, and
 Purser's tests keep it in step with what the prompts contain.
+
+By itself Purser sends only transactions that have no category, at most a
+daily limit of them (200 unless you change it), newest first, and each one
+once per model. A transaction that already has a category is sent only when
+you, or an agent acting for you, ask for it. See
+[How many transactions are sent](../../how-to/local-model/#how-many-transactions-are-sent).
 
 Where it goes depends on the provider you choose:
 

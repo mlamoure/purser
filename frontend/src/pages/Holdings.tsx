@@ -6,13 +6,18 @@ import { formatDate } from "../lib/dates";
 import { formatMoney } from "../lib/money";
 import { cn } from "../lib/utils";
 import { GainText, pctText } from "../components/HoldingsCard";
+import { PageHeader } from "../components/PageHeader";
 import { QueryState } from "../components/QueryState";
+import { StatTile } from "../components/StatTile";
 import { Badge, Card, CardTitle, Table, Td, Th } from "../components/ui";
 import { fmtQuantity } from "./Positions";
 
 type Portfolio = components["schemas"]["PortfolioOut"];
 type PortfolioAccount = components["schemas"]["PortfolioAccountOut"];
 type Line = components["schemas"]["PortfolioLineOut"];
+
+/** A totals tile: a StatTile on the muted panel (#829). */
+const TILE = "rounded-lg bg-muted/50 px-3 py-2";
 
 /** Shares, Price, As of and Weight step aside at phone width. */
 const WIDE = "hidden sm:table-cell";
@@ -77,7 +82,7 @@ function AccountHoldings({ account }: { account: PortfolioAccount }) {
             {account.as_of && ` · as of ${formatDate(account.as_of)}`}
           </p>
         </div>
-        <p className="font-mono text-lg font-semibold">{money(account.total)}</p>
+        <p className="text-lg font-semibold">{money(account.total)}</p>
       </div>
       {account.lines.length === 0 ? (
         <p className="text-sm text-muted-foreground">No holdings reported for this account yet.</p>
@@ -104,16 +109,16 @@ function AccountHoldings({ account }: { account: PortfolioAccount }) {
                   )}
                   <Flags line={line} />
                 </Td>
-                <Td className={cn("text-right font-mono", WIDE)}>{fmtQuantity(line.quantity)}</Td>
-                <Td className={cn("text-right font-mono", WIDE)}>{line.price != null ? money(line.price) : "—"}</Td>
+                <Td className={cn("text-right", WIDE)}>{fmtQuantity(line.quantity)}</Td>
+                <Td className={cn("text-right", WIDE)}>{line.price != null ? money(line.price) : "—"}</Td>
                 <Td className={cn("text-muted-foreground", WIDE)}>
                   {line.price_as_of ? formatDate(line.price_as_of) : account.as_of ? formatDate(account.as_of) : "—"}
                 </Td>
-                <Td className="text-right font-mono">{money(line.market_value)}</Td>
-                <Td className="text-right font-mono">
+                <Td className="text-right">{money(line.market_value)}</Td>
+                <Td className="text-right">
                   <GainText amount={line.unrealized_gain} pct={line.gain_pct} currency={account.currency} />
                 </Td>
-                <Td className={cn("text-right font-mono text-muted-foreground", WIDE)}>{pctText(line.weight_pct)}</Td>
+                <Td className={cn("text-right text-muted-foreground", WIDE)}>{pctText(line.weight_pct)}</Td>
               </tr>
             ))}
           </tbody>
@@ -123,7 +128,7 @@ function AccountHoldings({ account }: { account: PortfolioAccount }) {
               <Td className={WIDE} />
               <Td className={WIDE} />
               <Td className={WIDE} />
-              <Td className="text-right font-mono">{money(account.cash)}</Td>
+              <Td className="text-right">{money(account.cash)}</Td>
               <Td />
               <Td className={WIDE} />
             </tr>
@@ -141,14 +146,15 @@ export default function Holdings() {
   const portfolio = useQuery(portfolioQuery);
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold">Holdings</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Every brokerage account&apos;s newest holdings. SimpleFIN accounts are valued by your
-          bank, and other accounts by Market data. A price entered by hand is marked{" "}
-          <em>manual price</em>.
-        </p>
-      </div>
+      <PageHeader
+        title="Investments"
+        subtitle={
+          <>
+            Every brokerage account&apos;s newest holdings. SimpleFIN accounts are valued by your bank, and
+            other accounts by Market data. A price entered by hand is marked <em>manual price</em>.
+          </>
+        }
+      />
       <QueryState
         query={portfolio}
         what="holdings"
@@ -157,24 +163,19 @@ export default function Holdings() {
       >
         {(data) => (
           <>
-            <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              {data.totals.map((t) => (
-                <div key={t.currency} className="contents">
-                  <div className="rounded-lg bg-muted/50 px-3 py-2">
-                    <dt className="text-xs text-muted-foreground">Securities{data.totals.length > 1 && ` (${t.currency})`}</dt>
-                    <dd className="font-mono text-lg font-semibold">{formatMoney(t.market_value, { currency: t.currency })}</dd>
+            <section aria-label="Totals" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {data.totals.map((t) => {
+                const suffix = data.totals.length > 1 ? ` (${t.currency})` : "";
+                const money = (v: string | null) => formatMoney(v, { currency: t.currency });
+                return (
+                  <div key={t.currency} className="contents">
+                    <StatTile className={TILE} label={`Securities${suffix}`} value={money(t.market_value)} />
+                    <StatTile className={TILE} label={`Cash${suffix}`} value={money(t.cash)} />
+                    <StatTile className={TILE} label={`Total${suffix}`} value={money(t.total)} />
                   </div>
-                  <div className="rounded-lg bg-muted/50 px-3 py-2">
-                    <dt className="text-xs text-muted-foreground">Cash{data.totals.length > 1 && ` (${t.currency})`}</dt>
-                    <dd className="font-mono text-lg font-semibold">{formatMoney(t.cash, { currency: t.currency })}</dd>
-                  </div>
-                  <div className="rounded-lg bg-muted/50 px-3 py-2">
-                    <dt className="text-xs text-muted-foreground">Total{data.totals.length > 1 && ` (${t.currency})`}</dt>
-                    <dd className="font-mono text-lg font-semibold">{formatMoney(t.total, { currency: t.currency })}</dd>
-                  </div>
-                </div>
-              ))}
-            </dl>
+                );
+              })}
+            </section>
             {(data.stale_price > 0 || data.no_price > 0) && (
               <p className="text-sm" role="note">
                 {data.stale_price > 0 && `${data.stale_price} holding(s) with a stale price. `}

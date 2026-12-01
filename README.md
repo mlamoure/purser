@@ -1,91 +1,48 @@
-# Purser
+<p align="center">
+  <img src="docs/public/favicon.svg" width="88" alt="">
+</p>
 
-**The privately hosted finance back-end, designed for use by your personal AI Agent.**
+<h1 align="center">Purser</h1>
 
-Purser syncs bank accounts, categorizes transactions, tracks bills, reconciles
-statements, forecasts cash flow and values investments. It is mostly headless:
-you work through your own AI agent over MCP or REST. A web UI provides the
-administrative controls for setup, configuration, access and record inspection.
+<p align="center">
+  <strong>The privately hosted finance back-end, designed for use by your personal AI Agent.</strong>
+</p>
 
-Purser is not an AI. It is an AI enablement engine: it stores financial data,
-performs calculations and provides tools for your agent to use. Purser requires
-no AI subscription. An optional integration can call a model you configure to
-categorize transactions; it is off by default.
+<p align="center">
+  <a href="https://mlamoure.github.io/purser/">Documentation</a>
+  ·
+  <a href="#get-started">Get started</a>
+  ·
+  <a href="https://mlamoure.github.io/purser/reference/mcp-tools/">MCP tools</a>
+  ·
+  <a href="https://github.com/mlamoure/purser/issues">Issues</a>
+</p>
 
-You choose what to share with your agent. Purser provides access scopes,
-privacy on each call and an audit log; it does not prescribe how much financial
-information you should share.
+<p align="center">
+  <a href="https://github.com/mlamoure/purser/releases/latest"><img src="https://img.shields.io/github/v/release/mlamoure/purser?label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
+  <a href="https://github.com/mlamoure/purser/pkgs/container/purser"><img src="https://img.shields.io/badge/image-linux%2Famd64%20%7C%20arm64-blue" alt="Container image for linux/amd64 and linux/arm64"></a>
+</p>
 
-**Documentation:** https://mlamoure.github.io/purser/
+Ask the AI agent you already use about your money and get exact answers.
+Purser is the finance engine behind that: it syncs your bank accounts,
+categorizes transactions, tracks bills, reconciles statements, forecasts cash
+flow, keeps budgets and values investments, all on your own hardware. Your
+agent reaches it over MCP or REST. A web UI covers setup, access and looking
+at your records.
 
-## Hosting and access
+<p align="center">
+  <img src="docs/public/screenshots/conversation.png" width="720" alt="An example conversation with an agent connected to Purser. Asked for net worth, it answers with the total, assets and liabilities from the net_worth tool. Asked whether checking will stay above $500 for the next month, it answers yes with the lowest projected balance from forecast_balance. Asked whether anything needs a decision, it answers one problem to settle and one recommendation: a reconciliation adjustment to accept or categorize, and a monthly charge Purser detected and offers to add to the forecast, with a link to open both in Purser.">
+</p>
 
-- **Privately hosted.** Purser runs on your own hardware with Docker. Bank
-  data is stored on your server, with sensitive fields encrypted at rest.
-  There is no Purser cloud account.
-- **Scoped access.** Give an agent read access or read and write access.
-  Token creation and configuration require a separate admin scope.
-- **Privacy on request.** Your agent can ask Purser to leave payee names,
-  descriptions and individual amounts out of any answer that doesn't need
-  them, over MCP or the REST API; see [Privacy: your agent asks only for what
-  it needs](#privacy-your-agent-asks-only-for-what-it-needs).
-- **Server-side calculations.** Tools return totals, balances, net worth and
-  forecasts without requiring the agent to read every transaction. An agent
-  can also link to records for you to inspect in Purser.
-- **Auditing.** The Data shared view identifies integrations, returned field
-  inventories, coverage, omissions and outcomes, with filters and exports.
-  Every call says whether the agent used privacy or the answer returned
-  identifiable payees, descriptions or amounts.
-  Older entries and incomplete evidence are labeled explicitly. Integration
-  responses are recorded before release; a capture error withholds the response,
-  although a requested write may already have completed. Posted transactions
-  are corrected through linked reversal and replacement entries.
+<p align="center">
+  <em>An example on Purser's built-in demo data. The figures are the ones
+  Purser's tools returned; your agent words the answers its own way.</em>
+</p>
 
-```mermaid
-flowchart LR
-  subgraph local["Your server (local)"]
-    P[Purser] <--> DB[(Purser database<br/>PostgreSQL)]
-  end
-  subgraph either["Local or hosted: your choice"]
-    A[Personal agent] --> M[AI model]
-  end
-  S["SimpleFIN Bridge<br/>(hosted, optional)"] -- "bank data, fetched by Purser over HTTPS" --> P
-  A -- "MCP / REST, scoped token" --> P
-  P -. "optional categorization<br/>(off by default)" .-> M
-```
-
-Purser and its database run on your server. Your agent reaches Purser with a
-scoped token and uses whichever model you choose; Purser itself calls a model
-only if you configure one.
-
-## Privacy: your agent asks only for what it needs
-
-What your agent reads into its conversation may reach its model provider. So
-on any call, over MCP or the REST API, your agent can ask Purser to leave out
-the payee names, descriptions or individual amounts that the question doesn't
-need. Purser removes them before the answer leaves your server and says what
-it removed.
-
-- *"How many times did we eat out this month?"* The agent asks for the dining
-  rows with `withhold: ["payee", "description", "amount"]` and counts them.
-  Payees arrive as stable references such as `py_8k2mq4x7ra`, which the agent
-  can still filter and act with, and the answer lists what was left out.
-- *"Who did we pay most at restaurants?"* That needs payee names, so the agent
-  asks without `withhold` and gets them.
-- Totals and balances always stay exact. To show you the rows themselves, the
-  agent sends a link that opens them in Purser, so the details reach you
-  without passing through the model.
-
-Nothing is withheld unless the agent asks: the choice is the agent's, call by
-call, because most financial questions need some detail. It is a privacy aid,
-not an access control (token scopes decide what an agent can read). The audit
-log marks every call **Privacy used** or **Identifiable** and can filter on
-either, so you can see when your financial details were shared.
-
-![Audit log: two reads by the same agent, the newer marked Privacy used (merchant references only) and the earlier marked Identifiable (merchant names and individual amounts)](docs/public/screenshots/audit.png)
-
-How it works in detail, with examples:
-[Privacy and agents](https://mlamoure.github.io/purser/explanation/privacy-and-agents/).
+Purser does the arithmetic and your agent does the talking. Purser is not an
+AI and needs no AI subscription. An optional integration can call a model you
+configure to categorize transactions; it is off by default.
 
 ## What you can ask your agent
 
@@ -99,144 +56,223 @@ How it works in detail, with examples:
 - *"Anything new or unusual since yesterday?"*
 - *"What in Purser needs a decision from me?"*
 
-## Features
-
-### Accounts and imports
-
-- **Bank sync** through [SimpleFIN Bridge](https://bridge.simplefin.org/) for checking, savings, credit cards and brokerage accounts.
-- **QIF and CSV imports** with a preview and duplicate detection.
-- **Investments:** holdings from your brokerage feed or entered in Purser, priced daily (Tiingo or EODHD, with an optional fallback provider) and included in net worth. A Holdings page shows every brokerage account's holdings with gains, weights and stale-price flags.
-- **Tax lots and equity awards** for holdings entered in Purser: load a broker's lot list and vest schedule in one previewed step. Sales name the lots they draw on. Home includes potential value inside the Net worth and Assets cards when unvested awards exist; users without them see only current owned totals. Unvested awards remain outside owned net worth until vesting.
-
-### Ledger and reconciliation
-
-- **Balanced entries.** Transaction postings sum to zero per currency. Corrections to posted transactions preserve the original entry and its history.
-- **Source records.** Original bank payloads are retained for tracing imported transactions.
-- **Reconciliation** against account statements, including explicit cash-only reconciliation for manually tracked brokerage accounts.
-- **Transfers** between your own accounts are linked and excluded from spending totals.
-
-### Bills and forecasts
-
-- **Recurring bills and income** are detected or entered as schedules, then matched to incoming transactions.
-- **Occurrence estimates:** amount and date uncertainty are tracked separately, with evidence, original estimates and linked actuals. Fixed planning values can remain estimates, including projected slots without transaction IDs, without changing forecast amounts or dates. Confirm one payment without confirming later ones; ambiguous matches wait for review.
-- **Automatic confirmation:** each schedule can confirm its own payments within an amount or percent you set, inside a date window, or always ask. What was confirmed automatically is listed, with Undo.
-- **Late bills and price changes** are flagged. When a fixed bill posts at a new price, the schedule can alert you, ask before confirming, or ignore it.
-- **Card payments follow the statement:** give a credit card its closing day and each payment is sized from the statement balance, the minimum due or a fixed amount, with later months estimated from past statements.
-- **Cash-flow forecasts** use schedules to project account balances and flag balances below your chosen floor.
-
-### Budgets
-
-- **Budgets** set monthly or yearly targets on your existing categories, including seasonal amounts and income targets, so planned and actual savings come out of the same report. Budgets track spending; nothing is assigned or moved.
-- **Built with your agent** from your spending history, and reported for any month, year or date range with the scheduled bills still to come. Lines that go over, or are about to, are flagged each day.
-- **Scenarios:** keep several budgets and make one active. A Budgets page sets them up and charts budget against actual.
-
-### Working with your agent
-
-- **One answer for what needs attention:** your agent reads the Dashboard's Needs attention card in one call, with a link to each item and the available decisions ready to make. In an app that supports MCP Apps the card appears in the conversation and you decide there.
-- **Events:** an agent runtime can [watch for events](https://mlamoure.github.io/purser/how-to/watch-for-events/) such as a late bill, a projected shortfall, a budget line going over or a bank login that needs you, by polling or by signed webhook, filtered by account, category or amount. Event payloads never carry a payee or a description.
-- **Ask me before:** optionally have Purser [confirm a few consequential writes](https://mlamoure.github.io/purser/how-to/ask-before-writes/) with you in your agent's app before they happen. It is a courtesy confirmation, not a security boundary.
-- **Skills served by Purser:** how-tos for the weekly review, budgets, bills and card statements, brokerage holdings, hand-valued assets, and splits and paychecks come from the running server, so your agent's instructions match its version.
-- **Tool hints:** every MCP tool has a title and says whether it only reads, can destroy data or reaches your bank feed, so an agent app can ask you before the ones that matter.
-
-### Categories, rules and notes
-
-- **Categories** come with a default hierarchy you can edit.
-- **Rules** categorize transactions and rename payees. Draft rules take effect when activated.
-- **Review only when there is a reason:** a bank-sync transaction with no category, or a reconciliation adjustment you have not accepted. The suggestions inbox collects what Purser proposes: schedules, transfer links, splits, trade rules and price changes.
-- **Search** across every account: words and phrases, filters such as `payee:`, `amount:>100` and `date:2026-10`, and typo tolerance on request (`amazn~`).
-- **[Financial notes](https://mlamoure.github.io/purser/explanation/memories/)** keep context about your finances in one place, such as "the HOA bill is annual," for your agent to use.
-
-## The admin interface
-
-Day-to-day work happens through your AI agent. The web UI provides the
-administrative controls for setup, connections, settings, tokens and auditing.
-It also lets you inspect accounts and records directly. These screenshots use
-synthetic demonstration data.
-
-![Dashboard with net worth, Needs attention (a detected scheduled transaction, and the transactions that need review with their reasons) and accounts grouped as Banking, Credit cards, Investments, Property and Loans](docs/public/screenshots/dashboard.png)
-
-**Needs attention:** review missing expected payments first, expand suggestions
-by type, and open the exact account register for posted or pending review.
-**Accounts** are grouped by kind (Banking, Credit cards, Investments, Property,
-Loans), each group with its subtotal, on the Dashboard and on the Accounts page.
-
-![A brokerage account: its balance history over the past year above the holdings table with gains, weights, cash and the total](docs/public/screenshots/account.png)
-
-**Accounts over time:** each account page opens with a chart of its balance,
-including holdings for brokerage accounts and valuations for loans. A
-brokerage account also lists its holdings, with unrealized gains, each
-holding's share of the account, and the cash.
-
-| | |
-|---|---|
-| ![Settings, Agents & API: how Purser is reached, creating a token and the token list](docs/public/screenshots/tokens.png) **Access:** create scoped agent tokens under Settings, Agents & API | ![Account register with its balance chart, categories and transfer links](docs/public/screenshots/register.png) **Record inspection:** view transactions, balances and transfer links |
-
-![Scheduled transactions: the account forecast above each account's schedules by payee and memo](docs/public/screenshots/schedules.png)
-
-**Scheduled transactions:** the bills, paychecks and transfers behind the
-forecast, by payee and memo, with the projected balance for each account.
-
-![Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red, above the lines table with a sub-allocation, its everything-else row and the year to date](docs/public/screenshots/budgets.png)
-
-**Budgets:** targets on your categories against what you actually spent and
-received, month by month or for the year, with the lines that went over.
-
-The interface follows your system's light or dark appearance.
-
 ## Get started
 
-Purser runs with Docker on Linux (amd64 or arm64) and on Macs with Apple
-Silicon. You use it on that machine or from other machines on your home
-network. To have your agent install it, give it this instruction:
+Give your agent this instruction and it installs Purser for you:
 
 ```text
 Set up Purser for me by following https://mlamoure.github.io/purser/tutorials/ai-setup/
 ```
 
-The agent does the installing. You create the admin account, store your
-encryption key, connect your bank and create the agent's access token in
-Purser's setup page, which shows the steps for your client (Claude Code,
-Claude Desktop, Codex, Gemini, OpenClaw and others). On a Mac without Docker,
-the guide's script installs it first; on Linux, install Docker beforehand.
+You stay in charge of the parts that matter: in Purser's setup page you create
+the admin account, store your encryption key, connect your bank and create the
+agent's access token. The page shows the steps for your client (Claude Code,
+Claude Desktop, Codex, Gemini, OpenClaw and others).
 
-For manual installation, follow the [Quickstart](https://mlamoure.github.io/purser/tutorials/quickstart/).
-Agents that load skills can also use [`skills/purser/SKILL.md`](skills/purser/SKILL.md);
-a running Purser serves the same topic how-tos over MCP
-([Give your agent Purser's skills](https://mlamoure.github.io/purser/how-to/agent-skills/)).
+Purser runs with Docker on Linux (amd64 or arm64) and on Macs with Apple
+Silicon, or on Kubernetes with its Helm chart. With Docker, you use it on
+that machine or from other machines on your home
+network. On a Mac without Docker, the guide's script installs it first; on
+Linux, install Docker beforehand.
 
-## Reference
+Prefer to do it by hand? Follow the
+[Quickstart](https://mlamoure.github.io/purser/tutorials/quickstart/).
 
-- [REST API](https://mlamoure.github.io/purser/reference/rest-api/)
-- [MCP tools](https://mlamoure.github.io/purser/reference/mcp-tools/)
-- [Connect an agent](https://mlamoure.github.io/purser/how-to/connect-an-agent/)
-- [Privacy and agents](https://mlamoure.github.io/purser/explanation/privacy-and-agents/)
-- [Ledger](https://mlamoure.github.io/purser/explanation/ledger/)
-- [Security model](https://mlamoure.github.io/purser/explanation/security/)
-- [Encryption at rest](https://mlamoure.github.io/purser/explanation/encryption-at-rest/)
-- [Run with Docker Compose](https://mlamoure.github.io/purser/how-to/docker-compose/)
-- [Put Purser behind a reverse proxy](https://mlamoure.github.io/purser/how-to/reverse-proxy/)
+Running Kubernetes? Install the Helm chart instead:
+[Deploy on Kubernetes with Helm](https://mlamoure.github.io/purser/how-to/kubernetes-helm/).
+Every release is tested on both Docker Compose and Kubernetes.
+
+## Is Purser for you?
+
+Purser is a good fit if you:
+
+- already use an AI agent and want it to answer questions about your money
+  from real records, not from a pasted export;
+- want your financial data on your own hardware, with no cloud account;
+- can run Docker or Kubernetes, or have an agent that can;
+- are coming from Quicken or a spreadsheet and want to bring your history
+  along (a Quicken for Mac file read directly, or QIF and CSV imports).
+
+It is probably not for you if you want a budgeting app you click through
+every day or a mobile app: the Purser UI covers setup, access and looking at
+your records, and the day-to-day work happens in your agent.
+
+Bank sync is optional and uses [SimpleFIN Bridge](https://bridge.simplefin.org/),
+a separate paid service; check that it covers your banks. Without it you can
+import files or enter transactions.
+
+## How it fits together
+
+<p align="center">
+  <img src="docs/public/architecture.svg" width="830" alt="How Purser fits together. Step 1: you ask your AI agent a question. Step 2: the agent asks Purser, which runs on your own computer or server. Step 3: Purser returns exact figures, worked out from your financial records, which are stored on the same machine and encrypted, with no cloud account. Step 4: the agent answers you. Separately, Purser can sync transactions from your banks through SimpleFIN Bridge.">
+</p>
+
+Purser and your records stay on your own machine. Your agent talks to Purser
+over MCP or REST with a scoped token, and uses whichever model you choose.
+Purser fetches bank data itself, over HTTPS, and calls a model only if you
+turn on the optional categorization.
+
+- **Privately hosted.** Bank data is stored on your server, with sensitive
+  fields encrypted at rest. There is no Purser cloud account.
+- **Scoped access.** Give an agent read access, or read and write access.
+  Creating tokens and changing configuration need a separate admin scope.
+- **Exact answers, computed by Purser.** Tools return totals, balances, net
+  worth and forecasts, so the agent never adds up rows itself.
+- **An audit log** of what each agent was given and what it changed.
+  Corrections to posted transactions keep the original entry and its history.
+
+More: [Security model](https://mlamoure.github.io/purser/explanation/security/)
+and [Encryption at rest](https://mlamoure.github.io/purser/explanation/encryption-at-rest/).
+
+## Privacy: your agent asks only for what it needs
+
+What your agent reads into its conversation may reach its model provider. So
+on any call, your agent can ask Purser to leave out the payee names,
+descriptions or individual amounts that the question doesn't need. *"How many
+times did we eat out this month?"* needs a count, not the restaurants: Purser
+removes the details before the answer leaves your server and says what it
+removed. Totals and balances stay exact, and to show you the rows themselves
+the agent sends a link that opens them in Purser.
+
+Nothing is withheld unless the agent asks, because most financial questions
+need some detail. It is a privacy aid, not an access control: token scopes
+decide what an agent can read. The audit log marks every call **Privacy used**
+or **Identifiable**, so you can see when your details were shared.
+
+![Audit log: two reads by the same agent, the newer marked Privacy used (merchant references only) and the earlier marked Identifiable (merchant names and individual amounts)](docs/public/screenshots/audit.png)
+
+How it works, with examples:
+[Privacy and agents](https://mlamoure.github.io/purser/explanation/privacy-and-agents/).
+
+## Features
+
+**Accounts and imports**
+
+- [Bank sync](https://mlamoure.github.io/purser/how-to/simplefin/) for checking, savings, credit cards and brokerage accounts.
+- [QIF and CSV imports](https://mlamoure.github.io/purser/how-to/import-qif-csv/) with a preview and duplicate detection.
+- [A whole Quicken for Mac file](https://mlamoure.github.io/purser/how-to/move-from-quicken-mac/), read from its data file: every account, split and transfer, with a report that compares each balance to Quicken's.
+- [Investments](https://mlamoure.github.io/purser/how-to/manual-holdings/) priced daily and counted in net worth, with [tax lots and equity awards](https://mlamoure.github.io/purser/how-to/lots-and-awards/).
+- [Property, loans and other assets](https://mlamoure.github.io/purser/how-to/hand-valued-assets/) you value yourself.
+
+**Ledger**
+
+- [Balanced entries](https://mlamoure.github.io/purser/explanation/ledger/) that keep the original bank records, so every transaction can be traced.
+- [Reconciliation](https://mlamoure.github.io/purser/how-to/reconcile-an-account/) against your statements.
+- [Transfers](https://mlamoure.github.io/purser/how-to/transfers/) between your own accounts, linked and left out of spending totals.
+- [Categories, rules](https://mlamoure.github.io/purser/how-to/rules/) and [search](https://mlamoure.github.io/purser/how-to/search-transactions/) across every account.
+
+**Bills, forecasts and budgets**
+
+- [Recurring bills and income](https://mlamoure.github.io/purser/how-to/schedules-and-bills/), detected or entered, matched to incoming transactions and confirmed automatically within limits you set.
+- Late bills and price changes are flagged, and card payments follow the statement balance.
+- [Cash-flow forecasts](https://mlamoure.github.io/purser/explanation/forecasting/) that warn when a balance will fall below your floor.
+- [Budgets](https://mlamoure.github.io/purser/how-to/budgets/) by month or year, built with your agent from your spending history.
+
+**Working with your agent**
+
+- [One answer for what needs your attention](https://mlamoure.github.io/purser/how-to/decide-from-a-chat/), with the decisions ready to make in the conversation.
+- [Events](https://mlamoure.github.io/purser/how-to/watch-for-events/) such as a late bill or a projected shortfall, by polling or signed webhook.
+- [Ask me before](https://mlamoure.github.io/purser/how-to/ask-before-writes/): an optional confirmation in your agent's app before consequential writes.
+- [Skills served by Purser](https://mlamoure.github.io/purser/how-to/agent-skills/), so your agent's instructions match the version you run.
+
+## The Purser UI
+
+Day-to-day work happens through your agent. The web UI is for setup,
+connections, settings, tokens and auditing, and for looking at accounts and
+records directly. It follows your system's light or dark appearance, or the
+one you choose. These screenshots use synthetic demonstration data.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/dashboard-dark.png">
+    <img src="docs/public/screenshots/dashboard.png" width="720" alt="The Overview, in the light or dark appearance to match yours, beside the sidebar with the sections and every account with its balance, grouped as Banking, Credit cards, Investments, Property and Loans. The page shows net worth with its chart over the past year, assets and liabilities; the Needs attention card with one problem, its Reconciliation adjustments tab open on the Checking account with Open in register, and a Recommendations tab; this month's spending by category against the budget; the bills, paychecks and transfers coming up; and the newest transactions">
+  </picture>
+</p>
+
+**Overview:** net worth over time, a preview of what needs your attention,
+this month's spending, what is coming up and your newest transactions. The
+sidebar lists every account by kind, with a subtotal for each group.
+
+<p align="center">
+  <img src="docs/public/screenshots/needs-attention.png" width="720" alt="The Needs attention page: chips that filter by type, All with the problems and decisions first, then a Recommendations row and a Done for you row; below, a late bill and a reconciliation adjustment marked as problems, a payment that came in different from its schedule with Confirm and Not this one, an agent proposal to open in its register, a recurring charge Purser detected with Create scheduled transaction, and a bill confirmed automatically with Send to review">
+</p>
+
+**Needs attention:** everything that waits for you on one page, problems
+first, then decisions, then optional recommendations. The number on its link
+counts only what needs you.
+
+<p align="center">
+  <img src="docs/public/screenshots/account.png" width="720" alt="A brokerage account: its balance history over the past year with a range switch, then its holdings: the securities, unrealized gain and cash, each holding's share of the account, and a table of shares, price, value, gain and weight with the total">
+</p>
+
+**Accounts over time:** each account opens with a chart of its balance. A
+brokerage account also lists its holdings, with unrealized gains and each
+holding's share of the account.
+
+<details>
+<summary>More screenshots: transactions, spending, bills and forecast, budgets, the register and agent access</summary>
+
+<br>
+
+![The Transactions page: every account's transactions, newest first, with a search box, filters by account, category, status and dates, Needs review and Add transaction; each row shows its account, a category you can change and a More actions menu, and the newest is tagged Manual entry](docs/public/screenshots/transactions.png)
+
+**Transactions:** every account in one list, with search and filters, and
+each row editable where it is.
+
+![The Spending page for this month: income, spending and what was left over, each against the month before; spending month by month as a bar chart; and where it went by category, each with its share, the change from the month before and a link to its transactions](docs/public/screenshots/spending.png)
+
+**Spending:** where the month's money went, by category or by payee, against
+the months before.
+
+![Bills and forecast: the checking account's projected balance over the next 30 days with its low point, above that account's scheduled transactions with payee, memo, category, how often each repeats, amount, next due date and status](docs/public/screenshots/schedules.png)
+
+**Bills & forecast:** the bills, paychecks and transfers behind the
+forecast, with the projected balance for each account.
+
+![Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red and a yearly line judged on the year to date, above the lines table with a sub-allocation, its everything-else row and the year to date](docs/public/screenshots/budgets.png)
+
+**Budgets:** targets on your categories against what you actually spent and
+received, with the lines that went over.
+
+![The checking account's register: its balance over the past year above its transactions, with search, filters, Needs review, Show voided and Add transaction; the newest row, entered by hand and tagged Manual entry, has its More actions menu open with Edit, Mark paid and Delete, and the next is a reconciliation adjustment marked Needs review with Accept](docs/public/screenshots/register.png)
+
+**Record inspection:** transactions, balances and transfer links.
+
+![Settings, Agents & API, with its Tokens, Sign-ins, Events and Ask me before tabs: where agents connect, creating a token with its scopes, and the list of API tokens](docs/public/screenshots/tokens.png)
+
+**Access:** create scoped agent tokens under Settings, Agents & API.
+
+</details>
+
+## Documentation
+
+Everything is at https://mlamoure.github.io/purser/. Good places to start:
+
+- [Connect an agent](https://mlamoure.github.io/purser/how-to/connect-an-agent/) and
+  [give it Purser's skills](https://mlamoure.github.io/purser/how-to/agent-skills/)
+  (agents that load skills can also use [`skills/purser/SKILL.md`](skills/purser/SKILL.md))
+- [MCP tools](https://mlamoure.github.io/purser/reference/mcp-tools/) and the
+  [REST API](https://mlamoure.github.io/purser/reference/rest-api/)
+- [Run with Docker Compose](https://mlamoure.github.io/purser/how-to/docker-compose/),
+  [deploy on Kubernetes with Helm](https://mlamoure.github.io/purser/how-to/kubernetes-helm/) and
+  [put Purser behind a reverse proxy](https://mlamoure.github.io/purser/how-to/reverse-proxy/)
 - [Backup and restore](https://mlamoure.github.io/purser/how-to/backup-restore/)
+- [Privacy and agents](https://mlamoure.github.io/purser/explanation/privacy-and-agents/),
+  the [security model](https://mlamoure.github.io/purser/explanation/security/) and the
+  [ledger](https://mlamoure.github.io/purser/explanation/ledger/)
 
-## Bugs, ideas and security
+## Questions, bugs and ideas
 
-Report bugs and ideas in [GitHub Issues](https://github.com/mlamoure/purser/issues).
+Questions, bugs and ideas are all welcome in
+[GitHub Issues](https://github.com/mlamoure/purser/issues). Pull requests are
+welcome too; the maintainer applies accepted changes upstream.
+
 Report security problems privately through **Report a vulnerability** on the
-[Security tab](https://github.com/mlamoure/purser/security). Pull requests are
-welcome; the maintainer applies accepted changes upstream.
+[Security tab](https://github.com/mlamoure/purser/security). The
+[security policy](.github/SECURITY.md) also describes the checks every release
+passes.
 
 ## License
 
 [AGPL-3.0-only](LICENSE). Third-party components and their licences are
 listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Release security checks
-
-Release qualification audits the locked Python runtime dependencies and scans
-native amd64 and arm64 container images. The publication job scans the exact
-digest again before creating the release tag. High and critical findings block
-publication unless an unfixed finding has a reviewed, package-version-specific
-exception in `.trivyignore.yaml`; exceptions expire and never hide an available
-fix. Full scan reports remain available as workflow artifacts.
-
-To reproduce locally on Linux, run `bash scripts/audit_python.sh` and
-`bash scripts/scan_image.sh <image>`. Both write to `security-reports/`.

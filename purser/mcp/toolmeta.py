@@ -25,8 +25,9 @@ The hints follow the MCP definitions (specification 2026-07-28, server/tools):
   change. A repeat that appends an event, refreshes a suggestion or archives
   another feed fetch does not.
 - ``open_world``: True only when the call reaches a system outside Purser
-  (the SimpleFIN bank feed). Events a call emits reach webhooks later through
-  the worker, not through the call, so they do not count.
+  (the SimpleFIN bank feed, the AI provider the person configured). Events a
+  call emits reach webhooks later through the worker, not through the call,
+  so they do not count.
 
 Each write entry that sets a hint to True says why in the comment above it.
 """
@@ -65,6 +66,7 @@ TOOLS: dict[str, ToolMeta] = {
     "account_balance": read("Account balance", open_world=False),
     "search_transactions": read("Search transactions", open_world=False),
     "get_transaction": read("Get a transaction", open_world=False),
+    "get_transaction_history": read("Get a transaction's history", open_world=False),
     "list_categories": read("List categories", open_world=False),
     "list_schedules": read("List schedules", open_world=False),
     "list_unmatched": read("Unmatched transactions", open_world=False),
@@ -110,6 +112,9 @@ TOOLS: dict[str, ToolMeta] = {
     # destructive: transaction_id links the broker's own cash row, which takes a new
     # category.
     "record_sale": write("Record a sale", destructive=True, idempotent=False, open_world=False),
+    # destructive: transaction_id links the broker's own cash row, which takes a new
+    # category, and a linked lot with no basis takes the buy's cost.
+    "record_buy": write("Record a purchase", destructive=True, idempotent=False, open_world=False),
     # destructive: divides every lot's basis per share and can link the broker's cash
     # row. idempotent: a second split on the same day is refused.
     "record_split": write(
@@ -155,15 +160,6 @@ TOOLS: dict[str, ToolMeta] = {
     "update_award_vest": write(
         "Update an award vest", destructive=True, idempotent=True, open_world=False
     ),
-    # tools_memories.py
-    "list_memories": read("List memories", open_world=False),
-    "propose_memory": write(
-        "Propose a memory", destructive=False, idempotent=False, open_world=False
-    ),
-    # destructive: the memory is no longer served as context.
-    "archive_memory": write(
-        "Archive a memory", destructive=True, idempotent=False, open_world=False
-    ),
     # tools_occurrences.py
     "get_schedule_occurrence": read("Schedule occurrence", open_world=False),
     # destructive: new evidence supersedes the occurrence's current certainty.
@@ -175,6 +171,12 @@ TOOLS: dict[str, ToolMeta] = {
     # idempotent: an accepted adjustment answers created=false.
     "accept_reconciliation_adjustment": write(
         "Accept a reconciliation adjustment", destructive=False, idempotent=True, open_world=False
+    ),
+    # destructive: a changed category replaces the one the row had (a posted row
+    # by a reversal and a replacement). open_world: each transaction is one
+    # request to the AI provider the person configured.
+    "recategorize_with_ai": write(
+        "Ask the AI to categorize", destructive=True, idempotent=False, open_world=True
     ),
     # tools_rules.py
     "list_rules": read("List rules", open_world=False),
@@ -199,6 +201,12 @@ TOOLS: dict[str, ToolMeta] = {
     # destructive: a posted row becomes a reversal and a replacement.
     "update_transaction": write(
         "Update a transaction", destructive=True, idempotent=False, open_world=False
+    ),
+    # destructive: a void takes a row out of the books (a posted one by a correction to
+    # zero); a restore corrects the zero row back. idempotent: a repeat is refused
+    # (already voided, already restored), and a dry run writes nothing.
+    "void_transaction": write(
+        "Void or restore a transaction", destructive=True, idempotent=True, open_world=False
     ),
     # destructive: a posted row becomes a reversal and a replacement; backing rows merge.
     "split_transaction": write(

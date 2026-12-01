@@ -72,7 +72,10 @@ async def spending_summary(
     payee rows. grand_total/baseline_total sum ALL matching spending even
     when rows truncate. Totals are positive-for-spend (category-leg
     convention); search_transactions amounts are negative-for-spend.
-    Renders as the spending widget in MCP Apps hosts."""
+    Balance adjustments (expenses.reconciliation_adjustments: a reconcile's
+    difference, an import's balance-only lines) are never spending: they
+    are in no row or total, and classic mode names them on their own
+    (balance_adjustments). Renders as the spending widget in MCP Apps hosts."""
 
     def op(session: Session) -> CallToolResult:
         from purser import ledger as ledger_service
@@ -139,6 +142,17 @@ async def spending_summary(
             f"{_cents(result['grand_total'])} across {len(payload['rows'])} "
             f"{group_by} group(s)."
         )
+        adjustments = result["balance_adjustments"]
+        if adjustments is not None and adjustments["transaction_count"]:
+            payload["balance_adjustments"] = {
+                "category": adjustments["category"],
+                "total": _amount(adjustments["total"]),
+                "transactions": adjustments["transaction_count"],
+            }
+            headline += (
+                f" Balance adjustments, not counted as spending: "
+                f"{_cents(adjustments['total'])} ({adjustments['transaction_count']})."
+            )
         return presentation.three_tier(headline, payload, widget="spending")
 
     return await _run(op)
@@ -620,6 +634,14 @@ async def list_recurring() -> Annotated[CallToolResult, RecurringResult]:
             "matches[].variance",
             "upcoming.items[].amount",
             "price_changes[].delta",
+            "suspect_true_ups[].amount",
+            "splits_backed.lines[].amount",
+            # A budget line's own figures, as budget_status withholds them;
+            # the overage is the actual (an aggregate, kept) less the target,
+            # so it goes with it (#979).
+            "budget.lines[].budget",
+            "budget.lines[].scheduled_remaining",
+            "budget.lines[].overage",
         ),
     ),
 )
@@ -635,7 +657,7 @@ async def whats_new(
     charges out, else pending_inclusive; pinned: true when an admin pinned
     that basis instead of it being learned), pending transactions the bank dropped
     without posting (counted; those above the threshold itemized — a dropped
-    refund is money to chase), manually tracked symbols whose price turned
+    refund is money to chase), symbols entered in Purser whose price turned
     stale or that have none (stale_prices; record_price fixes one), feed
     positions the feed sends with no value that no recorded close prices
     (unpriced_holdings; record_price under the ticker values one, except
@@ -643,9 +665,23 @@ async def whats_new(
     value it), brokerage accounts switched back to the feed whose
     holdings entered in Purser still count because no fetch has arrived since
     (open_manual_periods: check the connection or the account mapping),
+    accounts whose bank re-sent transactions with the opposite sign
+    (sign_changes: it may have changed how it signs amounts; tell the
+    person, never change a setting yourself; the sign_change item in
+    needs_attention says what to do), balance adjustments that equal what
+    rows imported with the wrong sign produce (suspect_true_ups: the rows
+    named may be backwards), charges voided while pending that the bank
+    has posted (voided_pendings_posted: the posted row counts; void it if it
+    should not),
     the active budget's spending lines that went over or are projected to
-    (budget: a count and the largest overages, each with its period), the
-    week's expected bills, sync failures, and bank feed problems open
+    (budget: a count and the largest overages, each with its period), bank
+    rows the import attached on its own to the split line they were the
+    other side of (splits_backed: a count and the largest, each with the
+    split's transaction_id; detach a wrong one with split_transaction; only
+    when the household turned automatic attach on), attaches taken back
+    because the row turned out to be one side of a transfer
+    (splits_unattached: the row is back and a split_backing suggestion
+    asks), the week's expected bills, sync failures, and bank feed problems open
     now (feed: logins that need the user to log in again at the bank,
     accounts the bank fails to deliver, accounts whose bank balance has
     stopped updating; repeated on every call until fixed).
@@ -703,6 +739,22 @@ async def whats_new(
                 f"{period['account']} still shows the holdings entered in Purser: no feed fetch "
                 f"since the switch back on {period['since']}"
             )
+        for changed in payload["sign_changes"]:
+            parts.append(
+                f"{changed['account']}: the bank re-sent {changed['rows']} transaction(s) with "
+                "the opposite sign — it may have changed how it signs amounts"
+            )
+        if payload["voided_pendings_posted"]:
+            parts.append(
+                f"{len(payload['voided_pendings_posted'])} charge(s) voided while pending have "
+                "posted and count now: void the posted row if it should not count"
+            )
+        for suspect in payload["suspect_true_ups"]:
+            parts.append(
+                f"{suspect['account']} balance adjustment {suspect['amount']} is what "
+                f"{len(suspect['transaction_ids'])} row(s) imported with the wrong sign "
+                "would leave: check them"
+            )
         budget = payload["budget"]
         if budget["count"]:
             top = budget["lines"][0]
@@ -710,6 +762,18 @@ async def whats_new(
             parts.append(
                 f"{budget['count']} budget line(s) over or projected to go over "
                 f"(largest: {top['category']} {word} by {top['overage']} for {top['period']})"
+            )
+        backed = payload["splits_backed"]
+        if backed["count"]:
+            parts.append(
+                f"{backed['count']} bank row(s) attached to the split line they were the other "
+                "side of"
+            )
+        unattached = payload["splits_unattached"]
+        if unattached["count"]:
+            parts.append(
+                f"{unattached['count']} automatic split attach(es) taken back: the row looks like "
+                "one side of a transfer; a suggestion asks"
             )
         upcoming = payload["upcoming"]
         if upcoming["count"]:

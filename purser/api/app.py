@@ -5,6 +5,9 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -20,7 +23,8 @@ DbSession = Annotated[Session, Depends(get_session)]
 API_DESCRIPTION = """\
 Purser is a privately hosted finance back-end for your personal AI agent.
 It is mostly headless: use the MCP endpoint at `/mcp` or these REST endpoints
-with a Bearer token. The web UI provides administrative controls.
+with a Bearer token. The Purser UI covers setup, access and looking at your
+records.
 Purser stores records and performs calculations; your agent supplies the AI.
 
 Conventions: amounts are decimal strings (negative = money out); accounts and
@@ -31,6 +35,21 @@ forecasts) have dedicated endpoints — never sum transaction rows client-side.
 """
 
 
+# Routes whose bodies carry secrets (a webhook's secret, header value or hook
+# token): a refused request's 422 never echoes what was sent (#1014 review).
+_NO_ECHO_PREFIXES = ("/webhooks",)
+
+
+async def validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI's 422, without the rejected ``input`` on routes that take
+    secrets; every other route answers exactly as FastAPI does."""
+    assert isinstance(exc, RequestValidationError)
+    if not request.scope.get("path", "").startswith(_NO_ECHO_PREFIXES):
+        return await request_validation_exception_handler(request, exc)
+    errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+
 async def ltree_refusal_handler(request: Request, exc: Exception) -> JSONResponse:
     """BACKSTOP (issue #214), registered for ``DBAPIError``: Postgres refusing
     ltree text answers 422 in the routes' own ``{"detail": "..."}`` shape
@@ -38,11 +57,16 @@ async def ltree_refusal_handler(request: Request, exc: Exception) -> JSONRespons
 
     Every path boundary validates first (``ledger.check_path``), so this is
     only reached by text the validator admits but the database's locale still
-    refuses. Any other database error is re-raised untouched — it stays a
-    500, with its traceback logged.
+    refuses. Two transactions that met on the same rows and could not both go
+    on — a deadlock, a serialization failure, which Postgres ends by rolling
+    one back — answer 409 "try again" (#824 round 5): nothing was written,
+    and the same request may succeed now. Any other database error is
+    re-raised untouched — it stays a 500, with its traceback logged.
     """
-    from purser.ledger import ltree_input_refusal
+    from purser.ledger import CONCURRENT_CONFLICT_MESSAGE, concurrent_conflict, ltree_input_refusal
 
+    if isinstance(exc, DBAPIError) and concurrent_conflict(exc):
+        return JSONResponse(status_code=409, content={"detail": CONCURRENT_CONFLICT_MESSAGE})
     message = ltree_input_refusal(exc) if isinstance(exc, DBAPIError) else None
     if message is None:
         raise exc
@@ -89,13 +113,19 @@ def create_app() -> FastAPI:
     # Password sign-in throttling (issue #212, decision 59): one in-memory
     # tracker per app — per process in production, fresh per test client.
     app.state.login_throttle = LoginThrottle.from_settings(settings)
+    # First-run setup (issue #657, decision 157): wrong setup codes are
+    # counted per client address only, since no account exists to count by.
+    app.state.setup_throttle = LoginThrottle.for_setup(settings)
+    # Password reset codes (issue #785, decision 164): per address only,
+    # apart from sign-in's counts.
+    app.state.reset_throttle = LoginThrottle.for_password_reset(settings)
     # Derive the sign-in dummy hash now (issue #304): made lazily on the first
     # unknown email instead, that one attempt would cost two hashes and stand
     # out from every other.
     security.dummy_password_hash()
 
     from purser.api.disclosure import DisclosureMiddleware
-    from purser.api.middleware import AuditMiddleware, BodyLimitMiddleware
+    from purser.api.middleware import AuditMiddleware, BodyLimitMiddleware, ForwardedHeaders
 
     # Innermost: payee references in requests, and a read route's withhold
     # applied to its response (#613) — inside the audit capture, so the audit
@@ -106,13 +136,33 @@ def create_app() -> FastAPI:
     app.add_middleware(AuditMiddleware)
     # Outside even that: an oversized body is refused before any layer reads
     # it (#429). FastAPI reads a body before it resolves authentication.
-    app.add_middleware(BodyLimitMiddleware, limit=settings.max_request_bytes)
+    from purser.api.quicken import UPLOAD_PATHS, sweep_uploads
+    from purser.api.quicken_investments import UPLOAD_PATHS as INVESTMENT_UPLOAD_PATHS
+
+    # Data files a request left behind when the process died (#810).
+    sweep_uploads()
+
+    app.add_middleware(
+        BodyLimitMiddleware,
+        limit=settings.max_request_bytes,
+        upload_limits=dict.fromkeys(
+            (*UPLOAD_PATHS, *INVESTMENT_UPLOAD_PATHS), settings.quicken_max_file_bytes
+        ),
+    )
+    # Outermost: a proxy's forwarded headers, applied only from the proxies
+    # FORWARDED_ALLOW_IPS lists (#784, decision 163), before anything reads
+    # the client address or the scheme.
+    from purser import network
+
+    app.add_middleware(ForwardedHeaders, trusted=network.trusted_proxies())
     app.add_exception_handler(DBAPIError, ltree_refusal_handler)
+    app.add_exception_handler(RequestValidationError, validation_handler)
 
     from purser.admin.routes import audit_router, auth_router, tokens_router, users_router
     from purser.api.accounts import categories_router
     from purser.api.accounts import router as accounts_router
     from purser.api.assets import router as assets_router
+    from purser.api.attention import router as attention_router
     from purser.api.budgets import router as budgets_router
     from purser.api.categorize import router as categorize_router
     from purser.api.config import clock_router
@@ -121,15 +171,18 @@ def create_app() -> FastAPI:
     from purser.api.feed import router as feed_router
     from purser.api.lots import router as lots_router
     from purser.api.matching import router as matching_router
-    from purser.api.memories import router as memories_router
     from purser.api.networth import holdings_router, valuations_router
     from purser.api.networth import router as networth_router
+    from purser.api.plaid import router as plaid_router
     from purser.api.positions import prices_router
     from purser.api.positions import router as positions_router
     from purser.api.qif import router as qif_router
+    from purser.api.quicken import router as quicken_router
+    from purser.api.quicken_investments import router as quicken_investments_router
     from purser.api.rules import router as rules_router
     from purser.api.schedules import forecast_router
     from purser.api.schedules import router as schedules_router
+    from purser.api.spending import router as spending_router
     from purser.api.suggestions import router as suggestions_router
     from purser.api.transactions import router as transactions_router
     from purser.api.webhooks import events_router
@@ -144,13 +197,16 @@ def create_app() -> FastAPI:
     app.include_router(sharing_audit_router)
     app.include_router(accounts_router)
     app.include_router(categories_router)
+    app.include_router(spending_router)
     app.include_router(assets_router)
     app.include_router(transactions_router)
     app.include_router(feed_router)
+    app.include_router(plaid_router)
     app.include_router(matching_router)
     app.include_router(schedules_router)
     app.include_router(budgets_router)
     app.include_router(suggestions_router)
+    app.include_router(attention_router)
     app.include_router(forecast_router)
     app.include_router(networth_router)
     app.include_router(holdings_router)
@@ -162,9 +218,10 @@ def create_app() -> FastAPI:
     app.include_router(webhooks_router)
     app.include_router(qif_router)
     app.include_router(csv_router)
+    app.include_router(quicken_router)
+    app.include_router(quicken_investments_router)
     app.include_router(categorize_router)
     app.include_router(rules_router)
-    app.include_router(memories_router)
     app.include_router(config_router)
     app.include_router(clock_router)
 
@@ -199,11 +256,26 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz", tags=["meta"])
     def healthz(session: DbSession) -> JSONResponse:
+        """Liveness and readiness, and which build answers (#951): the
+        version, the commit and build time the image was stamped with
+        (``unknown`` outside a stamped build) and the database's schema
+        revision. Public, like the version in ``/openapi.json``."""
+        from purser import build
+
         try:
             session.execute(text("SELECT 1"))
         except Exception:
-            return JSONResponse(status_code=503, content={"status": "error", "database": "down"})
-        return JSONResponse(content={"status": "ok", "database": "ok"})
+            return JSONResponse(
+                status_code=503, content={"status": "error", "database": "down", **build.info()}
+            )
+        try:
+            schema = session.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        except Exception:
+            session.rollback()
+            schema = None
+        return JSONResponse(
+            content={"status": "ok", "database": "ok", **build.info(), "schema_revision": schema}
+        )
 
     _mount_spa(app)
 
@@ -211,7 +283,7 @@ def create_app() -> FastAPI:
 
 
 def _mount_spa(app: FastAPI) -> None:
-    """Serve the built admin SPA (issue #12). The bundle is a build artifact
+    """Serve the built Purser UI (issue #12). The bundle is a build artifact
     (no Node at runtime); client-side routes fall back to index.html."""
     import os
     from pathlib import Path

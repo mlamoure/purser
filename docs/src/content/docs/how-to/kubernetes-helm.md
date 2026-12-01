@@ -1,13 +1,13 @@
 ---
 title: Deploy on Kubernetes with Helm
-description: Experimental. Install the Helm chart against an external Postgres with the encryption key in a Secret, review its locked-down defaults, and optionally split the worker role.
+description: Install the Helm chart against an external Postgres with the encryption key in a Secret, review its locked-down defaults, optionally split the worker role, and see what each release is tested on.
 ---
 
-**Experimental: outside the supported release matrix.** The Helm chart is kept
-and its defaults are hardened, but it has **not been qualified against a real
-cluster**, and releases are not tested on it. Docker Compose, in the
-[Quickstart](../../tutorials/quickstart/), is the supported deployment. Expect
-rough edges here.
+Kubernetes with this chart is a supported way to run Purser, beside Docker
+Compose (the [Quickstart](../../tutorials/quickstart/)). Every release is
+tested on a cluster with it;
+[What each release is tested on](#what-each-release-is-tested-on) says what
+that covers and what it leaves to you.
 
 The chart lives in the repository at `charts/purser`. Its default image is the
 published `ghcr.io/mlamoure/purser`, tagged `v` + the chart's appVersion
@@ -19,11 +19,22 @@ It runs the same one-image, multi-role design as every other deployment: an
 
 ## Install
 
+The chart is installed from a copy of the repository. Clone it at the release
+you want to run, with its tag (`v` + the version, such as the latest release
+the [Quickstart](../../tutorials/quickstart/) names) in place of
+`vYYYY.M.PATCH`, so the chart's appVersion, and with it the default image, is
+that release:
+
+```bash
+git clone --depth 1 --branch vYYYY.M.PATCH https://github.com/mlamoure/purser.git
+cd purser
+```
+
 The chart ships no encryption key, database URL or password, and refuses to
 render without them. Put them in a Secret first. The Secret must carry
 `PURSER_ENCRYPTION_KEY` and `PURSER_DATABASE_URL`; every other key in it also
 reaches the pods as an environment variable, so OIDC or AI-provider secrets can
-live there too.
+live there too. Then install from the clone:
 
 ```bash
 kubectl create secret generic purser-secrets \
@@ -49,6 +60,13 @@ with a Bearer token exactly as elsewhere:
 kubectl port-forward svc/purser 8000:8000
 ```
 
+The wizard asks for the setup code, which every API pod prints to its log at
+start until the admin account exists (the same code in each):
+
+```bash
+kubectl logs deploy/purser-api | grep setup_code
+```
+
 ## Postgres: external or bundled
 
 `postgres.mode` chooses the database:
@@ -64,7 +82,8 @@ kubectl port-forward svc/purser 8000:8000
   the password in its own Secret, and derives the app's database URL from it
   when you do not set one. With `postgres.existingSecret`, also set
   `secrets.databaseUrl` (or a top-level `existingSecret` with
-  `PURSER_DATABASE_URL`).
+  `PURSER_DATABASE_URL`). On a first install the API pod can restart a few
+  times while the database starts; it becomes ready once Postgres answers.
 
 ## Secure defaults
 
@@ -94,6 +113,7 @@ The chart refuses to render when:
 | `secrets.encryptionKey`, `secrets.databaseUrl` | empty | Required when `existingSecret` is not set. |
 | `secrets.extra` | empty | Further secret variables for the chart's Secret. |
 | `env` | `PURSER_LOG_LEVEL: INFO` | Plain settings for both roles. |
+| `tmpSizeLimit` | `64Mi` | Size of each pod's `/tmp` volume. Raise it for a Quicken for Mac data file import (below). |
 | `postgres.mode` | `external` | `bundled` for evaluation only. |
 | `postgres.password` | empty | Bundled mode only; no default. |
 | `api.replicas` | `1` | Above 1 only with the worker enabled. |
@@ -107,7 +127,15 @@ The chart refuses to render when:
 | `podSecurityContext`, `containerSecurityContext` | locked down as above | |
 
 Request bodies are capped at 32 MiB (`PURSER_MAX_REQUEST_BYTES`), which bounds
-the memory an import can take.
+the memory a QIF or CSV import can take. A Quicken for Mac data file is the
+exception: the Quicken upload routes (`POST /import/quicken`,
+`POST /import/quicken/investments` and their previews) accept one of up to 1 GiB
+(`PURSER_QUICKEN_MAX_FILE_BYTES`) and spool it to `/tmp`, where it needs about
+twice the file's size while it is read, and `purser import-quicken` reads a
+file you copy into the pod's `/tmp`. `/tmp` is 64 MiB by default, so raise
+`tmpSizeLimit` above what the import needs first, for example
+`--set tmpSizeLimit=2Gi` for a file of several hundred megabytes. See
+[Move from Quicken for Mac](../move-from-quicken-mac/).
 
 ## Probes and migrations
 
@@ -159,7 +187,7 @@ With an ingress, the chart sets `PURSER_PUBLIC_URL` to `https://` plus
 host allowlist of the MCP endpoint, which rejects requests for any other host
 (HTTP 421) unless `env.PURSER_ALLOWED_HOSTS` lists it. Set
 `env.PURSER_PUBLIC_URL` yourself when users reach Purser at another URL or
-through something other than this ingress. **Settings**, **Agents & API**
+through something other than this ingress. **Settings**, **General**
 reports Purser as reached through a reverse proxy when the public URL is
 `https://`; without an ingress the chart reports nothing, because the Service
 and your network decide who can reach Purser, so the page says "not reported"
@@ -171,8 +199,12 @@ there always replaces the value the chart would derive. Every `PURSER_*`
 variable is documented in [Configuration](../../reference/configuration/).
 
 Behind an ingress, every request reaches the pod from the ingress controller, so
-set `env.FORWARDED_ALLOW_IPS` (uvicorn's trusted-proxy list) to the controller's
-pod network. Otherwise
+set `env.FORWARDED_ALLOW_IPS` (the proxies whose forwarded headers Purser
+applies; unset, none) to the controller's pod network. A sidecar proxy in
+the Purser pod (a service mesh or an authentication proxy) connects from
+`127.0.0.1`, which earlier versions trusted by default and this one does not:
+with such a sidecar, every visitor appears as `127.0.0.1` until you add
+`127.0.0.1` to `env.FORWARDED_ALLOW_IPS`. Otherwise
 [sign-in throttling](../../reference/configuration/#sign-in-throttling) counts
 every client as one address. Throttle counts live in each pod: with
 `api.replicas` above 1, each replica keeps its own.
@@ -184,7 +216,34 @@ every client as one address. Throttle counts live in each pod: with
 add your ingress controller's namespace), refuses all ingress to the worker,
 and lets only this release's Purser pods reach the bundled database. Egress is
 not restricted: Purser calls your bank feed, OIDC provider, AI provider and
-webhook targets.
+webhook targets. A network policy does something only when the cluster's
+network plugin enforces policies; most do, but check yours.
+
+## What each release is tested on
+
+Before a release, the chart is installed from the candidate image on a real
+cluster ([kind](https://kind.sigs.k8s.io/), running a current Kubernetes
+version), in a namespace that enforces the `restricted` Pod Security Standard.
+The test is `tests/e2e/run_helm_drill.py` in the repository; you can run it
+yourself. It checks that:
+
+- with the chart's defaults and your own database (`existingSecret`), the pods
+  are admitted and become ready;
+- first-run setup, writes over REST and an agent's read over MCP work through
+  `kubectl port-forward`;
+- a replaced API pod serves the same data;
+- `helm upgrade` with `worker.enabled=true` leaves exactly one scheduler and
+  the data unchanged;
+- `networkPolicy.enabled=true` is enforced: the API answers a pod in its own
+  namespace and refuses one from another;
+- `postgres.mode=bundled` binds its volume, becomes ready and takes first-run
+  setup;
+- `helm uninstall` removes the release's pods.
+
+The test does not cover an ingress controller or TLS, a managed cluster and its
+storage classes, a database operator such as CloudNativePG, or `api.replicas`
+above 1. The chart supports them through its values, and they follow ordinary
+Kubernetes practice, but try them in your own cluster first.
 
 The authoritative deployment topology is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)

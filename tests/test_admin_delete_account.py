@@ -406,3 +406,150 @@ def test_cli_execute_deletes(db_session: Session) -> None:
         ).scalar_one_or_none()
         is None
     )
+
+
+# --------------------------------------------------------------------------
+# #924: a removal larger than one statement may bind
+# --------------------------------------------------------------------------
+
+# Above 16,383, where four IN lists of the ids passed the driver's 65,535
+# parameters; the guarded delete is shared by delete-account,
+# purge-feed-rows and purge-retired-rows.
+OVER_THE_LIMIT = 16_500
+
+
+def bulk_rows(
+    account_path: str,
+    count: int = OVER_THE_LIMIT,
+    *,
+    origin: str = "import",
+    source_fetch_id: uuid.UUID | None = None,
+) -> list[uuid.UUID]:
+    """``count`` posted two-leg rows on the account in one statement (one
+    commit, so one creation batch): cheap synthetic history at scale."""
+    from sqlalchemy import text
+
+    from purser.db import get_sessionmaker
+
+    with get_sessionmaker()() as session:
+        account = ledger.account_by_path(session, account_path)
+        category = ledger.ensure_category_path(session, "expenses.bulk_x", actor_token_id=None)
+        ids = list(
+            session.execute(
+                text(
+                    "WITH t AS ("
+                    " INSERT INTO transactions (date, status, origin, content_hash,"
+                    " source_fetch_id)"
+                    " SELECT CAST(:day AS date) - (n % 3000), 'posted', :origin, :prefix || n,"
+                    " :fetch FROM generate_series(1, :count) AS n RETURNING id),"
+                    " p AS (INSERT INTO postings (transaction_id, account_id, amount)"
+                    " SELECT id, :account, -1.25 FROM t UNION ALL"
+                    " SELECT id, :category, 1.25 FROM t)"
+                    " SELECT id FROM t"
+                ),
+                {
+                    "day": today(),
+                    "origin": origin,
+                    "prefix": f"bulk:{uuid.uuid4().hex}:",
+                    "fetch": source_fetch_id,
+                    "count": count,
+                    "account": account.id,
+                    "category": category.id,
+                },
+            ).scalars()
+        )
+        # Fresh statistics before the commit runs the per-row zero-sum
+        # checks: planned against tables it believes empty, each scans them.
+        session.execute(text("ANALYZE transactions, postings"))
+        session.commit()
+    assert len(ids) == count
+    return ids
+
+
+def _rows_on(account_path: str) -> int:
+    from purser.db import get_sessionmaker
+
+    with get_sessionmaker()() as session:
+        account = ledger.account_by_path(session, account_path)
+        return int(
+            session.execute(
+                select(func.count()).select_from(Posting).where(Posting.account_id == account.id)
+            ).scalar_one()
+        )
+
+
+class TestOverTheParameterLimit:
+    def test_the_guarded_delete_removes_every_row_in_one_transaction(self) -> None:
+        from purser.db import get_sessionmaker
+
+        with get_sessionmaker()() as session:
+            ledger.create_account(
+                session, name="Bulk G", type_="checking", path="assets.bulk_g", actor_token_id=None
+            )
+            session.commit()
+        ids = bulk_rows("assets.bulk_g")
+        with get_sessionmaker()() as session:
+            # The dry run reads through the delete's own statements, so it
+            # binds what the apply binds and predicts what it does.
+            preview = account_delete.delete_preview(session, ids)
+            done = account_delete.guarded_delete(session, ids)
+            session.commit()
+        assert preview == done
+        assert done["transactions_deleted"] == OVER_THE_LIMIT
+        assert done["postings_deleted"] == 2 * OVER_THE_LIMIT
+        assert done["lineage_nulled"] == 0
+        assert _rows_on("assets.bulk_g") == 0
+
+    def test_delete_account_takes_a_long_history(self) -> None:
+        from purser.db import get_sessionmaker
+
+        with get_sessionmaker()() as session:
+            ledger.create_account(
+                session, name="Bulk D", type_="checking", path="assets.bulk_d", actor_token_id=None
+            )
+            session.commit()
+        bulk_rows("assets.bulk_d")
+        with get_sessionmaker()() as session:
+            account = ledger.account_by_path(session, "assets.bulk_d")
+            assert account_delete.preflight(session, account)["doomed_count"] == OVER_THE_LIMIT
+            summary = account_delete.execute_delete(session, account, actor_token_id=None)
+            session.commit()
+        assert summary["transactions_deleted"] == OVER_THE_LIMIT
+        with get_sessionmaker()() as session:
+            gone = session.execute(
+                select(func.count()).select_from(Account).where(Account.path == "assets.bulk_d")
+            ).scalar_one()
+        assert gone == 0
+
+    def test_every_statement_binds_one_parameter_per_list_whatever_its_size(self) -> None:
+        """The delete and its preview build their statements from one set of
+        clauses, each binding an id list as one array: the count of bound
+        parameters does not grow with the rows (the IN lists bound one per
+        id, four lists to a statement)."""
+        from sqlalchemy.dialects import postgresql
+
+        ids = [uuid.uuid4() for _ in range(70_000)]
+        for key, (table, where) in account_delete._targets(ids).items():
+            compiled = (
+                select(func.count())
+                .select_from(table)
+                .where(where)
+                .compile(dialect=postgresql.psycopg.dialect())
+            )
+            assert len(compiled.params) <= 2, key
+
+    def test_the_lineage_and_void_reads_take_any_number_of_ids(self) -> None:
+        """The reads a large removal or import makes through ``lineage`` and
+        ``voids`` (``--row`` seeds, the importers' current rows, the digest's
+        voided rows) bind their ids as one array; above 65,535 an IN list
+        failed in the driver."""
+        from purser import lineage, voids
+        from purser.db import get_sessionmaker
+
+        ids = [uuid.uuid4() for _ in range(70_000)]
+        with get_sessionmaker()() as session:
+            assert lineage.correction_roots(session, ids) == {i: i for i in ids}
+            assert lineage.current_rows(session, ids) == {i: i for i in ids}
+            assert voids.voided_ids(session, ids) == set()
+            assert voids.describe(session, ids) == {}
+            assert voids.kept_count(session, ids) == 0

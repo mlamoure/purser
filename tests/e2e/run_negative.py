@@ -7,7 +7,10 @@ agent connection goes wrong, against a real container and database, and checks
 each fails safely AND says why:
 
 - start with no key / a malformed key / the WRONG key for an initialised
-  database: the process refuses to serve and its error names the problem;
+  database: the process refuses to serve and its error names the problem.
+  The environment is the one the shipped compose file gives the container:
+  both key variables are always present, and the one not in use is empty
+  (#768: Compose requires neither, so Purser's own error is the guard);
 - setup twice, and setup racing itself: exactly one administrator, the rest a
   409 that says setup is done;
 - a wrong password, an unknown email, garbage and revoked bearer tokens, a
@@ -32,7 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from run_docker import docker, wait_app, wait_database
+from run_docker import docker, setup_code, wait_app, wait_database
 
 ADMIN = {"email": "negative@example.com", "password": "synthetic-negative-password"}
 
@@ -101,14 +104,16 @@ def main() -> int:
         db_env.chmod(0o600)
         app_env = Path(temp) / "app.env"
 
-        def configure(encryption_key: str | None) -> None:
+        def configure(encryption_key: str) -> None:
+            # docker-compose.yml passes ${PURSER_ENCRYPTION_KEY:-} and
+            # ${PURSER_ENCRYPTION_KEY_FILE:-}: an unset one arrives empty.
             lines = [
                 f"PURSER_DATABASE_URL=postgresql+psycopg://purser:{db_password}@{db}:5432/purser",
                 f"PURSER_PUBLIC_URL={url}",
                 "PURSER_DISABLE_SCHEDULER=true",
+                f"PURSER_ENCRYPTION_KEY={encryption_key}",
+                "PURSER_ENCRYPTION_KEY_FILE=",
             ]
-            if encryption_key is not None:
-                lines.append(f"PURSER_ENCRYPTION_KEY={encryption_key}")
             app_env.write_text("\n".join(lines) + "\n")
             app_env.chmod(0o600)
 
@@ -153,10 +158,14 @@ def main() -> int:
             wait_database(db)
 
             # Keys: missing, malformed, then wrong for an initialised database.
-            configure(None)
+            configure("")
             out = refused_start(prefix + "-nokey")
-            assert "PURSER_ENCRYPTION_KEY" in out, f"no-key refusal does not name the key:\n{out}"
-            checks.append("no key: refuses to start, names PURSER_ENCRYPTION_KEY")
+            missing = "error: PURSER_ENCRYPTION_KEY is not set (nor PURSER_ENCRYPTION_KEY_FILE)"
+            assert missing in out, f"no-key refusal does not name both forms:\n{out}"
+            checks.append(
+                "no key (both variables empty, as Compose passes them): refuses to start,"
+                " the error line names both forms"
+            )
             configure("not-a-fernet-key")
             out = refused_start(prefix + "-badkey")
             assert "PURSER_ENCRYPTION_KEY" in out or "key" in out.lower(), out
@@ -169,17 +178,37 @@ def main() -> int:
                 urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
             )
 
+            # Setup needs the code from the log (#657): refused without it and
+            # with a wrong one, and neither answer closes setup.
+            code = setup_code(api)
+            assert code, "the API printed no setup code at start"
+            status, payload = call(url, "POST", "/auth/setup", ADMIN)
+            assert status == 422, (status, payload)
+            status, payload = call(
+                url, "POST", "/auth/setup", {**ADMIN, "setup_code": "0000-0000-0000-0000"}
+            )
+            assert status == 403 and "setup code is not right" in detail(payload), (status, payload)
+            assert code not in json.dumps(payload)
+            status, payload = call(url, "GET", "/auth/setup/status")
+            assert status == 200 and payload == {"setup_needed": True}, (status, payload)
+            checks.append("setup without the code 422, with a wrong code 403; setup stays open")
+
             def setup(i: int) -> int:
-                body = {"email": f"race{i}@example.com", "password": ADMIN["password"]}
+                body = {
+                    "email": f"race{i}@example.com",
+                    "password": ADMIN["password"],
+                    "setup_code": code,
+                }
                 return call(url, "POST", "/auth/setup", body)[0]
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 codes = sorted(pool.map(setup, range(6)))
             assert codes.count(201) == 1 and set(codes) <= {201, 409}, codes
-            status, payload = call(url, "POST", "/auth/setup", ADMIN)
+            status, payload = call(url, "POST", "/auth/setup", {**ADMIN, "setup_code": code})
             assert status == 409 and "already" in detail(payload), (status, payload)
             checks.append(
-                "setup x6 concurrently: exactly one 201, the rest 409 'already completed'"
+                "setup x6 concurrently with the code: exactly one 201, the rest 409"
+                " 'already completed'; the code does not reopen setup"
             )
             winner = next(
                 f"race{i}@example.com"

@@ -11,12 +11,22 @@ top-level ``connections`` list (one entry per bank login) and put a
 fetches from before Purser asked for v2, so no reader touches ``errors``,
 ``errlist``, ``org`` or ``connections`` directly: it asks this module, which
 answers the same questions for either shape. Pure functions over the decoded
-payload; no I/O.
+payload; no I/O, except ``load``.
+
+This shape is also the account set every bank-feed provider's fetch reads as
+(#688): ``load`` is the one way to read an archived fetch. It decrypts the
+fetch and asks the provider that made it (``raw_fetches.source``) for its
+account set, so the importer and the readers never decrypt a fetch
+themselves and never see a provider's own payload shape.
 """
 
 from collections import Counter
 from dataclasses import asdict, dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from purser.models import RawFetch
 
 PROTOCOL_VERSION = 2  # what fetch_accounts asks the server for
 
@@ -61,6 +71,26 @@ class Institution:
     org_id: str | None
     org_name: str | None
     org_url: str | None
+
+
+def load(raw_fetch: "RawFetch") -> dict[str, Any]:
+    """The account set of an archived bank-feed fetch (#688). Raises
+    ``providers.UnknownProvider`` for a fetch no provider made (a manual
+    import or a capture)."""
+    # Function-local: the providers import this module.
+    from purser import crypto
+    from purser.feed import providers
+
+    provider = providers.of_fetch(raw_fetch)
+    return provider.account_set(crypto.decrypt_json(raw_fetch.payload_enc))
+
+
+def row_time(sf_tx: dict[str, Any]) -> datetime:
+    """When a row happened, as the importer dates it and its identity reads
+    it: its ``posted`` epoch, else ``transacted_at`` (a pending row has
+    ``posted`` 0), as a UTC instant (#471)."""
+    ts = sf_tx.get("posted") or sf_tx.get("transacted_at") or 0
+    return datetime.fromtimestamp(int(ts), tz=UTC)
 
 
 def version(payload: dict[str, Any]) -> int:

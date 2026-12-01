@@ -32,7 +32,7 @@ from purser import audit, clock, events
 from purser import ledger as ledger_service
 from purser.core import budgets as core
 from purser.ledger import LedgerError, NotFoundError, check_path
-from purser.ledger.reporting import category_legs, category_totals
+from purser.ledger.reporting import balance_adjustments, category_legs, category_totals
 from purser.models import Account, ApiToken, Budget, BudgetLine, Event, Schedule
 from purser.privacy import Emits
 
@@ -593,6 +593,14 @@ def _resolve_category(session: Session, ref: str) -> Account:
     if not ledger_service.is_category(account):
         raise LedgerError(
             f"{account.path} is not a category: a budget line targets an existing category"
+        )
+    balance = ledger_service.BALANCE_ADJUSTMENTS_PATH
+    if account.path == balance or account.path.startswith(balance + "."):
+        # Decision 182: corrections of a balance are never spending, so no
+        # budget counts them and none can be set for them.
+        raise LedgerError(
+            f"{account.path} holds balance adjustments, which are never spending: a budget "
+            "line cannot target it"
         )
     return account
 
@@ -1651,6 +1659,10 @@ def budget_status(
         "totals": totals,
         "yearly_totals": yearly_totals,
         "unbudgeted": unbudgeted,
+        # Never spending (decision 182): beside the totals, never in them.
+        "balance_adjustments": balance_adjustments(
+            session, start=view.start, end=view.end, subtree=subtree
+        ),
         "warnings": warnings,
         "counts": counts,
     }

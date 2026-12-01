@@ -109,7 +109,8 @@ describe("Budgets page", () => {
     expect(screen.getByText("Active")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "November 2026" })).toBeInTheDocument();
     const summary = await screen.findByText("Left to spend");
-    const strip = summary.closest("dl")!;
+    const strip = summary.closest("section")!;
+    expect(strip).toHaveAccessibleName("Summary");
     expect(strip).toHaveTextContent("Spent$690.00of $1,100.00 budgeted");
     expect(strip).toHaveTextContent("Income$2,500.00of $5,000.00 planned");
     expect(strip).toHaveTextContent("Scheduled bills to come$150.00");

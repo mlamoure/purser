@@ -393,9 +393,12 @@ def preview(
         book = lotbook.book(loaded, facts)
         disposed = {d.lot_id for d in book.disposals if d.lot_id is not None}
         live_ids = {lot.id for lot in book.lots}
+        # The lots as the book counts them: a captured lot a standing buy
+        # links is that purchase, from its date and with its shares (#639).
+        facts_by_id = {lot.id: lot for lot in book.lots}
         known = [
             core_lots.KnownLot(
-                lotbook.lot_fact(r), r.external_ref_bidx, r.plan_bidx, r.id in disposed
+                facts_by_id[r.id], r.external_ref_bidx, r.plan_bidx, r.id in disposed
             )
             for r in (loaded.lots if loaded else [])
             if r.id in live_ids
@@ -624,6 +627,10 @@ def _apply_symbol(
             defer_projection=True,
         )
     by_row = {r.index: r for r in s.rows}
+    # Where each lot starts counting: a captured lot a standing buy links
+    # counts from that buy's date, so a basis it takes re-projects from there
+    # (decision 167).
+    _facts, counted = holdings._facts_and_book(session, position)
     for c in changes:
         if c.kind == "new_lot":
             assert c.row is not None
@@ -688,7 +695,8 @@ def _apply_symbol(
             lot.basis_per_share = basis.basis_per_share
             lot.cost_basis = basis.cost_basis
             lot.basis_source = basis.source
-            first = min(first, lot.effective_on)
+            fact = counted.lot(lot.id)
+            first = min(first, lot.effective_on, fact.effective_on if fact else lot.effective_on)
         elif c.kind == "assign_ref":
             assert c.row is not None and c.lot_id is not None
             given = s.inputs[c.row]
@@ -703,6 +711,23 @@ def _apply_symbol(
                 entity_type="lot",
                 entity_id=lot.id,
                 after={"capture_id": str(record.id), "external_ref": "set"},
+            )
+        elif c.kind == "assign_plan":
+            # The broker's plan label on a buy's plan-less lot the capture
+            # met halfway (decision 167): set once, by trigger.
+            assert c.row is not None and c.lot_id is not None
+            given = s.inputs[c.row]
+            lot = session.get(Lot, c.lot_id)
+            assert lot is not None and given.plan and lot.plan_bidx is None
+            lot.plan = given.plan.strip()
+            lot.plan_bidx = lotbook.plan_index(given.plan)
+            audit.record(
+                session,
+                actor_token_id=token.id if token else None,
+                action="lot.plan",
+                entity_type="lot",
+                entity_id=lot.id,
+                after={"capture_id": str(record.id), "plan": "set"},
             )
     session.flush()
     holdings._check_timeline(session, position)

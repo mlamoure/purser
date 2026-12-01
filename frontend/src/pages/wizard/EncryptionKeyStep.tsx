@@ -76,9 +76,9 @@ export function EncryptionKeyStep({
       <p className="mb-4 text-sm text-muted-foreground">
         Purser encrypts your archived bank data <b>and the narrative layer</b> — payees,
         descriptions, memos, schedule names, and your audit trail — with this key
-        (<code>PURSER_ENCRYPTION_KEY</code>). Purser shows it only until you confirm you have
-        stored it. Store it in your password manager now — without it, that data is
-        unrecoverable.
+        (<code>PURSER_ENCRYPTION_KEY</code> or its key file). Purser shows it only until you
+        confirm you have stored it. Store it in your password manager now — without it, that
+        data is unrecoverable.
       </p>
       <RecordKeyPanel keyInfo={keyInfo} confirmLabel="Continue" onAcknowledged={onAcknowledged} />
     </Card>

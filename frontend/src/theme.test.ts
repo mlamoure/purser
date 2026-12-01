@@ -1,7 +1,9 @@
 /// <reference types="vite/client" />
 /* Theme tokens (#543): the SPA paints only through the tokens in index.css,
  * each token has a dark value, and the text tokens keep WCAG AA contrast
- * (4.5:1) on the surfaces they sit on in both schemes. */
+ * (4.5:1) on the surfaces they sit on in both schemes. The appearance switch
+ * (#818) applies the dark values under an explicit `data-theme="dark"` and,
+ * for System, under prefers-color-scheme unless the choice is light. */
 
 import { describe, expect, it } from "vitest";
 import css from "./index.css?raw";
@@ -21,7 +23,10 @@ function tokens(source: string, start: string): Record<string, Oklch> {
 }
 
 const light = tokens(css, "@theme {");
-const dark = tokens(css, "@media (prefers-color-scheme: dark)");
+/** The dark scheme a person picked explicitly (Dark). */
+const dark = tokens(css, ':root[data-theme="dark"] {');
+/** The dark scheme System follows when the OS is dark. */
+const systemDark = tokens(css, ':root:not([data-theme="light"]) {');
 
 /** Relative luminance (WCAG) of an oklch color, via linear sRGB. */
 function luminance([L, C, h]: Oklch): number {
@@ -67,6 +72,31 @@ describe("theme tokens", () => {
     expect(css).toMatch(/color-scheme:\s*light dark/);
   });
 
+  it("applies the dark values when Dark is chosen, with dark native controls", () => {
+    const block = css.slice(css.indexOf(':root[data-theme="dark"] {'));
+    expect(block.slice(0, block.indexOf("}"))).toMatch(/color-scheme:\s*dark;/);
+    expect(Object.keys(dark).length).toBeGreaterThan(10);
+  });
+
+  it("keeps Light light even on a dark OS, with light native controls", () => {
+    const block = css.slice(css.indexOf(':root[data-theme="light"] {'));
+    expect(block.slice(0, block.indexOf("}"))).toMatch(/color-scheme:\s*light;/);
+    // System's dark block is keyed off "not light", inside the OS media query.
+    const media = css.indexOf("@media (prefers-color-scheme: dark)");
+    expect(media).toBeGreaterThanOrEqual(0);
+    expect(css.indexOf(':root:not([data-theme="light"]) {', media)).toBeGreaterThan(media);
+  });
+
+  it("gives System on a dark OS exactly the Dark values", () => {
+    expect(systemDark).toEqual(dark);
+    // Every custom property, not only the colors (the chart band too).
+    const props = (start: string) => {
+      const from = css.indexOf(start);
+      return [...css.slice(from, css.indexOf("}", from)).matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => `${m[1]}: ${m[2]}`);
+    };
+    expect(props(':root:not([data-theme="light"]) {')).toEqual(props(':root[data-theme="dark"] {'));
+  });
+
   it.each([
     ["light", light],
     ["dark", dark],
@@ -99,6 +129,19 @@ describe("components", () => {
         .map(([line, n]) => `${file}:${n}: ${line.trim()}`),
     );
     expect(Object.keys(sources).length).toBeGreaterThan(20);
+    expect(offenders).toEqual([]);
+  });
+
+  it("sets no money in monospace (#818): tabular figures line amounts up", () => {
+    // font-mono stays for code (tokens, ids, paths, symbols, cron text); a
+    // line that formats money must not carry it.
+    const offenders = Object.entries(sources).flatMap(([file, text]) =>
+      text
+        .split("\n")
+        .map((line, i) => [line, i + 1] as const)
+        .filter(([line]) => /font-mono/.test(line) && /formatMoney|\bmoney\(|amount|balance/i.test(line))
+        .map(([line, n]) => `${file}:${n}: ${line.trim()}`),
+    );
     expect(offenders).toEqual([]);
   });
 });

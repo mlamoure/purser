@@ -38,8 +38,8 @@ const currentSession = token({
 
 /** Render the page for an admin (or member) session: the create form is
  * admin-only, read from the "me" query App loads first. */
-function renderTokens(admin = true) {
-  const view = renderWithProviders(<Tokens />);
+function renderTokens(admin = true, part: "api" | "sessions" = "api") {
+  const view = renderWithProviders(<Tokens part={part} />);
   const session: Record<string, unknown> = {
     scopes: admin ? ["read", "write", "admin"] : ["read", "write"],
   };
@@ -120,8 +120,19 @@ describe("Tokens: create", () => {
 
     expect(await screen.findByText(/Only an admin can create API tokens/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Create token" })).not.toBeInTheDocument();
-    // A member still manages their own sessions here.
-    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    // A member still manages their own sessions, on the Sign-ins tab (#771).
+    expect(screen.getByRole("link", { name: "Sign-ins" })).toHaveAttribute("href", "/settings/agents/sign-ins");
+    expect(screen.queryByRole("heading", { name: "Login sessions" })).not.toBeInTheDocument();
+  });
+
+  it("shows the sign-ins on their own tab, to a member too (#771)", async () => {
+    mockApi({ "GET /tokens": ok([currentSession, token()]) });
+    renderTokens(false, "sessions");
+
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Login sessions" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "API tokens" })).not.toBeInTheDocument();
+    expect(screen.queryByText("ci-agent")).not.toBeInTheDocument();
   });
 });
 
@@ -171,7 +182,7 @@ describe("Tokens: revoke", () => {
   it("warns that revoking the current session signs you out", async () => {
     mockApi({ "GET /tokens": ok([currentSession]) });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    const { user } = renderTokens();
+    const { user } = renderTokens(true, "sessions");
 
     await user.click(await screen.findByRole("button", { name: "Sign out" }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("signs this browser out"));
@@ -180,17 +191,16 @@ describe("Tokens: revoke", () => {
 });
 
 describe("Tokens: load state and times (#540)", () => {
-  it("shows a failed list load as an error in both lists, not as none", async () => {
+  it.each([
+    ["api", "Could not load API tokens: database unavailable", "No API tokens yet."],
+    ["sessions", "Could not load login sessions: database unavailable", "No active sessions."],
+  ] as const)("shows a failed list load as an error on the %s tab, not as none", async (part, message, none) => {
     mockApi({ "GET /tokens": fail(500, "database unavailable") });
-    renderTokens();
+    renderTokens(true, part);
 
     const alerts = await screen.findAllByRole("alert");
-    expect(alerts.map((a) => a.textContent)).toEqual([
-      "Could not load API tokens: database unavailable",
-      "Could not load login sessions: database unavailable",
-    ]);
-    expect(screen.queryByText("No API tokens yet.")).not.toBeInTheDocument();
-    expect(screen.queryByText("No active sessions.")).not.toBeInTheDocument();
+    expect(alerts.map((a) => a.textContent)).toEqual([message]);
+    expect(screen.queryByText(none)).not.toBeInTheDocument();
   });
 
   it("shows created and last-used times in the household time zone", async () => {

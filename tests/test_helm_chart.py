@@ -1,9 +1,10 @@
-"""The experimental Helm chart (charts/purser, #429): secure defaults.
+"""The Helm chart (charts/purser, #429; supported since #763): secure defaults.
 
 The value-file checks always run. The rendering checks need the `helm`
 binary (or HELM_BIN) and are skipped without it; CI does not install helm,
 so run them locally before changing the chart. Every key and password here is
-generated per run: the chart ships none, and neither do its tests.
+generated per run: the chart ships none, and neither do its tests. A real
+cluster is the drill's business: tests/e2e/run_helm_drill.py.
 """
 
 import os
@@ -42,9 +43,12 @@ def test_app_version_matches_pyproject() -> None:
     assert _chart()["appVersion"] == expected
 
 
-def test_chart_is_labelled_experimental() -> None:
-    assert "EXPERIMENTAL" in _chart()["description"]
-    assert "EXPERIMENTAL" in (CHART / "values.yaml").read_text()
+def test_chart_is_labelled_supported() -> None:
+    """Kubernetes is a supported deployment (#763, decision 155): nothing a
+    user reads on the way to installing the chart calls it experimental."""
+    assert _chart()["annotations"]["purser/support"] == "supported"
+    for name in ("Chart.yaml", "values.yaml", "templates/NOTES.txt"):
+        assert "experimental" not in (CHART / name).read_text().lower(), name
 
 
 def test_values_ship_no_secrets_and_a_public_image() -> None:

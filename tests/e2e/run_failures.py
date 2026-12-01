@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from run_docker import docker, wait_app, wait_database
+from run_docker import docker, wait_app, wait_database, with_setup_code
 from run_upgrade import ADMIN, NARRATIVE, Client
 
 
@@ -204,7 +204,7 @@ def main() -> int:
             run(api, args.new_image, publish=True)
             wait_app(url)
             admin = Client(url)
-            admin.ok("POST", "/auth/setup", ADMIN)
+            admin.ok("POST", "/auth/setup", with_setup_code(ADMIN, api))
             admin.ok(
                 "POST",
                 "/accounts",

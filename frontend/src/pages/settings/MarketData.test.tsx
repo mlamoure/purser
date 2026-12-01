@@ -19,6 +19,7 @@ const CONFIG = {
   oidc_client_secret_set: false,
   price_api_key_set: false,
   sync_reschedule_live: true,
+  plaid_enabled: false,
   encryption: {},
 };
 
@@ -118,9 +119,9 @@ describe("Settings, Market data (#390, #678)", () => {
     });
     const { user } = renderMarketData();
     expect(await screen.findByText(/Purser prices 2 symbols/)).toHaveTextContent(
-      "Purser prices 2 symbols. Stale: ACME. No price: TEST. Each holding and where its price comes from is on the Holdings page.",
+      "Purser prices 2 symbols. Stale: ACME. No price: TEST. Each holding and where its price comes from is on the Investments page.",
     );
-    expect(screen.getByRole("link", { name: "Holdings" })).toHaveAttribute("href", "/holdings");
+    expect(screen.getByRole("link", { name: "Investments" })).toHaveAttribute("href", "/holdings");
     // The reason travels with the status: what went wrong, not only where.
     expect(screen.getByText(/Last failure: ACME \(HTTP 404, not found\)/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Fetch now" }));

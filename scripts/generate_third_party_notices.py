@@ -117,6 +117,10 @@ LICENSE_FIELD_SPDX = {
 # Licences that may be combined with and conveyed alongside AGPL-3.0-only.
 # Weak-copyleft entries (MPL-2.0, LGPL) cover unmodified upstream files whose
 # source stays available from upstream; Purser modifies none of them.
+# OFL-1.1 covers font files only (the Inter typeface the SPA bundles, #818):
+# the OFL lets a font be bundled and redistributed with any software as long
+# as the font is not sold by itself and keeps its licence, which this file
+# carries. A font is data the browser renders, not code linked into Purser.
 COMPATIBLE = frozenset(
     {
         "0BSD",
@@ -131,6 +135,7 @@ COMPATIBLE = frozenset(
         "MIT",
         "MIT-0",
         "MPL-2.0",
+        "OFL-1.1",
         "PSF-2.0",
         "Python-2.0",
         "Unlicense",
@@ -513,8 +518,11 @@ Every icon, stylesheet, dashboard and fixture in the tree is Purser's own work,
 licensed with it under AGPL-3.0-only: the docs favicon (`docs/public/favicon.svg`),
 the Grafana dashboards (`grafana/dashboards/`), the widget theme
 (`frontend/widgets/lib/theme.css`), the generated OpenAPI document
-(`frontend/openapi.json`) and the synthetic test fixtures. Purser bundles no
-third-party fonts or images: the UI uses the platform's system fonts.
+(`frontend/openapi.json`) and the synthetic test fixtures. The one third-party
+font Purser bundles is Inter, the Purser UI's typeface
+(`@fontsource-variable/inter`, OFL-1.1, listed above with its licence); the
+MCP widgets use the platform's system fonts. Purser bundles no third-party
+images.
 
 The structure of the default category tree (`purser/core/categories.py`) —
 which categories exist and how they are grouped — is adapted from Plaid's

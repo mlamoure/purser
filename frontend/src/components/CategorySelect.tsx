@@ -3,6 +3,7 @@ import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { categoriesQuery, transferLabel, type MoneyDirection } from "../lib/names";
 import { pathLeafLabel } from "../lib/labels";
+import { cn } from "../lib/utils";
 
 type AccountOut = components["schemas"]["AccountOut"];
 
@@ -65,6 +66,7 @@ export default function CategorySelect({
   id,
   securitiesTrade = false,
   transfers = true,
+  className,
   "aria-label": ariaLabel = "Category",
 }: {
   value: string; // category path, or "[other.account.path]" for transfers
@@ -84,6 +86,8 @@ export default function CategorySelect({
    * and then reads no accounts at all. */
   transfers?: boolean;
   id?: string;
+  /** Classes merged over the default look (the register's text-like cell, #824). */
+  className?: string;
   "aria-label"?: string;
 }) {
   const categories = useQuery(categoriesQuery);
@@ -124,7 +128,7 @@ export default function CategorySelect({
     <select
       id={id}
       aria-label={id ? undefined : ariaLabel}
-      className={selectClass}
+      className={cn(selectClass, className)}
       value={value}
       disabled={disabled}
       onChange={(e) => {

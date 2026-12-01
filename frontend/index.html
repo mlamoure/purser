@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Purser</title>
+    <!-- Appearance (#818): set the stored scheme on <html> before the first
+         paint, so a page never flashes the other scheme. lib/theme.ts owns
+         the key and the values; keep the two in step. -->
+    <script>
+      try {
+        var t = localStorage.getItem("purser-theme");
+        document.documentElement.dataset.theme = t === "light" || t === "dark" ? t : "system";
+      } catch (e) {
+        document.documentElement.dataset.theme = "system";
+      }
+    </script>
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/src/assets/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/src/assets/apple-touch-icon.png" />

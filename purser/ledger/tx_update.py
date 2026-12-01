@@ -10,11 +10,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, events
+from purser import audit, balances, events, voids
 from purser.admin import security
 from purser.core import ledger as core
 from purser.ledger.accounts import (
     ASSET_ENTRY_PATHS,
+    OPENING_CASH_REFUSAL,
     OPENING_PATH,
     SECURITIES_PATH,
     _assert_accounts_open,
@@ -26,7 +27,7 @@ from purser.ledger.accounts import (
     resolve_account,
     securities_account,
 )
-from purser.ledger.errors import LedgerError, RowChanged
+from purser.ledger.errors import LedgerError, RowBusy, RowChanged
 from purser.ledger.payees import resolve_payee
 from purser.ledger.tx_create import (
     _actor_origin,
@@ -83,6 +84,10 @@ def update_transaction(
     """
     from purser import transfers  # function-local: transfers imports purser.ledger
 
+    if date is not None and (problem := core.date_range_problem(date)) is not None:
+        # A row moved outside the ledger's dates (the day before an account's
+        # earliest row would not exist, and no such date is plausible).
+        raise LedgerError(problem)
     if securities_trade is True and category_ref is not None:
         raise LedgerError(
             "securities_trade=true replaces the category: send one or the other, not both"
@@ -303,7 +308,22 @@ def _flat_legs(tx: Transaction, *, marked_editable: bool = False) -> tuple[Posti
             "this row is a change in an asset's value; reverse it (reverse_value_change, "
             "or POST /value-changes/{transaction_id}/reverse) and record the right figure"
         )
+    if (
+        is_system_account(virtual[0].account)
+        and virtual[0].account.path == OPENING_PATH
+        and tx.origin == core.Origin.IMPORT
+    ):
+        # An opening balance a file import booked (issue #860): the file's
+        # statement of what the account held, neither income nor spending.
+        raise LedgerError(
+            "this row is the opening balance a file import recorded, against the system "
+            f"account {OPENING_PATH}; reconcile the account to a statement "
+            "(reconcile_account) to correct its balance"
+        )
     if is_system_account(virtual[0].account) and virtual[0].account.path == OPENING_PATH:
+        if real[0].account is not None and real[0].account.type == "brokerage":
+            # A brokerage account's opening cash (#688 slice 2).
+            raise LedgerError(OPENING_CASH_REFUSAL)
         # An account's starting balance (decision 123) is derived from the
         # bank's balance and kept in step by Purser, so it is not edited.
         raise LedgerError(
@@ -324,36 +344,56 @@ def _flat_legs(tx: Transaction, *, marked_editable: bool = False) -> tuple[Posti
     return real[0], virtual[0]
 
 
-def refuse_corrected(session: Session, tx: Transaction) -> None:
+def refuse_corrected(session: Session, tx: Transaction, *, restoring: bool = False) -> None:
     """Refuse a row a correction already replaced: it stays posted while its
     replacement carries it on, so the correction chain continues from the
     replacement — and merging, absorbing or converting the original would
     leave the replacement live beside the result, counting the money twice
-    (#386 review). THE corrected-row check of every write path."""
+    (#386 review). THE corrected-row check of every write path.
+
+    It also refuses the zero head of a live void (decision 174): an edit,
+    split, merge, match or link of it would leave the void naming a row that
+    no longer stands. Only the restore itself (``restoring``) corrects it."""
     corrected = session.execute(
         select(Transaction.id).where(Transaction.reverses_id == tx.id).limit(1)
     ).first()
     if corrected is not None:
         raise RowChanged("transaction already corrected; edit the replacement instead")
+    if not restoring:
+        refusal = voids.voided_refusal(session, tx)
+        if refusal is not None:
+            raise RowChanged(refusal)
 
 
-def lock_rows(session: Session, txs: Iterable[Transaction]) -> None:
+def lock_rows(session: Session, txs: Iterable[Transaction], *, skip_locked: bool = False) -> None:
     """Lock the rows a merge, an absorb, a conversion or a correction is
     about to change (``SELECT … FOR NO KEY UPDATE``, in id order) and reload
     them, so the caller's checks — still live, never corrected — read what
     is committed now: a merge and a concurrent correction of one bank row
     serialize instead of both landing (#386 review). Taken before anything
-    the write marks dirty: rows first, the balance watermark after."""
+    the write marks dirty: rows first, the balance watermark after.
+
+    ``skip_locked`` is for a writer that may already hold the watermark (an
+    automatic pass after its first write): it never waits, and raises
+    ``RowBusy`` when another writer holds one of the rows (#824 round 5)."""
     ids = sorted({tx.id for tx in txs})
     if not ids:
         return
-    session.execute(
+    locked = session.execute(
         select(Transaction)
         .where(Transaction.id.in_(ids))
         .order_by(Transaction.id)
-        .with_for_update(key_share=True)  # FOR NO KEY UPDATE
+        .with_for_update(key_share=True, skip_locked=skip_locked)  # FOR NO KEY UPDATE
         .execution_options(populate_existing=True)
     ).all()
+    if len(locked) < len(ids):
+        if skip_locked:
+            raise RowBusy("a transaction is held by another writer")
+        # Removed while this write waited (an operator's purge holds the
+        # ledger until it commits, #922): never write against a row that is
+        # not there.
+        gone = sorted(set(ids) - {tx.id for (tx,) in locked})
+        raise RowChanged(f"transaction {gone[0]} no longer exists")
 
 
 def _reverse_and_replace(
@@ -410,6 +450,7 @@ def reverse_and_replace_with_specs(
     action: str = "transaction.correct",
     audit_extra: dict[str, Any] | None = None,
     split_account_id: uuid.UUID | None = None,
+    restoring: bool = False,
 ) -> Transaction:
     """The correction pair for a posted row, with the replacement's postings
     supplied by the caller — shared by flat recategorization, transfer
@@ -419,14 +460,17 @@ def reverse_and_replace_with_specs(
     ``split_account_id`` is the replacement's split marker (decision 118):
     set when the replacement is a split, None for every other shape. The
     reversal always carries the original's marker, so the reversal of a
-    split is classified as what it negates — never as a transfer."""
+    split is classified as what it negates — never as a transfer.
+
+    ``restoring`` is ``voids.restore``'s alone: the one correction allowed on
+    a void's zero head (decision 174)."""
     # The row is locked and reloaded first, so a merge or another correction
     # that committed meanwhile is seen: a correction of a row voided into a
     # transfer, or corrected twice, would leave two live copies (#386 review).
     lock_rows(session, [tx])
     if tx.status != core.Status.POSTED:
         raise RowChanged(f"transaction {tx.id} is {tx.status}, not posted")
-    refuse_corrected(session, tx)
+    refuse_corrected(session, tx, restoring=restoring)
     original_specs = _specs_of(tx)
     reversal = _persist_transaction(
         session,
@@ -516,8 +560,20 @@ def transition_status(
     """The status funnel (DESIGN §4). ``token=None`` is the system actor —
     the guarded retired-rows purge voids through here (#284) — and may never
     post: posting is a token-bearing decision about a row. Voiding a pending
-    that a live match names releases or rescinds that match (decision 69)."""
+    that a live match names releases or rescinds that match (decision 69).
+
+    The row is locked before its status is read (#824 round 5): a pending's
+    whole bank line first, as every match decision locks it, so a void waits
+    for a confirm on the line and then sees its match; an expected row
+    alone, so a concurrent match that voids it is seen and the transition is
+    refused instead of overwriting the settlement (an expected marked posted
+    over its match would count the money twice)."""
+    from purser import matching  # function-local: matching imports this module
+
     tx = get_transaction(session, tx_id)
+    if tx.status == core.Status.PENDING:
+        matching.lock_bank_line(session, tx.id)
+    tx = lock_transaction(session, tx_id)
     _assert_accounts_open(session, {p.account_id for p in tx.postings})
     old = core.Status(tx.status)
     if old == core.Status.POSTED and new_status == core.Status.VOID:
@@ -538,8 +594,6 @@ def transition_status(
     # A posted chain head is what a schedule estimate learns from (decision
     # 69): posting a matched pending by hand moves it as the feed posting it
     # would, so bracket the change with the same probe (#330).
-    from purser import matching  # function-local: matching imports this module
-
     probes = (
         matching.estimate_probes_on(session, tx)
         if old == core.Status.PENDING and new_status == core.Status.POSTED
@@ -555,11 +609,6 @@ def transition_status(
     )
     tx.status = new_status.value
     session.flush()
-    # Only membership changes move balances: pending<->posted are both
-    # countable, expected/void are not (decision 38).
-    countable = {core.Status.PENDING, core.Status.POSTED}
-    if (old in countable) != (new_status in countable):
-        balances.mark_dirty(session, tx.date)
     if tx.schedule_id is not None:
         # A skipped (voided) instance keeps its occurrence_date, so the slot
         # stays filled and the bill does not come back; the schedule's
@@ -584,6 +633,14 @@ def transition_status(
             actor_token_id=token.id if token else None,
             reason="pending_voided",
         )
+    # Only membership changes move balances: pending<->posted are both
+    # countable, expected/void are not (decision 38). Marked after the
+    # settlement (#824 round 6): the watermark is the lock order's last
+    # level, and the settlement waits for match rows, so taking it first
+    # could deadlock with a decision on that match that needs it next.
+    countable = {core.Status.PENDING, core.Status.POSTED}
+    if (old in countable) != (new_status in countable):
+        balances.mark_dirty(session, tx.date)
     if new_status == core.Status.POSTED:
         events.emit(
             session,

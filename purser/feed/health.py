@@ -1,5 +1,7 @@
 """Feed freshness and bank errors, per bank login and per account (#480).
 
+Provider-blind (#688): a Plaid link's errors arrive as the same ``con.*``
+issues in its account set (``providers/plaid.py``), keyed by its Item id.
 One SimpleFIN connection carries many bank logins, and a fetch succeeds
 (HTTP 200) while a bank behind it has stopped updating or needs a new login.
 After every sync this module records what is wrong *now* and emits an event
@@ -316,6 +318,138 @@ def repairs_due(prev: Observation, now: Observation, window_start: date | None) 
         if date.fromisoformat(before) < window_start:
             due[ext] = min(due.get(ext, before), before)
     return due
+
+
+def login_problems(session: Session) -> list[dict[str, Any]]:
+    """Every bank login that needs the person now (a ``con.*`` issue at its
+    connection's latest completed sync), with its connection and provider,
+    for Needs attention's "Bank connections" type (#688): one type for
+    SimpleFIN logins (sign in again at the Bridge) and Plaid links (Repair
+    in Purser). ``action`` is ``inventory.login_action``'s. One query, however
+    many connections there are (Needs attention's counts back every page)."""
+    from purser.feed.inventory import login_action
+
+    latest = (
+        select(
+            AuditLog.entity_id.label("connection_id"),
+            AuditLog.before_after.label("before_after"),
+        )
+        .where(
+            AuditLog.action == "connection.sync",
+            AuditLog.entity_type == "connection",
+        )
+        .distinct(AuditLog.entity_id)
+        .order_by(AuditLog.entity_id, AuditLog.at.desc(), AuditLog.id.desc())
+        .subquery()
+    )
+    rows = session.execute(
+        select(Connection.id, Connection.provider, latest.c.before_after)
+        .join(latest, latest.c.connection_id == Connection.id)
+        .where(Connection.status != "disabled")
+        .order_by(Connection.created_at, Connection.id)
+    ).all()
+    out: list[dict[str, Any]] = []
+    for connection_id, provider, before_after in rows:
+        after = (before_after or {}).get("after") or {}
+        seen = Observation.from_block(after.get(BLOCK_KEY))
+        if provider == "plaid" and not seen.logins and seen.stale:
+            # A Plaid link that has been unavailable (an institution outage,
+            # history never arriving) long enough for its accounts to go
+            # stale: nothing to repair, but the person should know (#688).
+            general = next(
+                (
+                    i
+                    for i in after.get("issues") or []
+                    if isinstance(i, dict) and str(i.get("code") or "").startswith("gen.")
+                ),
+                None,
+            )
+            if general is not None:
+                institution = next(iter(seen.stale.values())).get("institution")
+                out.append(
+                    {
+                        "connection_id": connection_id,
+                        "conn_id": general.get("conn_id"),
+                        "provider": provider,
+                        "institution": institution,
+                        "code": general.get("code"),
+                        "message": general.get("msg"),
+                        "action": "wait",
+                    }
+                )
+        for conn_id, login in seen.logins.items():
+            out.append(
+                {
+                    "connection_id": connection_id,
+                    "conn_id": conn_id,
+                    "provider": provider,
+                    "institution": login.get("institution"),
+                    "code": login.get("code"),
+                    "message": login.get("message"),
+                    "action": login_action(provider, login.get("code")),
+                }
+            )
+        if provider == "plaid" and not seen.logins:
+            history = _history_attention(session, connection_id, after)
+            if history is not None:
+                out.append(history)
+    return out
+
+
+def _history_attention(
+    session: Session, connection_id: Any, after: dict[str, Any]
+) -> dict[str, Any] | None:
+    """A healthy Plaid link whose investment history needs a look (#688
+    slice 2): the latest sync left an account's rows waiting (no cash figure
+    Purser can trust to set its opening cash from), or a share movement
+    needs review, or its history has failed to come whole or to import
+    ``HISTORY_FAILURES_ATTENTION`` times in a row (#1013). The inventory's
+    ``check_history`` action, the same test."""
+    from sqlalchemy import func
+
+    from purser.feed.inventory import (
+        CHECK_HISTORY,
+        HISTORY_CODE,
+        history_failures,
+        history_message,
+    )
+    from purser.feed.movements import unresolved_clause_excluded
+    from purser.feed.opening_cash import ATTENTION_REASONS
+    from purser.models import Account, PlaidItem, ShareMovement
+
+    block = after.get("investment_history")
+    waiting = (
+        sum(
+            1
+            for w in (block or {}).get("waiting") or []
+            if isinstance(w, dict) and w.get("reason") in ATTENTION_REASONS
+        )
+        if isinstance(block, dict)
+        else 0
+    )
+    to_review = session.scalar(
+        select(func.count())
+        .select_from(ShareMovement)
+        .join(Account, Account.id == ShareMovement.account_id)
+        .where(
+            Account.connection_id == connection_id,
+            ShareMovement.review.is_not(None),
+            ~unresolved_clause_excluded(),
+        )
+    )
+    failures = history_failures(connection_id, session)
+    if not waiting and not to_review and not failures:
+        return None
+    item = session.get(PlaidItem, connection_id)
+    return {
+        "connection_id": connection_id,
+        "conn_id": "history",
+        "provider": "plaid",
+        "institution": item.institution_name if item is not None else None,
+        "code": HISTORY_CODE,
+        "message": history_message(waiting, int(to_review or 0), failures),
+        "action": CHECK_HISTORY,
+    }
 
 
 def open_problems(session: Session) -> dict[str, list[dict[str, Any]]]:

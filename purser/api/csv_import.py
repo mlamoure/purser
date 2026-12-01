@@ -12,17 +12,20 @@ generic parse error.
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from purser import networth, qif_import
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
+    BALANCE_ONLY_DOC,
     AccountOptions,
+    CategoryOverride,
     ImportPreviewResponse,
     ImportResult,
     service_options,
+    service_overrides,
 )
 from purser.core.csv_import import CsvLayoutError, CsvParseError
 from purser.core.qif import QifParseError
@@ -43,6 +46,15 @@ class CsvPreviewRequest(BaseModel):
     # skipped_unmapped); a missing key is simply unmapped-so-far.
     account_map: dict[str, str | None] | None = None
     account_options: dict[str, AccountOptions] = {}
+    # Payee-level category overrides, first match wins (issue #812). The
+    # preview reports what each would decide; the commit applies them.
+    category_overrides: list[CategoryOverride] | None = None
+    # Issue #983/#984: the commit's category_map, checked as the commit checks
+    # it (a target the commit refuses is a 422 here too), and counted in the
+    # balance-only report when it maps a category to the balance-adjustments
+    # category.
+    category_map: dict[str, str] | None = None
+    balance_only_categories: list[str] | None = Field(default=None, description=BALANCE_ONLY_DOC)
     # Explicit {date, amount, payee, memo?, category?, account?} -> header names,
     # supplied by the UI when auto-detection fails.
     column_map: dict[str, str] | None = None
@@ -54,6 +66,10 @@ class CsvImportRequest(BaseModel):
     account_map: dict[str, str | None]  # file account -> Purser id/path, or null to skip
     category_map: dict[str, str] = {}
     account_options: dict[str, AccountOptions] = {}
+    # Payee-level category overrides, first match wins (issue #812). The
+    # preview reports what each would decide; the commit applies them.
+    category_overrides: list[CategoryOverride] | None = None
+    balance_only_categories: list[str] | None = Field(default=None, description=BALANCE_ONLY_DOC)
     column_map: dict[str, str] | None = None
 
 
@@ -84,6 +100,7 @@ def preview(body: CsvPreviewRequest, token: ReadToken, session: DbSession) -> Im
     ``csv_layout_unrecognized`` code + the header columns for the mapping UI."""
     account_map, skip = _split_map(body.account_map)
     try:
+        qif_import.check_category_map(session, body.category_map or {})
         return ImportPreviewResponse.model_validate(
             qif_import.preview(
                 session,
@@ -91,6 +108,9 @@ def preview(body: CsvPreviewRequest, token: ReadToken, session: DbSession) -> Im
                 date_format=body.date_format,
                 account_map=account_map,
                 account_options=service_options(body.account_options),
+                category_overrides=service_overrides(body.category_overrides),
+                balance_only_categories=body.balance_only_categories,
+                category_map=body.category_map,
                 fmt="csv",
                 column_map=body.column_map,
                 skip=skip,
@@ -121,6 +141,8 @@ def import_csv(
             content=body.content,
             account_map=account_map,
             category_map=body.category_map,
+            category_overrides=service_overrides(body.category_overrides),
+            balance_only_categories=body.balance_only_categories,
             date_format=body.date_format,
             account_options=service_options(body.account_options),
             fmt="csv",

@@ -44,6 +44,10 @@ export const counts = (over: Partial<Schemas["ImportCounts"]> = {}): Schemas["Im
   skipped_investment: 0,
   split_transfers: 0,
   split_remainders: 0,
+  skipped_old_uncleared: 0,
+  old_uncleared_posted: 0,
+  completed_transfers: 0,
+  transfers_left_one_leg: 0,
   ...over,
 });
 
@@ -68,6 +72,14 @@ export const previewResponse = (
   categories: [],
   date_range: { start: "2026-01-02", end: "2026-02-27" },
   total_transactions: accounts.reduce((n, a) => n + a.transactions, 0),
+  category_summary: [],
+  category_overrides: [],
+  category_overrides_unmatched: [],
+  category_overrides_unmatched_detail: [],
+  balance_only: [],
+  balance_only_largest: [],
+  balance_only_pairs: [],
+  balance_only_unused: [],
 });
 
 export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schemas["ImportResult"] => ({
@@ -87,8 +99,20 @@ export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schem
   skipped_investment: 0,
   split_transfers: 0,
   split_remainders: 0,
+  skipped_old_uncleared: 0,
+  old_uncleared_posted: 0,
+  completed_transfers: 0,
+  transfers_left_one_leg: 0,
   categories_created: [],
   per_account: {},
+  category_overrides: [],
+  category_overrides_unmatched: [],
+  category_overrides_unmatched_detail: [],
+  transfers_unpaired: { count: 0, rows: [], candidates_withheld: false },
+  balance_only: [],
+  balance_only_largest: [],
+  balance_only_pairs: [],
+  balance_only_unused: [],
   ...over,
 });
 
@@ -252,6 +276,45 @@ export const transferCandidate = (
   ...over,
 });
 
+/** GET /config/network (#632, #771) for a Compose install at its defaults:
+ * this machine only, opened directly. RFC 5737 addresses in overrides. */
+export const networkOut = (over: Partial<Schemas["NetworkOut"]> = {}): Schemas["NetworkOut"] => ({
+  reach: "this_machine",
+  public_url: "http://localhost:8000",
+  mcp_url: "http://localhost:8000/mcp",
+  allowed_hosts: [],
+  bind_address: "127.0.0.1",
+  public_url_is_local: true,
+  request_host: "localhost:8000",
+  request_host_accepted: true,
+  guide_url:
+    "https://docs.example.com/tutorials/ai-setup/#use-purser-from-another-machine-on-the-home-network",
+  port_reach: "this_machine",
+  via_proxy: false,
+  forwarded_trusted: null,
+  forwarded_allow_ips: null,
+  forwarded_trusts_everyone: false,
+  proxy_address: null,
+  proxy_guide_url: "https://docs.example.com/how-to/reverse-proxy/",
+  ...over,
+});
+
+/** GET /categorize/status (#776): AI categorization off and nothing asked,
+ * unless a test says otherwise. */
+export const categorizeStatus = (
+  over: Partial<Schemas["CategorizeStatus"]> = {},
+): Schemas["CategorizeStatus"] => ({
+  provider: "none",
+  model: "",
+  configured: false,
+  daily_limit: 200,
+  asked_today: 0,
+  remaining_today: 200,
+  waiting: 0,
+  unplaced: 0,
+  ...over,
+});
+
 /** GET /config as the server answers it: every value at its default, key and
  * secrets unset, encryption on with the key not yet recorded. */
 export const configOut = (
@@ -261,12 +324,15 @@ export const configOut = (
   values: {
     sync_schedule: { preset: "daily", hour: 6, minute: 30 },
     transfer_auto_link: true,
+    split_backing_auto_attach: false,
     ai_provider: "none",
     ai_model: null,
     ai_base_url: "https://api.example.com/v1",
     ai_timeout_seconds: 30,
     ai_min_confidence: 0.7,
+    ai_daily_limit: 200,
     review_uncategorized: true,
+    attention_uncategorized_days: 90,
     grafana_url: null,
     session_ttl_days: 7,
     session_idle_hours: 8,
@@ -293,7 +359,7 @@ export const configOut = (
   ai_disclosure: [
     {
       capability: "categorize",
-      when: "To categorize a transaction that no rule or earlier choice covers",
+      when: "To categorize a transaction that no rule or earlier choice covers, and when you ask it to re-categorize transactions you choose",
       sends: ["its payee, description and amount", "your categories and their descriptions"],
     },
   ],
@@ -301,6 +367,7 @@ export const configOut = (
   price_api_key_set: false,
   price_fallback_api_key_set: false,
   sync_reschedule_live: true,
+  plaid_enabled: false,
   encryption: {
     field_encryption_active: true,
     canary_ok: true,
@@ -544,3 +611,127 @@ export const budgetStatus = (
     ...rest,
   };
 };
+
+/* GET /attention/summary (#750) as the server answers it: every type in its
+ * order, with its words, level, suggestion kinds and old link keys (copied
+ * from the server's table for the tests, never read by the app). */
+const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], string, string[], string[]][] = [
+  ["late_bills", "Late bills", "problem", "Past their date with no bank transaction yet. Check the account before acting.", [], ["late_bills"]],
+  ["reconciliation_adjustments", "Reconciliation adjustments", "problem", "A reconcile posted a difference nobody has explained or accepted.", [], []],
+  ["bank_connections", "Bank connections", "problem", "A bank login needs you: sign in again at SimpleFIN Bridge.", [], []],
+  ["payment_variations", "Payment variations", "decide", "A scheduled payment came in different from the plan.", ["match", "price_change"], ["match", "price_change"]],
+  ["possible_transfers", "Possible transfers", "decide", "Bank transactions that may be one movement between your accounts, or the other side of a split's account line.", ["transfer_pair", "split_backing"], ["transfer_pair", "split_backing"]],
+  ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.", [], []],
+  ["agent_proposals", "Agent proposals", "decide", "Transactions an agent proposed, pending in their account's register.", [], []],
+  ["recommended_schedules", "Recommended scheduled transactions", "recommended", "Repeating payments Purser found, to add to your forecast.", ["schedule"], ["schedule"]],
+  ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "transfer_link", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
+  ["confirmed_automatically", "Confirmed automatically", "done", "Settled by a schedule's rule, or attached to its split line, in the last 7 days. Nothing to decide.", [], ["auto_confirmed"]],
+];
+const ATTENTION_LEVELS: [Schemas["AttentionLevelOut"]["key"], string, string][] = [
+  ["problem", "Problems", "Something may be wrong. Check these first."],
+  ["decide", "To decide", "Waiting for your decision. These count toward the total."],
+  ["recommended", "Recommendations", "Optional. Things Purser could do for you from now on."],
+  ["done", "Done for you", "Settled for you. Nothing to decide; send one to review if it looks wrong."],
+];
+
+/** The summary with these counts: `counts` for the types that hold no
+ * suggestions, `kinds` per suggestion kind (a suggestion type's count is the
+ * sum of its kinds), `recent` the uncategorized rows inside the window
+ * (default: all of them), `extra` types a newer server adds. */
+export function attentionSummaryOut({
+  counts = {},
+  kinds = {},
+  recent,
+  days = 90,
+  extra = [],
+}: {
+  counts?: Record<string, number>;
+  kinds?: Record<string, number>;
+  recent?: number;
+  days?: number;
+  extra?: Schemas["AttentionTypeOut"][];
+} = {}): Schemas["AttentionSummaryOut"] {
+  const types: Schemas["AttentionTypeOut"][] = ATTENTION_TYPES.map(([key, title, level, help, held, legacy]) => {
+    const typeKinds = held.map((kind) => ({ kind, count: kinds[kind] ?? 0 }));
+    const count = held.length ? typeKinds.reduce((n, k) => n + k.count, 0) : (counts[key] ?? 0);
+    const counted =
+      level === "recommended" || level === "done" ? 0 : key === "uncategorized" ? (recent ?? count) : count;
+    return { key, title, help, level, count, counted, kinds: typeKinds, legacy_keys: legacy };
+  });
+  // A newer server's own type comes after the named decide types.
+  const at = types.findIndex((t) => t.level === "recommended");
+  types.splice(at, 0, ...extra);
+  const levels = ATTENTION_LEVELS.map(([key, title, help]) => {
+    const of = types.filter((t) => t.level === key);
+    return {
+      key,
+      title,
+      help,
+      count: of.reduce((n, t) => n + t.count, 0),
+      counted: of.reduce((n, t) => n + t.counted, 0),
+    };
+  });
+  return {
+    counted: levels.reduce((n, l) => n + l.counted, 0),
+    uncategorized_days: days,
+    levels,
+    types,
+  };
+}
+
+/** GET /plaid (#688): no keys saved and nothing linked unless `over` says
+ * otherwise. Synthetic institutions only. */
+export function plaidStatusOut(over: Partial<Schemas["PlaidStatusOut"]> = {}): Schemas["PlaidStatusOut"] {
+  return {
+    configured: false,
+    client_id_set: false,
+    secret_set: false,
+    environment: null,
+    counts: { linked: 0, active: 0, unexchanged: 0 },
+    items: [],
+    sessions: [],
+    ...over,
+  };
+}
+
+/** A split_backing suggestion (#627, decision 180): a 600.00 contribution on
+ * the 401(k) that may be the other side of the paycheck split's line. */
+export const splitBackingSuggestion = (
+  over: Partial<Schemas["SuggestionOut"]> = {},
+): Schemas["SuggestionOut"] => ({
+  id: "s-sb",
+  kind: "split_backing",
+  status: "open",
+  source: "detected",
+  confidence: null,
+  headline:
+    "Attach the 600.00 row of 2026-11-26 on Example 401(k) to the split of 2026-11-24 on " +
+    "Checking (its line to Example 401(k))",
+  draft: {
+    version: 1,
+    split_transaction_id: "tx-split",
+    split_account: "assets.checking",
+    split_date: "2026-11-24",
+    payee: "EXAMPLE PAYROLL",
+    line_target: "[assets.retirement]",
+    line_amount: "-600.0000",
+    account: "assets.retirement",
+    rows: [{ id: "row-1", date: "2026-11-26", amount: "600.0000", status: "posted" }],
+    automatic: false,
+  },
+  evidence_summary: {
+    count: 1,
+    first: "2026-11-26",
+    last: "2026-11-26",
+    amount_range: { low: "600.00", high: "600.00" },
+    cadence: null,
+  },
+  snooze_until: null,
+  seen_count: 1,
+  created_at: "2026-11-27T08:00:00Z",
+  decided_at: null,
+  reject_scope: null,
+  result_entity_type: null,
+  result_entity_id: null,
+  ...over,
+});

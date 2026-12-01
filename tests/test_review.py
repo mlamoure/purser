@@ -625,7 +625,6 @@ class TestReconciliationAdjustment:
             "status",
             "reason",
             "category",
-            "memories",
         }
         assert accepted["created"] is True and again["created"] is False
         assert after["total"] == 0 and after["rows"] == []

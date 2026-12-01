@@ -17,11 +17,12 @@ import uuid
 from typing import Any
 
 import typer
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, update
 from sqlalchemy.orm import Session, selectinload
 
 from purser import audit, balances, events, locks, matching, splits, transfers
 from purser import ledger as ledger_service
+from purser.db import id_in, id_not_in
 from purser.models import (
     Account,
     AccountReconciliation,
@@ -36,6 +37,7 @@ from purser.models import (
     PositionEvent,
     Posting,
     Schedule,
+    ShareMovement,
     Suggestion,
     Transaction,
     Valuation,
@@ -128,23 +130,14 @@ def preflight(session: Session, account: Account) -> dict[str, Any]:
             status: count
             for status, count in session.execute(
                 select(Transaction.status, func.count())
-                .where(Transaction.id.in_(doomed))
+                .where(id_in(Transaction.id, doomed))
                 .group_by(Transaction.status)
             )
         }
-        matches = session.execute(
-            select(func.count())
-            .select_from(Match)
-            .where(or_(Match.expected_id.in_(doomed), Match.posted_id.in_(doomed)))
-        ).scalar_one()
-        lineage = session.execute(
-            select(func.count())
-            .select_from(Transaction)
-            .where(
-                or_(Transaction.superseded_by.in_(doomed), Transaction.reverses_id.in_(doomed)),
-                Transaction.id.not_in(doomed),
-            )
-        ).scalar_one()
+        # The delete's own clauses (issue #924): what the dry run binds, the
+        # apply binds.
+        preview = delete_preview(session, doomed)
+        matches, lineage = preview["matches_deleted"], preview["lineage_nulled"]
     return {
         "path": account.path,
         "doomed_count": len(doomed),
@@ -205,6 +198,59 @@ def _rowcount(result: Any) -> int:
     return int(result.rowcount or 0)
 
 
+def _targets(doomed: list[uuid.UUID]) -> dict[str, tuple[Any, ColumnElement[bool]]]:
+    """What each statement of the guarded delete touches: ``{count: (table,
+    where)}``. The delete and its preview (:func:`delete_preview`) build
+    their statements from these same clauses, so a dry run binds exactly
+    the parameters the apply will (issue #924)."""
+    return {
+        "matches_deleted": (
+            Match,
+            or_(id_in(Match.expected_id, doomed), id_in(Match.posted_id, doomed)),
+        ),
+        "superseded_by": (
+            Transaction,
+            and_(id_in(Transaction.superseded_by, doomed), id_not_in(Transaction.id, doomed)),
+        ),
+        "reverses_id": (
+            Transaction,
+            and_(id_in(Transaction.reverses_id, doomed), id_not_in(Transaction.id, doomed)),
+        ),
+        "position_events_unlinked": (PositionEvent, id_in(PositionEvent.transaction_id, doomed)),
+        "postings_deleted": (Posting, id_in(Posting.transaction_id, doomed)),
+        "transactions_deleted": (Transaction, id_in(Transaction.id, doomed)),
+    }
+
+
+def delete_preview(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
+    """What :func:`guarded_delete` would do to ``doomed``, read through the
+    very clauses its statements use, as counts (read only): the dry runs
+    call it, so a removal the apply cannot bind fails in the dry run too."""
+    from purser import voids
+
+    counts = {key: 0 for key in _COUNT_KEYS}
+    if not doomed:
+        return counts
+    for key, (table, where) in _targets(doomed).items():
+        found = int(
+            session.execute(select(func.count()).select_from(table).where(where)).scalar_one()
+        )
+        counts["lineage_nulled" if key in _LINEAGE else key] += found
+    counts["voids_kept"] = voids.kept_count(session, doomed)
+    return counts
+
+
+_LINEAGE = ("superseded_by", "reverses_id")
+_COUNT_KEYS = (
+    "matches_deleted",
+    "voids_kept",
+    "lineage_nulled",
+    "position_events_unlinked",
+    "postings_deleted",
+    "transactions_deleted",
+)
+
+
 def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
     """Hard-delete the ``doomed`` transactions and everything that points at
     them, inside the caller's transaction (the caller marks the balance
@@ -213,7 +259,10 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
 
     Order matters:
 
-    1. match rows referencing a doomed transaction (either side);
+    1. match rows referencing a doomed transaction (either side), and the
+       pointers of void records (decision 174) at doomed rows: a live record
+       that holds a hash stays orphaned for the replay, any other goes
+       (``voids.orphan_records``);
     2. with the posted-immutable guards disabled: lineage pointers
        (``superseded_by`` / ``reverses_id``) on SURVIVING transactions NULLed
        (the 0010-migration precedent), then postings, then the transactions.
@@ -222,22 +271,22 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
        events disabled the same way; the purge only reaches a row whose trade
        was reversed, so the events it unlinks no longer count.
 
-    Running balances follow the transactions by FK cascade.
+    Running balances follow the transactions by FK cascade. Every id list is
+    bound as one array parameter, so any number of rows goes in one
+    statement each (issue #924).
     """
-    counts = {
-        "matches_deleted": 0,
-        "lineage_nulled": 0,
-        "position_events_unlinked": 0,
-        "postings_deleted": 0,
-        "transactions_deleted": 0,
-    }
+    counts = {key: 0 for key in _COUNT_KEYS}
     if not doomed:
         return counts
+    targets = _targets(doomed)
     counts["matches_deleted"] = _rowcount(
-        session.execute(
-            delete(Match).where(or_(Match.expected_id.in_(doomed), Match.posted_id.in_(doomed)))
-        )
+        session.execute(delete(Match).where(targets["matches_deleted"][1]))
     )
+    # Void records (decision 174) lose their pointers at doomed rows; a live
+    # one that keeps its hash stays, orphaned, for the replay to re-apply.
+    from purser import voids
+
+    counts["voids_kept"] = voids.orphan_records(session, doomed)
     # Disable the posted-immutable guards for the lineage NULLs (posted
     # survivors) and the deletes, re-enabling before commit. Postgres refuses
     # ALTER TABLE while deferred constraint events are pending, so flush them
@@ -247,27 +296,25 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
     session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     _set_triggers(session, enabled=False)
     try:
-        for column in (Transaction.superseded_by, Transaction.reverses_id):
+        for column in _LINEAGE:
             counts["lineage_nulled"] += _rowcount(
                 session.execute(
-                    update(Transaction)
-                    .where(column.in_(doomed), Transaction.id.not_in(doomed))
-                    .values({column.key: None})
+                    update(Transaction).where(targets[column][1]).values({column: None})
                 )
             )
         counts["position_events_unlinked"] = _rowcount(
             session.execute(
                 update(PositionEvent)
-                .where(PositionEvent.transaction_id.in_(doomed))
+                .where(targets["position_events_unlinked"][1])
                 .values(transaction_id=None)
             )
         )
         # Postings first (FK), then the transactions themselves.
         counts["postings_deleted"] = _rowcount(
-            session.execute(delete(Posting).where(Posting.transaction_id.in_(doomed)))
+            session.execute(delete(Posting).where(targets["postings_deleted"][1]))
         )
         counts["transactions_deleted"] = _rowcount(
-            session.execute(delete(Transaction).where(Transaction.id.in_(doomed)))
+            session.execute(delete(Transaction).where(targets["transactions_deleted"][1]))
         )
     finally:
         _set_triggers(session, enabled=True)
@@ -371,6 +418,11 @@ def execute_delete(
     positions_deleted = _rowcount(
         session.execute(delete(Position).where(Position.account_id == account.id))
     )
+    # The share movements a provider stated for the account (#688 slice 2),
+    # cancellations with the movements they name.
+    share_movements_deleted = _rowcount(
+        session.execute(delete(ShareMovement).where(ShareMovement.account_id == account.id))
+    )
 
     # 2-4. Matches, lineage pointers on survivors, postings and
     # the transactions themselves — the shared guarded delete.
@@ -387,6 +439,12 @@ def execute_delete(
                 "reason": "account.delete",
             },
         )
+
+    # The account's void records (decision 174) go with it: delete-account
+    # frees its hashes for a re-import elsewhere (decision 34).
+    from purser import voids
+
+    voids.delete_for_account(session, account.id)
 
     # 5. Schedules targeting the account; valuations for it.
     schedules_deleted = _rowcount(
@@ -423,6 +481,7 @@ def execute_delete(
         "reconciliations_deleted": reconciliations_deleted,
         "positions_deleted": positions_deleted,
         "position_events_deleted": position_events_deleted,
+        **({"share_movements_deleted": share_movements_deleted} if share_movements_deleted else {}),
         "lots_deleted": lots_deleted,
         "lot_dispositions_deleted": lot_dispositions_deleted,
         "awards_deleted": awards_deleted,

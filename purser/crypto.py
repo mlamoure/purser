@@ -1,9 +1,10 @@
 """Encryption at rest — required for every install (issue #93, #137).
 
-Fernet keyed by PURSER_ENCRYPTION_KEY. The variable accepts comma-separated
-keys (MultiFernet): the FIRST key encrypts, any key decrypts — so a future
-rotation is config + re-encrypt, never schema work. Values are decrypted only
-at the moment of use and must never appear in logs or API responses.
+Fernet keyed by PURSER_ENCRYPTION_KEY (or the file PURSER_ENCRYPTION_KEY_FILE
+names, #760). The value accepts comma-separated keys (MultiFernet): the FIRST
+key encrypts, any key decrypts — so a future rotation is config + re-encrypt,
+never schema work. Values are decrypted only at the moment of use and must
+never appear in logs or API responses.
 
 The ``encryption_canary`` row binds the key to the database: it is seeded by
 the migration that introduced it and decrypted at every startup, so a wrong
@@ -70,20 +71,31 @@ KEYGEN_HINT = (
 )
 
 
+def _key_source() -> str:
+    """Where the configured key came from, for error messages: the variable,
+    or the key file's variable and path (#760). Never the key itself."""
+    path = get_settings().encryption_key_file
+    if path:
+        return f"the key in PURSER_ENCRYPTION_KEY_FILE ({path!r})"
+    return "PURSER_ENCRYPTION_KEY"
+
+
 class EncryptionKeyMissing(Exception):
     def __init__(self) -> None:
-        super().__init__(f"PURSER_ENCRYPTION_KEY is not set; {KEYGEN_HINT}")
+        super().__init__(
+            f"PURSER_ENCRYPTION_KEY is not set (nor PURSER_ENCRYPTION_KEY_FILE); {KEYGEN_HINT}"
+        )
 
 
 class EncryptionKeyInvalid(Exception):
     def __init__(self) -> None:
-        super().__init__(f"PURSER_ENCRYPTION_KEY is not a valid Fernet key; {KEYGEN_HINT}")
+        super().__init__(f"{_key_source()} is not a valid Fernet key; {KEYGEN_HINT}")
 
 
 class EncryptionKeyMismatch(Exception):
     def __init__(self, *, stored: str, configured: str) -> None:
         super().__init__(
-            "PURSER_ENCRYPTION_KEY does not match this database (database key "
+            f"{_key_source()} does not match this database (database key "
             f"fingerprint {stored}, configured key fingerprint {configured}); "
             "restore the key this database was initialized with"
         )
@@ -148,9 +160,10 @@ def encrypt(value: str) -> bytes:
 def rotate_ciphertext(token: bytes) -> bytes:
     """Re-encrypt a Fernet token under the current PRIMARY key without exposing
     plaintext (``MultiFernet.rotate``). Run with ``PURSER_ENCRYPTION_KEY=new,old``
-    this re-wraps old-key ciphertext under the new primary — the key-rotation
-    primitive (#137). Wrapped DEK rows rotate the same way, so their unwrapped
-    plaintext (and every blind index / content hash) stays byte-identical."""
+    (or ``new,old`` in the key file) this re-wraps old-key ciphertext under the
+    new primary — the key-rotation primitive (#137). Wrapped DEK rows rotate the
+    same way, so their unwrapped plaintext (and every blind index / content
+    hash) stays byte-identical."""
     return _fernet().rotate(bytes(token))
 
 
@@ -299,6 +312,37 @@ def feed_account_ref(connection_id: uuid.UUID, external_id: str) -> str:
     return (
         FEED_ACCOUNT_REF_PREFIX
         + base64.b32encode(digest).decode().lower()[:FEED_ACCOUNT_REF_LENGTH]
+    )
+
+
+SECURITY_TAG_LENGTH = 8  # base32 characters: 40 bits
+
+
+def security_tag(security_id: str) -> str:
+    """A short, stable tag for a provider's security id (#688 slice 2): the
+    first characters of an HMAC over the id, in lowercase base32. It tells two
+    securities apart in a symbol (one with no ticker and no name, or two that
+    share a ticker) without disclosing the provider's id, which DESIGN §7.7
+    withholds from agents. Same key as ``feed_account_ref``, its own domain
+    prefix, so it survives ``purser admin rotate-key``."""
+    message = b"provider-security\x00" + security_id.encode()
+    digest = hmac.new(_load_dek(PAYEE_REF_PURPOSE), message, hashlib.sha256).digest()
+    return base64.b32encode(digest).decode().lower()[:SECURITY_TAG_LENGTH]
+
+
+BANK_LOGIN_REF_PREFIX = "bl_"
+
+
+def bank_login_ref(connection_id: uuid.UUID, conn_id: str) -> str:
+    """A bank login's opaque reference for Needs attention's items (#688):
+    ``bl_`` plus an HMAC over the connection and the provider's login id, so
+    an item names a login without the connection's id or the provider's
+    (Plaid's Item id, SimpleFIN's connection id), which non-admin tokens
+    never see. Same key as ``feed_account_ref``, its own domain prefix."""
+    message = b"bank-login\x00" + connection_id.bytes + b"\x00" + conn_id.encode()
+    digest = hmac.new(_load_dek(PAYEE_REF_PURPOSE), message, hashlib.sha256).digest()
+    return (
+        BANK_LOGIN_REF_PREFIX + base64.b32encode(digest).decode().lower()[:FEED_ACCOUNT_REF_LENGTH]
     )
 
 

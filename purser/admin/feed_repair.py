@@ -18,25 +18,41 @@ stream, issue #170) and needs re-deriving from the archive:
   fetch was made, which the live sync recorded, so a replay writes neither
   (#328).
 
+A replay re-imports under the CURRENT mapping only, so the purge first works
+out which of its rows a replay can rebuild (#786): a row an earlier feed
+delivered (the account's feed was replaced, decision 134, or it has none
+now) is refused unless the operator keeps those rows or deletes them
+knowingly.
+
 ``raw_fetches`` is NEVER touched — the archive stays whole and re-derivable.
+It is only read, and only for rows whose own stored facts cannot prove
+which bank account delivered them.
 """
 
 import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date as date_type
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 
 import typer
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import audit, balances, events, splits, transfers
+from purser import audit, balances, events, splits, transfers, voids
 from purser import ledger as ledger_service
-from purser.admin.account_delete import _live_linked_transfers_touching, guarded_delete
+from purser.admin.account_delete import (
+    _live_linked_transfers_touching,
+    delete_preview,
+    guarded_delete,
+)
 from purser.core import ledger as core
+from purser.db import id_in
+from purser.feed.providers import simplefin as simplefin_provider
 from purser.models import (
     Account,
     Connection,
-    Match,
     Position,
     PositionEvent,
     Posting,
@@ -81,6 +97,221 @@ def _doomed_feed_tx_ids(
     return list(session.execute(stmt).scalars())
 
 
+# What the operator chose for rows an earlier feed delivered (#786):
+# "refuse" (the default) refuses the purge when there are any, "keep" purges
+# only the rows a replay rebuilds, "include" deletes them knowingly.
+EarlierFeeds = Literal["refuse", "keep", "include"]
+
+
+@dataclass
+class _FeedRow:
+    """The stored facts of one feed row the classification reads."""
+
+    content_hash: str | None
+    superseded_by: uuid.UUID | None
+    status: str
+    date: date_type
+    description: str | None
+    source_fetch_id: uuid.UUID
+    connection_id: uuid.UUID | None
+    amounts: set[Decimal]
+
+
+def _feed_rows(
+    session: Session, account_id: uuid.UUID, ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, _FeedRow]:
+    """The facts of these feed rows, with their amounts on the account. One
+    query; a row without a posting on the account is left out."""
+    wanted = list(ids)
+    rows: dict[uuid.UUID, _FeedRow] = {}
+    if not wanted:
+        return rows
+    result = session.execute(
+        select(
+            Transaction.id,
+            Transaction.content_hash,
+            Transaction.superseded_by,
+            Transaction.status,
+            Transaction.date,
+            Transaction.description,
+            Transaction.source_fetch_id,
+            RawFetch.connection_id,
+            Posting.amount,
+        )
+        .join(Posting, Posting.transaction_id == Transaction.id)
+        .join(RawFetch, RawFetch.id == Transaction.source_fetch_id)
+        .where(id_in(Transaction.id, wanted), Posting.account_id == account_id)
+    )
+    for tx_id, hash_, successor, status, on, text, fetch_id, conn_id, amount in result:
+        assert fetch_id is not None  # the inner join on raw_fetches holds it
+        row = rows.get(tx_id)
+        if row is None:
+            rows[tx_id] = _FeedRow(
+                hash_, successor, status, on, text, fetch_id, conn_id, {Decimal(amount)}
+            )
+        else:
+            row.amounts.add(Decimal(amount))
+    return rows
+
+
+def _identity_holder(
+    session: Session, account_id: uuid.UUID, rows: dict[uuid.UUID, _FeedRow], tx_id: uuid.UUID
+) -> _FeedRow | None:
+    """The row carrying ``tx_id``'s bank line. A row whose identity moved on
+    (a pending its posted copy superseded, #282; an original an unlink or
+    un-split resurrected as a clone) has no content hash; its successor
+    carries the hash, delivered by the same bank account. None when the
+    chain reaches no hash on this account."""
+    seen: set[uuid.UUID] = set()
+    current: uuid.UUID | None = tx_id
+    while current is not None and current not in seen:
+        seen.add(current)
+        row = rows.get(current)
+        if row is None:
+            row = _feed_rows(session, account_id, [current]).get(current)
+            if row is None:
+                return None
+            rows[current] = row
+        if row.content_hash is not None:
+            return row
+        current = row.superseded_by
+    return None
+
+
+def _proven_by_row(row: _FeedRow, external_id: str) -> bool:
+    """True when the row's own stored facts prove that ``external_id``
+    delivered it: its content hash recomputes from them under that bank
+    account (the recipe of ``importer._row_hashes``, occurrence 1, the raw
+    sign or the inverted one, decision 43). The hash is keyed, so a match is
+    proof; a miss (an edited pending, a second identical row, an earlier
+    bank account) proves nothing and the archive decides."""
+    for amount in row.amounts:
+        for raw in (amount, -amount):
+            candidate = simplefin_provider.content_identity(
+                external_id=external_id,
+                on=row.date,
+                amount=raw,
+                description=row.description or "",
+            )
+            if candidate == row.content_hash:
+                return True
+    return False
+
+
+def _hashes_in_fetch(session: Session, fetch_id: uuid.UUID, external_id: str) -> set[str]:
+    """The identities ``external_id`` delivered in one archived fetch,
+    computed by the importer's own recipe (occurrences included). Read only,
+    like every reader of the archive; a payload whose ids collide delivers
+    nothing for that id, as the importer skips it."""
+    from purser.feed import envelope, importer, providers
+
+    raw = session.get(RawFetch, fetch_id)
+    if raw is None:  # pragma: no cover - a foreign key holds it
+        return set()
+    payload = envelope.load(raw)  # the fetch's account set (#688)
+    if external_id in envelope.duplicate_account_ids(payload):
+        return set()
+    for sf_account in payload.get("accounts", []):
+        if str(sf_account.get("id")) == external_id:
+            return set(importer._row_hashes(sf_account, providers.of_fetch(raw)))
+    return set()
+
+
+def _earlier_feed_rows(
+    session: Session, account: Account, doomed: list[uuid.UUID]
+) -> list[uuid.UUID]:
+    """The doomed rows a replay cannot rebuild (#786): an earlier feed
+    delivered them. ``replay-archive`` re-imports ONE connection's archive
+    under the CURRENT mapping, so it re-lands a row only when the bank
+    account that delivered it is the one feeding this account now, on that
+    connection. A row from a bank account the account took before its feed
+    was replaced (decision 134), or from any feed when the account has none
+    now, stays in the archive but never comes back.
+
+    Cheapest first: the row's fetch names its connection; on the account's
+    own connection the row's stored date, amount and description recompute
+    its content hash under the current bank account, which proves most rows
+    of an account that never changed feeds without opening the archive. Only
+    the rest are looked up in the payload of the fetch that delivered them,
+    one decryption per distinct fetch."""
+    if not doomed:
+        return []
+    external_id, connection_id = account.external_id, account.connection_id
+    if external_id is None or connection_id is None:
+        return sorted(doomed)  # no feed now: a replay re-lands none of them
+    rows = _feed_rows(session, account.id, doomed)
+    earlier: list[uuid.UUID] = []
+    unproven: dict[uuid.UUID, list[tuple[uuid.UUID, str]]] = {}  # fetch -> rows
+    for tx_id in doomed:
+        own = rows.get(tx_id)
+        if own is None:  # pragma: no cover - doomed rows post to the account
+            continue
+        holder = _identity_holder(session, account.id, rows, tx_id)
+        if holder is None:
+            # No identity left anywhere (its successor is gone): a void row
+            # moves no money, so only its connection is judged; a live one is
+            # never assumed rebuildable.
+            if own.status != "void" or own.connection_id != connection_id:
+                earlier.append(tx_id)
+        elif holder.connection_id != connection_id:
+            earlier.append(tx_id)
+        elif not _proven_by_row(holder, external_id):
+            assert holder.content_hash is not None
+            unproven.setdefault(holder.source_fetch_id, []).append((tx_id, holder.content_hash))
+    for fetch_id, members in unproven.items():
+        delivered = _hashes_in_fetch(session, fetch_id, external_id)
+        earlier.extend(tx_id for tx_id, hash_ in members if hash_ not in delivered)
+    return sorted(earlier)
+
+
+def _earlier_feed_span(session: Session, earlier: list[uuid.UUID]) -> tuple[str, str] | None:
+    if not earlier:
+        return None
+    first, last = session.execute(
+        select(func.min(Transaction.date), func.max(Transaction.date)).where(
+            id_in(Transaction.id, earlier)
+        )
+    ).one()
+    return first.isoformat(), last.isoformat()
+
+
+def _select_doomed(
+    session: Session,
+    account: Account,
+    since: date_type | None,
+    earlier_feeds: EarlierFeeds,
+) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
+    """The rows this purge deletes and the rows an earlier feed delivered
+    among the account's feed rows (#786). ``keep`` leaves the latter out of
+    the former; ``refuse`` and ``include`` delete what they always did, and
+    the caller refuses ``refuse`` when there are any."""
+    doomed = _doomed_feed_tx_ids(session, account.id, since)
+    earlier = _earlier_feed_rows(session, account, doomed)
+    if earlier_feeds == "keep" and earlier:
+        kept = set(earlier)
+        doomed = [tx_id for tx_id in doomed if tx_id not in kept]
+    return doomed, earlier
+
+
+def _earlier_feeds_refusal(
+    session: Session, account: Account, earlier: list[uuid.UUID]
+) -> RepairRefused:
+    span = _earlier_feed_span(session, earlier)
+    assert span is not None
+    now = (
+        "it takes no feed now"
+        if account.external_id is None
+        else "a replay re-imports only the bank account that feeds it now"
+    )
+    return RepairRefused(
+        f"{account.path}: {len(earlier)} feed row(s) dated {span[0]} to {span[1]} came from a "
+        f"bank account that no longer feeds this account ({now}), so a replay cannot rebuild "
+        "them; the archive keeps them. Pass --keep-earlier-feeds to purge only the rows a "
+        "replay rebuilds, --include-earlier-feeds to delete them anyway, or narrow the purge "
+        f"with --since: {_sample(earlier)}"
+    )
+
+
 def _merge_transfers_touching_doomed(
     session: Session, account: Account, doomed: list[uuid.UUID]
 ) -> list[Transaction]:
@@ -117,7 +348,7 @@ def _correction_chains(
     if not doomed:
         return {}
     base = select(Transaction.id.label("id"), Transaction.reverses_id.label("root")).where(
-        Transaction.reverses_id.in_(doomed)
+        id_in(Transaction.reverses_id, doomed)
     )
     chain = base.cte("correction_chain", recursive=True)
     later = aliased(Transaction)
@@ -130,7 +361,7 @@ def _correction_chains(
         for t in session.execute(
             select(Transaction)
             .options(selectinload(Transaction.postings).selectinload(Posting.account))
-            .where(Transaction.id.in_({row_id for _root, row_id in pairs}))
+            .where(id_in(Transaction.id, {row_id for _root, row_id in pairs}))
         ).scalars()
     }
     chains: dict[uuid.UUID, list[Transaction]] = {}
@@ -237,8 +468,14 @@ def _trade_links(session: Session, doomed: list[uuid.UUID]) -> list[str]:
     return described
 
 
-def purge_preflight(session: Session, account: Account, since: date_type | None) -> dict[str, Any]:
-    doomed = _doomed_feed_tx_ids(session, account.id, since)
+def purge_preflight(
+    session: Session,
+    account: Account,
+    since: date_type | None,
+    earlier_feeds: EarlierFeeds = "refuse",
+) -> dict[str, Any]:
+    doomed, earlier = _select_doomed(session, account, since, earlier_feeds)
+    span = _earlier_feed_span(session, earlier)
     chains = _correction_chains(session, doomed)
     status_counts: dict[str, int] = {}
     matches = 0
@@ -246,15 +483,16 @@ def purge_preflight(session: Session, account: Account, since: date_type | None)
         status_counts = dict(
             session.execute(
                 select(Transaction.status, func.count())
-                .where(Transaction.id.in_(doomed))
+                .where(id_in(Transaction.id, doomed))
                 .group_by(Transaction.status)
             ).all()
         )
-        matches = session.execute(
-            select(func.count())
-            .select_from(Match)
-            .where(or_(Match.expected_id.in_(doomed), Match.posted_id.in_(doomed)))
-        ).scalar_one()
+    # The guarded delete's own statements, read as counts (issue #924): a
+    # removal the apply cannot bind fails here first. The doomed set the
+    # apply deletes: the rows with their correction chains.
+    corrections = sorted({t.id for members in chains.values() for t in members} - set(doomed))
+    preview = delete_preview(session, doomed + corrections)
+    matches = preview["matches_deleted"]
     return {
         "path": account.path,
         "since": since.isoformat() if since else None,
@@ -269,6 +507,19 @@ def purge_preflight(session: Session, account: Account, since: date_type | None)
         "correction_rows": sum(len(members) for members in chains.values()),
         "person_corrected": [str(root) for root in _person_corrected(chains)],
         "corrections_elsewhere": [str(root) for root in _chains_elsewhere(chains, account.id)],
+        # Rows an earlier feed delivered (#786): a replay cannot rebuild them.
+        # Refused by default; kept (left out of doomed_count) or deleted on
+        # the operator's choice.
+        "earlier_feeds": earlier_feeds,
+        "earlier_feed_rows": len(earlier),
+        "earlier_feed_dates": list(span) if span else None,
+        "earlier_feed_sample": [str(tx_id) for tx_id in earlier[:5]],
+        # Voids of these rows (decision 174) the purge keeps, by the
+        # original's hash, for the replay to apply again; a posted void is a
+        # correction, so it is purged only with --include-corrections.
+        "voids_kept": voids.kept_count(
+            session, doomed + [t.id for members in chains.values() for t in members]
+        ),
     }
 
 
@@ -279,6 +530,7 @@ def execute_purge(
     since: date_type | None,
     actor_token_id: uuid.UUID | None,
     include_corrections: bool = False,
+    earlier_feeds: EarlierFeeds = "refuse",
 ) -> dict[str, Any]:
     """Delete the account's feed-origin rows in ONE transaction (caller
     commits). Mirrors ``account_delete.execute_delete``'s ordering.
@@ -288,7 +540,12 @@ def execute_purge(
     ``include_corrections``: then each corrected row goes with its whole
     correction chain, so nothing of it stands beside the row the replay
     re-lands. A chain with a leg on another real account is refused either
-    way."""
+    way.
+
+    Refused too while an earlier feed delivered one of them (#786: a replay
+    re-imports only the bank account that feeds the account now), unless
+    ``earlier_feeds`` is ``keep`` (those rows stay, and only what a replay
+    rebuilds is purged) or ``include`` (they are deleted knowingly)."""
     from purser.holdings import projection
 
     # The account lock a sale takes (lock_position) comes first, so a sale
@@ -296,7 +553,7 @@ def execute_purge(
     # sees the committed link (and refuses), or the sale waits and then finds
     # its row gone. Taken before mark_dirty, like every holdings writer.
     account = projection.lock_account(session, account.id)
-    doomed = _doomed_feed_tx_ids(session, account.id, since)
+    doomed, earlier = _select_doomed(session, account, since, earlier_feeds)
     linked = _trade_links(session, doomed)
     if linked:
         raise RepairRefused(f"{account.path}: " + "; ".join(linked) + "; " + TRADE_LINK_RECIPE)
@@ -316,10 +573,12 @@ def execute_purge(
             "--include-corrections to purge each whole correction chain (a person's "
             f"correction is then lost and must be made again): {_sample(sorted(chains))}"
         )
+    if earlier and earlier_feeds == "refuse":
+        raise _earlier_feeds_refusal(session, account, earlier)
     chain_ids = [t.id for members in chains.values() for t in members]
     if doomed:
         earliest = session.execute(
-            select(func.min(Transaction.date)).where(Transaction.id.in_(doomed + chain_ids))
+            select(func.min(Transaction.date)).where(id_in(Transaction.id, doomed + chain_ids))
         ).scalar_one()
         if earliest is not None:
             balances.mark_dirty(session, earliest)
@@ -340,7 +599,9 @@ def execute_purge(
             splits.unsplit_transaction(session, tx_id=t.id, token=None)
     session.flush()
 
-    doomed = _doomed_feed_tx_ids(session, account.id, since)  # re-query after unlinking
+    # Re-query after unlinking (the clones carry their originals' bank lines,
+    # so an earlier feed's row kept above stays kept).
+    doomed, _earlier = _select_doomed(session, account, since, earlier_feeds)
     chains = _correction_chains(session, doomed)
     corrections = sorted({t.id for members in chains.values() for t in members} - set(doomed))
 
@@ -349,6 +610,12 @@ def execute_purge(
     # shared guarded delete.
     deleted = guarded_delete(session, doomed + corrections)
     tx_deleted = deleted["transactions_deleted"]
+    # A brokerage account's opening cash (#688 slice 2) takes the purged
+    # rows' place at once, so the account's balance today does not move
+    # between the purge and the replay that re-lands them.
+    from purser.feed import opening_cash
+
+    opening_moved = opening_cash.reseat(session, account.id, skip_locked=False)
 
     summary = {
         "path": account.path,
@@ -357,7 +624,11 @@ def execute_purge(
         "corrected_purged": len(chains),
         "correction_rows_purged": len(corrections),
         "person_corrected": [str(root) for root in _person_corrected(chains)],
+        "earlier_feeds": earlier_feeds,
+        # Kept with "keep", deleted with "include" (#786).
+        "earlier_feed_rows": len(earlier),
         **deleted,
+        **({"opening_cash": opening_moved} if opening_moved else {}),
     }
     audit.record(
         session,
@@ -443,7 +714,12 @@ def execute_replay(
 
 
 def run_purge(
-    ref: str, *, since: date_type | None, execute: bool, include_corrections: bool = False
+    ref: str,
+    *,
+    since: date_type | None,
+    execute: bool,
+    include_corrections: bool = False,
+    earlier_feeds: EarlierFeeds = "refuse",
 ) -> None:
     """Entry point for `purser admin purge-feed-rows`."""
     from purser.db import get_sessionmaker
@@ -458,12 +734,24 @@ def run_purge(
             typer.echo(f"refused: {exc}", err=True)
             raise typer.Exit(1) from exc
 
-        plan = purge_preflight(session, account, since)
+        plan = purge_preflight(session, account, since, earlier_feeds)
         typer.echo(f"Account: {plan['path']}  (since: {plan['since'] or 'all history'})")
         typer.echo(f"  feed-origin transactions to delete: {plan['doomed_count']}")
         if plan["status_counts"]:
             by_status = ", ".join(f"{s}={n}" for s, n in sorted(plan["status_counts"].items()))
             typer.echo(f"    by status: {by_status}")
+        if plan["earlier_feed_rows"]:
+            first, last = plan["earlier_feed_dates"]
+            verb = {
+                "refuse": "refused without --keep-earlier-feeds or --include-earlier-feeds",
+                "keep": "kept: not deleted, not counted above",
+                "include": "deleted with the rest: a replay does not bring them back",
+            }[earlier_feeds]
+            typer.echo(
+                f"  feed rows an earlier feed delivered (a replay cannot rebuild them): "
+                f"{plan['earlier_feed_rows']}, dated {first} to {last} ({verb})"
+            )
+            typer.echo("    e.g. " + ", ".join(plan["earlier_feed_sample"]))
         typer.echo(f"  merge-transfers to unlink first: {plan['merge_transfers']}")
         typer.echo(f"  matches to delete: {plan['matches']}")
         if plan["trade_links"]:
@@ -487,6 +775,11 @@ def run_purge(
                     "    converted to a transfer (refused: convert back to a category "
                     "first): " + ", ".join(plan["corrections_elsewhere"])
                 )
+        if plan["voids_kept"]:
+            typer.echo(
+                f"  voided rows among them: {plan['voids_kept']} (each void is kept and "
+                "applied again when replay-archive re-lands its row)"
+            )
         typer.echo("  QIF/manual/agent rows: UNTOUCHED (feed-origin only)")
         typer.echo("  raw_fetches: UNTOUCHED (append-only archive stays whole)")
         if not execute:
@@ -501,6 +794,7 @@ def run_purge(
                 since=since,
                 actor_token_id=None,
                 include_corrections=include_corrections,
+                earlier_feeds=earlier_feeds,
             )
         except RepairRefused as exc:
             typer.echo(f"refused: {exc}", err=True)
@@ -514,9 +808,13 @@ def run_purge(
             f"{summary['postings_deleted']} postings, {summary['matches_deleted']} matches "
             f"({summary['transfers_unlinked']} transfers unlinked first; "
             f"{summary['correction_rows_purged']} correction rows of "
-            f"{summary['corrected_purged']} corrected feed rows). "
+            f"{summary['corrected_purged']} corrected feed rows; "
+            f"{summary['voids_kept']} voids kept for the replay). "
             "Replay the archive to re-derive them."
         )
+        if summary["earlier_feed_rows"]:
+            done = "kept" if earlier_feeds == "keep" else "deleted; a replay does not rebuild them"
+            typer.echo(f"{summary['earlier_feed_rows']} rows an earlier feed delivered: {done}.")
 
 
 def run_replay(connection_ref: str, *, since: date_type | None, execute: bool) -> None:
@@ -549,6 +847,9 @@ def run_replay(connection_ref: str, *, since: date_type | None, execute: bool) -
             "skipped_before_feed_start",
             "skipped_masked_duplicate",
             "skipped_redescribed",
+            "sign_changed",
+            "skipped_sign_changed",
+            "voids_reapplied",
         )
         rendered = ", ".join(f"{k}={totals.get(k, 0)}" for k in summary_keys)
         typer.echo(f"Replayed {totals['fetches_replayed']} fetches: {rendered}")

@@ -217,6 +217,11 @@ class TestQuickenCsv:
             "uncleared": 1,  # check 1001
             "split_transfers": 0,
             "split_remainders": 0,
+            # No rule for old uncleared rows on this route (#810).
+            "skipped_old_uncleared": 0,
+            "old_uncleared_posted": 0,
+            "completed_transfers": 0,
+            "transfers_left_one_leg": 0,
         }
         assert prev["Savings"]["in_file"] == 2
         assert prev["Savings"]["transfers"] == 1

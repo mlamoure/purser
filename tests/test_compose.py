@@ -128,3 +128,44 @@ def test_compose_tells_purser_the_address_it_publishes_on() -> None:
     ports = purser["ports"]
     assert isinstance(ports, list)
     assert ports[0].startswith(environment["PURSER_BIND_ADDRESS"] + ":")
+
+
+@pytest.mark.parametrize(
+    ("path", "service"),
+    [("docker-compose.yml", "purser"), ("docker-compose.split.yml", "worker")],
+)
+def test_compose_passes_the_key_in_either_form(path: str, service: str) -> None:
+    """Both forms reach Purser, empty when unset, so a key file needs only an
+    override file that mounts it, never an edit to the shipped file (#768,
+    decision 158). Compose interpolates each file before merging overrides,
+    so a `${PURSER_ENCRYPTION_KEY:?}` guard here could not be lifted by one."""
+    environment = _service(path, service)["environment"]
+    assert isinstance(environment, dict)
+    assert environment["PURSER_ENCRYPTION_KEY"] == "${PURSER_ENCRYPTION_KEY:-}"
+    assert environment["PURSER_ENCRYPTION_KEY_FILE"] == "${PURSER_ENCRYPTION_KEY_FILE:-}"
+
+
+@pytest.mark.parametrize("path", ["docker-compose.yml", "docker-compose.split.yml"])
+def test_compose_requires_no_variable(path: str) -> None:
+    """Purser's own startup error is the guard for a missing key (#768): no
+    `${VAR:?}` / `${VAR?}` in the compose files, so `docker compose pull`,
+    `build` and `config --images` run in a directory with no .env and the
+    setup pages need no placeholder value for them."""
+    text = (REPO / path).read_text()
+    assert not re.findall(r"\$\{[A-Za-z0-9_]+:?\?", text)
+
+
+def test_env_example_needs_no_placeholder_key() -> None:
+    """The utility commands it shows run without a placeholder key (#768)."""
+    assert "ENCRYPTION_KEY=keygen" not in (REPO / ".env.example").read_text()
+
+
+def test_setup_guide_quotes_purser_s_missing_key_error() -> None:
+    """Without a key Compose starts and Purser refuses (#768): the setup
+    guide's troubleshooting row quotes the line the log then shows."""
+    from purser.crypto import EncryptionKeyMissing
+
+    quoted = "PURSER_ENCRYPTION_KEY is not set (nor PURSER_ENCRYPTION_KEY_FILE)"
+    assert str(EncryptionKeyMissing()).startswith(quoted)
+    guide = (REPO / "docs/src/content/docs/tutorials/ai-setup.md").read_text()
+    assert f"the log shows `{quoted}`" in guide

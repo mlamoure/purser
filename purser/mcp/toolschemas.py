@@ -350,22 +350,77 @@ class DigestFeed(TypedDict):
     truncated: bool
 
 
+class DigestSignChange(TypedDict):
+    # feed.sign_changed (#638): the bank re-sent rows the ledger holds with
+    # the opposite sign, so it may have changed how it signs amounts. The
+    # sign_change card (needs_attention, level problem) says what to do.
+    account: str
+    rows: int
+    skipped: int  # copies skipped; the rest imported beside an open pending
+    first_date: str | None
+    suggestion_id: str | None
+
+
+class DigestVoidPosted(TypedDict):
+    # transaction.void_posted (#637): a charge voided while pending has
+    # posted under the pending's identity; the posted row counts. Void it if
+    # it should not (as a duplicate of the other posted row, if it is one).
+    transaction_id: str
+    voided_pending_id: str | None
+    date: str | None
+
+
+class DigestSuspectTrueUp(TypedDict):
+    # A balance adjustment equal to what rows imported with the wrong sign
+    # produce (suspect_sign, #638): it posted; the rows named may be backwards.
+    account: str
+    amount: str | None
+    as_of: str | None
+    transaction_ids: list[str]
+
+
 class DigestBudgetLine(TypedDict):
     # An active budget's expense line that went over or is projected to
     # (budget.threshold, #706): one per category and period.
     category: str
     period: str  # YYYY-MM for a monthly line, YYYY for a yearly one
     level: str  # projected_over | over
-    budget: str
+    budget: NotRequired[str]  # withheld with amount
     actual: str
-    scheduled_remaining: str
-    overage: str  # actual (plus scheduled_remaining when projected) less budget
+    scheduled_remaining: NotRequired[str]  # withheld with amount
+    overage: NotRequired[str]  # actual (plus scheduled_remaining when projected) less budget
     budget_id: str
 
 
 class DigestBudget(TypedDict):
     count: int
     lines: list[DigestBudgetLine]  # largest overage first, capped at 3
+    truncated: bool
+
+
+class DigestSplitBacked(TypedDict):
+    transaction_id: str | None
+    row_id: str | None
+    account: str
+    amount: NotRequired[str | None]  # withheld with amount
+    date: str | None
+
+
+class DigestSplitsBacked(TypedDict):
+    count: int
+    lines: list[DigestSplitBacked]  # largest first, capped at 3
+    truncated: bool
+
+
+class DigestSplitUnattached(TypedDict):
+    transaction_id: str | None
+    row_id: str | None
+    account: str
+
+
+class DigestSplitsUnattached(TypedDict):
+    count: int
+    lines: list[DigestSplitUnattached]  # capped at 3
     truncated: bool
 
 
@@ -386,10 +441,18 @@ class WhatsNewResult(TypedDict):
     unpriced_holdings_truncated: bool
     open_manual_periods: list[DigestOpenPeriod]
     open_manual_periods_truncated: bool
+    sign_changes: list[DigestSignChange]
+    sign_changes_truncated: bool
+    voided_pendings_posted: list[DigestVoidPosted]
+    voided_pendings_posted_truncated: bool
+    suspect_true_ups: list[DigestSuspectTrueUp]
+    suspect_true_ups_truncated: bool
     upcoming: DigestUpcoming
     sync: DigestSync
     feed: DigestFeed
     budget: DigestBudget
+    splits_backed: DigestSplitsBacked
+    splits_unattached: DigestSplitsUnattached
     events_truncated: bool
 
     # --------------------------------------------------------------------------
@@ -630,6 +693,42 @@ class RecordSaleResult(TypedDict):
 
 
 # --------------------------------------------------------------------------
+# record_buy (#639, decision 167)
+# --------------------------------------------------------------------------
+
+
+class BuyLot(TypedDict):
+    # The lot linked (always) or opened (null on a dry run).
+    lot_id: str | None
+    linked: bool  # the buy is the purchase of a lot a capture already holds
+    opened: bool  # the buy opened a new lot
+    basis_filled: bool  # the linked lot had no basis and took the buy's cost
+    started_tracking: bool  # the buy opened the position's first lot
+
+
+class UnallocatedDisposal(TypedDict):
+    event_id: str
+    date: str
+    quantity: str  # shares that came from no lot
+
+
+class RecordBuyResult(TypedDict):
+    position: SalePosition
+    opened_position: bool  # the account had no open position in the symbol
+    # The account side (negative) and its date; null when no cash moves.
+    cash: SaleCash | None
+    linked: bool  # the cash is a row the account already showed (transaction_id)
+    lot: BuyLot | None  # null on a position that tracks no lots
+    dry_run: bool
+    event_id: str | None  # the buy event; null on a dry run
+    already_recorded: NotRequired[SaleCashFound | None]  # dry runs only
+    cash_probe_overridden: SaleCashFound | None
+    withheld: NotRequired[list[str]]
+    # A linked buy: sales between it and the capture day that drew on no lot.
+    unallocated_before_capture: NotRequired[list[UnallocatedDisposal]]
+
+
+# --------------------------------------------------------------------------
 # record_split (#624, decision 127)
 # --------------------------------------------------------------------------
 
@@ -756,6 +855,8 @@ class LotLine(TypedDict):
     external_ref: NotRequired[str | None]
     remaining_basis: NotRequired[str | None]
     vest_linked: NotRequired[bool]
+    # The standing buy recording this captured lot's purchase (#639).
+    linked_by: NotRequired[str]
 
 
 class LotFreshness(TypedDict):

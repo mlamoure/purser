@@ -2,7 +2,7 @@
 
 Run via:
   uv run --group e2e python tests/e2e/run_upgrade.py \
-      --old-image ghcr.io/mlamoure/purser:v2026.11.7 --new-image purser:dev
+      --old-image ghcr.io/mlamoure/purser:v2026.11.8 --new-image purser:dev
 
 For a pre-write-scope image, add --legacy-scopes to exercise conversion from
 the retired propose scope. Current-release upgrades preserve read/write scopes.
@@ -36,7 +36,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from run_docker import docker, snapshot, wait_app, wait_database
+from run_docker import docker, setup_code, snapshot, wait_app, wait_database
 
 ADMIN = {"email": "upgrade@example.com", "password": "synthetic-upgrade-password"}
 NARRATIVE = "Upgrade drill encrypted narrative"
@@ -80,10 +80,12 @@ def _body(raw: bytes) -> Any:
         return raw.decode(errors="replace")
 
 
-def seed(url: str, *, legacy_scopes: bool = False) -> str:
-    """First-run setup and writes on the OLD version; returns the agent token."""
+def seed(url: str, code: str | None, *, legacy_scopes: bool = False) -> str:
+    """First-run setup and writes; returns the agent token. ``code`` is the
+    setup code the instance printed to its log at start (#657); a version
+    that predates the code printed none and takes none."""
     admin = Client(url)
-    admin.ok("POST", "/auth/setup", ADMIN)
+    admin.ok("POST", "/auth/setup", {**ADMIN, "setup_code": code} if code else ADMIN)
     for account in (
         {"name": "Upgrade Checking", "type": "checking", "path": "assets.upgrade_checking"},
         {"name": "Upgrade Card", "type": "credit_card", "path": "liabilities.upgrade_card"},
@@ -226,7 +228,7 @@ def main() -> int:
             configure(db)
             start(prefix + "-old", args.old_image, publish=True)
             wait_app(url)
-            agent_token = seed(url, legacy_scopes=args.legacy_scopes)
+            agent_token = seed(url, setup_code(prefix + "-old"), legacy_scopes=args.legacy_scopes)
             before = observe(url)
             old_revision = sql(db, "SELECT version_num FROM alembic_version")
             stop(prefix + "-old")

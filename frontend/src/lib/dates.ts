@@ -63,6 +63,28 @@ export function formatTimestamp(iso: string | null | undefined, timeZone?: strin
   return timestampFormat(timeZone).format(instant).replace(/[  ]/g, " ");
 }
 
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** The day an instant falls on in `timeZone`: "Nov 17, 2026" (a token's
+ * revocation in a row's history, #981). null/"" shows "—". */
+export function formatTimestampDay(iso: string | null | undefined, timeZone?: string): string {
+  if (iso == null || iso === "") return "—";
+  const instant = new Date(iso);
+  if (Number.isNaN(instant.getTime())) return iso;
+  const key = timeZone ?? "";
+  let format = dayFormats.get(key);
+  if (!format) {
+    const options: Intl.DateTimeFormatOptions = { year: "numeric", month: "short", day: "numeric" };
+    try {
+      format = new Intl.DateTimeFormat("en-US", { ...options, timeZone });
+    } catch {
+      format = new Intl.DateTimeFormat("en-US", options);
+    }
+    dayFormats.set(key, format);
+  }
+  return format.format(instant);
+}
+
 /** `days` days after (or before, when negative) a calendar day, as a
  * calendar day: UTC arithmetic, so no zone or DST change moves it. */
 export function addDays(day: string, days: number): string {

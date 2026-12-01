@@ -20,7 +20,7 @@ entries.
 
 ## Create the asset
 
-In the app, open **Accounts** and choose **Add asset**: a name, what it is
+In the app, open **All accounts** in the sidebar and choose **Add asset**: a name, what it is
 (house, land, car, boat, RV, jewelry, art & collectibles, equipment or other),
 the purchase date and price, and an optional description such as an address
 or a VIN. The description is stored encrypted. The kind is a label and an
@@ -185,7 +185,7 @@ nothing lands in a spending category. `value_before`, `closing_change` and the
 total `gain` come back; run it with `dry_run` first. A sale dated before the
 asset's latest entry is refused. From an agent, use `dispose_asset`.
 
-Closing an asset with **Close…** (or `POST /accounts/{id}/close`) does the same,
+Closing an asset with **Close…** under **Account options** (or `POST /accounts/{id}/close`) does the same,
 dated today.
 
 ## Where the value shows

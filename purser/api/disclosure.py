@@ -129,9 +129,13 @@ def _resolve_query(query: bytes, dictionary: privacy.Dictionary) -> bytes:
     return urlencode(out).encode("latin-1")
 
 
-def scrub_body(body: bytes, status: int, disclosure: Disclosure) -> tuple[bytes, list[str]]:
+def scrub_body(
+    body: bytes, status: int, disclosure: Disclosure, left_out: frozenset[str] = frozenset()
+) -> tuple[bytes, list[str]]:
     """The response body with the request's withheld fields scrubbed, and the
-    fields it named. Runs in a worker thread (it may load the dictionary)."""
+    fields it named. Runs in a worker thread (it may load the dictionary).
+    ``left_out`` are fields the route's own rendered text left out
+    (``privacy.CallNotes``, #981): named in ``withheld`` like the rest."""
     try:
         value = json.loads(body)
     except ValueError:
@@ -147,8 +151,9 @@ def scrub_body(body: bytes, status: int, disclosure: Disclosure) -> tuple[bytes,
         if isinstance(value, dict) and isinstance(value.get("detail"), str):
             value["detail"] = scrubber.error(value["detail"])
         return json.dumps(value).encode(), []
-    scrubbed = privacy.scrub(value, scrubber)
-    return json.dumps(scrubbed, separators=(",", ":")).encode(), scrubber.named
+    scrubbed = privacy.with_left_out(privacy.scrub(value, scrubber), left_out)
+    named = sorted(set(scrubber.named) | (set(left_out) if isinstance(scrubbed, dict) else set()))
+    return json.dumps(scrubbed, separators=(",", ":")).encode(), named
 
 
 class DisclosureMiddleware:
@@ -197,8 +202,13 @@ class DisclosureMiddleware:
             if message.get("more_body"):
                 return
             assert disclosure is not None
+            notes = privacy.current_notes.get()
             body, named = await anyio.to_thread.run_sync(
-                scrub_body, b"".join(chunks), int(start["status"]), disclosure
+                scrub_body,
+                b"".join(chunks),
+                int(start["status"]),
+                disclosure,
+                frozenset(notes.left_out) if notes is not None else frozenset(),
             )
             scope.setdefault("state", {})["disclosure_withheld"] = named
             headers = [

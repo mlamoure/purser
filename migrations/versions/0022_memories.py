@@ -1,8 +1,8 @@
 """Memories — user-owned financial context for the user's AI (issue #176,
 DESIGN §3.6, decision 48).
 
-Short notes of financial nuance ("the monthly $750 to Fidelity College is her
-529 contribution") that Purser serves to connected agents as context.
+Short notes of financial nuance ("the monthly transfer to the college account
+is a 529 contribution") that Purser serves to connected agents as context.
 
 **Non-executable by construction.** No code path parses memory text: there is
 no evaluator, no import hook, no scheduler entry that reads one. If a nuance

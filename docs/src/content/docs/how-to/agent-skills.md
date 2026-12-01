@@ -15,10 +15,10 @@ how-tos cost nothing in a conversation that does not use them.
 
 | Skill | What it covers |
 | --- | --- |
-| `weekly-review` | What changed since the last check-in (`whats_new`), then everything waiting for your decision (`needs_attention`): suggestions, scheduled transactions the bank has not shown, transactions that need review, decided one at a time |
+| `weekly-review` | What changed since the last check-in (`whats_new`), then what needs your attention (`needs_attention`): problems such as late bills first, then what is yours to decide, decided one at a time, with recommendations offered as optional |
 | `budgets` | Set a budget up from your own history (`suggest_budget`, `save_budget`), check in on the month or the year (`budget_status`), what-if scenarios, over-budget alerts. See [Set and track a budget](../budgets/) |
 | `bills-and-card-statements` | Bill emails, bills that vary on purpose (confirm within a tolerance), card statement emails, low-balance warnings |
-| `brokerage-holdings` | Reading holdings, pricing a fund the feed sends with no value, marking buy and sell rows, and holdings entered in Purser: positions, sales, stock splits, tax lots, equity awards |
+| `brokerage-holdings` | Reading holdings, pricing a fund the feed sends with no value, marking buy and sell rows, and holdings entered in Purser: positions, purchases, sales, stock splits, tax lots, equity awards |
 | `hand-valued-assets` | A house or a car: value changes, setting a value from an appraisal, money put in, linked loans, a sale or write-off |
 | `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, backing an account line with that account's bank row, "split like last time" |
 

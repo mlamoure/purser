@@ -68,6 +68,9 @@ class Predicate:
     amount_max: Decimal | None = None
     direction: Direction | None = None
     effective_from: date_type | None = None
+    # The last day a row may carry, inclusive. No rule row stores one; an
+    # import override's date range does (issue #892), through this same test.
+    effective_to: date_type | None = None
 
 
 def _haystack(candidate: Candidate, field: MatchField) -> str:
@@ -83,7 +86,7 @@ def text_matches(haystack: str, needle: str, mode: MatchMode) -> bool:
     """Token-boundary-aware matching over already-normalized strings.
 
     The space-padding trick is the one `has_transfer_signal` already uses, and
-    it is why `chase` cannot match inside `purchase return` — the exact footgun
+    it is why `ridge` cannot match inside `bridge toll` — the exact footgun
     `core/matching.py` documents. `prefix` anchors at the start AND ends on a
     boundary, so `star` does not match `starbucks` while `star` does match
     `star market`.
@@ -107,6 +110,8 @@ def matches(predicate: Predicate, candidate: Candidate) -> bool:
     into a non-match, never the reverse. The property tests pin that.
     """
     if predicate.effective_from is not None and candidate.date < predicate.effective_from:
+        return False
+    if predicate.effective_to is not None and candidate.date > predicate.effective_to:
         return False
     if predicate.account_ids is not None and candidate.account_id not in predicate.account_ids:
         return False

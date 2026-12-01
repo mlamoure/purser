@@ -1,10 +1,11 @@
 """seed-demo's budget (#706): one active budget sized against the seeded
 transactions so the demo shows on-track, projected-over and over lines.
 
-The seeded transactions sit in the two months before the ledger day and the
-rent schedule falls on the 19th, so the clock is pinned to the 10th of a
-month: the current month still expects the rent, and both seeded months are
-complete.
+The seeded transactions fill the two months before the ledger day and the
+current month up to it (#733), and the rent schedule falls on the 19th, so
+the clock is pinned to the 10th of a month: the current month still expects
+the rent, and the two months before it are complete.
+tests/test_seed_current_month.py covers the other days of a month.
 """
 
 from datetime import UTC, date, datetime
@@ -87,9 +88,13 @@ class TestSeedBudget:
         assert states["expenses.groceries"] == "on_track"
         rows = {row["category"]: row for row in out["lines"]}
         assert rows["expenses.housing"]["scheduled_remaining"] == Decimal("1850.00")
-        # The yearly line is judged on the year to date: both seeded months.
+        # The month to date: groceries on the 3rd, dining on the 5th.
+        assert rows["expenses.groceries"]["actual"] == Decimal("84.12")
+        assert out["totals"]["expense"]["actual"] == Decimal("107.52")
+        # The yearly line is judged on the year to date: both complete
+        # months and this month's bill on the 8th.
         yearly = {row["category"]: row for row in out["yearly_lines"]}
-        assert yearly["expenses.utilities"]["actual"] == Decimal("237.10")
+        assert yearly["expenses.utilities"]["actual"] == Decimal("355.65")
 
     def test_a_forced_reseed_keeps_one_demo_budget(
         self, clean_db: None, db_session: Session, pinned_clock: PinnedClock

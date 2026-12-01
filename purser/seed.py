@@ -1,7 +1,7 @@
-"""`purser seed-demo` — a small realistic dataset (a few accounts,
-two months of transactions, one transfer pair, one recurring bill and an
-active budget) so matching, forecasting, budgets and the Grafana views have
-something to show."""
+"""`purser seed-demo` — a small realistic dataset (a few accounts, two
+complete months of transactions and the current month to date, one transfer
+pair a month, one recurring bill and an active budget) so matching,
+forecasting, budgets and the Grafana views have something to show."""
 
 from datetime import date, timedelta
 from decimal import Decimal
@@ -14,27 +14,51 @@ from purser import ledger as ledger_service
 from purser.core import ledger as core
 from purser.models import Account, Budget, Transaction
 
+# Days of the month; every one exists in every month (none is past the 28th).
+DEMO_PAYDAYS = (1, 15)
+DEMO_TRANSFER_DAY = 16
 DEMO_SPEND = [
-    # (day offset, account, category, amount, payee)
+    # (day of the month, account, category, amount, payee)
     (3, "assets.checking", "expenses.groceries", "-84.12", "Safeway"),
-    (5, "liabilities.citicard", "expenses.dining", "-23.40", "Chipotle"),
+    (5, "liabilities.card", "expenses.dining", "-23.40", "Chipotle"),
     (8, "assets.checking", "expenses.utilities", "-118.55", "City Utilities"),
-    (11, "liabilities.citicard", "expenses.dining", "-56.80", "Olive Garden"),
+    (11, "liabilities.card", "expenses.dining", "-56.80", "Olive Garden"),
     (12, "assets.checking", "expenses.groceries", "-102.33", "Safeway"),
-    (17, "liabilities.citicard", "expenses.dining.coffee", "-6.25", "Blue Bottle"),
+    (17, "liabilities.card", "expenses.dining.coffee", "-6.25", "Blue Bottle"),
     (19, "assets.checking", "expenses.housing", "-1850.00", "Landlord LLC"),
-    (24, "liabilities.citicard", "expenses.groceries", "-64.90", "Trader Joes"),
+    (24, "liabilities.card", "expenses.groceries", "-64.90", "Trader Joes"),
 ]
+# DEMO_SPEND is the current month. Restaurants, coffee and the one-a-month
+# grocery run are not bills (#787): in the two months before it they fall on
+# other days, and the two restaurants split dining differently, so the daily
+# schedule detection does not propose them as recurring charges. Each
+# month's total per category stays the same. Every month-to-month gap they
+# leave (18 to 23 days, or 37 to 51) fits no cadence the detector knows, in
+# months of any length. Payroll, utilities and the rent keep their days.
+# payee: ((day, amount) two months ago, (day, amount) last month)
+DEMO_EARLIER_MONTHS = {
+    "Chipotle": ((3, "-19.85"), (14, "-27.15")),
+    "Olive Garden": ((9, "-60.35"), (21, "-53.05")),
+    # The only coffee row, so its amount is the coffee total: only its day moves.
+    "Blue Bottle": ((10, "-6.25"), (26, "-6.25")),
+    "Trader Joes": ((22, "-64.90"), (13, "-64.90")),
+}
 
+
+# The card's name is neutral on purpose (#737): demo data names no real
+# institution.
+DEMO_CARD = "Example Card"
 
 DEMO_BUDGET = "Demo budget"
 # (category, period, amount) against DEMO_SPEND's months, each of which
 # spends 251.35 on groceries, 86.45 on dining (6.25 of it coffee), 118.55 on
-# utilities and 1850.00 on housing, and earns 4800.00. In a seeded month
+# utilities and 1850.00 on housing, and earns 4800.00. In a complete month
 # housing (1850.00 of 1800.00) and dining (86.45 of 75.00) are over while
-# groceries, coffee and salary are on track; in the current month, before
-# the rent schedule's 19th, housing is projected over (its 1850.00 still to
-# come). Utilities is the yearly line, coffee a sub-allocation of dining.
+# groceries, coffee and salary are on track. The current month holds the
+# same rows up to the ledger day (#733): before the 19th housing is
+# projected over (the rent schedule's 1850.00 is still to come), from the
+# 19th it is over, and dining is over from the 11th. Utilities is the yearly
+# line, coffee a sub-allocation of dining.
 DEMO_BUDGET_LINES = [
     ("income.salary", "monthly", "4800.00"),
     ("expenses.housing", "monthly", "1800.00"),
@@ -121,7 +145,7 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
 
     acct("Checking", "checking", "assets.checking")
     acct("Savings", "savings", "assets.savings")
-    acct("Citi Card", "credit_card", "liabilities.citicard")
+    acct(DEMO_CARD, "credit_card", "liabilities.card")
     for name, path in [
         ("Expenses", "expenses"),
         ("Groceries", "expenses.groceries"),
@@ -135,19 +159,29 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
     acct("Salary", "category_income", "income.salary")
 
     today = clock.ledger_today()
+    this_month = today.replace(day=1)
+    last_month = (this_month - timedelta(days=1)).replace(day=1)
+    first_month = (last_month - timedelta(days=1)).replace(day=1)
     created = 0
-    for month_offset in (2, 1):
-        month_start = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
-        for _ in range(month_offset - 1):
-            month_start = (month_start - timedelta(days=1)).replace(day=1)
+    # Two complete months, then the current month to date (#733): the same
+    # rows (restaurants, coffee and the grocery run on other days in the
+    # earlier months, #787), limited in the current month to those dated on
+    # or before the ledger day, so the budget, the Dashboard and the reports
+    # open on a month with activity.
+    # What the current month still owes comes from the schedules below (the
+    # rent, until its 19th).
+    for months_ago, month_start in ((2, first_month), (1, last_month), (0, this_month)):
         # Paychecks on the 1st and 15th.
-        for payday in (1, 15):
+        for payday in DEMO_PAYDAYS:
+            when = month_start.replace(day=payday)
+            if when > today:
+                continue
             ledger_service.create_flat_transaction(
                 session,
                 account_ref="assets.checking",
                 category_ref="income.salary",
                 amount=Decimal("2400.00"),
-                date=month_start.replace(day=payday),
+                date=when,
                 payee_name="Acme Corp Payroll",
                 requested_status=core.Status.POSTED,
                 origin=core.Origin.IMPORT,
@@ -155,12 +189,17 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
             )
             created += 1
         for day, account, category, amount, payee in DEMO_SPEND:
+            if months_ago and payee in DEMO_EARLIER_MONTHS:
+                day, amount = DEMO_EARLIER_MONTHS[payee][2 - months_ago]
+            when = month_start.replace(day=day)
+            if when > today:
+                continue
             ledger_service.create_flat_transaction(
                 session,
                 account_ref=account,
                 category_ref=category,
                 amount=Decimal(amount),
-                date=month_start.replace(day=min(day, 28)),
+                date=when,
                 payee_name=payee,
                 requested_status=core.Status.POSTED,
                 origin=core.Origin.IMPORT,
@@ -168,12 +207,15 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
             )
             created += 1
         # One transfer pair per month: checking -> savings.
+        when = month_start.replace(day=DEMO_TRANSFER_DAY)
+        if when > today:
+            continue
         ledger_service.create_transfer(
             session,
             from_account_ref="assets.checking",
             to_account_ref="assets.savings",
             amount=Decimal("400.00"),
-            date=month_start.replace(day=16),
+            date=when,
             description="Monthly savings transfer",
             requested_status=core.Status.POSTED,
             token=None,
@@ -197,9 +239,9 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
     # card's reported balance.
     schedules.create_schedule(
         session,
-        name="Citi Card payment",
+        name=f"{DEMO_CARD} payment",
         account_ref="assets.checking",
-        counterparty_account_ref="liabilities.citicard",
+        counterparty_account_ref="liabilities.card",
         rrule="FREQ=MONTHLY;BYMONTHDAY=5",
         amount_type="estimated",
         estimate_basis="counterparty_balance",
@@ -208,9 +250,8 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
     )
     matching.run_matching(session)
     # The budget starts with the seeded history (the first of two months
-    # ago), so both seeded months are judged against it.
-    last_month = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
-    seeded_budgets = _seed_budget(session, (last_month - timedelta(days=1)).replace(day=1))
+    # ago), so every seeded month is judged against it.
+    seeded_budgets = _seed_budget(session, first_month)
     return {
         "accounts": 12,
         "transactions": created,

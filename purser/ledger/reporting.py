@@ -11,7 +11,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from purser import clock
-from purser.ledger.accounts import CATEGORY_TYPES
+from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, CATEGORY_TYPES
 from purser.ledger.errors import LedgerError, check_path
 from purser.models import Payee, Posting, Transaction
 
@@ -20,6 +20,71 @@ from purser.models import Payee, Posting, Transaction
 # 90) shares the tree but is never spending or income, whatever subtree a
 # caller names.
 _CATEGORY_ONLY = "a.type IN ({})".format(", ".join(f"'{t}'" for t in sorted(CATEGORY_TYPES)))
+
+# The one balance-adjustments category (decision 182): a reconcile's
+# difference and the lines a file import names balance-only. It corrects the
+# record of a balance, so it is never spending or income: every report here
+# leaves its subtree out, unless the caller asks for that subtree itself, and
+# the ones a person reads it beside show it on its own line
+# (``balance_adjustments``), never silently dropped.
+_NOT_BALANCE = f"NOT (a.path <@ CAST('{BALANCE_ADJUSTMENTS_PATH}' AS ltree))"
+
+
+def _within_balance(subtree: str | None) -> bool:
+    """Whether a report limited to ``subtree`` asks for the balance-
+    adjustments category itself (or a part of it)."""
+    return subtree is not None and (
+        subtree == BALANCE_ADJUSTMENTS_PATH or subtree.startswith(BALANCE_ADJUSTMENTS_PATH + ".")
+    )
+
+
+def _covers_balance(subtree: str | None) -> bool:
+    """Whether a report over ``subtree`` (None: every expense category)
+    would hold the balance-adjustments category if it counted it."""
+    return subtree is None or BALANCE_ADJUSTMENTS_PATH.startswith(subtree + ".")
+
+
+def balance_adjustments(
+    session: Session,
+    *,
+    start: date_type | None = None,
+    end: date_type | None = None,
+    subtree: str | None = None,
+) -> dict[str, Any] | None:
+    """The balance-adjustments category's own line beside a report over
+    ``subtree`` (None: spending as a whole) in [start, end]: ``category``,
+    ``total`` (raw posting sign, expense-positive like the report) and
+    ``transaction_count``. None when the report's subtree could not hold it
+    or names it itself (then it is the report)."""
+    if not _covers_balance(subtree) or _within_balance(subtree):
+        return None
+    conditions = [
+        "a.is_virtual",
+        _CATEGORY_ONLY,
+        f"a.path <@ CAST('{BALANCE_ADJUSTMENTS_PATH}' AS ltree)",
+        "t.status IN ('pending', 'posted')",
+    ]
+    params: dict[str, Any] = {}
+    if start is not None:
+        conditions.append("t.date >= :start")
+        params["start"] = start
+    if end is not None:
+        conditions.append("t.date <= :end")
+        params["end"] = end
+    row = session.execute(
+        text(
+            "SELECT COALESCE(SUM(p.amount), 0) AS total, COUNT(DISTINCT t.id) AS tx_count "
+            "FROM postings p JOIN accounts a ON a.id = p.account_id "
+            "JOIN transactions t ON t.id = p.transaction_id "
+            f"WHERE {' AND '.join(conditions)}"
+        ),
+        params,
+    ).one()
+    return {
+        "category": BALANCE_ADJUSTMENTS_PATH,
+        "total": Decimal(row.total),
+        "transaction_count": row.tx_count,
+    }
 
 
 def account_balances(
@@ -54,12 +119,16 @@ def category_legs(
     ``subtree`` limits to ``path <@ subtree`` (the caller validates it);
     ``expense_only`` limits to expense categories. A transfer has no
     category leg, so it never counts. Expense legs read positive for
-    spending, income legs negative for money received."""
+    spending, income legs negative for money received. The balance-
+    adjustments category is left out (decision 182) unless ``subtree`` is
+    that category or inside it."""
     conditions = [
         "a.is_virtual",
         "a.type = 'category_expense'" if expense_only else _CATEGORY_ONLY,
         "t.status IN ('pending', 'posted')",
     ]
+    if not _within_balance(subtree):
+        conditions.append(_NOT_BALANCE)
     params: dict[str, Any] = {}
     if subtree is not None:
         conditions.append("a.path <@ CAST(:subtree AS ltree)")
@@ -129,7 +198,12 @@ def category_rollup(
         ),
         params,
     ).one()
-    return {"path": subtree, "total": Decimal(row.total), "transaction_count": row.tx_count}
+    return {
+        "path": subtree,
+        "total": Decimal(row.total),
+        "transaction_count": row.tx_count,
+        "balance_adjustments": balance_adjustments(session, start=start, end=end, subtree=subtree),
+    }
 
 
 def _payee_labels(session: Session, payee_ids: list[uuid.UUID | None]) -> dict[uuid.UUID, str]:
@@ -152,6 +226,7 @@ def spending_summary(
     end: date_type | None = None,
     category_subtree: str | None = None,
     limit: int = 20,
+    rollup: bool = False,
 ) -> dict[str, Any]:
     """Server-side group-by so agents never sum rows in-context (DESIGN §10).
 
@@ -164,6 +239,13 @@ def spending_summary(
     labels app-side (#137): the payee name is encrypted, so it can't be a SQL
     grouping key. Payee-less rows collapse to a single '(none)' group (a small
     documented change — each distinct description was formerly its own group).
+
+    ``rollup`` (category grouping only; REST ``GET /spending/summary``, #819)
+    groups by the subtree's direct children instead of each category path:
+    top-level categories without a subtree, one level below it with one (the
+    grouping baseline mode uses). The conditions and ``grand_total`` are the
+    same either way. ``group_count`` counts every matching group, before
+    ``limit``.
     """
     if group_by not in ("category", "payee", "month"):
         raise LedgerError("group_by must be category | payee | month")
@@ -176,7 +258,10 @@ def spending_summary(
         # drop it, so coalesce to a sentinel string for the group count.
         group_count_expr = "COUNT(DISTINCT COALESCE(t.payee_id::text, '(none)'))"
     else:
-        key_expr = {"category": "a.path::text", "month": "to_char(t.date, 'YYYY-MM')"}[group_by]
+        if group_by == "category" and rollup:
+            key_expr = _child_key_expr(session, category_subtree)
+        else:
+            key_expr = {"category": "a.path::text", "month": "to_char(t.date, 'YYYY-MM')"}[group_by]
         group_count_expr = f"COUNT(DISTINCT {key_expr})"
     from_where, params = category_legs(
         subtree=category_subtree,
@@ -218,8 +303,45 @@ def spending_summary(
     return {
         "groups": groups,
         "grand_total": Decimal(grand.grand_total),
+        "group_count": grand.group_count,
         "truncated": grand.group_count > len(groups),
+        # Not spending (decision 182): on its own line, outside grand_total.
+        "balance_adjustments": balance_adjustments(
+            session, start=start, end=end, subtree=category_subtree
+        ),
     }
+
+
+def _child_key_expr(session: Session, category_subtree: str | None) -> str:
+    """The SQL grouping key that rolls a category path up to the subtree's
+    direct children: the first two labels without a subtree (``expenses.dining``),
+    one label below the subtree with one. A posting on the subtree's own root
+    keeps the root as its key. The caller has validated the subtree."""
+    depth = 2
+    if category_subtree is not None:
+        depth_row = session.execute(
+            text("SELECT nlevel(CAST(:subtree AS ltree)) AS n"), {"subtree": category_subtree}
+        ).one()
+        depth = int(depth_row.n) + 1
+    return f"subltree(a.path, 0, LEAST(nlevel(a.path), {depth}))::text"
+
+
+def category_labels(session: Session, paths: list[str]) -> dict[str, dict[str, Any]]:
+    """Each category path's display ``name`` and whether it has child
+    categories (``has_children``), for the paths given: what a report needs
+    to label its category groups and offer a drill (#819)."""
+    if not paths:
+        return {}
+    rows = session.execute(
+        text(
+            "SELECT a.path::text AS path, a.name AS name, EXISTS ("
+            "SELECT 1 FROM accounts c WHERE c.path <@ a.path AND c.path <> a.path AND "
+            f"{_CATEGORY_ONLY.replace('a.type', 'c.type')}) AS has_children "
+            f"FROM accounts a WHERE a.path::text = ANY(:paths) AND {_CATEGORY_ONLY}"
+        ),
+        {"paths": list(paths)},
+    ).all()
+    return {r.path: {"name": r.name, "has_children": bool(r.has_children)} for r in rows}
 
 
 SPENDING_BASELINES = ("avg_3mo", "avg_12mo", "same_month_last_year")
@@ -282,19 +404,12 @@ def spending_baseline(
     baseline_start = min(months)
     baseline_end = _month_bounds(f"{max(months).year:04d}-{max(months).month:02d}")[1]
 
-    if group_by == "payee":
-        # Regroup on the payee_id skeleton; labels decrypted app-side (#137).
-        key_expr = "t.payee_id"
-    else:
-        depth = 2
-        if category_subtree is not None:
-            depth_row = session.execute(
-                text("SELECT nlevel(CAST(:subtree AS ltree)) AS n"), {"subtree": category_subtree}
-            ).one()
-            depth = int(depth_row.n) + 1
-        key_expr = f"subltree(a.path, 0, LEAST(nlevel(a.path), {depth}))::text"
+    # Payee: regroup on the payee_id skeleton; labels decrypted app-side (#137).
+    key_expr = "t.payee_id" if group_by == "payee" else _child_key_expr(session, category_subtree)
 
     conditions = ["a.is_virtual", "t.status IN ('pending', 'posted')"]
+    if not _within_balance(category_subtree):
+        conditions.append(_NOT_BALANCE)  # never spending (decision 182)
     params: dict[str, Any] = {}
     if category_subtree is not None:
         conditions.append("a.path <@ CAST(:subtree AS ltree)")
