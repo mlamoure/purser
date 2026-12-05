@@ -1,30 +1,37 @@
 import { screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { mockApi, ok } from "../../test/api";
+import { networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { claudeDesktopConfig, ClientInstructions, needsAllowHttp } from "./ClientInstructions";
 
 const TOKEN = "synthetic-agent-token";
 
+const MCP_URL = "http://192.0.2.10:8000/mcp";
+
 describe("ClientInstructions", () => {
-  it("starts on Claude Code, registered for every folder at this origin's /mcp", () => {
-    const mcpUrl = `${window.location.origin}/mcp`;
+  beforeEach(() => mockApi({ "GET /config/network": ok(networkOut({ mcp_url: MCP_URL })) }));
+
+  it("starts on Claude Code, registered for every folder at the address the server gives agents", async () => {
+    const mcpUrl = MCP_URL;
     renderWithProviders(<ClientInstructions token={TOKEN} />);
 
     expect(
-      screen.getByText(
+      await screen.findByText(
         `claude mcp add --transport http --scope user purser ${mcpUrl} --header "Authorization: Bearer ${TOKEN}"`,
       ),
     ).toBeInTheDocument();
   });
 
-  it("lets the keyboard reach a command that scrolls sideways", () => {
+  it("lets the keyboard reach a command that scrolls sideways", async () => {
     renderWithProviders(<ClientInstructions token={TOKEN} />);
 
-    expect(screen.getByText(/^claude mcp add /)).toHaveAttribute("tabindex", "0");
+    expect(await screen.findByText(/^claude mcp add /)).toHaveAttribute("tabindex", "0");
   });
 
-  it("has a tab for every supported client", () => {
+  it("has a tab for every supported client", async () => {
     renderWithProviders(<ClientInstructions token={TOKEN} />);
+    await screen.findByText(/^claude mcp add /);
 
     for (const name of ["Claude Code", "Claude Desktop", "Codex", "Gemini", "OpenClaw", "Other"]) {
       expect(screen.getByRole("button", { name })).toBeInTheDocument();
@@ -34,7 +41,7 @@ describe("ClientInstructions", () => {
   it("gives Claude Desktop the bridge, and says the cloud connectors cannot reach a home server", async () => {
     const { user } = renderWithProviders(<ClientInstructions token={TOKEN} />);
 
-    await user.click(screen.getByRole("button", { name: "Claude Desktop" }));
+    await user.click(await screen.findByRole("button", { name: "Claude Desktop" }));
 
     expect(screen.getByText(/"mcp-remote"/)).toBeInTheDocument();
     expect(screen.getByText(/"AUTH_HEADER": "Bearer synthetic-agent-token"/)).toBeInTheDocument();
@@ -45,7 +52,7 @@ describe("ClientInstructions", () => {
   it("switches the instructions per client", async () => {
     const { user } = renderWithProviders(<ClientInstructions token={TOKEN} />);
 
-    await user.click(screen.getByRole("button", { name: "Codex" }));
+    await user.click(await screen.findByRole("button", { name: "Codex" }));
     expect(screen.getByText(/http_headers = \{ Authorization = "Bearer synthetic-agent-token" \}/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Gemini" }));

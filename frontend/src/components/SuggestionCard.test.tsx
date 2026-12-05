@@ -12,6 +12,7 @@ import {
 } from "../test/fixtures";
 import { shownText, spokenText } from "../test/a11y";
 import { renderWithProviders } from "../test/render";
+import { closeTip, focusTip } from "../test/tooltip";
 import { confirmableInBulk, matchDifference, SuggestionCard, type SuggestionOut } from "./SuggestionCard";
 
 const DECIDE = "POST /suggestions/{suggestion_id}/decide";
@@ -50,7 +51,7 @@ describe("SuggestionCard — transfer_link (#271)", () => {
     expect(await screen.findByText(/Checking and Rainy Day Savings · payee/)).toBeInTheDocument();
     expect(screen.queryByText(/assets\./)).not.toBeInTheDocument();
     expect(screen.getByText("your confirm")).toBeInTheDocument();
-    expect(screen.getByText(/or an alias · legs within 3 days \(standard\) · any amount/)).toBeInTheDocument();
+    expect(screen.getByText(/or an alias · legs within the transfer window · any amount/)).toBeInTheDocument();
     expect(screen.getByText(/1 confirmed pair\(s\) on May 4, 2026/)).toBeInTheDocument();
     expect(screen.queryByText(/% sure/)).not.toBeInTheDocument();
   });
@@ -120,7 +121,7 @@ describe("SuggestionCard — transfer_link (#271)", () => {
 
     await user.click(screen.getByRole("button", { name: "Edit & accept" }));
     expect(screen.queryByDisplayValue("ZEPHYR BKG SVC SENT")).not.toBeInTheDocument();
-    await user.type(screen.getByPlaceholderText("3"), "5");
+    await user.type(screen.getByPlaceholderText("standard"), "5");
     await user.type(screen.getByPlaceholderText("any amount"), "250.00");
     await user.click(screen.getByRole("button", { name: "Create with edits" }));
 
@@ -188,7 +189,13 @@ describe("SuggestionCard — schedule", () => {
       }),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={schedule} />);
-    expect(screen.getByText("Pattern strength 75/100")).toBeInTheDocument();
+    // What the score is, as an Explainer Tab reaches (#1114).
+    const strength = await focusTip(screen.getByText("Pattern strength 75/100"));
+    expect(strength).toHaveTextContent(
+      "Pattern strengthA heuristic evidence score, not a probability that the suggestion is correct.",
+    );
+    expect(strength).toHaveClass("w-72", "bg-card");
+    await closeTip();
     expect(screen.getByText(/3 occurrences from Mar 15, 2026 to May 15, 2026/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Create scheduled transaction" }));
@@ -345,7 +352,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
       rule: null,
       projected_links: null,
       match: null,
-      auto_confirm_offer: offer,
+      amount_match_offer: offer,
     });
 
   it("shows the scheduled row against the bank row, the difference in words, and no badges", async () => {
@@ -402,7 +409,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
     await user.click(screen.getByRole("button", { name: "Within 2%" }));
     expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/{schedule_id}", {
       params: { path: { schedule_id: "sch-1" } },
-      body: { auto_confirm: "within", auto_confirm_percent: "2" },
+      body: { amount_match: "within", within_percent: "2" },
     });
     expect(
       await screen.findByText("City Utilities is now confirmed automatically within 2%."),
@@ -465,53 +472,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
   });
 });
 
-describe("SuggestionCard — price change (#715)", () => {
-  const priceChange = (over: Partial<SuggestionOut> = {}) =>
-    matchSuggestion({
-      id: "pc-1",
-      kind: "price_change",
-      headline: "Example Streaming on Checking: the price changed from -15.99 to -17.99",
-      draft: {
-        version: 1,
-        schedule_id: "sch-2",
-        account: "assets.checking",
-        label: "Example Streaming",
-        from_amount: "-15.99",
-        to_amount: "-17.99",
-        occurrences: 2,
-      },
-      ...over,
-    });
-  const decided = (status: string) =>
-    ok({
-      suggestion: priceChange({ status }),
-      schedule: null,
-      rule: null,
-      projected_links: null,
-      match: null,
-    });
-
-  it("shows the old and new price and updates the schedule", async () => {
-    mockApi({ [DECIDE]: decided("accepted") });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={priceChange()} />);
-    expect(screen.getByText("Example Streaming")).toBeInTheDocument();
-    expect(screen.getByText(/-\$15\.99 → -\$17\.99/)).toBeInTheDocument();
-    expect(screen.getByText(/the last 2 charges/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Update the schedule" }));
-    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
-      params: { path: { suggestion_id: "pc-1" } },
-      body: { decision: "accept", reject_scope: "exact" },
-    });
-    expect(await screen.findByText("Updated to -$17.99.")).toBeInTheDocument();
-  });
-
-  it("dismisses that price", async () => {
-    mockApi({ [DECIDE]: decided("rejected") });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={priceChange()} />);
-    await user.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(await screen.findByText("Dismissed.")).toBeInTheDocument();
-  });
-
+describe("SuggestionCard — the amount changed (decision 197)", () => {
   it("offers to update the amount after a confirm that differs", async () => {
     mockApi({
       [DECIDE]: ok({
@@ -525,7 +486,9 @@ describe("SuggestionCard — price change (#715)", () => {
         suggestion={matchSuggestion({ draft: { ...matchSuggestion().draft, reason: "price_changed" } })}
       />,
     );
-    expect(screen.getByText("The amount differs from the schedule's fixed amount.")).toBeInTheDocument();
+    expect(
+      screen.getByText("The amount changed: the bank posted a different amount than expected."),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Confirm" }));
     expect(
       await screen.findByText("Change City Utilities from -$180.00 to -$95.00?"),
@@ -777,6 +740,25 @@ describe("SuggestionCard — split (#590)", () => {
     );
   });
 
+  it("names the schedule whose lines it offers, and the difference (#1079)", async () => {
+    names();
+    const base = splitSuggestion();
+    const card = splitSuggestion({
+      headline: "Split the 2550.00 row of 2026-11-14 on Checking into its schedule's lines",
+      draft: {
+        ...(base.draft as Record<string, unknown>),
+        template_id: null,
+        template_amount: null,
+        schedule_id: "sch-1",
+        schedule: "Example Payroll",
+        difference: "50.00",
+      },
+    });
+    renderWithProviders(<SuggestionCard suggestion={card} />);
+    expect(await screen.findByText(/the lines of the schedule Example Payroll, \$50\.00 different/)).toBeInTheDocument();
+    expect(screen.queryByText(/last time \$/)).not.toBeInTheDocument();
+  });
+
   it("Edit… opens the prefilled editor and accepts the edited lines", async () => {
     names();
     mockApi({
@@ -901,24 +883,24 @@ describe("SuggestionCard — split_backing (#627)", () => {
   it("names the split, its waiting line and the row, by name", async () => {
     renderWithProviders(<SuggestionCard suggestion={splitBackingSuggestion()} />);
     expect(
-      await screen.findByText(/has a line to Example 401\(k\) of \$600\.00 that no bank row backs yet/),
+      await screen.findByText(/has a split entry on Example 401\(k\) of \$600\.00, waiting for its bank row/),
     ).toBeInTheDocument();
     expect(screen.getByText(/The split of Nov 24, 2026 on Checking \(EXAMPLE PAYROLL\)/)).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Bank row on Example 401(k)" })).toBeInTheDocument();
-    expect(screen.getByText(/exactly the line's/)).toBeInTheDocument();
+    expect(screen.getByText(/exactly the entry's/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Inspect the split and the row" })).toHaveAttribute(
       "href",
       "/selection?id=tx-split&id=row-1",
     );
   });
 
-  it("attaches on accept, and remembers Not this one exactly", async () => {
+  it("matches the row to the split entry on accept, and remembers Not this one exactly", async () => {
     mockApi({ [DECIDE]: ok({ suggestion: splitBackingSuggestion({ status: "accepted" }) }) });
     const onDecided = vi.fn();
     const { user } = renderWithProviders(
       <SuggestionCard suggestion={splitBackingSuggestion()} onDecided={onDecided} />,
     );
-    await user.click(screen.getByRole("button", { name: "Attach to the split" }));
+    await user.click(screen.getByRole("button", { name: "Match to the split entry" }));
     await waitFor(() => expect(onDecided).toHaveBeenCalled());
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-sb" } },
@@ -933,7 +915,7 @@ describe("SuggestionCard — split_backing (#627)", () => {
     expect(screen.queryByRole("button", { name: /Edit/ })).not.toBeInTheDocument();
   });
 
-  it("explains a day's rows that add up to the line together", async () => {
+  it("explains a day's rows that add up to the entry together", async () => {
     const base = splitBackingSuggestion();
     const draft = {
       ...base.draft,
@@ -943,7 +925,7 @@ describe("SuggestionCard — split_backing (#627)", () => {
       ],
     };
     renderWithProviders(<SuggestionCard suggestion={splitBackingSuggestion({ draft })} />);
-    expect(await screen.findByText(/arrived together and add up to the line exactly/)).toBeInTheDocument();
+    expect(await screen.findByText(/arrived together and add up to the entry exactly/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Inspect the split and the rows" })).toHaveAttribute(
       "href",
       "/selection?id=tx-split&id=row-a&id=row-b",

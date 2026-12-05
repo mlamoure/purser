@@ -95,8 +95,8 @@ class TestEquity:
             json={"as_of": today().isoformat(), "amount": "500000.00", "kind": "capital"},
         )
         admin_client.post(
-            f"/accounts/{loan['id']}/valuations",
-            json={"as_of": today().isoformat(), "value": "-320000.00"},
+            f"/accounts/{loan['id']}/value-changes",
+            json={"as_of": today().isoformat(), "amount": "-320000.00"},
         )
         linked = admin_client.patch(f"/accounts/{loan['id']}", json={"secured_by_id": house["id"]})
         assert linked.status_code == 200, linked.text
@@ -167,8 +167,8 @@ class TestMcp:
         house = _create(admin_client, "property", "House")
         loan = _create(admin_client, "loan", "Mortgage")
         admin_client.post(
-            f"/accounts/{loan['id']}/valuations",
-            json={"as_of": today().isoformat(), "value": "-100.00"},
+            f"/accounts/{loan['id']}/value-changes",
+            json={"as_of": today().isoformat(), "amount": "-100.00"},
         )
         token = admin_client.post(
             "/tokens", json={"name": "agent", "scopes": ["read", "write"]}

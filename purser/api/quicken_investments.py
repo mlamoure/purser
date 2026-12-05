@@ -14,14 +14,14 @@ JSON request.
 
 import contextlib
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
-from purser import networth, quicken_investments, quicken_reader
+from purser import networth, quicken_investments
 from purser.admin import security
 from purser.admin.auth import WriteToken, require_read
 from purser.api.disclosure import NOTHING, disclose
@@ -37,11 +37,9 @@ from purser.api.quicken_investment_models import (
     needs_admin,
 )
 from purser.core import quicken_mac_investments as quicken
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import ApiToken
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/import/quicken/investments", tags=["import"])
 
@@ -61,7 +59,7 @@ def _ledger_error(exc: LedgerError) -> HTTPException:
 def _preview(session: Session, path: Path, body: InvestmentPreviewRequest) -> dict[str, Any]:
     return quicken_investments.preview(
         session,
-        quicken_reader.read_investments(path, standalone=True),
+        quicken.read(path, standalone=True),
         account_map=_targets(body.account_map),
         security_map=body.security_map,
         category_map=body.category_map,
@@ -69,13 +67,15 @@ def _preview(session: Session, path: Path, body: InvestmentPreviewRequest) -> di
         balance_only_categories=body.balance_only_categories,
         account_options=_options(body.account_options),
         price_dates=body.price_dates,
+        replace_closes=body.replace_closes,
+        skip_providers=body.skip_providers,
     )
 
 
 def _commit(
     session: Session, path: Path, body: InvestmentImportRequest, token: ApiToken
 ) -> dict[str, Any]:
-    source = quicken_reader.read_investments(path, standalone=True)
+    source = quicken.read(path, standalone=True)
     targets = _targets(body.account_map)
     options = _options(body.account_options)
     if not security.is_admin(token.scopes):
@@ -95,6 +95,8 @@ def _commit(
         balance_only_categories=body.balance_only_categories,
         account_options=options,
         price_dates=body.price_dates,
+        replace_closes=body.replace_closes,
+        skip_providers=body.skip_providers,
         close_closed=body.close_closed,
         token=token,
     )
@@ -131,8 +133,7 @@ async def preview(
     needs read and write scope. A
     file that cannot be read answers 422 with a `code` (`not_quicken`,
     `not_a_database`, `unsupported_schema`, `in_use`, `damaged`, `too_large`) and
-    a message saying what to do; 503 with `unavailable` when the server could
-    not start the process that reads the file."""
+    a message saying what to do."""
     body, path = await _receive(request, InvestmentPreviewRequest)
     try:
         return InvestmentPreviewResponse.model_validate(

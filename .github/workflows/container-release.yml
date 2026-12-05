@@ -1,19 +1,27 @@
 # Docker qualification and release.
 #
-# qualify  - every pull request, manual run and v* tag: the backend and
-#            frontend gates, a native image build and the real-browser
-#            onboarding/restore drill, on amd64 AND arm64 runners.
+# proof    - runs on a v* tag ref (its push, or a manual run on it): looks for
+#            a successful pull-request or manual run of this workflow on a
+#            commit with the tag's tree (the candidate, #1041). Found, the tag
+#            push publishes what already qualified (a manual run on the tag
+#            then does nothing); not found, or the lookup fails, qualify runs
+#            as before.
+# qualify  - every pull request and manual run on a branch, and every run on
+#            a v* tag without proof: the backend and frontend gates, a native
+#            image build and the real-browser onboarding/restore drill, on
+#            amd64 AND arm64 runners. A pull request is qualified at its head commit, so the
+#            tree a run qualified is the tree of its head_sha.
 # build    - v* tags only: each architecture's image is built natively on its
 #            own runner (no emulation) and pushed by digest, with SBOM and
 #            max-mode provenance attestations.
 # publish  - joins the two digests into one multi-architecture tag,
 #            ghcr.io/mlamoure/purser:<tag> (for example v2026.10.0).
 #
-# Gate: build and publish run only in mlamoure/purser, on a v* tag, when the
-# repository variable PURSER_PUBLICATION_ENABLED is 'true' (Settings -> Secrets
-# and variables -> Actions -> Variables). Unset, nothing is published, and a
-# manual run from a branch never publishes. The tag must equal "v" + the
-# version in pyproject.toml.
+# Gate: build and publish run only in mlamoure/purser, on the push of a v*
+# tag, when the repository variable PURSER_PUBLICATION_ENABLED is 'true'
+# (Settings -> Secrets and variables -> Actions -> Variables). Unset, nothing
+# is published, and a manual run never publishes, not even on a tag. The tag
+# must equal "v" + the version in pyproject.toml.
 #
 # Actions are pinned by full commit SHA; the comment names the release.
 name: Docker qualification and release
@@ -30,7 +38,46 @@ env:
   IMAGE: ghcr.io/mlamoure/purser
 
 jobs:
+  proof:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      # Prints nothing unless a run proves the tree; any error leaves the
+      # output empty, and qualify runs.
+      - name: Find a qualification of this tree
+        id: find
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          test -n "$tree"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/container-release.yml/runs?status=success&per_page=100" \
+            --jq "[.workflow_runs[]
+                   | select(.event == \"pull_request\" or .event == \"workflow_dispatch\")
+                   | select(.conclusion == \"success\")
+                   | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\")
+                   | select(.head_commit.tree_id == \"$tree\")][0].html_url // empty")
+          if [ -n "$run" ]; then
+            echo "::notice::tree $tree qualified by $run; not qualifying it again"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no successful qualification of tree $tree; qualifying"
+          fi
+
   qualify:
+    needs: proof
+    # proof is skipped on pull requests and manual runs on a branch: qualify
+    # always runs there. On a tag ref (push or manual run) it runs unless proof
+    # succeeded and named a run (the result first: a skipped job's outputs are
+    # not something to compare).
+    if: ${{ !cancelled() && (needs.proof.result != 'success' || !needs.proof.outputs.run) }}
     permissions:
       contents: read
     strategy:
@@ -45,9 +92,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A pull request's head, not GitHub's merge with the base: what
+          # qualifies is the tree a tag can name (empty: the event's commit).
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - name: Backend gates
@@ -89,14 +139,22 @@ jobs:
       - name: Upgrade from the previous public release and restore its backup
         run: |
           uv run --group e2e python tests/e2e/run_upgrade.py \
-            --old-image ghcr.io/mlamoure/purser:v2026.11.8 --new-image purser:qualification
+            --old-image ghcr.io/mlamoure/purser:v2026.12.0 --new-image purser:qualification \
+            --backed-splits
 
   build:
-    needs: qualify
+    needs: [proof, qualify]
+    # Qualified in this run, or skipped because proof named a run. Only the
+    # tag's own push publishes: a manual run on a tag never republishes it.
     if: >-
+      !cancelled() &&
       github.repository == 'mlamoure/purser' &&
+      github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
-      vars.PURSER_PUBLICATION_ENABLED == 'true'
+      vars.PURSER_PUBLICATION_ENABLED == 'true' &&
+      (needs.qualify.result == 'success' ||
+       (needs.qualify.result == 'skipped' && needs.proof.result == 'success' &&
+        needs.proof.outputs.run))
     permissions:
       contents: read
       packages: write
@@ -175,6 +233,9 @@ jobs:
 
   publish:
     needs: build
+    # qualify is skipped when proof names a run; the implicit success() would
+    # skip this job for that skipped ancestor.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

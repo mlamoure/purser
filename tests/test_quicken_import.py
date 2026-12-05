@@ -748,9 +748,11 @@ class TestPreview:
         assert new <= set(stats["categories_created"])
         assert "expenses.groceries" not in stats["categories_created"]
 
-    def test_a_category_used_both_ways_resolves_to_two_paths(
+    def test_a_category_used_both_ways_resolves_to_one_path(
         self, admin_client: TestClient, tmp_path: Path
     ) -> None:
+        """A purchase and its refund land in one category (#821): the one its
+        Quicken kind gives."""
         store = QuickenStore(tmp_path / "data")
         card = store.add_account(CARD, "CREDITCARD")
         clothing = store.add_category("Clothing")
@@ -758,11 +760,9 @@ class TestPreview:
         store.row(card, date(2024, 5, 9), "30.00", payee="Synthetic Outfitter", category=clothing)
         preview = ok(post(admin_client, store.close(), preview=True))
         (category,) = preview["category_details"]
-        assert [(t["path"], t["total"]) for t in category["resolves_to"]] == [
-            ("expenses.clothing", "-80.0000"),
-            ("income.clothing", "30.0000"),
+        assert [(t["path"], t["entries"], t["total"]) for t in category["resolves_to"]] == [
+            ("expenses.clothing", 2, "-50.0000"),
         ]
-        # Its Quicken kind says where both belong.
         assert category["suggested_path"] == "expenses.clothing"
         mapped = ok(
             post(
@@ -775,6 +775,24 @@ class TestPreview:
         assert [t["path"] for t in mapped["category_details"][0]["resolves_to"]] == [
             "expenses.clothing"
         ]
+
+    def test_the_quicken_kind_roots_a_category_and_the_total_roots_an_untyped_one(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        """#821: an income category keeps its claw-back; a category with no
+        Quicken type takes the sign of its total, once."""
+        store = QuickenStore(tmp_path / "data")
+        card = store.add_account(CARD, "CREDITCARD")
+        rebates = store.add_category("Rebates", kind="income")
+        misc = store.add_category("Misc", kind=None)
+        store.row(card, date(2024, 5, 1), "-5.00", payee="Synthetic Store", category=rebates)
+        store.row(card, date(2024, 5, 2), "40.00", payee="Synthetic Store", category=misc)
+        store.row(card, date(2024, 5, 3), "-10.00", payee="Synthetic Store", category=misc)
+        preview = ok(post(admin_client, store.close(), preview=True))
+        paths = {
+            c["name"]: [t["path"] for t in c["resolves_to"]] for c in preview["category_details"]
+        }
+        assert paths == {"Rebates": ["income.rebates"], "Misc": ["income.misc"]}
 
     def test_a_category_that_yields_no_path_is_named_before_the_commit_refuses_it(
         self, admin_client: TestClient, tmp_path: Path, migrated_engine: Engine
@@ -1403,6 +1421,40 @@ class TestRest:
         assert resp.status_code == 422
         assert resp.json()["detail"]["code"] == "not_quicken"
 
+    def test_a_small_file_with_a_deep_category_chain_is_a_422_in_words(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        """A few hundred KiB of nested categories cannot make the server build
+        a long path for every line (#1081 review): refused as data, at once."""
+        from tests.test_quicken_mac import category_chain
+
+        path = category_chain(tmp_path / "data", 1000, "Level", lines=2000)
+        assert path.stat().st_size < 1024 * 1024
+        for preview in (True, False):
+            resp = post(admin_client, path, {"account_map": {}}, preview=preview)
+            assert resp.status_code == 422, resp.text
+            detail = resp.json()["detail"]
+            assert detail["code"] == "not_quicken"
+            assert "a category nests more than 32 levels deep" in detail["message"]
+
+    def test_a_small_file_with_a_long_shared_payee_is_a_422_in_words(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        """One 256 KiB payee on 2,000 rows (#1081 review): the commit would
+        copy it once per row; refused as data at the read, on both routes."""
+        store = QuickenStore(tmp_path / "data")
+        account = store.add_account("Example Checking")
+        for _ in range(2000):
+            store.row(account, date(2024, 3, 5), "-1.00", payee="p" * 256 * 1024)
+        path = store.close()
+        assert path.stat().st_size < 1024 * 1024
+        for preview in (True, False):
+            resp = post(admin_client, path, {"account_map": {}}, preview=preview)
+            assert resp.status_code == 422, resp.text
+            detail = resp.json()["detail"]
+            assert detail["code"] == "not_quicken"
+            assert "a name is longer than 1,024 characters" in detail["message"]
+
     def test_the_request_must_be_multipart_with_a_file_and_valid_options(
         self, admin_client: TestClient, data_file: Path
     ) -> None:
@@ -1506,11 +1558,11 @@ class TestCli:
                 "path": "assets.example_bank_checking",
             }
         }
-        assert request["close_closed"] is False
+        # Decision 204: accounts Quicken closed are closed once they hold nothing.
+        assert request["close_closed"] is True
         assert transaction_count(migrated_engine) == 0
 
         # 2. Dry run with the request: still nothing written.
-        request["close_closed"] = True
         request_file.write_text(json.dumps(request))
         result = runner.invoke(
             app, ["import-quicken", str(data_file), "--request", str(request_file)]
@@ -2231,15 +2283,16 @@ class TestReviewOfTheFirstRound:
         directory = api_quicken.uploads_dir()
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
         seen: list[Path] = []
-        read = api_quicken.quicken_reader.read_register
+        read = quicken_mac.read
 
         def spy(path: Path, **kwargs: Any) -> quicken_mac.QuickenFile:
+            # In the server's own process (#1029): no child reads it.
             seen.append(path)
             assert path.parent == directory and kwargs == {"standalone": True}
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
             return read(path, **kwargs)
 
-        monkeypatch.setattr(api_quicken.quicken_reader, "read_register", spy)
+        monkeypatch.setattr(quicken_mac, "read", spy)
         ok(post(admin_client, data_file, preview=True))
         (used,) = seen
         assert not used.exists()  # deleted before the response
@@ -2759,9 +2812,14 @@ class TestAnEarlierImportInAnotherShape:
                 "months": [
                     {"month": "2024-02", "rows": 2, "held_rows": 3, "difference": "2000.0000"}
                 ],
+                # The first row the account holds there: the cutoff that
+                # leaves February to the CSV's rows.
+                "cutoff": "2024-02-15",
             }
         ]
         assert preview["overlaps"] == expected
+        cut = {**request, "account_options": {CHECKING: {"cutoff": expected[0]["cutoff"]}}}
+        assert ok(post(admin_client, path, cut, preview=True))["overlaps"] == []
         warning = next(w for w in preview["warnings"] if w["code"] == "overlapping_import")
         assert warning["count"] == 2
         assert "one row per line" in warning["message"]

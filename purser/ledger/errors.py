@@ -28,7 +28,7 @@ class RowChanged(LedgerError):
 
 def refuse_out_of_range(day: date | None, what: str) -> None:
     """A date a caller gives a write that dates a ledger row or a record
-    beside one (a reconciliation, a valuation, a close, a schedule's start, a
+    beside one (a reconciliation, a value change, a close, a schedule's start, a
     statement): refused outside ``core.EARLIEST_DATE`` .. ``LATEST_DATE``
     (#1013), in the same words as a transaction's date."""
     if day is not None and (problem := core.date_range_problem(day, what)) is not None:

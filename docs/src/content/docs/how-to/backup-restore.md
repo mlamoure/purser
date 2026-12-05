@@ -106,7 +106,9 @@ Practice this before you need it:
 3. `pg_restore --exit-on-error --dbname=... purser-2026-07-17.dump`.
 4. Start Purser with the **same** key, in `PURSER_ENCRYPTION_KEY` or in the
    file `PURSER_ENCRYPTION_KEY_FILE` names (`PURSER_DATABASE_URL` pointing at
-   the restored database).
+   the restored database). For a drill beside your live instance, also set
+   `PURSER_INERT=true` (see
+   [Test a restore without touching your bank](#test-a-restore-without-touching-your-bank)).
 
 At startup Purser checks an `encryption_canary` row that binds the key to the
 database: a wrong or missing key **fails closed** before serving anything, naming
@@ -116,6 +118,56 @@ Compare account balances and historical totals with the original instance,
 open encrypted descriptions, check record counts and raw archives, and verify
 that importing the same data again creates no duplicates. Do not treat health
 alone as proof that your financial data has been recovered.
+
+## Test a restore without touching your bank
+
+A restored database started with the same key is a second live Purser: it
+holds your bank connections, provider keys and webhooks, and its scheduler
+would sync your banks, fetch prices, call the AI provider and deliver events
+beside the original. To test a backup, or to rehearse a large import or an
+upgrade on a copy, start the copy inert:
+
+1. Restore the database as in the drill above.
+2. Start the copy with the same key and `PURSER_INERT=true`, on its own
+   database (`PURSER_DATABASE_URL`) and its own port or host.
+3. **Right away**, check that it started inert: the start log has the line
+   `purser started inert` (a separate `purser worker` logs
+   `purser worker started inert`), and `GET /healthz` answers
+   `"inert": true`. A
+   mistyped variable name (say `PURSER_INNERT`) is ignored and starts a live
+   copy, whose first bank sync runs about a minute after start; stop it at
+   once if the line is missing. (A mistyped value, such as `ture`, stops the
+   start with an error.)
+4. Sign in. Every page shows **This copy is inert: no bank syncs and no
+   outbound calls**.
+
+On an inert copy:
+
+- **Off:** every scheduled job (`serve` starts no scheduler, and `purser
+  worker` stays up idle), and every outbound call: bank syncs and new
+  connections, price fetches and the price key test, the AI provider (asking
+  it, testing it), the webhook test and **Deliver now**, and agents' event
+  callbacks. Asking for one answers `409` with code `inert` (an agent's event
+  callback over MCP answers error `-32026` with the same words), and nothing
+  is written or marked failed: no failed price, no counted test, and the
+  delivery queue restored from the backup stays exactly as it was. Ending an
+  agent's event subscription works and notifies no receiver.
+- **Categorize now** runs its rules and payee memory for every row and
+  skips the AI step, as when no AI provider is set.
+- **Works:** the web app, the API, every read, and hand edits: transactions,
+  categories, rules, reconciliations, file imports and settings, so you can
+  check the copy or rehearse a change on it. Events your edits produce are
+  recorded and never delivered.
+- **Kept:** the OIDC sign-in, the one outbound call an inert copy makes, so
+  you can sign in with your identity provider; it changes nothing outside
+  Purser.
+
+When you are done, stop the copy and drop its database. Starting it without
+`PURSER_INERT` makes it a second live instance; do that only if it is to
+replace the original. It then delivers the events your edits on the copy
+recorded and the event deliveries the backup was holding; admin webhook
+deliveries older than 24 hours are given up, so only a recent backup's go
+out.
 
 ## Upgrade and roll back
 

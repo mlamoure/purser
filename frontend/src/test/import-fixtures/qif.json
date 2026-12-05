@@ -1,0 +1,647 @@
+{
+ "file": "!Account\nNEveryday Checking\nTBank\n^\nNRainy Day Savings\nTBank\n^\n!Account\nNEveryday Checking\nTBank\n^\n!Type:Bank\nD01/05/2026\nT1500.00\nPSynthetic Employer\nLSalary\nC*\n^\nD02/03/2026\nT-42.10\nPSynthetic Grocer\nLGroceries\n^\nD03/09/2026\nT-18.40\nPSynthetic Cafe\nLDining\nC*\n^\nD04/01/2026\nT-200.00\nPSynthetic Transfer\nL[Rainy Day Savings]\nC*\n^\nD11/10/2026\nT-25.00\nPSynthetic Check 102\nLGifts\n^\n!Account\nNRainy Day Savings\nTBank\n^\n!Type:Bank\nD04/01/2026\nT200.00\nPSynthetic Transfer\nL[Everyday Checking]\nC*\n^\n",
+ "preview_first": {
+  "accounts": [
+   {
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 1,
+     "transfers_left_one_leg": 0,
+     "uncleared": 2,
+     "would_import": 4
+    },
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "found_created": null,
+    "mapped": null,
+    "name": "Everyday Checking",
+    "sign": {
+     "negative": "-85.50",
+     "net": "1414.50",
+     "positive": "1500.00",
+     "suspect": false
+    },
+    "suggested_path": "assets.everyday_checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   },
+   {
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 1,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 1,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "default_cutoff": null,
+    "existing_account": null,
+    "found_created": null,
+    "mapped": null,
+    "name": "Rainy Day Savings",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "suggested_path": "assets.rainy_day_savings",
+    "transactions": 1,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [
+   "Dining",
+   "Gifts",
+   "Groceries",
+   "Salary"
+  ],
+  "categories_created": [
+   "expenses",
+   "expenses.dining",
+   "expenses.gifts",
+   "expenses.groceries",
+   "income",
+   "income.salary"
+  ],
+  "categories_unresolved": [],
+  "category_details": [
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Dining",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.dining",
+      "total": "-18.4000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-18.4000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Gifts",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.gifts",
+      "total": "-25.0000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-25.0000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Groceries",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.groceries",
+      "total": "-42.1000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-42.1000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Salary",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "income.salary",
+      "total": "1500.0000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "1500.0000"
+   }
+  ],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {
+   "Dining": "expenses.dining",
+   "Gifts": "expenses.gifts",
+   "Groceries": "expenses.groceries",
+   "Salary": "income.salary"
+  },
+  "category_summary": [
+   {
+    "after": {
+     "amount": "-18.40",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-18.40",
+     "lines": 1
+    },
+    "file_category": "Dining",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "-25.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-25.00",
+     "lines": 1
+    },
+    "file_category": "Gifts",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "-42.10",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-42.10",
+     "lines": 1
+    },
+    "file_category": "Groceries",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "1500.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "1500.00",
+     "lines": 1
+    },
+    "file_category": "Salary",
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2026-11-10",
+   "start": "2026-01-05"
+  },
+  "new_transactions": 5,
+  "suggested_request": {
+   "account_map": {
+    "Everyday Checking": "assets.everyday_checking",
+    "Rainy Day Savings": {
+     "create": {
+      "name": "Rainy Day Savings",
+      "path": "assets.rainy_day_savings",
+      "type": "checking"
+     }
+    }
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 6
+ },
+ "preview_suggested": {
+  "accounts": [
+   {
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 1,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 1,
+     "transfers_left_one_leg": 0,
+     "uncleared": 1,
+     "would_import": 4
+    },
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "found_created": null,
+    "mapped": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking",
+     "type": "checking"
+    },
+    "name": "Everyday Checking",
+    "sign": {
+     "negative": "-85.50",
+     "net": "1414.50",
+     "positive": "1500.00",
+     "suspect": false
+    },
+    "suggested_path": "assets.everyday_checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   },
+   {
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 1,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 1,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "default_cutoff": null,
+    "existing_account": null,
+    "found_created": null,
+    "mapped": null,
+    "name": "Rainy Day Savings",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "suggested_path": "assets.rainy_day_savings",
+    "transactions": 1,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": {
+     "name": "Rainy Day Savings",
+     "path": "assets.rainy_day_savings",
+     "type": "checking"
+    }
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [
+   "Dining",
+   "Gifts",
+   "Groceries",
+   "Salary"
+  ],
+  "categories_created": [
+   "expenses",
+   "expenses.dining",
+   "expenses.gifts",
+   "expenses.groceries",
+   "income",
+   "income.salary"
+  ],
+  "categories_unresolved": [],
+  "category_details": [
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Dining",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.dining",
+      "total": "-18.4000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-18.4000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Gifts",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.gifts",
+      "total": "-25.0000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-25.0000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Groceries",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "expenses.groceries",
+      "total": "-42.1000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "-42.1000"
+   },
+   {
+    "balance_only": false,
+    "entries": 1,
+    "error": null,
+    "existing_category": null,
+    "kind": null,
+    "mapped": false,
+    "name": "Salary",
+    "resolves_to": [
+     {
+      "entries": 1,
+      "exists": false,
+      "path": "income.salary",
+      "total": "1500.0000"
+     }
+    ],
+    "suggested_path": null,
+    "total": "1500.0000"
+   }
+  ],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {
+   "Dining": "expenses.dining",
+   "Gifts": "expenses.gifts",
+   "Groceries": "expenses.groceries",
+   "Salary": "income.salary"
+  },
+  "category_summary": [
+   {
+    "after": {
+     "amount": "-18.40",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-18.40",
+     "lines": 1
+    },
+    "file_category": "Dining",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "-25.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-25.00",
+     "lines": 1
+    },
+    "file_category": "Gifts",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "-42.10",
+     "lines": 1
+    },
+    "before": {
+     "amount": "-42.10",
+     "lines": 1
+    },
+    "file_category": "Groceries",
+    "moved": []
+   },
+   {
+    "after": {
+     "amount": "1500.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "1500.00",
+     "lines": 1
+    },
+    "file_category": "Salary",
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2026-11-10",
+   "start": "2026-01-05"
+  },
+  "new_transactions": 5,
+  "suggested_request": {
+   "account_map": {
+    "Everyday Checking": "assets.everyday_checking",
+    "Rainy Day Savings": {
+     "create": {
+      "name": "Rainy Day Savings",
+      "path": "assets.rainy_day_savings",
+      "type": "checking"
+     }
+    }
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 6
+ },
+ "result": {
+  "accounts_created": [
+   "assets.rainy_day_savings"
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories_created": [
+   "expenses",
+   "expenses.dining",
+   "expenses.gifts",
+   "expenses.groceries",
+   "income",
+   "income.salary"
+  ],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "completed_transfers": 0,
+  "imported": 4,
+  "new_transactions": 5,
+  "old_uncleared_posted": 1,
+  "one_leg_transfers": 0,
+  "opening_balances": 0,
+  "per_account": {
+   "Everyday Checking": {
+    "completed_transfers": 0,
+    "in_file": 5,
+    "old_uncleared_posted": 1,
+    "one_leg_transfers": 0,
+    "opening_balances": 0,
+    "promoted": 0,
+    "skipped_cutoff": 0,
+    "skipped_dedup": 0,
+    "skipped_investment": 0,
+    "skipped_old_uncleared": 0,
+    "skipped_scheduled": 0,
+    "skipped_unmapped": 0,
+    "skipped_zero_amount": 0,
+    "split_remainders": 0,
+    "split_transfers": 0,
+    "transfers": 1,
+    "transfers_left_one_leg": 0,
+    "uncleared": 1,
+    "would_import": 4
+   },
+   "Rainy Day Savings": {
+    "completed_transfers": 0,
+    "in_file": 1,
+    "old_uncleared_posted": 0,
+    "one_leg_transfers": 0,
+    "opening_balances": 0,
+    "promoted": 0,
+    "skipped_cutoff": 0,
+    "skipped_dedup": 0,
+    "skipped_investment": 0,
+    "skipped_old_uncleared": 0,
+    "skipped_scheduled": 0,
+    "skipped_unmapped": 0,
+    "skipped_zero_amount": 0,
+    "split_remainders": 0,
+    "split_transfers": 0,
+    "transfers": 1,
+    "transfers_left_one_leg": 0,
+    "uncleared": 0,
+    "would_import": 0
+   }
+  },
+  "promoted": 0,
+  "skipped": 0,
+  "skipped_cutoff": 0,
+  "skipped_investment": 0,
+  "skipped_old_uncleared": 0,
+  "skipped_scheduled": 0,
+  "skipped_unmapped": 0,
+  "skipped_zero_amount": 0,
+  "split_remainders": 0,
+  "split_transfers": 0,
+  "transfers_absorbed": 0,
+  "transfers_auto_linked": 0,
+  "transfers_created": 1,
+  "transfers_left_one_leg": 0,
+  "transfers_paired": {
+   "count": 0,
+   "rows": [],
+   "rows_withheld": false
+  },
+  "transfers_unpaired": {
+   "candidates_withheld": false,
+   "count": 0,
+   "rows": []
+  },
+  "uncategorized": 0,
+  "uncleared": 1
+ }
+}

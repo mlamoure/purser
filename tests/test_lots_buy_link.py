@@ -1,7 +1,8 @@
 """A buy that is the purchase of a lot a capture already holds (issue #639,
-decision 167), against a real Postgres: the link, the duplicate refusal, the
-absorbed shares and the same-day order, captures meeting buys halfway, the
-partial-capture guard, reversals and voids, and ``record_buy``'s dry run.
+decision 167), against a real Postgres: the link, same-day lots (#911,
+decision 191), the absorbed shares and the same-day order, captures meeting
+buys halfway, the partial-capture guard, reversals and voids, and
+``record_buy``'s dry run.
 Synthetic fixtures only: made-up symbols, prices, references and dates.
 """
 
@@ -192,8 +193,8 @@ class TestLink:
             )
         with pytest.raises(LedgerError, match="no live lot with that reference"):
             _buy(db_session, account, symbol, link_lot="SYN-NOPE")
-        with pytest.raises(LedgerError, match="unallocated and force_new_lot"):
-            _buy(db_session, account, symbol, link_lot="SYN-B1", force_new_lot=True)
+        with pytest.raises(LedgerError, match="unallocated is for a buy that links none"):
+            _buy(db_session, account, symbol, link_lot="SYN-B1", unallocated=True)
 
     def test_an_event_opened_lot_is_its_own_purchase(self, db_session: Session) -> None:
         day, _as_of = _days()
@@ -248,44 +249,96 @@ class TestLink:
             )
 
 
-class TestDuplicates:
-    def test_an_unlinked_buy_beside_a_captured_lot_is_refused(self, db_session: Session) -> None:
-        day, _as_of = _days()
+class TestSameDayLots:
+    """Decision 191 (#911): a buy that does not link opens its own lot,
+    whatever lots that day holds. A purchase a capture already lists is
+    linked; recorded unlinked, it is refused only where the lots would exceed
+    the position, and otherwise counts again until it is reversed."""
+
+    def test_before_the_capture_day_the_coverage_rule_refuses_it(self, db_session: Session) -> None:
+        day, as_of = _days()
         account, symbol = _captured(db_session, _lot("SYN-B1", "4", day, None))
-        lot = next(x for x in _live_lots(db_session, account, symbol) if x.acquired_on == day)
-        with pytest.raises(service.BuyLinkConflict) as refused:
+        with pytest.raises(service.LotRuleError) as refused:
             _buy(db_session, account, symbol)
-        assert refused.value.code == "possible_duplicate"
-        assert refused.value.lot_ids == (lot.id,)
+        assert refused.value.code == "coverage"
+        assert _cash(db_session, account) == 0
+        assert len(_live_lots(db_session, account, symbol)) == 2
+        assert _count(db_session, account, symbol, as_of) == 14
+
+    def test_on_the_capture_day_it_counts_again_until_reversed(self, db_session: Session) -> None:
+        """The capture's recount already holds the lot's shares; the unlinked
+        buy is ordered after it, so its shares and a second lot are added."""
+        _day, as_of = _days()
+        account, symbol = _captured(db_session, _lot("SYN-B1", "4", as_of, None))
+        event = _buy(db_session, account, symbol, occurred_on=as_of)
+        assert _count(db_session, account, symbol, as_of) == 18
+        same_day = [x for x in _live_lots(db_session, account, symbol) if x.acquired_on == as_of]
+        assert sorted(x.capture_id is not None for x in same_day) == [False, True]
+        assert sum(x.quantity for x in _live_lots(db_session, account, symbol)) == 18
+        assert _cash(db_session, account) == Decimal("-101.00")
+        service.reverse_event(db_session, event_id=event.id, token=None)
+        assert _count(db_session, account, symbol, as_of) == 14
+        assert _count(db_session, account, symbol, today()) == 14
+        assert [x.external_ref for x in _live_lots(db_session, account, symbol)] == [
+            "SYN-OPEN",
+            "SYN-B1",
+        ]
+        assert _cash(db_session, account) == 0
+        # The link records it once.
+        _buy(db_session, account, symbol, occurred_on=as_of, link_lot="SYN-B1")
+        assert _count(db_session, account, symbol, today()) == 14
+
+    def test_beside_a_partial_capture_it_opens_a_second_lot_until_reversed(
+        self, db_session: Session
+    ) -> None:
+        """A partial capture adopts its lot out of shares already counted and
+        recounts nothing: the unlinked buy adds its shares and a second lot."""
+        day, as_of = _days()
+        account, symbol = _holding(db_session)
+        _apply(
+            db_session, _capture(account, symbol, [_lot("SYN-B1", "4", day, None)], complete=False)
+        )
+        event = _buy(db_session, account, symbol)
+        assert _count(db_session, account, symbol, today()) == 14
+        same_day = [x for x in _live_lots(db_session, account, symbol) if x.acquired_on == day]
+        assert [x.quantity for x in same_day] == [Decimal("4.000000")] * 2
+        service.reverse_event(db_session, event_id=event.id, token=None)
+        assert _count(db_session, account, symbol, as_of) == OPENING
+        assert [x.external_ref for x in _live_lots(db_session, account, symbol)] == ["SYN-B1"]
         assert _cash(db_session, account) == 0
 
-    def test_force_new_lot_opens_a_second_lot(self, db_session: Session) -> None:
+    def test_a_later_buy_may_date_its_lot_on_a_captured_lots_day(self, db_session: Session) -> None:
         day, _as_of = _days()
         account, symbol = _captured(db_session, _lot("SYN-B1", "4", day, None))
         later = today() - timedelta(days=10)
-        _buy(
-            db_session,
-            account,
-            symbol,
-            occurred_on=later,
-            lot=service.LotSpec(acquired_on=day),
-            force_new_lot=True,
-        )
+        _buy(db_session, account, symbol, occurred_on=later, lot=service.LotSpec(acquired_on=day))
         same_day = [x for x in _live_lots(db_session, account, symbol) if x.acquired_on == day]
         assert len(same_day) == 2
         assert _count(db_session, account, symbol, today()) == 18
 
-    def test_an_event_opened_lot_counts_too(self, db_session: Session) -> None:
-        """Two genuine purchases of one day need force_new_lot (and an
-        agent's retry of the first is caught)."""
+    def test_two_purchases_of_one_day_are_two_lots(self, db_session: Session) -> None:
         account, symbol = _holding(db_session)
         _buy(db_session, account, symbol, lot=service.LotSpec())
-        with pytest.raises(service.BuyLinkConflict, match="already holds 1 lot"):
-            _buy(db_session, account, symbol, price=Decimal("26"))
-        _buy(db_session, account, symbol, price=Decimal("26"), force_new_lot=True)
+        _buy(db_session, account, symbol, price=Decimal("26"))
         assert len(_live_lots(db_session, account, symbol)) == 2
+        assert _count(db_session, account, symbol, today()) == 18
 
-    def test_an_unallocated_buy_opens_no_lot_and_is_not_guarded(self, db_session: Session) -> None:
+    def test_a_purchase_recorded_twice_is_undone_by_reversing_one(
+        self, db_session: Session
+    ) -> None:
+        day, _as_of = _days()
+        account, symbol = _holding(db_session)
+        _buy(db_session, account, symbol, lot=service.LotSpec(), funded_from=trade_cash.NONE)
+        again = _buy(db_session, account, symbol, funded_from=trade_cash.NONE)
+        assert _count(db_session, account, symbol, today()) == 18
+        assert len(_live_lots(db_session, account, symbol)) == 2
+        service.reverse_event(db_session, event_id=again.id, token=None)
+        assert _count(db_session, account, symbol, today()) == 14
+        [lot] = _live_lots(db_session, account, symbol)
+        assert lot.acquired_on == day and lot.quantity == Decimal("4.000000")
+        assert lot.cost_basis == Decimal("101.0000")
+
+    def test_an_unallocated_buy_opens_no_lot(self, db_session: Session) -> None:
         day, _as_of = _days()
         account, symbol = _captured(db_session, _lot("SYN-B1", "4", day, None))
         _buy(db_session, account, symbol, occurred_on=today(), unallocated=True)
@@ -395,7 +448,7 @@ class TestHalfway:
         day, _as_of = _days()
         account, symbol = _holding(db_session)
         _buy(db_session, account, symbol, lot=service.LotSpec())
-        _buy(db_session, account, symbol, lot=service.LotSpec(), force_new_lot=True)
+        _buy(db_session, account, symbol, lot=service.LotSpec())
         row = _lot("SYN-B1", "4", day, None, plan="Plan A")
         [plan] = [
             s.plan
@@ -411,7 +464,6 @@ class TestHalfway:
             symbol,
             quantity=Decimal("2"),
             lot=service.LotSpec(),
-            force_new_lot=True,
         )
         small = _lot("SYN-B2", "2", day, None, plan="Plan A")
         [plan] = [
@@ -430,9 +482,7 @@ class TestHalfway:
             db_session,
             _capture(account, symbol, [_lot("SYN-A1", "4", day, None)], complete=False),
         )
-        _buy(
-            db_session, account, symbol, occurred_on=day, lot=service.LotSpec(), force_new_lot=True
-        )
+        _buy(db_session, account, symbol, occurred_on=day, lot=service.LotSpec())
         [plan] = [
             s.plan
             for s in captures.preview(
@@ -855,7 +905,6 @@ class TestReviewFixes:
             symbol,
             quantity=Decimal("2"),
             lot=service.LotSpec(),
-            force_new_lot=True,
         )
         rows = [
             _lot(None, "2", day, None, plan="Plan A", ordinal=1),
@@ -894,14 +943,6 @@ class TestReviewFixes:
             db_session, **{**kw, "trade_date": day + timedelta(days=1), "lot": service.LotSpec()}
         )
         assert again.lot_opened and not again.started_lot_tracking
-
-    def test_an_agents_retry_of_a_linked_purchase_is_refused(self, db_session: Session) -> None:
-        day, _as_of = _days()
-        account, symbol = _captured(db_session, _lot("SYN-B1", "4", day, None))
-        _buy(db_session, account, symbol, link_lot="SYN-B1")
-        with pytest.raises(service.BuyLinkConflict) as refused:
-            _buy(db_session, account, symbol)
-        assert refused.value.code == "possible_duplicate"
 
     def test_purchases_on_one_day_link_one_lot_each(self, db_session: Session) -> None:
         day, _as_of = _days()

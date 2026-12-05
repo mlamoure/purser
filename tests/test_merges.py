@@ -1,0 +1,819 @@
+"""Merges: a destination's bank rows settle split entries (issue #1042,
+decision 185) — the acceptance of the issue and its amendments A2-A12.
+
+Synthetic data only: a fictional payroll, a checking account and a
+feed-holdings 401(k) whose one fund is worth 100.00. Rows are dated relative
+to the pinned clock's today.
+"""
+
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, select, text
+
+import purser.db
+from purser.models import AuditLog, Event
+from tests.conftest import now
+from tests.test_feed import FeedHarness, account_of, multi_payload_of
+from tests.test_splits_feed import CHECKING, PAYROLL, _live, _row
+
+D = Decimal
+PLAN = "assets.plan"
+HELD = ({"id": "h-1", "symbol": "EXFND", "shares": "1", "market_value": "100.00"},)
+
+
+@pytest.fixture
+def harness(clean_db: None, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> FeedHarness:
+    return FeedHarness(client, monkeypatch)
+
+
+def _payload(pays: list[dict], plan_rows: list[dict], plan_cash: str) -> dict:
+    stamp = int(now().timestamp())
+    checking = account_of(pays, account_id="Demo Checking", balance="2500.00")
+    broker = account_of(
+        plan_rows,
+        account_id="PLAN-1",
+        balance=str(D("100.00") + D(plan_cash)),
+        balance_date=stamp,
+    )
+    broker["holdings"] = list(HELD)
+    return multi_payload_of([checking, broker])
+
+
+def _connect(harness: FeedHarness, pays: list[dict], *, plan_type: str = "brokerage") -> str:
+    harness.use_payload(_payload(pays, [], "0.00"))
+    cid = harness.connect()
+    harness.sync(cid)
+    client = harness.client
+    resp = client.post(
+        "/categories", json={"name": "Salary", "type": "category_income", "path": "income.salary"}
+    )
+    assert resp.status_code == 201, resp.text
+    for external_id, path, type_ in (
+        ("Demo Checking", CHECKING, "checking"),
+        ("PLAN-1", PLAN, plan_type),
+    ):
+        resp = client.post(
+            f"/connections/{cid}/map",
+            json={
+                "external_id": external_id,
+                "create": {"name": external_id, "type": type_, "path": path},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+    harness.sync(cid)
+    return cid
+
+
+def _split(client: TestClient, row_id: str, line: str) -> str:
+    amount = D(next(r for r in _live(client, CHECKING) if r["id"] == row_id)["amount"])
+    resp = client.put(
+        f"/transactions/{row_id}/split",
+        json={
+            "lines": [
+                {"category": "income.salary", "amount": str(amount - D(line))},
+                {"category": f"[{PLAN}]", "amount": line},
+            ]
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    split_id = str(resp.json()["transaction_id"])
+    # The write's answer reads the lines as GET does (the rehearsal found
+    # `unbacked: false` on every account line of a PUT).
+    (written,) = [x for x in resp.json()["lines"] if x["kind"] == "account"]
+    read = client.get(f"/transactions/{split_id}").json()
+    (stored,) = [x for x in read["split"]["lines"] if x["kind"] == "account"]
+    assert written["unbacked"] == stored["unbacked"]
+    return split_id
+
+
+def _register(client: TestClient, path: str = PLAN) -> list[dict[str, Any]]:
+    return list(
+        client.get(
+            "/transactions",
+            params={"account": path, "status": ["pending", "posted"], "limit": 200},
+        ).json()["items"]
+    )
+
+
+def _balance(client: TestClient, path: str = PLAN) -> Decimal:
+    return sum((D(r["amount"]) for r in _register(client, path)), D(0))
+
+
+def _true_ups(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return int(conn.execute(text("SELECT COUNT(*) FROM brokerage_true_ups")).scalar())
+
+
+def _net_worth(client: TestClient, on: Any) -> Decimal:
+    resp = client.get("/networth", params={"as_of": on.isoformat()})
+    assert resp.status_code == 200, resp.text
+    return D(resp.json()["net_worth"])
+
+
+def _two_checks(harness: FeedHarness) -> tuple[str, str, str, list[dict]]:
+    """Two deposits on one day from one payer, split A (plan -100.00) and B
+    (plan -200.00), ten days ago."""
+    pays = [
+        _row("reg", 10, "700.00", PAYROLL),
+        _row("bonus", 10, "1400.00", PAYROLL),
+    ]
+    cid = _connect(harness, pays)
+    client = harness.client
+    rows = sorted(
+        (r for r in _live(client, CHECKING) if r["payee"] == PAYROLL), key=lambda r: r["amount"]
+    )
+    a = _split(client, rows[0]["id"], "-100.00")
+    b = _split(client, rows[1]["id"], "-200.00")
+    return cid, a, b, pays
+
+
+class TestManyToOne:
+    def test_two_checks_one_contribution_merge_dry_run_then_real(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        cid, a, b, pays = _two_checks(harness)
+        client = harness.client
+        # Counted at once: the plan holds the two entries.
+        assert _balance(client) == D("300.00")
+        worth_before = _net_worth(client, now().date())
+        # A sync before the row: the true-up holds the waiting entries back.
+        first = harness.sync(cid)
+        assert _true_ups(migrated_engine) == 0, first
+        # The plan's ONE row for both, nine days after the checks.
+        harness.use_payload(_payload(pays, [_row("c", 1, "300.00", "CONTRIBUTION")], "300.00"))
+        result = harness.sync(cid)
+        assert result.get("split_backing_attached", 0) == 0  # never automatic
+        assert _true_ups(migrated_engine) == 0
+        # Needs attention lists both sides, unpaired.
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        assert sorted(D(e["amount"]) for e in item["entries"]) == [D("100.00"), D("200.00")]
+        (row,) = item["rows"]
+        assert D(row["amount"]) == D("300.00")
+        body = {
+            "entries": [{"transaction_id": a}, {"transaction_id": b}],
+            "row_ids": [row["transaction_id"]],
+            "dry_run": True,
+        }
+        preview = client.post("/merges", json=body)
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["dry_run"] is True and D(preview.json()["amount"]) == D("300.00")
+        with migrated_engine.connect() as conn:
+            assert conn.execute(text("SELECT COUNT(*) FROM merges")).scalar() == 0
+        between = now().date() - timedelta(days=5)
+        worth_between = _net_worth(client, between)
+        made = client.post("/merges", json={**body, "dry_run": False})
+        assert made.status_code == 200, made.text
+        merge_id = made.json()["merge_id"]
+        assert made.json()["created_at"] is not None
+        assert made.json()["created_at"] == client.get(f"/merges/{merge_id}").json()["created_at"]
+        # The net worth breakdown never lists the clearing account; its
+        # money in transit is in the totals.
+        on_day = client.get("/networth", params={"as_of": between.isoformat()}).json()
+        assert all("split_clearing" not in b["path"] for b in on_day["breakdown"])
+        # The register shows ONE row, on the bank's date, covering A and B.
+        (record,) = _register(client)
+        assert record["date"] == (now().date() - timedelta(days=1)).isoformat()
+        assert D(record["amount"]) == D("300.00")
+        assert record["merge"]["merge_id"] == merge_id
+        assert sorted(D(c["amount"]) for c in record["merge"]["covers"]) == [
+            D("100.00"),
+            D("200.00"),
+        ]
+        # Balances unchanged, income unchanged, net worth today unchanged.
+        assert _balance(client) == D("300.00")
+        assert _balance(client, CHECKING) == D("2100.00")
+        assert _net_worth(client, now().date()) == worth_before
+        # History never dips between the split's date and the bank's: the
+        # money in transit counts in net worth.
+        assert _net_worth(client, between) == worth_between
+        again = harness.sync(cid)
+        assert again.get("balance_true_ups", []) == []
+        assert _true_ups(migrated_engine) == 0
+        assert client.get("/merges", params={"account": PLAN}).json() == []
+
+    def test_unmerge_restores_the_category_and_both_entries_wait(
+        self, harness: FeedHarness
+    ) -> None:
+        cid, a, b, pays = _two_checks(harness)
+        client = harness.client
+        harness.use_payload(_payload(pays, [_row("c", 1, "300.00", "CONTRIBUTION")], "300.00"))
+        harness.sync(cid)
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        row_id = item["rows"][0]["transaction_id"]
+        before = next(r for r in _register(client) if r["id"] == row_id)["category_path"]
+        made = client.post(
+            "/merges",
+            json={
+                "entries": [{"transaction_id": a}, {"transaction_id": b}],
+                "row_ids": [row_id],
+            },
+        ).json()
+        resp = client.delete(f"/merges/{made['merge_id']}")
+        assert resp.status_code == 200, resp.text
+        rows = _register(client)
+        record = next(r for r in rows if r["split_lines"] == 0)
+        assert record["category_path"] == before and record["merge"] is None
+        states = sorted(r["split_entry"] for r in rows if r["split_lines"])
+        assert states == ["waiting", "waiting"]
+        assert _balance(client) == D("600.00")  # both sides counted until merged again
+        (again,) = client.get("/merges", params={"account": PLAN}).json()
+        assert len(again["entries"]) == 2
+
+
+class TestOneToOne:
+    def test_the_paycheck_row_nine_days_later_is_matched_at_import(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid = _connect(harness, pays)
+        client = harness.client
+        (pay,) = [r for r in _live(client, CHECKING) if r["payee"] == PAYROLL]
+        split_id = _split(client, pay["id"], "-600.00")
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        result = harness.sync(cid)
+        assert result["split_backing_attached"] == 1
+        assert result.get("balance_true_ups", []) == []
+        assert _true_ups(migrated_engine) == 0
+        (record,) = _register(client)
+        assert record["date"] == (now().date() - timedelta(days=1)).isoformat()
+        assert record["merge"]["automatic"] is True
+        assert _balance(client) == D("600.00")
+        cards = client.get("/suggestions", params={"kind": "split_backing", "status": "all"}).json()
+        assert [(c["status"], c["source"]) for c in cards] == [("accepted", "automatic")]
+        # Done for you, with Undo.
+        (done,) = client.get("/suggestions/attached-automatically").json()
+        resp = client.post(f"/suggestions/{done['suggestion_id']}/undo")
+        assert resp.status_code == 200, resp.text
+        assert _balance(client) == D("1200.00")
+        # Remembered: the next sync does not match them again.
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        del split_id
+
+
+def _head(tx_id: str) -> str:
+    from purser import lineage
+
+    with purser.db.get_sessionmaker()() as session:
+        return str(lineage.current_rows(session, [uuid.UUID(tx_id)])[uuid.UUID(tx_id)])
+
+
+def _cards(client: TestClient, status: str = "all") -> list[dict[str, Any]]:
+    resp = client.get(
+        "/suggestions",
+        params={"kind": "split_backing", "status": status, "include_snoozed": True},
+    )
+    assert resp.status_code == 200, resp.text
+    return list(resp.json())
+
+
+def _pay_split(harness: FeedHarness, pays: list[dict], lines: list[str]) -> tuple[str, list[str]]:
+    """Connect with ``pays`` on checking and split each, oldest first, with
+    one plan line of the given amount: (connection id, split ids)."""
+    cid = _connect(harness, pays)
+    client = harness.client
+    mine = sorted(
+        (r for r in _live(client, CHECKING) if r["payee"] == PAYROLL),
+        key=lambda r: (r["date"], D(r["amount"])),
+    )
+    return cid, [_split(client, row["id"], line) for row, line in zip(mine, lines, strict=True)]
+
+
+class TestCertainty:
+    """A2: a split entry is settled one-to-one by the matcher's own rules."""
+
+    def test_a_pending_row_is_offered_never_matched_on_its_own(self, harness: FeedHarness) -> None:
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        harness.use_payload(
+            _payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION", pending=True)], "600.00")
+        )
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        (card,) = _cards(client, "open")
+        assert card["headline"].startswith("Match the 600.00 row")
+        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert resp.status_code == 200, resp.text
+        (record,) = _register(client)
+        assert record["merge"] is not None and record["status"] == "pending"
+        assert _balance(client) == D("600.00")
+
+    def test_oldest_entry_first_among_identical_paychecks(self, harness: FeedHarness) -> None:
+        """Weekly pay of one amount: the row settles the oldest waiting entry
+        (interchangeable, so balance-neutral), the newer one waits."""
+        pays = [_row("w1", 12, "1000.00", PAYROLL), _row("w2", 5, "1000.00", PAYROLL)]
+        cid, (first, second) = _pay_split(harness, pays, ["-100.00", "-100.00"])
+        client = harness.client
+        harness.use_payload(_payload(pays, [_row("c", 3, "100.00", "CONTRIBUTION")], "100.00"))
+        assert harness.sync(cid)["split_backing_attached"] == 1
+        (record,) = [r for r in _register(client) if r["merge"]]
+        (covered,) = record["merge"]["covers"]
+        assert covered["date"] == (now().date() - timedelta(days=12)).isoformat()
+        waiting = [r for r in _register(client) if r["split_entry"] == "waiting"]
+        assert (
+            len(waiting) == 1
+            and waiting[0]["date"] == (now().date() - timedelta(days=5)).isoformat()
+        )
+        del first, second
+
+    def test_two_payers_alike_get_cards(self, harness: FeedHarness) -> None:
+        """Two entries of one amount from different payers are not
+        interchangeable: the row is a card for each, never automatic."""
+        pays = [_row("a", 6, "1000.00", PAYROLL), _row("b", 6, "1100.00", "OTHER PAYROLL")]
+        cid = _connect(harness, pays)
+        client = harness.client
+        for row in _live(client, CHECKING):
+            if row["payee"] in (PAYROLL, "OTHER PAYROLL"):
+                _split(client, row["id"], "-100.00")
+        harness.use_payload(_payload(pays, [_row("c", 2, "100.00", "CONTRIBUTION")], "100.00"))
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        assert len(_cards(client, "open")) == 2
+
+    def test_the_window_is_fourteen_days_after_the_split(self, harness: FeedHarness) -> None:
+        pays = [_row("pay", 20, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        # 16 days after the split: outside the window, nothing is offered.
+        harness.use_payload(_payload(pays, [_row("late", 4, "600.00", "CONTRIBUTION")], "600.00"))
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        assert _cards(client, "open") == []
+        # 12 days after it: inside, matched on its own.
+        harness.use_payload(
+            _payload(
+                pays,
+                [
+                    _row("late", 4, "600.00", "CONTRIBUTION"),
+                    _row("in", 8, "600.00", "CONTRIBUTION"),
+                ],
+                "1200.00",
+            )
+        )
+        assert harness.sync(cid)["split_backing_attached"] == 1
+
+    def test_a_rejected_card_is_never_matched_on_its_own(self, harness: FeedHarness) -> None:
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        harness.use_payload(
+            _payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION", pending=True)], "600.00")
+        )
+        harness.sync(cid)
+        (card,) = _cards(client, "open")
+        client.post(f"/suggestions/{card['id']}/decide", json={"decision": "reject"})
+        # The bank posts it (same identity): still not this entry's row.
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        assert [c["status"] for c in _cards(client)] == ["rejected"]
+
+    def test_three_fund_rows_from_one_fetch_merge_as_one_record(self, harness: FeedHarness) -> None:
+        """A per-fund feed: one card for the day's set that sums to the line;
+        accepted, one record of three rows."""
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        funds = [
+            _row("fa", 2, "100.00", "FUND A"),
+            _row("fb", 2, "200.00", "FUND B"),
+            _row("fc", 2, "300.00", "FUND C"),
+        ]
+        harness.use_payload(_payload(pays, funds, "600.00"))
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        (card,) = _cards(client, "open")
+        assert len(card["draft"]["rows"]) == 3
+        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert resp.status_code == 200, resp.text
+        records = [r for r in _register(client) if r["merge"]]
+        assert len(records) == 3 and len({r["merge"]["merge_id"] for r in records}) == 1
+        assert _balance(client) == D("600.00")
+
+    def test_under_recommend_a_certain_row_is_a_card(self, harness: FeedHarness) -> None:
+        """The household option "Recommend" (#1047, decision 186): the row
+        that would settle the entry on its own is offered instead."""
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0
+        (card,) = _cards(client, "open")
+        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert resp.status_code == 200, resp.text
+        assert _balance(client) == D("600.00")
+
+    def test_the_old_setting_is_retired(self, harness: FeedHarness) -> None:
+        resp = harness.client.put("/config", json={"split_backing_auto_attach": False})
+        assert resp.status_code == 422 and "retired" in resp.json()["detail"]
+        values = harness.client.get("/config").json()["values"]
+        assert "split_backing_auto_attach" not in values
+
+
+class TestWaiting:
+    """A3: waiting entries, the true-up's hold, Keep, the drift check."""
+
+    def test_keep_ends_the_hold_and_the_true_up_corrects_it(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        pays = [_row("pay", 30, "2500.00", PAYROLL)]
+        cid, (split_id,) = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        result = harness.sync(cid)
+        assert result.get("balance_true_ups", []) == []  # held
+        # Waiting longer than 21 days: Needs attention lists it, with Keep.
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        assert item["entries"][0]["long_waiting"] is True
+        with purser.db.get_sessionmaker()() as session:
+            from purser import attention
+
+            picture = attention.picture(session, kind="split_entries")
+        ((group,),) = [picture["groups"]]
+        labels = [a["label"] for a in group["items"][0]["actions"]]
+        assert labels == ["Merge", "Keep"]
+        resp = client.post("/merges/keep", json={"entries": [{"transaction_id": split_id}]})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["kind"] == "kept"
+        (state,) = [r["split_entry"] for r in _register(client) if r["split_lines"]]
+        assert state == "kept"
+        (adjusted,) = harness.sync(cid)["balance_true_ups"]
+        assert D(adjusted["amount"]) == D("-600.00")
+        assert client.get("/merges", params={"account": PLAN}).json() == []
+
+    def test_keep_on_a_manual_holdings_brokerage_and_no_true_up(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        """A connected brokerage whose holdings are kept by hand (no deposit
+        rows: a plan that never reports contributions): its entries wait
+        and Keep ends that; the true-up, off there, never books anything."""
+        pays = [_row("pay", 30, "2500.00", PAYROLL)]
+        cid, (split_id,) = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        with migrated_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE accounts SET holdings_source = 'manual', balance_true_up = false "
+                    "WHERE path = :p"
+                ),
+                {"p": PLAN},
+            )
+        harness.sync(cid)
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        assert [e["transaction_id"] for e in item["entries"]] == [split_id]
+        resp = client.post("/merges/keep", json={"entries": [{"transaction_id": split_id}]})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["kind"] == "kept"
+        assert resp.json()["created_at"] is not None
+        harness.sync(cid)
+        assert client.get("/merges", params={"account": PLAN}).json() == []
+        assert _true_ups(migrated_engine) == 0
+        assert _balance(client) == D("600.00")
+
+    def test_a_destination_with_no_feed_is_never_waiting(self, harness: FeedHarness) -> None:
+        """Rule 7 / A12: an account without a feed keeps the entry as it is,
+        and Needs attention has nothing to say about it."""
+        pays = [_row("pay", 40, "2500.00", PAYROLL)]
+        cid = _connect(harness, pays)
+        client = harness.client
+        resp = client.post(
+            "/accounts", json={"name": "FSA", "type": "savings", "path": "assets.fsa"}
+        )
+        assert resp.status_code in (200, 201), resp.text
+        (pay,) = [r for r in _live(client, CHECKING) if r["payee"] == PAYROLL]
+        resp = client.put(
+            f"/transactions/{pay['id']}/split",
+            json={
+                "lines": [
+                    {"category": "income.salary", "amount": "2600.00"},
+                    {"category": "[assets.fsa]", "amount": "-100.00"},
+                ]
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        harness.sync(cid)
+        assert client.get("/merges").json() == []
+        (row,) = _register(client, "assets.fsa")
+        assert row["split_entry"] == "no_feed"
+        summary = client.get("/attention/summary").json()
+        (entry_type,) = [t for t in summary["types"] if t["key"] == "split_entries"]
+        assert entry_type["count"] == 0
+
+    def test_the_drift_check_names_the_waiting_entries(self, harness: FeedHarness) -> None:
+        """On a checking or savings destination the lag is explained, not
+        warned about."""
+        pays = [_row("pay", 3, "2500.00", PAYROLL)]
+        cid, _ = _connect_savings(harness, pays)
+        client = harness.client
+        (pay,) = [r for r in _live(client, CHECKING) if r["payee"] == PAYROLL]
+        _split(client, pay["id"], "-600.00")
+        harness.sync(cid)
+        harness.sync(cid)
+        with purser.db.get_sessionmaker()() as session:
+            row = session.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "connection.sync")
+                .order_by(AuditLog.at.desc())
+                .limit(1)
+            ).scalar_one()
+            block = row.before_after["after"]["balance_drift"]
+            drifts = session.execute(select(Event).where(Event.type == "balance.drift")).all()
+        explained = [o for o in block.values() if o.get("explained_by")]
+        assert explained and explained[0]["split_entries_waiting"]["count"] == 1
+        assert drifts == []
+
+
+def _connect_savings(harness: FeedHarness, pays: list[dict]) -> tuple[str, None]:
+    """Checking and a savings destination the bank reports at 0.00."""
+    payload = multi_payload_of(
+        [
+            account_of(pays, account_id="Demo Checking", balance="2500.00"),
+            account_of([], account_id="PLAN-1", balance="0.00"),
+        ]
+    )
+    harness.use_payload(payload)
+    cid = harness.connect()
+    harness.sync(cid)
+    client = harness.client
+    client.post(
+        "/categories", json={"name": "Salary", "type": "category_income", "path": "income.salary"}
+    )
+    for external_id, path, type_ in (
+        ("Demo Checking", CHECKING, "checking"),
+        ("PLAN-1", PLAN, "savings"),
+    ):
+        resp = client.post(
+            f"/connections/{cid}/map",
+            json={
+                "external_id": external_id,
+                "create": {"name": external_id, "type": type_, "path": path},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+    harness.sync(cid)
+    return cid, None
+
+
+class TestRecords:
+    """A5 and A8: what a merge holds and what it refuses."""
+
+    def _merged(self, harness: FeedHarness) -> tuple[str, dict[str, Any], str]:
+        cid, a, b, pays = _two_checks(harness)
+        client = harness.client
+        rows = [_row("c1", 4, "120.00", "CONTRIBUTION"), _row("c2", 2, "180.00", "CONTRIBUTION")]
+        harness.use_payload(_payload(pays, rows, "300.00"))
+        harness.sync(cid)
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        made = client.post(
+            "/merges",
+            json={
+                "entries": [{"transaction_id": a}, {"transaction_id": b}],
+                "row_ids": [r["transaction_id"] for r in item["rows"]],
+            },
+        )
+        assert made.status_code == 200, made.text
+        return cid, made.json(), a
+
+    def test_many_to_many_shows_on_its_latest_rows_date(self, harness: FeedHarness) -> None:
+        _, made, _ = self._merged(harness)
+        assert made["date"] == (now().date() - timedelta(days=2)).isoformat()
+        assert len(made["rows"]) == 2 and len(made["entries"]) == 2
+        assert _balance(harness.client) == D("300.00")
+
+    def test_a_record_and_a_merged_split_refuse_what_would_strand_the_merge(
+        self, harness: FeedHarness
+    ) -> None:
+        _, made, a = self._merged(harness)
+        client = harness.client
+        record = made["rows"][0]["transaction_id"]
+        a = _head(a)
+        for resp in (
+            client.post(f"/transactions/{record}/void", json={"reason": "other", "note": "x"}),
+            client.patch(f"/transactions/{record}", json={"category": "income.salary"}),
+            client.delete(f"/transactions/{a}/split"),
+        ):
+            assert resp.status_code == 422, resp.text
+            assert "unmerge" in resp.json()["detail"].lower(), resp.text
+
+    def test_a_reconciliation_between_the_two_dates_is_allowed(self, harness: FeedHarness) -> None:
+        pays = [_row("reg", 10, "700.00", PAYROLL), _row("bonus", 10, "1400.00", PAYROLL)]
+        cid, _ = _connect_savings(harness, pays)
+        client = harness.client
+        rows = sorted(
+            (r for r in _live(client, CHECKING) if r["payee"] == PAYROLL),
+            key=lambda r: D(r["amount"]),
+        )
+        entries = [
+            _split(client, rows[0]["id"], "-100.00"),
+            _split(client, rows[1]["id"], "-200.00"),
+        ]
+        harness.use_payload(
+            multi_payload_of(
+                [
+                    account_of(pays, account_id="Demo Checking", balance="2500.00"),
+                    account_of(
+                        [_row("c", 1, "300.00", "CONTRIBUTION")],
+                        account_id="PLAN-1",
+                        balance="300.00",
+                    ),
+                ]
+            )
+        )
+        harness.sync(cid)
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        made = client.post(
+            "/merges",
+            json={
+                "entries": [{"transaction_id": e} for e in entries],
+                "row_ids": [item["rows"][0]["transaction_id"]],
+            },
+        )
+        assert made.status_code == 200, made.text
+        plan = next(x for x in client.get("/accounts").json() if x["path"] == PLAN)
+        resp = client.post(
+            f"/accounts/{plan['id']}/reconcile",
+            json={
+                "as_of": (now().date() - timedelta(days=6)).isoformat(),
+                "statement_balance": "0.00",
+            },
+        )
+        # Nothing about a merge holds a reconcile back (decision 215).
+        assert resp.status_code == 200, resp.text
+        resp = client.post(
+            f"/accounts/{plan['id']}/reconcile",
+            json={"as_of": now().date().isoformat(), "statement_balance": "300.00"},
+        )
+        assert resp.status_code in (200, 201), resp.text
+
+    def test_the_old_events_still_announce_a_one_to_one_match(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        """A11: transaction.split_backing_added stays emitted beside
+        merge.created for a one-to-one settlement, for one release."""
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        harness.sync(cid)
+        with migrated_engine.connect() as conn:
+            types = sorted(
+                t
+                for (t,) in conn.execute(
+                    text(
+                        "SELECT type FROM events WHERE type IN "
+                        "('merge.created', 'transaction.split_backing_added')"
+                    )
+                )
+            )
+        assert types == ["merge.created", "transaction.split_backing_added"]
+
+
+class TestPurges:
+    def test_deleting_the_destination_unmerges_first(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        from purser.admin import account_delete
+        from purser.models import Account
+
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        assert harness.sync(cid)["split_backing_attached"] == 1
+        with purser.db.get_sessionmaker()() as session:
+            plan = session.query(Account).filter(Account.path == PLAN).one()
+            account_delete.execute_delete(session, plan, actor_token_id=None)
+            session.commit()
+        with migrated_engine.connect() as conn:
+            assert conn.execute(text("SELECT COUNT(*) FROM merges")).scalar() == 0
+            clearing = conn.execute(
+                text(
+                    "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN accounts a ON "
+                    "a.id = p.account_id JOIN transactions t ON t.id = p.transaction_id "
+                    "WHERE a.path = 'equity.split_clearing' AND t.status IN ('pending','posted')"
+                )
+            ).scalar()
+        assert D(clearing) == 0
+        # The checking account's balance (its register keeps the reversals
+        # whose replacements went with the deleted account, as before #1042).
+        checking = next(
+            a
+            for a in harness.client.get("/accounts", params={"include_balances": True}).json()
+            if a["path"] == CHECKING
+        )
+        assert D(checking["balance"]) == D("2500.00")
+
+
+class TestConcurrency:
+    """A10: the account first, then the splits, the rows, the card."""
+
+    def test_two_merges_of_one_row_queue_and_the_second_is_refused(
+        self, harness: FeedHarness
+    ) -> None:
+        import threading
+
+        from purser import merges
+
+        cid, a, b, pays = _two_checks(harness)
+        harness.use_payload(_payload(pays, [_row("c", 1, "300.00", "CONTRIBUTION")], "300.00"))
+        harness.sync(cid)
+        (item,) = harness.client.get("/merges", params={"account": PLAN}).json()
+        row_id = item["rows"][0]["transaction_id"]
+        refs = [merges.EntryRef(uuid.UUID(a)), merges.EntryRef(uuid.UUID(b))]
+        first = purser.db.get_sessionmaker()()
+        merges.merge(first, entries=refs, row_ids=[uuid.UUID(row_id)], token=None)
+        outcome: dict[str, Any] = {}
+
+        def second() -> None:
+            with purser.db.get_sessionmaker()() as session:
+                try:
+                    merges.merge(
+                        session,
+                        entries=refs,
+                        row_ids=[uuid.UUID(row_id)],
+                        token=None,
+                    )
+                    session.commit()
+                    outcome["ok"] = True
+                except Exception as exc:  # recorded for the assertion
+                    outcome["error"] = str(exc)
+                    session.rollback()
+
+        thread = threading.Thread(target=second)
+        thread.start()
+        thread.join(timeout=1.5)
+        assert thread.is_alive()  # waiting for the account the first holds
+        # The automatic pass never waits for a person: it skips the account.
+        with purser.db.get_sessionmaker()() as session:
+            from purser import split_backing
+
+            assert split_backing.settle_arrivals(session) == 0
+            session.rollback()
+        first.commit()
+        first.close()
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert "ok" not in outcome and "error" in outcome, outcome
+
+
+class TestPurgeAndReplay:
+    def test_a_feed_purge_unmerges_and_the_replay_merges_again(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        """A8: the feed purge of the destination unmerges the merge whose
+        record it deletes; replaying the archive brings the row back by its
+        bank identity and the merge is made again."""
+        from purser.admin import feed_repair
+        from purser.models import Account, Merge
+
+        cid, a, b, pays = _two_checks(harness)
+        client = harness.client
+        harness.use_payload(_payload(pays, [_row("c", 1, "300.00", "CONTRIBUTION")], "300.00"))
+        harness.sync(cid)
+        (item,) = client.get("/merges", params={"account": PLAN}).json()
+        made = client.post(
+            "/merges",
+            json={
+                "entries": [{"transaction_id": a}, {"transaction_id": b}],
+                "row_ids": [item["rows"][0]["transaction_id"]],
+            },
+        )
+        assert made.status_code == 200, made.text
+        with purser.db.get_sessionmaker()() as session:
+            plan = session.query(Account).filter(Account.path == PLAN).one()
+            feed_repair.execute_purge(
+                session, plan, since=None, actor_token_id=None, include_corrections=True
+            )
+            session.commit()
+            first = session.get(Merge, uuid.UUID(made.json()["merge_id"]))
+            assert first is not None and first.unmerge_reason == "purge"
+        assert _balance(client) == D("300.00")  # the two entries wait again
+        with purser.db.get_sessionmaker()() as session:
+            connection, fetch_ids = feed_repair.replay_plan(session, cid, None)
+            totals = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
+        assert totals.get("merges_remade") == 1, totals
+        (record,) = [r for r in _register(client) if r["merge"]]
+        assert len(record["merge"]["covers"]) == 2
+        assert _balance(client) == D("300.00")
+        del connection
+
+
+class TestRecheck:
+    def test_a_transfer_counterpart_arriving_later_takes_the_match_back(
+        self, harness: FeedHarness
+    ) -> None:
+        """For 7 days after an automatic match, a row that turns out to be
+        one side of a transfer is unmerged exactly and offered as a card,
+        never matched on its own again."""
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-600.00"])
+        client = harness.client
+        harness.use_payload(_payload(pays, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        assert harness.sync(cid)["split_backing_attached"] == 1
+        # Checking's side of a 600.00 move to the plan arrives a sync later.
+        later = [*pays, _row("t", 1, "-600.00", "MOVE TO PLAN")]
+        harness.use_payload(_payload(later, [_row("c", 1, "600.00", "CONTRIBUTION")], "600.00"))
+        result = harness.sync(cid)
+        assert result.get("split_backing_attached", 0) == 0
+        (card,) = _cards(client, "open")
+        assert card["draft"]["taken_back"] is True
+        assert [r for r in _register(client) if r["merge"]] == []
+        assert harness.sync(cid).get("split_backing_attached", 0) == 0

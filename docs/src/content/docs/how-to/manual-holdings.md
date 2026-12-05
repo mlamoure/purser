@@ -347,6 +347,59 @@ weekends between a Friday trade and a Monday bank row. After a sale of every
 share, the position still shows a zero-share line worth the cash until the
 cash date. `unrealized_gain` covers the shares only.
 
+## Pay held for a purchase plan
+
+In an employee stock purchase plan, each paycheck holds back a contribution,
+but the money reaches the plan account only on the purchase date, when it
+buys shares. Booked into the plan account's cash as it is held back, it makes
+that cash disagree with the plan's statement by exactly the money waiting, and
+a cash reconciliation would propose an adjustment that takes it away. Keep
+the waiting money in an account of its own instead:
+
+1. **Create an account for it**, of type `cash`, for example "Plan
+   contributions" at `assets.plan-contributions`. It has no bank feed: its
+   balance is what the employer holds for the next purchase.
+2. **Split each paycheck** with an account line for the contribution (see
+   [Split a transaction](../split-transactions/)). A paycheck that deposits
+   1500.00 after holding back 500.00 is split into `income.salary` 2000.00
+   and `[assets.plan-contributions]` -500.00.
+3. **On the purchase date**, move the money and buy with it:
+   - a transfer of the purchase amount from `assets.plan-contributions` to
+     the plan account, dated the purchase date (in the register, or
+     `POST /transactions/transfer`);
+   - the buy, with `funded_from: "cash"` (`funded_from="cash"` on
+     `record_buy`), so its cost comes out of the cash the transfer brought.
+
+For two contributions of 500.00 and a purchase of 10 shares at 100.00:
+
+```bash
+curl -X POST https://purser.example.com/transactions/transfer \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"from_account": "assets.plan-contributions", "to_account": "assets.plan",
+       "amount": "1000.00", "date": "2026-07-05", "status": "posted"}'
+
+curl -X POST https://purser.example.com/positions/<position id>/events \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"kind": "buy", "occurred_on": "2026-07-05", "quantity": "10",
+       "price": "100.00", "funded_from": "cash"}'
+```
+
+The transfer and the buy cancel in the plan account's cash, so it matches the
+plan's statement before the purchase and after it, and a cash reconciliation
+(`"component": "cash"`, see
+[Reconcile an account](../reconcile-an-account/)) posts no adjustment. The
+contributions account goes back to zero, or to what is already held for the
+next purchase. If the plan's statement shows the contributions it holds, you
+can reconcile that account to it too.
+
+Net worth counts each contribution from its paycheck on, as the
+contributions account's balance. On the purchase date the money becomes
+shares: bought at the market price, net worth does not move. A plan that buys
+below the market price gives you shares worth more than they cost, and net
+worth rises by the difference on that date, as the position's unrealized gain.
+
 ## Check a cash sweep's balance
 
 Some plan accounts reach SimpleFIN as a cash sweep: the feed's balance is the
@@ -458,6 +511,19 @@ scope; `GET /prices/symbols`) covers what a provider's own spelling cannot:
   never sent to a provider. Use it for a plan-only fund or a ticker no
   provider carries, so the daily job does not ask for it; enter its closes
   by hand as below.
+- **Also remove the prices already fetched for it** (shown with the box
+  above; `DELETE /prices/symbols/{symbol}/provider-closes`, write scope):
+  deletes every close a provider stored for the symbol, say a listed
+  security's that shares the ticker of a holding you price by hand. The
+  closes you entered stay, and the holding is valued from them again.
+  Without **Don't fetch prices for this symbol** the next fetch asks the
+  provider for the symbol again, which is how a corrected ticker gets fresh
+  closes.
+
+The page shows when the daily job runs next only when the process serving it
+runs the scheduler. With `PURSER_DISABLE_SCHEDULER` (an API process beside a
+separate `purser worker`) the worker still runs the daily fetch, but the API
+process cannot see the worker's schedule, so no next run is shown.
 
 ## Price a plan-only fund
 

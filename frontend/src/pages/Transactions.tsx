@@ -8,6 +8,7 @@ import { categoriesQuery, accountNamesQuery, usePathNames } from "../lib/names";
 import { acrossAccountsRow } from "../lib/transfers";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
+import { Explainer } from "../components/Tooltip";
 import { Button, Card, Input } from "../components/ui";
 import { PageHeader } from "../components/PageHeader";
 import { QueryState } from "../components/QueryState";
@@ -284,22 +285,23 @@ export default function Transactions() {
               onChange={(e) => update({ end: e.target.value })}
             />
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            aria-pressed={reviewOnly}
-            title="A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted"
-            className={cn(reviewOnly && "border-primary bg-primary/10")}
-            onClick={() => update({ needs_review: reviewOnly ? "" : "true" })}
-          >
-            Needs review
-            {reviews > 0 && (
-              <span className="rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning">
-                {reviews}
-                <span className="sr-only"> rows</span>
-              </span>
-            )}
-          </Button>
+          <Explainer name="Needs review" body="A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted.">
+            <Button
+              type="button"
+              variant="outline"
+              aria-pressed={reviewOnly}
+              className={cn(reviewOnly && "border-primary bg-primary/10")}
+              onClick={() => update({ needs_review: reviewOnly ? "" : "true" })}
+            >
+              Needs review
+              {reviews > 0 && (
+                <span className="rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning">
+                  {reviews}
+                  <span className="sr-only"> rows</span>
+                </span>
+              )}
+            </Button>
+          </Explainer>
           <Button
             type="button"
             aria-expanded={adding}

@@ -149,16 +149,16 @@ class TestConfigApi:
         assert resp.json()["values"]["session_ttl_days"] == default
         assert resp.json()["overridden"] == []
 
-    def test_transfer_auto_link_round_trip(self, admin_client: TestClient) -> None:
-        assert admin_client.get("/config").json()["values"]["transfer_auto_link"] is True
-        resp = admin_client.put("/config", json={"transfer_auto_link": False})
+    def test_auto_match_round_trip(self, admin_client: TestClient) -> None:
+        assert admin_client.get("/config").json()["values"]["auto_match"] == "when_certain"
+        resp = admin_client.put("/config", json={"auto_match": "recommend"})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["values"]["transfer_auto_link"] is False
-        assert "transfer_auto_link" in resp.json()["overridden"]
+        assert resp.json()["values"]["auto_match"] == "recommend"
+        assert "auto_match" in resp.json()["overridden"]
         # Non-nullable: null means "use DELETE to reset".
-        assert admin_client.put("/config", json={"transfer_auto_link": None}).status_code == 422
-        reset = admin_client.delete("/config/transfer_auto_link")
-        assert reset.json()["values"]["transfer_auto_link"] is True
+        assert admin_client.put("/config", json={"auto_match": None}).status_code == 422
+        reset = admin_client.delete("/config/auto_match")
+        assert reset.json()["values"]["auto_match"] == "when_certain"
 
     def test_delete_unknown_key_404(self, admin_client: TestClient) -> None:
         assert admin_client.delete("/config/database_url").status_code == 404

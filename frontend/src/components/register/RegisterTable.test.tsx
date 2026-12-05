@@ -34,7 +34,6 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   money_put_in: false,
   starting_balance: false,
   opening_balance: false,
-  opening_cash: false,
   created_at: "2026-11-12T12:00:00Z",
   ...over,
 });

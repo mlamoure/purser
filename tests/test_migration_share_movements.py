@@ -1,8 +1,11 @@
 """Migration 0087 (issue #688 slice 2): share movements append-only with
 their sign and cancellation shapes, the opening cash table, the Plaid Item's
 history-pull columns (backfilled from the link's time), and a downgrade that
-refuses while a movement or an opening cash exists. Runs against a scratch
-database in the session's Postgres container."""
+refuses while a movement or an opening cash exists. Migration 0095 (decision
+193): a cancellation recorded as Plaid states it, and a downgrade that
+refuses while one is stored. Migration 0096 (decision 194) drops the opening
+cash table. Runs against a scratch database in the
+session's Postgres container."""
 
 import os
 from collections.abc import Iterator
@@ -192,3 +195,36 @@ def test_history_pull_backfilled_and_the_downgrade_guard(
     command.downgrade(cfg, "0086")
     command.upgrade(cfg, "0087")
     assert _run(engine, "SELECT count(*) FROM share_movements") == 0
+
+
+def test_0095_records_a_cancellation_as_stated(scratch_db: tuple[Config, sa.Engine]) -> None:
+    cfg, engine = scratch_db
+    command.upgrade(cfg, "0095")
+    _connection, fetch, account = _world(engine)
+    move = (
+        "INSERT INTO share_movements (account_id, kind, occurred_on, posted_on, symbol,"
+        " quantity, cancels_ref, source, identity_hash, cash_identity, raw_fetch_id) VALUES"
+        " (:a, :k, current_date, current_date, 'AAAX', :q, :c, 'plaid', md5(random()::text),"
+        " md5(random()::text), :f) RETURNING id"
+    )
+    _run(engine, move, a=account, k="buy", q="3", c=None, f=fetch)
+    # Any quantity Plaid states, naming a Plaid row or none; twice is two rows.
+    _run(engine, move, a=account, k="cancel", q="3", c="itx-b", f=fetch)
+    _run(engine, move, a=account, k="cancel", q="0", c=None, f=fetch)
+    _run(engine, move, a=account, k="cancel", q="-3", c="itx-b", f=fetch)
+    assert _run(engine, "SELECT to_regclass('share_movement_resolutions')") is None
+    with pytest.raises(sa.exc.DBAPIError, match="a cancellation is stored"):
+        command.downgrade(cfg, "0094")
+    _run(engine, "DELETE FROM share_movements WHERE kind = 'cancel'")
+    command.downgrade(cfg, "0094")
+    assert _run(engine, "SELECT count(*) FROM share_movements WHERE review IS NULL") == 1
+    command.upgrade(cfg, "0095")
+
+
+def test_0096_drops_the_opening_cash_table(scratch_db: tuple[Config, sa.Engine]) -> None:
+    cfg, engine = scratch_db
+    command.upgrade(cfg, "0096")
+    assert _run(engine, "SELECT to_regclass('brokerage_opening_cash')") is None
+    command.downgrade(cfg, "0095")
+    assert _run(engine, "SELECT count(*) FROM brokerage_opening_cash") == 0
+    command.upgrade(cfg, "0096")

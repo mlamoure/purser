@@ -309,25 +309,13 @@ class PlaidItem(Base):
     billed_products: Mapped[list[str] | None] = mapped_column(ARRAY(TEXT))
     # The accounts Purser last knew for the Item: account_id, name, mask,
     # type, subtype, currency, balance_date (ISO). The duplicate-login check
-    # compares them; a sync that gets no account list from Plaid carries them.
+    # compares them.
     accounts: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")
     )
     consent_expires_at: Mapped[datetime | None]
     linked_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
     removed_at: Mapped[datetime | None]
-    # Slice 2 (migration 0087): every sync asks for the whole 24-month window
-    # of investment transactions until this moment (seven days after linking,
-    # or after an account of the Item is mapped); afterwards the overlap
-    # behind ``transactions_through``, the bundle time of the last whole
-    # answer. A polling policy, never a statement that history is whole.
-    history_pull_until: Mapped[datetime] = mapped_column(
-        server_default=text("now() + interval '7 days'")
-    )
-    transactions_through: Mapped[datetime | None]
-    # Back-off after answers that were not whole (#688 slice 2).
-    history_partial_count: Mapped[int] = mapped_column(server_default=text("0"))
-    history_retry_after: Mapped[datetime | None]
 
 
 class PlaidLinkSession(Base):
@@ -505,28 +493,59 @@ class Schedule(Base):
     # counts — it is still due), else the next rrule occurrence. Refreshed by
     # materialization and by every instance edit (#231).
     next_due: Mapped[date | None]
-    # Stored, never enacted (DESIGN §11): what the auto-confirm rule below is not.
+    # Stored, never enacted (DESIGN §11): amount_match and the household's
+    # auto_match decide what happens instead.
     autopost_policy: Mapped[str] = mapped_column(server_default="wait_for_match")
-    # What the matcher does when a bank row arrives for an occurrence whose
-    # amount or date is an estimate (#705, decision 142): ask (propose it for
-    # review), within (confirm when the difference is within the amount or the
-    # percent of the scheduled amount) or any (confirm whatever the amount);
-    # the date must be within auto_confirm_days. CHECK-enforced: within needs a
-    # tolerance, the others carry none.
-    auto_confirm: Mapped[str] = mapped_column(server_default="ask")
-    auto_confirm_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
-    auto_confirm_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
-    auto_confirm_days: Mapped[int] = mapped_column(SmallInteger, server_default="3")
-    # A fixed amount that posts at a new price (#715, decision 146): alert
-    # (match it; once the new amount repeats, a price_change suggestion),
-    # ask (propose the match for review) or ignore (match it silently).
-    on_price_change: Mapped[str] = mapped_column(server_default="alert")
+    # How far a bank row may differ from an occurrence whose amount is an
+    # estimate for the match to be certain (#705, decisions 142 and 186):
+    # exact (the same amount), within (the amount or the percent of the
+    # scheduled amount) or any; the date within match_days. Whether a certain
+    # match settles on its own is the household's auto_match. CHECK-enforced:
+    # within needs a tolerance, the others carry none.
+    amount_match: Mapped[str] = mapped_column(server_default="exact")
+    within_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    within_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    match_days: Mapped[int] = mapped_column(SmallInteger, server_default="3")
     source: Mapped[str]
     status: Mapped[str] = mapped_column(server_default="active")
     ended_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
+    # What a settled occurrence's bank row is split into (#1079, decision
+    # 189), and where a differing bank amount goes: line | category | ask;
+    # ``difference_account_id`` is the line's target (line; NULL = the
+    # largest line in the row's direction) or the category (category).
+    on_difference: Mapped[str] = mapped_column(server_default="line")
+    difference_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL")
+    )
+
     payee: Mapped["Payee | None"] = relationship()
+    lines: Mapped[list["ScheduleLine"]] = relationship(
+        order_by="ScheduleLine.position", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class ScheduleLine(Base):
+    """One split line of a schedule (#1079, decision 189): a category or
+    another real account (``account_id``; NULL once that account was
+    deleted), its amount in the flat form's sign, and a memo, encrypted like
+    every narrative field."""
+
+    __tablename__ = "schedule_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    schedule_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("schedules.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(SmallInteger)
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL")
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4))
+    memo: Mapped[str | None] = mapped_column("memo_enc", EncryptedText)
+
+    account: Mapped["Account | None"] = relationship()
 
 
 class Suggestion(Base):
@@ -583,8 +602,8 @@ class Payee(Base):
     name_bidx: Mapped[str]
     # Payee ALIASING (#174, decision 46): a retroactive `rename` rule points
     # this payee at the friendly one. Reads resolve through the chain and
-    # payee_memory aggregates over the resolved id, so consolidation
-    # strengthens memory retroactively — where re-pointing
+    # payee_memory reads the whole alias group, so consolidation reaches
+    # memory retroactively — where re-pointing
     # transactions.payee_id could not, migration 0005 having made that column
     # immutable on posted rows. Reversible: clear it.
     merged_into_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
@@ -673,6 +692,99 @@ class TransactionVoid(Base):
     # voided pending's identity: the posted row (it counts; restored_at is
     # when, restored_by None).
     posted_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
+
+
+class Merge(Base):
+    """A merge (#1042, decision 185, migration 0089): a set of split entries
+    — ``[Account]`` lines of splits, each a leg on ``account_id`` — settled
+    by a set of that account's bank rows with an equal total
+    (``kind = feed_rows``), or entries a person kept as they are because the
+    feed will not send their row (``kind = kept``, no rows, no ledger
+    change). A settled entry's leg and each row's category leg sit on
+    ``equity.split_clearing``, so the destination's postings are the bank's
+    rows on the bank's dates (``purser.merges``). Live while ``unmerged_at``
+    is None; an unmerge keeps the record."""
+
+    __tablename__ = "merges"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    kind: Mapped[str]  # feed_rows | kept
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    # Settled at import on its own (an exact, unique one-to-one match).
+    automatic: Mapped[bool] = mapped_column(server_default=text("false"))
+    # Written by migration 0089 from a split line's backing rows (decision 180).
+    converted: Mapped[bool] = mapped_column(server_default=text("false"))
+    suggestion_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("suggestions.id", ondelete="SET NULL")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("api_tokens.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    unmerged_at: Mapped[datetime | None]
+    unmerged_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("api_tokens.id", ondelete="SET NULL")
+    )
+    unmerge_reason: Mapped[str | None]
+
+    entries: Mapped[list["MergeEntry"]] = relationship(
+        back_populates="merge", order_by="MergeEntry.position"
+    )
+    rows: Mapped[list["MergeRow"]] = relationship(
+        back_populates="merge", order_by="MergeRow.position"
+    )
+
+
+class MergeEntry(Base):
+    """One split entry a merge settles or keeps: the split's correction root
+    (the identity a re-split keeps), the leg it books on the merge's account,
+    and the line's memo, by which a settled leg on ``equity.split_clearing``
+    is shown again as its ``[Account]`` line. ``starting_posted`` /
+    ``starting_pending`` are what the merge took out of the account's
+    starting balance's stored sums (decision 174's move), put back by an
+    unmerge."""
+
+    __tablename__ = "merge_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    merge_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("merges.id", ondelete="CASCADE"))
+    split_root: Mapped[uuid.UUID] = mapped_column(ForeignKey("transactions.id", ondelete="CASCADE"))
+    position: Mapped[int] = mapped_column(SmallInteger)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4))
+    memo: Mapped[str | None] = mapped_column("memo_enc", EncryptedText)
+    starting_posted: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    starting_pending: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+
+    merge: Mapped[Merge] = relationship(back_populates="entries")
+
+
+class MergeRow(Base):
+    """One bank row a merge's entries are settled by: its correction root
+    (a pending's posted successor takes its place), its bank identity (a
+    purge and replay re-merge by it), its leg on the account, and the
+    category it had, which an unmerge gives back."""
+
+    __tablename__ = "merge_rows"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    merge_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("merges.id", ondelete="CASCADE"))
+    row_root: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL")
+    )
+    position: Mapped[int] = mapped_column(SmallInteger)
+    bank_key: Mapped[str]
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4))
+    prior_category_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL")
+    )
+
+    merge: Mapped[Merge] = relationship(back_populates="rows")
 
 
 class Posting(Base):
@@ -987,21 +1099,6 @@ class SecuritySetting(Base):
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
-class Valuation(Base):
-    __tablename__ = "valuations"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=text("gen_random_uuid()")
-    )
-    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
-    as_of: Mapped[date]
-    value: Mapped[Decimal] = mapped_column(Numeric(20, 4))
-    source: Mapped[str]
-    # When the row was recorded: clock_timestamp(), not now(), so two rows
-    # written in one transaction keep their order (#565).
-    created_at: Mapped[datetime] = mapped_column(server_default=text("clock_timestamp()"))
-
-
 class NetWorthDaily(Base):
     __tablename__ = "net_worth_daily"
 
@@ -1062,7 +1159,8 @@ class Match(Base):
     # When the match was confirmed or rejected (#705); NULL while proposed and
     # on rows decided before migration 0066.
     decided_at: Mapped[datetime | None]
-    # The schedule rule that confirmed it (within | any, decision 142); NULL
+    # The schedule amount match that settled it (exact | within | any,
+    # decisions 142 and 186); NULL
     # for the matcher's certain tier and for a person's confirm.
     auto_rule: Mapped[str | None]
     # Why the matcher proposed instead of confirming (estimate | ambiguous |
@@ -1152,10 +1250,6 @@ class Account(Base):
     # /accounts listing; closed_at makes it read-only (no new postings).
     hidden_at: Mapped[datetime | None]
     closed_at: Mapped[datetime | None]
-    # Latest reconciled date (issue #268, decision 61): a marker kept under the
-    # account row lock with account_reconciliations. Never shown without the
-    # live in-balance check of that reconciliation (purser.reconciliation).
-    reconciled_through: Mapped[date | None]
     # A loan secured by a hand-valued asset (a mortgage on a house, a car
     # loan; #567): the asset's equity is its value plus the loans pointing at
     # it (ledger sign). Loans only, pointing at a property account (service).
@@ -1164,7 +1258,9 @@ class Account(Base):
 
 
 class AccountReconciliation(Base):
-    """One "the statement said X on D" claim per account and date (#268).
+    """One reconcile: "the statement said X on D" (#268, decision 215). A plain
+    record, never re-checked: the same date may be reconciled again, each
+    time posting the difference that remains.
 
     ``target_balance`` and ``adjustment`` are in ledger sign; the adjustment is
     what Purser posted to reach the target (0 = the ledger already matched, and
@@ -1232,10 +1328,10 @@ class ShareMovement(Base):
     """APPEND-ONLY (trigger-enforced): one share movement a provider states
     (#688 slice 2, migration 0087): Plaid's investment transactions. Not a
     ``position_events`` row: those belong to accounts whose holdings are
-    entered in Purser (decision 88). A cancellation is a new row naming the
-    movement it cancels (``cancels_id``), its quantity the negation of that
-    movement's, so the two sum to nothing; an unresolved one names none and
-    moves nothing (``review = 'unresolved_cancel'``). ``quantity`` is signed
+    entered in Purser (decision 88). A cancellation is a new row, recorded as
+    Plaid states it (decision 193): the quantity Plaid states (0 when none)
+    and ``cancels_ref``, the Plaid id of the row it cancels, which a reader
+    finds by its identity on the same account. ``quantity`` is signed
     (a buy positive, a sale negative); ``amount`` is the provider's cash
     amount in the account's ledger sign, as stated (fees separate);
     ``security_ref`` the provider's security id, an external id."""
@@ -1264,71 +1360,11 @@ class ShareMovement(Base):
     # a purge would cut: a cash row that lands later, or is purged and
     # replayed, is still found.
     cash_identity: Mapped[str]
-    cancels_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("share_movements.id"))
-    review: Mapped[str | None]
+    cancels_ref: Mapped[str | None]
     source: Mapped[str]
     identity_hash: Mapped[str]
     raw_fetch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("raw_fetches.id"))
     created_at: Mapped[datetime] = mapped_column(server_default=text("clock_timestamp()"))
-
-
-class ShareMovementResolution(Base):
-    """APPEND-ONLY: a person's resolution of a share movement held for
-    review (#688 slice 2): ``cancels`` (an unresolved cancellation names the
-    movement it cancels), ``cash_only`` (it cancels none: its cash row
-    imports as stated) or ``acknowledged`` (an adjustment with no type or no
-    security, or a trade whose cash sign disagrees with its type, seen)."""
-
-    __tablename__ = "share_movement_resolutions"
-
-    id: Mapped[uuid.UUID] = mapped_column(
-        primary_key=True, server_default=text("gen_random_uuid()")
-    )
-    movement_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("share_movements.id", ondelete="CASCADE")
-    )
-    action: Mapped[str]
-    cancels_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("share_movements.id", ondelete="CASCADE")
-    )
-    # The resolution this one replaces (a person changed their mind); the
-    # current one is the head of the chain.
-    supersedes_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("share_movement_resolutions.id", ondelete="CASCADE")
-    )
-    note: Mapped[str | None] = mapped_column("note_enc", EncryptedText)
-    actor_token_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
-    created_at: Mapped[datetime] = mapped_column(server_default=text("clock_timestamp()"))
-
-
-class BrokerageOpeningCash(Base):
-    """A feed-holdings brokerage account's cash before its first delivered
-    row (#688 slice 2, migration 0087): the broker's cash on
-    ``balance_date`` (``target_cash`` = ``reported`` - ``holdings_value``,
-    agreeing with the provider's reported cash) less every row dated on or
-    before that day. ``transaction_id`` is the system entry against
-    ``equity.opening_balances`` (None while it is zero and nothing was ever
-    posted); ``amount`` what it says now."""
-
-    __tablename__ = "brokerage_opening_cash"
-
-    account_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
-    )
-    transaction_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("transactions.id", ondelete="SET NULL")
-    )
-    raw_fetch_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("raw_fetches.id"))
-    # ``broker`` (the true-up's trusted figure) or ``ledger`` (Purser's own
-    # cash on B before the rows landed: no trusted figure, true-up off).
-    anchor: Mapped[str]
-    balance_date: Mapped[date]
-    reported: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
-    holdings_value: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
-    target_cash: Mapped[Decimal] = mapped_column(Numeric(20, 4))
-    amount: Mapped[Decimal] = mapped_column(Numeric(20, 4))
-    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
 class BrokerageTrueUp(Base):
@@ -1357,16 +1393,18 @@ class AiCategoryAsk(Base):
     """One answer the AI provider gave about one transaction's category
     (#776, decision 161). The automatic categorization pass reads it two
     ways: a row already asked with the current ``provider`` and ``model`` is
-    not sent again, and the ``auto`` rows of a ledger day are that day's
-    count against ``ai_daily_limit``. ``trigger`` is ``auto`` (the pass) or
-    ``request`` (a person or an agent asked about chosen rows, which the
-    limit does not cover). ``outcome``: ``applied``, ``unchanged`` (the
-    answer was the category the row already had), ``below_confidence``,
-    ``no_answer`` (unparseable or outside the offered list) or ``refused``
-    (currency, "not a transfer", a row that changed meanwhile). A provider
-    failure is not an answer and writes no row. ``suggested_path`` is the
-    offered entry the model chose (a category path, or ``[account.path]``).
-    No payee, description or amount is stored here."""
+    not sent again (dry runs aside), and the ``counted`` rows of a ledger day
+    are that day's count against ``ai_daily_limit``. ``trigger`` is ``auto``
+    (the pass, always counted) or ``request`` (a person or an agent asked
+    about chosen rows; counted when an API token asked, #876). ``dry_run``:
+    a dry run, whose answer was not applied (``outcome`` is what it would
+    have been). ``outcome``: ``applied``, ``unchanged`` (the answer was the
+    category the row already had), ``below_confidence``, ``no_answer``
+    (unparseable or outside the offered list) or ``refused`` (currency, "not
+    a transfer", a row that changed meanwhile). A provider failure is not an
+    answer and writes no row. ``suggested_path`` is the offered entry the
+    model chose (a category path, or ``[account.path]``). No payee,
+    description or amount is stored here."""
 
     __tablename__ = "ai_category_asks"
 
@@ -1384,6 +1422,8 @@ class AiCategoryAsk(Base):
     outcome: Mapped[str]
     suggested_path: Mapped[str | None]
     confidence: Mapped[float | None]
+    counted: Mapped[bool] = mapped_column(server_default=text("false"))
+    dry_run: Mapped[bool] = mapped_column(server_default=text("false"))
 
 
 class AccountStartingBalance(Base):
@@ -1484,7 +1524,7 @@ class Rule(Base):
     pair_account_a: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     pair_account_b: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     # transfer_link only (migration 0029, decision 66): how many days apart the
-    # pair's two legs may post; NULL is the global TRANSFER_WINDOW_DAYS.
+    # pair's two legs may post; NULL is the household transfer window (195).
     # rules_window_shape keeps it NULL on other types and within 0..14.
     window_days: Mapped[int | None]
     # transfer_link only (migration 0030, decision 67): the declared pair links

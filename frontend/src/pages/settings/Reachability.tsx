@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { QueryState } from "../../components/QueryState";
-import { Badge, Card, CardTitle } from "../../components/ui";
+import { Card, CardTitle } from "../../components/ui";
 import { CopyButton } from "../wizard/CopyButton";
 
 type Network = components["schemas"]["NetworkOut"];
@@ -19,16 +19,6 @@ export const networkQuery = queryOptions({
     return data!;
   },
 });
-
-/** The port agents use, for the switch steps: the public URL's own. */
-function portOf(url: string): string {
-  try {
-    const u = new URL(url);
-    return u.port || (u.protocol === "https:" ? "443" : "80");
-  } catch {
-    return "8000";
-  }
-}
 
 function hostOf(requestHost: string): string {
   return requestHost.startsWith("[")
@@ -80,9 +70,6 @@ const ENV_FILE = (
     on
   </>
 );
-
-const PLAIN_HTTP =
-  "On the home network the admin password and agent tokens travel unencrypted (plain HTTP), so do this only on a network you trust.";
 
 function Mode({ net }: { net: Network }) {
   switch (net.reach) {
@@ -323,113 +310,22 @@ function ProxyChecks({ net }: { net: Network }) {
   );
 }
 
-function Way({
-  title,
-  current,
-  summary,
-  children,
-}: {
-  title: string;
-  current: boolean;
-  summary: ReactNode;
-  children: ReactNode;
-}) {
+/** Where this is changed: where Purser is installed, which the docs cover
+ * (#1065). Shown in every state, a mode that is not reported included. */
+function ToChange({ net }: { net: Network }) {
   return (
-    <li className="space-y-1">
+    <div role="note" aria-labelledby="reach-to-change" className="space-y-1 rounded-md border border-border p-3">
+      <p id="reach-to-change" className="font-medium">
+        To change this
+      </p>
+      <p className="text-muted-foreground">It is set where Purser is installed, not on this page.</p>
       <p>
-        <strong>{title}</strong>
-        {current && (
-          <>
-            {" "}
-            <Badge variant="green">in use</Badge>
-          </>
-        )}
-      </p>
-      <p className="text-muted-foreground">{summary}</p>
-      {!current && (
-        <details className="text-muted-foreground">
-          <summary className="cursor-pointer underline">How to switch to {title.toLowerCase()}</summary>
-          <div className="mt-2 space-y-2">{children}</div>
-        </details>
-      )}
-    </li>
-  );
-}
-
-/** The three supported arrangements, the one in use marked, and for the
- * others the lines to change (#771). Only a Compose install reports a mode
- * these steps fit. */
-function Ways({ net }: { net: Network }) {
-  if (net.reach === "unknown") {
-    return (
-      <p className="text-muted-foreground">
-        How to change it depends on how this Purser is deployed. See{" "}
         <a className="underline" href={net.guide_url} target="_blank" rel="noreferrer">
-          the setup guide
-        </a>{" "}
-        for the home network and <ProxyGuide net={net}>the reverse proxy guide</ProxyGuide> for
-        HTTPS.
+          Reach Purser from other machines
+        </a>
+        {" · "}
+        <ProxyGuide net={net}>Put Purser behind a reverse proxy</ProxyGuide>
       </p>
-    );
-  }
-  // The port agents use on the home network is Purser's own, not the proxy's.
-  const port = net.reach === "reverse_proxy" ? "8000" : portOf(net.public_url);
-  const homeLines = [
-    "PURSER_BIND_ADDRESS=0.0.0.0",
-    `PURSER_PUBLIC_URL=http://<this machine's address>:${port}`,
-    "PURSER_ALLOWED_HOSTS=<this machine's address>,<its name>,<its name>.local",
-  ].join("\n");
-  const proxyLines = [
-    "PURSER_PUBLIC_URL=https://<the name the proxy serves>",
-    "PURSER_BIND_ADDRESS=127.0.0.1",
-  ].join("\n");
-  return (
-    <div className="space-y-3 border-t border-border pt-3">
-      <p className="font-medium">The three ways to reach Purser</p>
-      <ul className="space-y-4">
-        <Way
-          title="This machine only"
-          current={net.reach === "this_machine"}
-          summary="The default. Only this machine can open Purser: a browser on it, and agents installed on it."
-        >
-          <p>
-            Remove the <Code>PURSER_BIND_ADDRESS</Code>, <Code>PURSER_PUBLIC_URL</Code> and{" "}
-            <Code>PURSER_ALLOWED_HOSTS</Code> lines from {ENV_FILE}, {APPLY}.
-          </p>
-        </Way>
-        <Way
-          title="Your home network"
-          current={net.reach === "home_network"}
-          summary="Other machines at home can open Purser and connect agents to it, over plain HTTP."
-        >
-          <p>
-            Add these lines to {ENV_FILE}, {APPLY}. The command in{" "}
-            <a className="underline" href={net.guide_url} target="_blank" rel="noreferrer">
-              the setup guide
-            </a>{" "}
-            fills them in for you.
-          </p>
-          <Lines>{homeLines}</Lines>
-          <p>{PLAIN_HTTP}</p>
-        </Way>
-        <Way
-          title="A reverse proxy"
-          current={net.reach === "reverse_proxy"}
-          summary="A proxy you run (Caddy, nginx, Traefik) serves Purser over HTTPS at a name of its own. Use it to encrypt traffic at home, and for anything beyond your home network, which is yours to secure: Purser does not test or support internet-facing setups."
-        >
-          <p>
-            Purser does not obtain certificates itself. Set up the proxy first, following{" "}
-            <ProxyGuide net={net}>the reverse proxy guide</ProxyGuide>, then set these lines in{" "}
-            {ENV_FILE}, {APPLY}:
-          </p>
-          <Lines>{proxyLines}</Lines>
-          <p>
-            Then open this page through the proxy: Purser checks whether it trusts the proxy's
-            forwarded headers and shows the line to add if it does not.
-          </p>
-        </Way>
-      </ul>
-      {net.reach === "home_network" && <p className="text-muted-foreground">{PLAIN_HTTP}</p>}
     </div>
   );
 }
@@ -450,10 +346,10 @@ type Props = {
   origin?: string;
 };
 
-/** Settings -> General (#632, #771): whether Purser can be reached from this
- * machine only, from the home network or through a reverse proxy, the
- * address agents connect to, what Purser can check about the setup, and the
- * lines to change for each arrangement. Nothing here is saved by the page:
+/** Settings -> General (#632, #771, #1065): whether Purser can be reached
+ * from this machine only, from the home network or through a reverse proxy,
+ * the address agents connect to, what Purser can check about the setup, and
+ * where the docs say how to change it. Nothing here is saved by the page:
  * where the port is published and which address Purser answers to are read
  * from the deployment when Purser starts. Admin only: the route is. */
 export default function Reachability({ origin = window.location.origin }: Props) {
@@ -461,16 +357,16 @@ export default function Reachability({ origin = window.location.origin }: Props)
   return (
     <Card>
       <CardTitle>How Purser is reached</CardTitle>
-      <p className="mb-4 max-w-prose text-sm text-muted-foreground">
-        Who can open Purser and where agents connect to it. This page cannot change it: which
-        network port the machine opens and which address Purser answers to are set where Purser
-        is installed and read when it starts. Below is what is in effect, what Purser can check,
-        and the lines to change.
-      </p>
       <QueryState query={query} what="how Purser is reached">
         {(net) => (
           <div className="space-y-3 text-sm">
             <Mode net={net} />
+            {net.reach === "home_network" && (
+              <p className="text-muted-foreground">
+                The admin password and agent tokens travel unencrypted (plain HTTP) on the home
+                network, so keep it to a network you trust.
+              </p>
+            )}
             <AgentAddress net={net} />
             {net.allowed_hosts.length > 0 && (
               <p className="text-muted-foreground">
@@ -481,7 +377,7 @@ export default function Reachability({ origin = window.location.origin }: Props)
             <Alerts net={net} origin={origin} />
             <TrustsEveryone net={net} />
             <ProxyChecks net={net} />
-            <Ways net={net} />
+            <ToChange net={net} />
           </div>
         )}
       </QueryState>

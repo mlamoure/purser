@@ -74,7 +74,10 @@ kubectl logs deploy/purser-api | grep setup_code
 - **`external`** (default): bring your own database through the Secret's
   `PURSER_DATABASE_URL`. It needs the `ltree` and `pgcrypto` extensions. For
   CloudNativePG, point the URL at the cluster's read-write service, e.g.
-  `postgresql+psycopg://purser:CHANGE_ME@purser-rw:5432/purser`.
+  `postgresql+psycopg://purser:CHANGE_ME@purser-rw:5432/purser`. Under load
+  each API pod opens up to 50 connections (10 stay open, the rest only while
+  in use) and the worker about 10, so the database's `max_connections`
+  (Postgres's default is 100) must cover `api.replicas` x 50 plus the worker.
 - **`bundled`**: a single-replica Postgres StatefulSet in the release, for
   evaluation only. It has no backups. Set `postgres.password` (16 or more
   characters of letters, digits and `. _ ~ -`; `openssl rand -hex 24` gives
@@ -113,7 +116,7 @@ The chart refuses to render when:
 | `secrets.encryptionKey`, `secrets.databaseUrl` | empty | Required when `existingSecret` is not set. |
 | `secrets.extra` | empty | Further secret variables for the chart's Secret. |
 | `env` | `PURSER_LOG_LEVEL: INFO` | Plain settings for both roles. |
-| `tmpSizeLimit` | `64Mi` | Size of each pod's `/tmp` volume. Raise it for a Quicken for Mac data file import (below). |
+| `tmpSizeLimit` | `512Mi` | Size of each pod's `/tmp` volume; half of it is the largest Quicken for Mac data file the API accepts (below). |
 | `postgres.mode` | `external` | `bundled` for evaluation only. |
 | `postgres.password` | empty | Bundled mode only; no default. |
 | `api.replicas` | `1` | Above 1 only with the worker enabled. |
@@ -132,10 +135,14 @@ exception: the Quicken upload routes (`POST /import/quicken`,
 `POST /import/quicken/investments` and their previews) accept one of up to 1 GiB
 (`PURSER_QUICKEN_MAX_FILE_BYTES`) and spool it to `/tmp`, where it needs about
 twice the file's size while it is read, and `purser import-quicken` reads a
-file you copy into the pod's `/tmp`. `/tmp` is 64 MiB by default, so raise
-`tmpSizeLimit` above what the import needs first, for example
-`--set tmpSizeLimit=2Gi` for a file of several hundred megabytes. See
-[Move from Quicken for Mac](../move-from-quicken-mac/).
+file you copy into the pod's `/tmp`. The chart sets
+`PURSER_QUICKEN_MAX_FILE_BYTES` to half of `tmpSizeLimit`, so `/tmp` (512 MiB by
+default) holds any upload the API accepts and a larger one is refused with 413.
+For a file over 256 MiB, raise `tmpSizeLimit` to more than twice its size, for
+example `--set tmpSizeLimit=2Gi` for one of up to 1 GiB. The file is read in
+the API pod, whose memory limit (`api.resources.limits.memory`) bounds the
+history it can import: see
+[What reading the file costs](../move-from-quicken-mac/#what-reading-the-file-costs).
 
 ## Probes and migrations
 
@@ -200,7 +207,13 @@ variable is documented in [Configuration](../../reference/configuration/).
 
 Behind an ingress, every request reaches the pod from the ingress controller, so
 set `env.FORWARDED_ALLOW_IPS` (the proxies whose forwarded headers Purser
-applies; unset, none) to the controller's pod network. A sidecar proxy in
+applies; unset, none) to the ingress controller's own pod addresses, or a range
+that holds only them. Not the cluster's pod network: that holds every pod, and
+any pod that can reach Purser from a listed address chooses the client address
+that sign-in throttling counts and the audit log records. Enable
+`networkPolicy.enabled` with the controller's namespace in
+`networkPolicy.apiIngressFrom` beside it, so that only the controller reaches
+the API port ([Network policy](#network-policy)). A sidecar proxy in
 the Purser pod (a service mesh or an authentication proxy) connects from
 `127.0.0.1`, which earlier versions trusted by default and this one does not:
 with such a sidecar, every visitor appears as `127.0.0.1` until you add

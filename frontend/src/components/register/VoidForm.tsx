@@ -31,18 +31,19 @@ export function voidReasonLabel(reason: string | null | undefined): string {
 /** Which rows may be voided (#637, decision 174): a pending or posted bank
  * row that should not count — a duplicate, or a row the bank lists only for
  * information. Transfers, splits, trade cash and Purser's own entries have
- * their own undo; an agent's pending row keeps its plain Void decision. */
+ * their own undo; an agent's pending row keeps its plain Void decision. A
+ * reconciliation's adjustment is voided like any row (decision 198). */
 export function canVoid(t: TransactionOut): boolean {
   return (
     (t.status === "posted" || t.status === "pending") &&
     !t.void &&
     !t.is_transfer &&
     t.split_lines === 0 &&
+    !t.merge &&
     !t.securities_trade &&
     !t.value_change &&
     !t.starting_balance &&
     !t.balance_adjustment &&
-    t.review_reason !== "reconciliation_adjustment" &&
     !(t.origin === "agent" && t.status === "pending")
   );
 }

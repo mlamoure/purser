@@ -521,11 +521,18 @@ function WebhookForm({
           <input
             type="checkbox"
             checked={draft.includeCorrections}
+            aria-describedby={`${id}-corrections-help`}
             onChange={(e) => set({ includeCorrections: e.target.checked })}
           />
           Also send every correction (each reversal and replacement written when a posted row is
           edited, split, voided or restored, even for rows this webhook was already told about)
         </label>
+        <p id={`${id}-corrections-help`} className="text-xs text-muted-foreground">
+          Without it, a webhook announces a row once, when it first matches, if the row was first
+          posted after the webhook was added and within the last 7 days. So a bank row categorized
+          a day later is sent then, marked as a correction; an edit of a row already sent, or old
+          history categorized today, is not.
+        </p>
       </fieldset>
       <div className="flex flex-wrap gap-2">
         <Button type="submit" disabled={busy || blocked}>
@@ -594,6 +601,7 @@ function WebhookRow({
   onEdit: () => void;
 }) {
   const qc = useQueryClient();
+  const formatTimestamp = useFormatTimestamp();
   const [showLog, setShowLog] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -662,6 +670,16 @@ function WebhookRow({
             <div className="text-xs text-destructive">
               Purser cannot read this webhook's {(webhook.unreadable ?? []).join(" and ")}: nothing is sent
               until you set them again.
+            </div>
+          )}
+          {webhook.failing_since && (
+            <div className="text-xs text-destructive">
+              Its receiver has not accepted a delivery since{" "}
+              {formatTimestamp(webhook.failing_since)}
+              {webhook.given_up
+                ? `; ${webhook.given_up} ${webhook.given_up === 1 ? "delivery" : "deliveries"} given up`
+                : ""}
+              .
             </div>
           )}
         </div>
@@ -740,17 +758,10 @@ export default function AdminWebhooks() {
   return (
     <Card>
       <CardTitle>Webhooks</CardTitle>
-      <p className="mb-2 max-w-prose text-sm text-muted-foreground">
-        Have Purser tell you when something happens: a deposit over an amount, a late bill, a
-        refund. Each event you choose is posted to an address you run, or to your OpenClaw
-        gateway, which hands it to an agent. The body carries the amount, the accounts, the payee
-        and the bank's description, so send it only somewhere you trust.
-      </p>
       <p className="mb-4 max-w-prose text-sm text-muted-foreground">
-        Editing a posted row writes a reversal and a replacement. A webhook announces a row once,
-        when it first matches, if the row was first posted after the webhook was added and within
-        the last 7 days: a bank row categorized a day later is sent then, marked as a correction;
-        an edit of a row already sent, or old history categorized today, is not.
+        You choose the events, any filters, and the address to post them to: a program you run,
+        or your OpenClaw gateway, which hands each event to an agent. A webhook's body also
+        carries the payee and the bank's description.
       </p>
       <QueryState query={webhooks} what="webhooks" empty="No webhooks yet.">
         {(rows) => (

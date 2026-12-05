@@ -14,20 +14,18 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from purser import appsettings, clock, ledger, networth
 from purser.admin.auth import AdminToken, ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
-from purser.db import get_session
+from purser.db import DbSession
 from purser.holdings import cash as trade_cash
 from purser.holdings import prices as price_service
 from purser.holdings import service
 from purser.models import Position, PositionEvent, SecurityPrice
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(tags=["positions"])
 prices_router = APIRouter(prefix="/prices", tags=["prices"])
@@ -77,10 +75,9 @@ _CASH_CONFLICT = {
     "or the account already shows this trade's cash: `detail.code` is "
     "`cash_already_recorded` with the row's `transaction_id`, `date` and `amount`. Link it "
     "with `transaction_id` when it is this trade's cash, or pass `force_cash` when it is a "
-    "different payment of the same amount. A buy on a position that tracks lots may also be "
-    "refused (decision 167) with `detail.code` `possible_duplicate` (an unlinked lot acquired "
-    "that day exists, `detail.lot_ids`: pass `link_lot`, or `force_new_lot`), `lot_linked` "
-    "(the lot `link_lot` names is already another buy's or a vest's), `basis_differs` (that "
+    "different payment of the same amount. A buy that links a lot (`link_lot`) may also be "
+    "refused (decision 167) with `detail.code` `lot_linked` (the lot `link_lot` names is "
+    "already another buy's or a vest's), `basis_differs` (that "
     "lot's basis is not the buy's cost) or `link_not_absorbed` (no recount by the day the lot "
     "starts counting includes the buy's shares; `detail.day` is the first day they would "
     "count twice)."
@@ -233,6 +230,8 @@ class LotOpenIn(BaseModel):
 
 
 class PositionEventCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     kind: EventKind = Field(
         description="`set_quantity` (the absolute share count on that date), `buy` or "
         "`sell` (a change by `quantity`), `vest` (the NET shares an award vest delivered; "
@@ -393,12 +392,6 @@ class PositionEventCreate(BaseModel):
         "recount must already include them: a buy no recount on or before the lot's first day "
         "absorbs is refused (409 `link_not_absorbed`). On the capture's own day the buy is "
         "ordered before the capture's recount.",
-    )
-    force_new_lot: bool | None = Field(
-        default=None,
-        description="`buy` only: open a new lot even though the position holds an unlinked "
-        "lot acquired that day (otherwise 409 `possible_duplicate`): a genuinely different "
-        "purchase of the same day.",
     )
 
 
@@ -728,9 +721,10 @@ def record_position_event(
     On a position that tracks lots, a `sell` or `transfer_out` names the
     lots it draws on (`lot_method` or `lots`; 422 `allocation_required`
     otherwise), a `buy` opens a lot unless `unallocated` or it links the lot
-    a capture already holds (`link_lot`; 409 `possible_duplicate` when it
-    would open one beside an unlinked lot of that day, unless
-    `force_new_lot`), and every write is
+    a capture already holds (`link_lot`: a purchase a statement snapshot
+    already lists is linked: unlinked, it is refused (422 `coverage`) when a
+    complete capture dated later already counts its shares, and otherwise
+    adds them again; decision 191), and every write is
     refused (422 with `detail.code`) that would leave a lot below zero or
     the lots holding more than the position on any day. The whole history is checked
     after it: an event that would leave the position below zero on ANY date
@@ -788,7 +782,6 @@ def record_position_event(
             gross_quantity=body.gross_quantity,
             withheld_quantity=body.withheld_quantity,
             link_lot=body.link_lot,
-            force_new_lot=bool(body.force_new_lot),
         )
         position = service.get_position(session, position_id)
         out = PositionEventResult(
@@ -828,7 +821,6 @@ def _record_split(
         "gross_quantity": body.gross_quantity,
         "withheld_quantity": body.withheld_quantity,
         "link_lot": body.link_lot,
-        "force_new_lot": body.force_new_lot,
     }
     given = sorted(k for k, v in others.items() if v is not None and v is not False)
     if given:
@@ -963,7 +955,9 @@ class PriceStatusOut(BaseModel):
     stale_days: int
     last_fetched_at: datetime | None  # newest provider close stored
     last_run_at: datetime | None = None  # the daily job's (or a fetch-now's) last run
-    next_run_at: datetime | None = None  # the daily job's next run
+    # The daily job's next run; null in a process that runs no scheduler
+    # (PURSER_DISABLE_SCHEDULER, the API of a split serve/worker, #814).
+    next_run_at: datetime | None = None
     # Every symbol an open manual position holds, and every symbol a feed
     # row is valued from a stored close (decision 92).
     symbols: list[SymbolPriceOut]
@@ -1178,6 +1172,48 @@ def delete_symbol_settings(
         raise _handle(exc) from exc
     session.commit()
     return SymbolSettingOut(symbol=service.symbol_of(symbol), skip_providers=False, aliases={})
+
+
+class ProviderClosesDroppedOut(BaseModel):
+    symbol: str
+    dropped: int  # provider closes deleted
+    first: date_type | None  # the first and last date dropped
+    last: date_type | None
+    accounts_reprojected: int
+    feed_accounts_revalued: int
+    # Priced by hand: the providers are not asked again. Otherwise the next
+    # fetch asks for the symbol again.
+    skip_providers: bool
+
+
+@prices_router.delete("/symbols/{symbol}/provider-closes")
+def drop_provider_closes(
+    symbol: Annotated[str, Path(min_length=1, max_length=15)],
+    token: WriteToken,
+    session: DbSession,
+    background_tasks: BackgroundTasks,
+) -> ProviderClosesDroppedOut:
+    """Delete every close the price providers stored for one symbol (#1017),
+    say a listed security's closes for a holding priced by hand that shares
+    its ticker. Closes recorded by hand stay, and the holding is valued from
+    them again. What the providers answered is forgotten too: set
+    `skip_providers` on the symbol first, or the next fetch asks for it
+    again."""
+    try:
+        dropped = price_service.drop_provider_closes(session, symbol=symbol, token=token)
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    background_tasks.add_task(networth.consume_watermark)
+    return ProviderClosesDroppedOut(
+        symbol=dropped.symbol,
+        dropped=dropped.dropped,
+        first=dropped.first,
+        last=dropped.last,
+        accounts_reprojected=dropped.accounts,
+        feed_accounts_revalued=dropped.feed_accounts,
+        skip_providers=dropped.skip_providers,
+    )
 
 
 @prices_router.post("/fetch")

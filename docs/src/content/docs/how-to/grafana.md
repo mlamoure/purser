@@ -3,8 +3,8 @@ title: Visualize with Grafana
 description: Point Grafana at Purser's stable read schema, import the shipped dashboards, and enable deep links on tool responses.
 ---
 
-Purser includes a forecast chart on the Bills & forecast page and widgets for
-compatible MCP clients. Grafana provides broader reporting over a stable read
+Purser draws each account's balance history and forecast on the account's page,
+and offers widgets for compatible MCP clients. Grafana provides broader reporting over a stable read
 schema, so your data remains available to dashboards outside the app. Three dashboards ship in the repository under
 [`grafana/dashboards/`](https://github.com/mlamoure/purser/tree/main/grafana/dashboards):
 

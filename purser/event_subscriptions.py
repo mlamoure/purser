@@ -661,6 +661,9 @@ def post(
     """POST one signed body. Raises CallbackFailure with a category for a
     transport failure, an overrun of the deadline, and a redirect (never
     followed)."""
+    from purser import inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
     body = body_bytes(payload)
     stamp = int(time.time())
     headers = {

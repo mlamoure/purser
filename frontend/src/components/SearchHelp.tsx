@@ -1,3 +1,5 @@
+import { Hint } from "./Tooltip";
+
 /** The search syntax, one click from the search box (#141). A native
  * <details>: keyboard and screen-reader friendly with no script, and themed
  * only through the CSS variables. */
@@ -14,18 +16,20 @@ const EXAMPLES: [string, string][] = [
   ["date:2026-10", "a year, month or day; also 2026-01..2026-03"],
   ["status:pending", "pending, posted, expected or void"],
   ["is:needs-review", "needs review: no category, or a reconciliation adjustment"],
+  ["-is:needs-review", "every row that does not need review"],
 ];
 
 export function SearchHelp() {
   return (
     <details className="relative">
-      <summary
-        className="flex h-9 cursor-pointer list-none items-center rounded-md border border-border px-2 text-sm text-muted-foreground hover:text-foreground"
-        aria-label="Search syntax"
-        title="Search syntax"
-      >
-        ?
-      </summary>
+      <Hint announced text="Search syntax">
+        <summary
+          className="flex h-9 cursor-pointer list-none items-center rounded-md border border-border px-2 text-sm text-muted-foreground hover:text-foreground"
+          aria-label="Search syntax"
+        >
+          ?
+        </summary>
+      </Hint>
       <div className="absolute right-0 z-20 mt-1 w-80 max-w-[calc(100vw-2rem)] rounded-md border border-border bg-card p-3 text-sm shadow-md">
         <p className="mb-2 text-muted-foreground">
           Every part must match. Case, accents and punctuation are ignored.

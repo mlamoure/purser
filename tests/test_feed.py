@@ -1046,7 +1046,10 @@ class TestMatchedPendingLifecycle:
             "payee": "City Utilities",
         }
         if amount_type == "estimated":
+            # On exact, so a differing bank row waits for these tests' own
+            # confirm (an estimated schedule starts at any, decision 197).
             body["estimate_basis"] = "last"
+            body["amount_match"] = "exact"
         resp = harness.client.post("/schedules", json=body)
         assert resp.status_code == 201, resp.text
         return connection_id, resp.json()
@@ -1648,7 +1651,7 @@ class TestPendingReview:
     review, and when the bank posts it — through the identity move (the same
     row, ``pending`` dropped) or the successor pairing (a re-described posted
     row) — the void pending no longer does, while its posted row, still with
-    no category, does. Nothing is carried: each row says what it says."""
+    no category, does. A pending with no category carries none (decision 219)."""
 
     @pytest.mark.parametrize("posted_as", ["Corner Bakery", "CORNER BAKERY 7"])
     def test_the_posted_row_takes_over(self, harness: FeedHarness, posted_as: str) -> None:
@@ -1691,8 +1694,11 @@ class TestPendingLifecycleProperties:
     bank lists, sync by sync, (a) re-importing the fetch just archived is a
     no-op, (b) no open pending survives a sync that no longer lists it as
     pending — however old it is, (c) no open pending holds an identity the
-    bank lists as posted, and (d) every voided feed pending is explained, by
-    a posted successor or by a ``pending.vanished`` event.
+    bank lists as posted, (d) every voided feed pending is explained, by
+    a posted successor or by a ``pending.vanished`` event, and (e) every
+    posted successor carries the category its pending had (decision 219):
+    each open pending is categorized after every sync, so the identity move
+    and the paired successor both carry one.
 
     (a) is about the archived payload, not a second sync: a sync's window
     follows the open pendings, so the next sync may legitimately reach
@@ -1760,6 +1766,11 @@ class TestPendingLifecycleProperties:
         account_id = harness.map_new(connection_id, external, f"assets.p{uuid.uuid4().hex[:8]}")[
             "account_id"
         ]
+        category = f"expenses.c{uuid.uuid4().hex[:8]}"
+        resp = harness.client.post(
+            "/categories", json={"name": category, "type": "category_expense", "path": category}
+        )
+        assert resp.status_code == 201, resp.text
         for state in states:
             rows = rows_for(state)
             backend = serve(rows)
@@ -1796,6 +1807,42 @@ class TestPendingLifecycleProperties:
             for r in feed_rows:
                 if r.status == "void":
                     assert r.succeeded or r.vanished  # (d)
+
+            from purser import lineage
+
+            with db.get_sessionmaker()() as session:
+                successors = dict(
+                    session.execute(
+                        text(
+                            "SELECT t.id, t.superseded_by FROM transactions t "
+                            "JOIN postings p ON p.transaction_id = t.id "
+                            "JOIN accounts c ON c.id = p.account_id "
+                            "WHERE t.status = 'void' AND t.origin = 'import' "
+                            "AND t.superseded_by IS NOT NULL AND c.path = CAST(:c AS ltree) "
+                            "AND EXISTS (SELECT 1 FROM postings r WHERE r.transaction_id = t.id "
+                            "AND r.account_id = :a)"
+                        ),
+                        {"c": category, "a": account_id},
+                    ).all()
+                )
+                heads = lineage.current_rows(session, list(successors.values()))
+                for head in heads.values():
+                    carried = session.execute(
+                        text(
+                            "SELECT c.path::text FROM postings p JOIN accounts c "
+                            "ON c.id = p.account_id WHERE p.transaction_id = :t "
+                            "AND c.is_virtual"
+                        ),
+                        {"t": head},
+                    ).scalar_one()
+                    assert carried == category  # (e)
+            # Categorize every open pending before the bank's next state.
+            for r in feed_rows:
+                if r.status == "pending":
+                    resp = harness.client.patch(
+                        f"/transactions/{r.id}", json={"category": category}
+                    )
+                    assert resp.status_code == 200, resp.text
 
 
 def _serve_accounts(
@@ -3015,9 +3062,8 @@ class TestBalanceDrift:
     def test_loan_and_property_excluded(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
-        """A loan's reported balance feeds the valuation path and a
-        property's a value change (DESIGN §8, decision 113), never the drift
-        check."""
+        """A loan's and a property's reported balance becomes a value change
+        (DESIGN §8, decisions 113 and 190), never the drift check."""
         harness.use_payload(
             multi_payload_of(
                 [
@@ -3052,9 +3098,11 @@ class TestBalanceDrift:
         harness.sync(cid)
         assert _drift_events(migrated_engine) == []
         assert _drift_block(cid) == {}
-        with migrated_engine.connect() as conn:
-            valuations = conn.execute(text("SELECT COUNT(*) FROM valuations")).scalar_one()
-        assert valuations == 1  # the loan's
+        listed = harness.client.get(
+            "/accounts", params={"include_hidden": True, "include_balances": True}
+        ).json()
+        (loan,) = [a for a in listed if a["path"] == "liabilities.mortgage"]
+        assert Decimal(loan["balance"]) == Decimal("-50000.00")
         listed = harness.client.get("/accounts", params={"include_hidden": True}).json()
         (house_id,) = [a["id"] for a in listed if a["path"] == "assets.house"]
         row = harness.client.get(f"/accounts/{house_id}").json()

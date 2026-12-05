@@ -117,7 +117,7 @@ class TestARefusedSubscribeIsRecorded:
         over = _refused(caller, "https://one-too-many.example.com/h")
         assert over["approval"] == "not_recorded"
         assert "request" not in over
-        assert "at most 5 receivers waiting" in over["hint"]
+        assert "at most 5 receivers waiting or dismissed" in over["hint"]
         assert len(_pending(admin_client)) == requests_.MAX_PER_TOKEN
         # One already recorded still counts as a repeat, not as a new one.
         assert _refused(caller, "https://r0.example.com/h")["approval"] == "requested"
@@ -271,6 +271,34 @@ class TestDismiss:
         assert admin_client.delete(f"{ROUTE}/{request_id}").status_code == 404
         assert admin_client.post(f"{ROUTE}/{request_id}/approve").status_code == 200
         assert _origins(admin_client) == [ORIGIN]
+
+    def test_a_wildcard_origin_is_never_recorded(self, admin_client: TestClient) -> None:
+        """A wildcard can never be allowed (#871), so it is not offered."""
+        caller, _ = _token(admin_client)
+        data = _refused(caller, "https://*.example.com/hook")
+        assert data["approval"] == "not_recorded"
+        assert _pending(admin_client) == []
+
+    def test_allowing_a_stored_wildcard_answers_422_with_the_reason(
+        self, admin_client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """A request kept before wildcards were refused (#871): a clear
+        refusal, not a server error, and the list is unchanged."""
+        caller, _ = _token(admin_client)
+        with migrated_engine.begin() as conn:
+            request_id = conn.execute(
+                text(
+                    "INSERT INTO event_callback_requests (token_id, origin)"
+                    " VALUES (:t, 'https://*.example.com') RETURNING id"
+                ),
+                {"t": caller.token_id},
+            ).scalar_one()
+        resp = admin_client.post(f"{ROUTE}/{request_id}/approve")
+        assert resp.status_code == 422, resp.text
+        assert "wildcard" in resp.json()["detail"]
+        assert _origins(admin_client) == []
+        # The person can still dismiss it.
+        assert admin_client.delete(f"{ROUTE}/{request_id}").status_code == 200
 
     def test_unknown_ids_are_404(self, admin_client: TestClient) -> None:
         missing = uuid.uuid4()

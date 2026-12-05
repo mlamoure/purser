@@ -1,6 +1,7 @@
 """Plaid investment transactions (#688 slice 2): cash rows through the shared
 importer under Plaid's own row ids, the trade mark at import, share movements
-in ``share_movements``, late history and the opening cash a history sets.
+in ``share_movements``, late history and the starting balance a history sets
+(decision 194).
 
 No test reaches Plaid (``tests/plaid_fake.py``); every figure is synthetic."""
 
@@ -13,14 +14,13 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from purser import ledger
+from purser import ledger, starting_balance
 from purser.feed import importer, movements, service
 from purser.models import (
     Account,
-    BrokerageOpeningCash,
+    AccountStartingBalance,
     BrokerageTrueUp,
     Connection,
-    PlaidItem,
     Posting,
     ShareMovement,
     Transaction,
@@ -38,16 +38,6 @@ def postings_total(session: Session, account: Account) -> Decimal:
 
 @pytest.fixture
 def plaid(clean_db: None, db_session: Session, monkeypatch: pytest.MonkeyPatch) -> fake.FakePlaid:
-    import structlog
-
-    from purser.feed import plaid as plaid_client
-    from purser.logging import configure_logging
-
-    # An earlier test in this process may have run the CLI, which binds the
-    # log output to its runner's stdout, closed since: the refused calls
-    # these tests make are logged, so they get a logger on today's stdout.
-    configure_logging("INFO")
-    monkeypatch.setattr(plaid_client, "log", structlog.get_logger(plaid_client.__name__))
     fake.clear_plaid(db_session)
     db_session.execute(update(Connection).values(status="disabled"))
     db_session.commit()
@@ -90,7 +80,7 @@ def category_path(session: Session, tx: Transaction, account: Account) -> str:
 
 
 class TestHistoryLands:
-    def test_rows_movements_trade_mark_and_opening_cash(
+    def test_rows_movements_trade_mark_and_starting_balance(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
         connection = new_link(db_session)
@@ -99,6 +89,7 @@ class TestHistoryLands:
         ira, k401 = accounts["acct-ira"], accounts["acct-401k"]
         sync(db_session, connection)  # the true-up puts the IRA's cash at 0.01
         assert postings_total(db_session, ira) == Decimal("0.0100")
+        k401_before = postings_total(db_session, k401)
         true_up = db_session.execute(
             select(BrokerageTrueUp).where(BrokerageTrueUp.account_id == ira.id)
         ).scalar_one()
@@ -118,20 +109,16 @@ class TestHistoryLands:
         plaid.history(history)
         result = sync(db_session, connection)
         block = result["investment_history"]
-        assert block["status"] == "listed" and block["total"] == 5
-        assert block["rows_imported"] == 4 and block["movements"] == 1
+        assert block["status"] == "listed"
+        assert block["rows_imported"] == 5 and block["movements"] == 1
         # The 401(k)'s balance less holdings disagrees with its reported cash:
-        # no figure to set its opening cash from, so its rows wait.
-        assert block["waiting"] == [
-            {
-                "account_id": str(k401.id),
-                "reason": "cash_mismatch",
-                "rows": 1,
-                "reported_cash": "12345.6700",
-                "balance_less_holdings": "10852.0173",
-            }
-        ]
-        assert rows_of(db_session, k401) == [] and movements_of(db_session, k401) == []
+        # no trusted figure, so its rows land on Purser's own cash, and its
+        # balance from the fetch's day on does not move (decision 194).
+        assert [r.description for r in rows_of(db_session, k401)] == ["DEPOSIT"]
+        assert movements_of(db_session, k401) == []
+        assert postings_total(db_session, k401) == k401_before
+        held = starting_balance.get(db_session, k401.id)
+        assert held is not None and held.reported == k401_before
 
         rows = {r.description: r for r in rows_of(db_session, ira)}
         assert set(rows) == {"CONTRIBUTION", "BUY AAAX", "DIVIDEND AAAX", "ACCOUNT FEE"}
@@ -156,8 +143,8 @@ class TestHistoryLands:
         assert moved.posted_on == buy.date
         assert moved.occurred_on == buy.date - timedelta(days=2)  # the order's own date
 
-        # The true-up is taken back; the opening cash stands before the first
-        # row; today's balance is still the broker's cash.
+        # The true-up is taken back; the starting balance stands before the
+        # first row; today's balance is still the broker's cash.
         head = db_session.execute(
             select(Transaction)
             .where(Transaction.reverses_id.is_not(None))
@@ -174,10 +161,11 @@ class TestHistoryLands:
             )
         ).scalar_one()
         assert all(p.amount == 0 for p in head.postings)
-        opening = db_session.get(BrokerageOpeningCash, ira.id)
-        assert opening is not None and opening.target_cash == Decimal("0.0100")
+        opening = starting_balance.get(db_session, ira.id)
+        assert opening is not None and opening.reported == Decimal("0.0100")
         # 0.01 less the rows: 500 - 300 + 8.72 - 3 = 205.72.
         assert opening.amount == Decimal("-205.7100")
+        assert opening.horizon == min(r.date for r in rows.values())
         entry = db_session.get(Transaction, opening.transaction_id)
         assert entry.date == min(r.date for r in rows.values()) - timedelta(days=1)
         assert postings_total(db_session, ira) == Decimal("0.0100")
@@ -203,7 +191,7 @@ class TestHistoryLands:
                 .select_from(ShareMovement)
                 .where(ShareMovement.account_id == ira.id)
             )
-            ops = db_session.scalar(select(func.count()).select_from(BrokerageOpeningCash))
+            ops = db_session.scalar(select(func.count()).select_from(AccountStartingBalance))
             return int(txs or 0), int(moved or 0), int(ops or 0), postings_total(db_session, ira)
 
         before = counts()
@@ -256,21 +244,28 @@ def buy_and_cancel(
 
 
 class TestCancellations:
-    def test_a_cancel_that_agrees_cancels_its_movement_with_a_new_row(
+    """A cancellation is recorded as Plaid states it (decision 193)."""
+
+    def test_a_cancel_is_recorded_as_stated_and_its_cash_is_a_trade(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
+        from purser.feed import movements
+
         connection, ira, _k = linked_and_mapped(db_session, plaid)
-        # The cancel arrives before the buy in the payload: cancellations
-        # are taken after every other row.
+        # The cancel arrives before the buy in the payload: payload order is
+        # kept, and the link is read, never stored as an id.
         plaid.history(list(reversed(buy_and_cancel())))
         block = sync(db_session, connection)["investment_history"]
         assert block["movements"] == 1 and block["cancels"] == 1
         buy, cancel = movements_of(db_session, ira)
-        assert cancel.kind == "cancel" and cancel.cancels_id == buy.id
-        assert cancel.quantity == -buy.quantity and cancel.review is None
-        # Neither counts: the shares sum to nothing, the cash rows too, both
-        # marked as the trade they are.
-        assert sum(m.quantity for m in (buy, cancel)) == 0
+        assert (cancel.kind, cancel.cancels_ref, cancel.quantity) == (
+            "cancel",
+            "itx-b",
+            Decimal("3.000000"),
+        )
+        # A reader finds the movement it cancels by its identity on the account.
+        assert movements.identity(str(cancel.cancels_ref)) == buy.identity_hash
+        # Both cash rows land as stated, both marked as securities trades.
         cash = rows_of(db_session, ira)
         assert sorted(p.amount for t in cash for p in t.postings if p.account_id == ira.id) == [
             Decimal("-30.0000"),
@@ -284,49 +279,30 @@ class TestCancellations:
         [("-25", "itx-b"), ("-30", "itx-missing"), ("-30", None)],
         ids=["economics_differ", "target_unknown", "names_nothing"],
     )
-    def test_a_cancel_that_cannot_be_matched_stays_unresolved_and_is_surfaced(
+    def test_any_cancel_is_recorded_and_its_cash_imports_with_nothing_held(
         self, plaid: fake.FakePlaid, db_session: Session, cancel_amount: str, cancels: str | None
     ) -> None:
-        from purser import attention
         from purser.feed import health, inventory
 
         connection, ira, _k = linked_and_mapped(db_session, plaid)
         plaid.history(buy_and_cancel(cancel_amount, cancels))
         block = sync(db_session, connection)["investment_history"]
-        assert block["cancels_unresolved"] == 1 and "cancels" not in block
-        _buy, unresolved = movements_of(db_session, ira)
-        assert unresolved.review == "unresolved_cancel" and unresolved.cancels_id is None
-        assert unresolved.quantity == 0
-        # Recorded, not applied: its cash is not imported either.
-        assert [t.description for t in rows_of(db_session, ira)] == ["BUY AAAX"]
-        assert postings_total(db_session, ira) == Decimal("0.0100")
+        assert block["cancels"] == 1
+        _buy, cancel = movements_of(db_session, ira)
+        assert (cancel.kind, cancel.cancels_ref) == ("cancel", cancels)
+        assert sorted(t.description for t in rows_of(db_session, ira)) == [
+            "BUY AAAX",
+            "CANCEL BUY AAAX",
+        ]
         # A second sync changes nothing.
         again = sync(db_session, connection)
         assert again["imported"] == 0 and len(movements_of(db_session, ira)) == 2
-
+        # Nothing asks a person to look at it.
         status = inventory.feed_status(db_session)
-        flagged = next(a for a in status["attention"] if a.get("account") == ira.path)
-        assert flagged["problems"] == ["unresolved_cancel 1"]
-        login = next(lg for lg in status["logins"] if lg["provider"] == "plaid")
-        assert login["action"] == "check_history" and login["status"] == "ok"
-        problems = [
-            login
-            for login in health.login_problems(db_session)
-            if login["connection_id"] == connection.id
+        assert not any(a.get("account") == ira.path for a in status["attention"])
+        assert not [
+            p for p in health.login_problems(db_session) if p["connection_id"] == connection.id
         ]
-        assert [(p["code"], p["action"]) for p in problems] == [
-            ("history.attention", "check_history")
-        ]
-        group = next(
-            g for g in attention.picture(db_session)["groups"] if g["key"] == "bank_connections"
-        )
-        item = group["items"][0]
-        assert (item["code"], item["action"], item["actions"]) == (
-            "history.attention",
-            "check_history",
-            [],
-        )
-        assert item["institution"] == fake.INSTITUTION and item["id"].startswith("bl_")
 
 
 class TestLateHistory:
@@ -336,7 +312,6 @@ class TestLateHistory:
         connection, ira, _k = linked_and_mapped(db_session, plaid)
         plaid.not_ready()
         result = sync(db_session, connection)
-        assert result["history_pending"] is True
         assert result["investment_history"]["status"] == "not_ready"
         assert connection.status == "active" and result["issues"] == []
         assert rows_of(db_session, ira) == []
@@ -370,7 +345,6 @@ class TestLateHistory:
             .where(RawFetch.connection_id == connection.id)
         )
         block = sync(db_session, connection)["investment_history"]
-        assert block["pages"] == 3 and block["total"] == 1171
         assert block["rows_imported"] == 1171
         assert (
             db_session.scalar(
@@ -395,44 +369,27 @@ class TestLateHistory:
         plaid.history(fake.ira_history(today()), total=9)  # Plaid says 9, sends 4
         result = sync(db_session, connection)
         assert result["investment_history"]["status"] == "partial"
-        assert result["history_pending"] is True
         assert rows_of(db_session, ira) == [] and movements_of(db_session, ira) == []
 
-    def test_the_whole_window_first_then_the_overlap(
+    def test_every_sync_asks_for_the_whole_window(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
-        from datetime import UTC, datetime
+        """No polling policy (decision 192): Plaid's ids make a repeated row
+        free, so every sync whose holdings came asks for all 24 months."""
+        from datetime import datetime
 
         connection, _ira, _k = linked_and_mapped(db_session, plaid)
 
-        def last_window() -> tuple[str, str]:
+        def last_window() -> int:
             body = [b for e, _h, b in plaid.calls if e == "/investments/transactions/get"][-1]
-            return body["start_date"], body["end_date"]
+            start, end = body["start_date"], body["end_date"]
+            return (datetime.fromisoformat(end).date() - datetime.fromisoformat(start).date()).days
 
+        plaid.history(fake.ira_history(today()))
         sync(db_session, connection)
-        start, end = last_window()
-        whole = (datetime.fromisoformat(end).date() - datetime.fromisoformat(start).date()).days
-        assert whole == plaid_provider.HISTORY_DAYS
-        item = db_session.get(PlaidItem, connection.id)
-        assert item is not None and item.transactions_through is not None
-        through = item.transactions_through
-        item.history_pull_until = datetime.now(UTC) - timedelta(minutes=1)
-        db_session.commit()
-        assert "history_pending" not in sync(db_session, connection)
-        start, _end = last_window()
-        assert datetime.fromisoformat(start).date() == through.date() - timedelta(
-            days=plaid_provider.OVERLAP_DAYS
-        )
-        # Mapping an account asks for the whole window again for a week.
-        from purser.feed import plaid_link
-
-        plaid_link.extend_history_pull(db_session, connection.id)
-        db_session.commit()
+        assert last_window() == plaid_provider.HISTORY_DAYS
         sync(db_session, connection)
-        start, end = last_window()
-        assert (
-            datetime.fromisoformat(end).date() - datetime.fromisoformat(start).date()
-        ).days == plaid_provider.HISTORY_DAYS
+        assert last_window() == plaid_provider.HISTORY_DAYS
 
 
 def make_token(session: Session) -> Any:
@@ -476,16 +433,17 @@ class TestInteractions:
             note="synthetic test row",
         )
         db_session.commit()
-        # The opening cash takes the voided dividend back (it is dated before
-        # the broker's figure), so today's cash is still the broker's.
+        # The starting balance counted the dividend when it was set, so the
+        # void takes it out of the starting balance's sums (decision 174)
+        # and today's cash is still the broker's.
         assert postings_total(db_session, ira) == Decimal("0.0100")
-        opening = db_session.get(BrokerageOpeningCash, ira.id)
+        opening = starting_balance.get(db_session, ira.id)
         assert opening is not None and opening.amount == Decimal("-196.9900")
         # A re-import keeps the void (the id is the row's identity).
         assert sync(db_session, connection)["imported"] == 0
         assert postings_total(db_session, ira) == Decimal("0.0100")
-        # The opening cash itself is never voided or edited.
-        with pytest.raises(ledger.LedgerError, match="opening cash"):
+        # The starting balance itself is never voided or edited.
+        with pytest.raises(ledger.LedgerError, match="starting balance"):
             voids.void(
                 db_session,
                 tx_id=opening.transaction_id,
@@ -509,10 +467,10 @@ class TestInteractions:
         moved = len(movements_of(db_session, ira))
         feed_repair.execute_purge(db_session, ira, since=None, actor_token_id=None)
         db_session.commit()
-        # The purge took the rows; the opening cash took their place, so the
-        # balance today did not move.
+        # The purge took the rows; the starting balance stays, so the
+        # balance is short by them until the replay puts them back.
         assert rows_of(db_session, ira) == []
-        assert postings_total(db_session, ira) == before[0]
+        assert starting_balance.get(db_session, ira.id) is not None
         _c, fetch_ids = feed_repair.replay_plan(db_session, str(connection.id), None)
         feed_repair.execute_replay(db_session, fetch_ids, actor_token_id=None)
         assert (postings_total(db_session, ira), len(rows_of(db_session, ira))) == before
@@ -520,7 +478,7 @@ class TestInteractions:
         feed_repair.execute_replay(db_session, fetch_ids, actor_token_id=None)
         assert (postings_total(db_session, ira), len(rows_of(db_session, ira))) == before
 
-    def test_deleting_the_account_takes_its_movements_and_opening_cash(
+    def test_deleting_the_account_takes_its_movements_and_starting_balance(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
         from purser.admin import account_delete
@@ -540,7 +498,7 @@ class TestInteractions:
             )
             == 0
         )
-        assert db_session.get(BrokerageOpeningCash, ira.id) is None
+        assert starting_balance.get(db_session, ira.id) is None
 
     def test_an_account_switched_off_lands_on_its_own_cash(
         self, plaid: fake.FakePlaid, db_session: Session
@@ -550,12 +508,11 @@ class TestInteractions:
         ira.balance_true_up = False
         db_session.commit()
         plaid.history(fake.ira_history(today()))
-        block = sync(db_session, connection)["investment_history"]
-        (landed,) = block["opening_cash"]
-        assert landed["anchor"] == "ledger" and landed["true_ups_reversed"] == 1
-        opening = db_session.get(BrokerageOpeningCash, ira.id)
-        assert opening is not None and opening.anchor == "ledger"
-        assert opening.reported is None and opening.target_cash == Decimal("0.0100")
+        sync(db_session, connection)
+        opening = starting_balance.get(db_session, ira.id)
+        assert opening is not None and opening.reported == Decimal("0.0100")
+        assert opening.balance_date == today()
+        assert opening.amount == Decimal("-205.7100")
         # Purser's own cash before the rows landed: today's balance unmoved.
         assert postings_total(db_session, ira) == Decimal("0.0100")
         assert len(rows_of(db_session, ira)) == 4
@@ -619,8 +576,7 @@ class TestInteractions:
         )
         result = sync(db_session, connection)
         assert result["linked_trade_cash"] == 1
-        assert result["investment_history"]["plain"] == {"manual_holdings": 1}
-        assert db_session.get(BrokerageOpeningCash, ira.id) is None
+        assert starting_balance.get(db_session, ira.id) is None
         later = next(t for t in rows_of(db_session, ira) if t.description == "BUY MORE")
         assert category_path(db_session, later, ira) == "expenses.uncategorized"
         # #639: a buy recorded later links that row as its cash.
@@ -651,12 +607,10 @@ class TestInteractions:
         ira = map_both(db_session, connection)["acct-ira"]
         assert len(rows_of(db_session, ira)) == 4
         assert postings_total(db_session, ira) == Decimal("0.0100")
-        item = db_session.get(PlaidItem, connection.id)
-        assert item is not None and item.history_pull_until > item.linked_at
 
 
 # ---------------------------------------------------------------------------
-# Property tests: the opening cash under any arrival of history
+# Property tests: the starting balance a history sets (decision 194)
 # ---------------------------------------------------------------------------
 
 from hypothesis import HealthCheck, given, settings  # noqa: E402
@@ -668,7 +622,7 @@ _cents = (
     .map(lambda c: Decimal(c).scaleb(-2))
 )
 _history_row = st.tuples(
-    st.integers(min_value=1, max_value=700),  # days before the broker's figure
+    st.integers(min_value=1, max_value=700),  # days before today
     _cents,
     st.sampled_from(
         [
@@ -699,20 +653,28 @@ def holdings_with_cash(cash: Decimal) -> dict[str, Any]:
     return body
 
 
-def live_rows_through(session: Session, account: Account) -> Decimal:
-    """The account's live rows other than Purser's own entries (the opening
-    cash and true-ups): what the history says."""
-    from purser.feed import opening_cash
+def balance_on(session: Session, account: Account, day: Any) -> Decimal:
+    from purser import reconciliation
 
-    total = session.scalar(
-        select(
-            func.coalesce(func.sum(opening_cash._counted_rows(account.id).subquery().c.amount), 0)
+    return Decimal(
+        reconciliation.ledger_balance(
+            session, account.id, day, reconciliation.BASIS_PENDING_INCLUSIVE
         )
     )
-    return Decimal(total)
 
 
-class TestOpeningCashProperties:
+def worth_on(session: Session, account: Account, on: Any) -> Decimal:
+    """The account's line in net worth on ``on`` (0 when it has none)."""
+    from purser import networth
+
+    day = networth.net_worth_on(session, [on])[on]
+    return next(
+        (Decimal(b["value"]) for b in day["breakdown"] if b["account_id"] == account.id),
+        Decimal(0),
+    )
+
+
+class TestStartingBalanceProperties:
     @settings(
         max_examples=20,
         deadline=None,
@@ -721,21 +683,32 @@ class TestOpeningCashProperties:
     @given(
         cash_steps=st.lists(_cents, min_size=1, max_size=3),
         rows=st.lists(_history_row, min_size=1, max_size=12),
-        arrivals=st.lists(
-            st.lists(st.booleans(), min_size=12, max_size=12), min_size=1, max_size=4
-        ),
+        cutoff=st.integers(min_value=2, max_value=701),
+        b_back=st.integers(min_value=0, max_value=2),
+        with_transfer=st.booleans(),
         order=st.randoms(use_true_random=False),
     )
-    def test_todays_balance_never_moves_and_the_cash_adds_up(
+    def test_from_day_b_on_the_cash_is_the_brokers_and_older_rows_move_nothing(
         self,
         plaid: fake.FakePlaid,
         db_session: Session,
         cash_steps: list[Decimal],
         rows: list[tuple[int, Decimal, tuple[str | None, str | None]]],
-        arrivals: list[list[bool]],
+        cutoff: int,
+        b_back: int,
+        with_transfer: bool,
         order: Any,
     ) -> None:
+        """The history lands at once on the broker's trusted cash: on every
+        day from the balance day B (today or a few days before) on, the
+        account's cash and its line in net worth are the broker's figure plus
+        the rows dated after B, a person's transfer one landed row matches
+        counted once. Rows older than the horizon that arrive later never
+        move a balance on or after the horizon. A replay adds nothing."""
+        from datetime import UTC, datetime, time
+
         from purser.admin import feed_repair
+        from purser.core import ledger as core
 
         tag = uuid.uuid4().hex[:8]
         plaid.history([])
@@ -749,6 +722,31 @@ class TestOpeningCashProperties:
             sync(db_session, connection)
         target = cash_steps[-1]
         assert postings_total(db_session, ira) == target
+        rows = list(rows)
+        if with_transfer:
+            # A person recorded a contribution as a transfer from checking;
+            # Plaid's own row of it lands with the newer rows.
+            td = cutoff - 1
+            chk = ledger.create_account(
+                db_session,
+                name=f"Chk {tag}",
+                type_="checking",
+                path=f"assets.chk_{tag}",
+                actor_token_id=None,
+            )
+            ledger.create_transfer(
+                db_session,
+                from_account_ref=str(chk.id),
+                to_account_ref=str(ira.id),
+                amount=Decimal("100"),
+                date=today() - timedelta(days=td),
+                requested_status=core.Status.POSTED,
+                token=make_token(db_session),
+                description="To IRA",
+            )
+            db_session.commit()
+            rows.append((td, Decimal("100.00"), ("cash", "deposit")))
+        transfer_row = len(rows) - 1 if with_transfer else None
 
         history = [
             fake.inv_tx(
@@ -760,27 +758,54 @@ class TestOpeningCashProperties:
                 quantity="1" if kind[0] in ("buy", "sell") else "0",
                 price="1",
                 security_id="sec-aaax",
-                name=f"ROW {n}",
+                name="TRANSFER FROM EVERYDAY CHECKING" if n == transfer_row else f"ROW {n}",
             )
             for n, (days, amount, kind) in enumerate(rows)
         ]
-        # History arrives in any pieces, in any order, page after page.
-        for pattern in [*arrivals, [True] * 12]:
-            piece = [tx for tx, take in zip(history, pattern, strict=False) if take]
-            order.shuffle(piece)
-            plaid.history(piece)
-            sync(db_session, connection)
-            # Today's balance is the broker's cash, whatever has arrived...
-            assert postings_total(db_session, ira) == target
-            opening = db_session.get(BrokerageOpeningCash, ira.id)
-            if opening is not None:
-                # ...and the opening cash plus the rows is the cash it was
-                # derived from.
-                assert Decimal(opening.amount) + live_rows_through(db_session, ira) == Decimal(
-                    opening.target_cash
-                )
-                assert Decimal(opening.target_cash) == target
-        assert len(rows_of(db_session, ira)) == len(history)
+        # The newer rows arrive first (in any order); the older ones later.
+        first = [tx for tx, (days, _a, _k) in zip(history, rows, strict=True) if days < cutoff]
+        if not first:
+            first = history
+        order.shuffle(first)
+        plaid.history(first)
+        # The broker's figure is dated B, today or a few days before.
+        body = holdings_with_cash(target)
+        ira_body = next(a for a in body["accounts"] if a["account_id"] == "acct-ira")
+        ira_body["balances"]["last_updated_datetime"] = (
+            datetime.combine(today(), time(12), UTC) - timedelta(days=b_back)
+        ).isoformat()
+        plaid.answer("/investments/holdings/get", body)
+        sync(db_session, connection)
+        held = starting_balance.get(db_session, ira.id)
+        assert held is not None
+        b_day = held.balance_date
+        assert held.reported == target
+        landed = {tx["investment_transaction_id"] for tx in first}
+        days = sorted(
+            {b_day, today(), held.horizon} | {today() - timedelta(days=d) for d, _a, _k in rows}
+        )
+        assert b_day == today() - timedelta(days=b_back)
+
+        def expected(day: Any) -> Decimal:
+            # A row's ledger amount is Plaid's negated.
+            return target + sum(
+                (
+                    a if k[0] != "fee" else -a
+                    for (d, a, k), tx in zip(rows, history, strict=True)
+                    if tx["investment_transaction_id"] in landed
+                    and b_day < today() - timedelta(days=d) <= day
+                ),
+                Decimal(0),
+            )
+
+        after = {day: balance_on(db_session, ira, day) for day in days if day >= held.horizon}
+        for day, balance in after.items():
+            if day >= b_day:
+                assert balance == expected(day), day
+            if day < today():
+                # No holdings set before the link's day: net worth is the cash.
+                assert worth_on(db_session, ira, day) == balance, day
+        assert postings_total(db_session, ira) == expected(today())
         # Every standing true-up was taken back when the history landed.
         from sqlalchemy import exists
         from sqlalchemy.orm import aliased
@@ -796,32 +821,29 @@ class TestOpeningCashProperties:
         )
         assert standing == 0
 
-        # Idempotent under replay, and under purge and replay.
-        def picture() -> tuple[Decimal, int, int]:
-            return (
-                postings_total(db_session, ira),
-                len(rows_of(db_session, ira)),
-                len(movements_of(db_session, ira)),
-            )
+        # The older rows arrive: no balance on or after the horizon moves.
+        plaid.history(history)
+        sync(db_session, connection)
+        assert len(rows_of(db_session, ira)) == len(history)
+        for day, balance in after.items():
+            assert balance_on(db_session, ira, day) == balance, day
+            if day < today():
+                assert worth_on(db_session, ira, day) == balance, day
+        assert postings_total(db_session, ira) == expected(today())
 
-        before = picture()
+        # Idempotent under replay.
+        before = (
+            postings_total(db_session, ira),
+            len(rows_of(db_session, ira)),
+            len(movements_of(db_session, ira)),
+        )
         _c, fetch_ids = feed_repair.replay_plan(db_session, str(connection.id), None)
         feed_repair.execute_replay(db_session, fetch_ids, actor_token_id=None)
-        assert picture() == before
-        try:
-            feed_repair.execute_purge(db_session, ira, since=None, actor_token_id=None)
-        except feed_repair.RepairRefused:
-            # A row marked a securities trade (a buy or a sale) holds the
-            # purge back, as for any marked feed row (decision 119): nothing
-            # changed.
-            db_session.rollback()
-            assert any(kind[0] in ("buy", "sell") for _d, _a, kind in rows)
-            assert picture() == before
-            return
-        db_session.commit()
-        assert postings_total(db_session, ira) == target  # the opening cash took their place
-        feed_repair.execute_replay(db_session, fetch_ids, actor_token_id=None)
-        assert picture() == before
+        assert (
+            postings_total(db_session, ira),
+            len(rows_of(db_session, ira)),
+            len(movements_of(db_session, ira)),
+        ) == before
 
 
 # ---------------------------------------------------------------------------
@@ -1074,10 +1096,11 @@ class TestMappingTable:
                 cancels="t1",
             )
         )
-        assert r["amount"] == "30" and plaid_provider.TRADE not in r
+        assert r["amount"] == "30" and r[plaid_provider.TRADE] is True
         assert (r["movement"]["kind"], r["movement"]["cancels"]) == ("cancel", "t1")
+        assert r["movement"]["quantity"] == "3"
 
-    def test_type_missing_is_uncategorized_cash_and_a_flagged_adjustment(self) -> None:
+    def test_type_missing_is_uncategorized_cash_and_an_adjustment(self) -> None:
         r = row(
             fake.inv_tx(
                 "t13", on=today(), type_=None, amount="5", quantity="-2", security_id="sec-aaax"
@@ -1085,13 +1108,13 @@ class TestMappingTable:
         )
         assert r["amount"] == "-5" and plaid_provider.TRADE not in r
         m = r["movement"]
-        assert (m["kind"], m["quantity"], m["review"]) == ("adjustment", "-2", "type_missing")
+        assert (m["kind"], m["quantity"]) == ("adjustment", "-2") and "review" not in m
         cash_only = row(fake.inv_tx("t14", on=today(), type_=None, amount="5", quantity=None))
         assert "movement" not in cash_only
         unknown = row(
             fake.inv_tx("t15", on=today(), type_="lending", quantity="1", security_id="sec-aaax")
         )
-        assert unknown["movement"]["review"] == "type_unknown"
+        assert unknown["movement"]["kind"] == "adjustment"
 
 
 class TestNullableRows:
@@ -1115,10 +1138,10 @@ class TestNullableRows:
         assert r["amount"] == "-30" and "movement" not in r
         assert r["x-unmapped"] == plaid_provider.SKIP_NO_SHARES
 
-    def test_shares_with_no_security_are_a_flagged_adjustment(self) -> None:
+    def test_shares_with_no_security_are_an_adjustment(self) -> None:
         r = row(fake.inv_tx("t3", on=today(), type_="buy", amount="30", quantity="3"))
         m = r["movement"]
-        assert (m["kind"], m["symbol"], m["review"]) == ("adjustment", "UNKNOWN", "no_security")
+        assert (m["kind"], m["symbol"]) == ("adjustment", "UNKNOWN") and "review" not in m
 
     def test_cash_in_another_currency_is_never_booked_as_the_accounts(self) -> None:
         r = row(

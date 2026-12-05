@@ -62,8 +62,19 @@ REVIEW = "review"
 AGENT_PENDING = "agent_pending"
 # Bank logins that need the person (#688): SimpleFIN and Plaid alike.
 BANK_CONNECTIONS = "bank_connections"
+RULES_TO_CLOSED = "rules_to_closed_accounts"
+# Split entries waiting for their account's own bank row (#1042, decision
+# 185): one item per account, both sides listed, never paired.
+SPLIT_ENTRIES = "split_entries"
 REVIEW_UNCATEGORIZED = "review:uncategorized"
 REVIEW_ADJUSTMENT = "review:reconciliation_adjustment"
+# Rows with no category that need no review (#796): one recommendation.
+UNCATEGORIZED_OTHER = "uncategorized_other"
+# How long Snooze 30d hides it (by ledger day), as a suggestion's snooze.
+SNOOZE_DAYS = 30
+# What dismiss_recommendation takes, and the value "never" stores.
+DISMISS_DECISIONS = ("snooze", "never", "restore")
+HIDDEN_ALWAYS = "always"
 
 
 @dataclass(frozen=True)
@@ -146,19 +157,35 @@ TYPES: tuple[AttentionType, ...] = (
         source=BANK_CONNECTIONS,
     ),
     AttentionType(
+        "rules_to_closed_accounts",
+        "Rules to closed accounts",
+        "problem",
+        "An active rule sends rows to an account that is closed, so it files nothing. "
+        "Reopen the account or change the rule.",
+        source=RULES_TO_CLOSED,
+    ),
+    AttentionType(
         "payment_variations",
         "Payment variations",
         "decide",
         "A scheduled payment came in different from the plan.",
-        kinds=("match", "price_change"),
+        kinds=("match",),
     ),
     AttentionType(
         "possible_transfers",
         "Possible transfers",
         "decide",
-        "Bank transactions that may be one movement between your accounts, or the other side "
+        "Bank transactions that may be one movement between your accounts, or the bank row "
         "of a split's account line.",
         kinds=("transfer_pair", "split_backing"),
+    ),
+    AttentionType(
+        "split_entries",
+        "Split entries to merge",
+        "decide",
+        "Split lines counted before their account's bank row came. Merge the row with them, "
+        "or keep one whose row never comes.",
+        source=SPLIT_ENTRIES,
     ),
     AttentionType(
         "uncategorized",
@@ -191,10 +218,18 @@ TYPES: tuple[AttentionType, ...] = (
         kinds=("split", "transfer_link", "trade_rule"),
     ),
     AttentionType(
+        "uncategorized_other",
+        "Other uncategorized transactions",
+        "recommended",
+        "Transactions with no category that need no review, such as imported history. "
+        "Categorize them for complete reports.",
+        source=UNCATEGORIZED_OTHER,
+    ),
+    AttentionType(
         "confirmed_automatically",
         "Confirmed automatically",
         "done",
-        "Settled by a schedule's rule, or attached to its split line, in the last 7 days. "
+        "Settled by a schedule's rule, or matched to its split entry, in the last 7 days. "
         "Nothing to decide.",
         source=AUTO_CONFIRMED,
     ),
@@ -206,7 +241,6 @@ TYPES: tuple[AttentionType, ...] = (
 LEGACY_KEYS: dict[str, str] = {
     "late_bills": "late_bills",
     "match": "payment_variations",
-    "price_change": "payment_variations",
     "transfer_pair": "possible_transfers",
     # Not an old link key: a kind added since (#627) resolves to its type, as
     # every kind does for needs_attention's ``kind``.
@@ -258,14 +292,13 @@ _NEVER: dict[str, Any] = {"decision": "reject", "reject_scope": "counterparty"}
 # accept, Edit…), are left out: the item's url opens the card for them.
 SUGGESTION_ACTIONS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
     "match": (("Confirm", _ACCEPT), ("Not this one", _REJECT)),
-    "price_change": (("Update the schedule", _ACCEPT), ("Dismiss", _REJECT)),
     "transfer_pair": (
         ("Link as transfer", _ACCEPT),
         ("Snooze 30d", _SNOOZE),
         ("Not a transfer", _REJECT),
     ),
     "split_backing": (
-        ("Attach to the split", _ACCEPT),
+        ("Match to the split entry", _ACCEPT),
         ("Snooze 30d", _SNOOZE),
         ("Not this one", _REJECT),
     ),
@@ -304,11 +337,17 @@ SKIP = "Skip"
 # accept a reconciliation adjustment as it is (the register's Accept…).
 SET_CATEGORY = "Set category"
 ACCEPT_ADJUSTMENT = "Accept"
+# Split entries (#1042): merge them with the account's rows, or keep them.
+MERGE = "Merge"
+KEEP = "Keep"
+# Other uncategorized transactions: hide it for 30 days, or for good.
+SNOOZE = "Snooze 30d"
+DONT_SHOW_AGAIN = "Don't show this again"
 
 # Every label an action can carry: the fixed set (tests pin it).
 LABELS: frozenset[str] = frozenset(
     {label for buttons in SUGGESTION_ACTIONS.values() for label, _ in buttons}
-    | {MARK_PAID, SKIP, SET_CATEGORY, ACCEPT_ADJUSTMENT}
+    | {MARK_PAID, SKIP, SET_CATEGORY, ACCEPT_ADJUSTMENT, MERGE, KEEP, SNOOZE, DONT_SHOW_AGAIN}
 )
 
 
@@ -346,6 +385,29 @@ def actions_for(group: str, item: Mapping[str, Any]) -> list[Action]:
                 Action(label=SKIP, tool="skip_instance", arguments={"transaction_id": item_id})
             )
         return actions
+    if group == SPLIT_ENTRIES:
+        actions = []
+        # An item holding only merges the bank's change took back has no
+        # entry to merge.
+        if item.get("has_entries", True):
+            actions.append(
+                Action(
+                    label=MERGE,
+                    tool="merge_split_entries",
+                    arguments={"account": item_id},
+                    needs=["entries", "row_ids"],
+                )
+            )
+        if item.get("long_waiting"):
+            actions.append(
+                Action(
+                    label=KEEP,
+                    tool="keep_split_entries",
+                    arguments={},
+                    needs=["entries"],
+                )
+            )
+        return actions
     if group == REVIEW:
         actions = []
         if item.get("reason") == "reconciliation_adjustment":
@@ -368,7 +430,73 @@ def actions_for(group: str, item: Mapping[str, Any]) -> list[Action]:
                 )
             )
         return actions
+    if group == UNCATEGORIZED_OTHER:
+        # Not a suggestion row: dismiss_recommendation hides the type.
+        return [
+            Action(
+                label=label,
+                tool="dismiss_recommendation",
+                arguments={"kind": UNCATEGORIZED_OTHER, "decision": decision},
+            )
+            for label, decision in ((SNOOZE, "snooze"), (DONT_SHOW_AGAIN, "never"))
+        ]
     return []
+
+
+# ---------------------------------------------------------------------------
+# Dismissing Other uncategorized transactions (#796)
+# ---------------------------------------------------------------------------
+
+
+def uncategorized_other_hidden() -> bool:
+    """Whether the person hid Other uncategorized transactions: for good,
+    or snoozed until a ledger day not reached yet. An unreadable stored
+    value reads as shown."""
+    from datetime import date as date_type
+
+    from purser import appsettings, clock
+
+    raw = appsettings.overrides().get(appsettings.UNCATEGORIZED_OTHER_HIDDEN_KEY)
+    if raw == HIDDEN_ALWAYS:
+        return True
+    if isinstance(raw, str):
+        try:
+            return clock.ledger_today() < date_type.fromisoformat(raw)
+        except ValueError:
+            return False
+    return False
+
+
+def dismiss(
+    session: Session, *, type_key: str, decision: str, actor_token_id: Any
+) -> dict[str, Any]:
+    """Hide a recommendation that is not a suggestion row: today only Other
+    uncategorized transactions (#796). ``snooze`` hides it for
+    ``SNOOZE_DAYS`` ledger days, ``never`` until it is restored, ``restore``
+    shows it again. Only the recommendation goes: its count stays on
+    ``GET /transactions/review-summary`` and ``describe``. Audited as the
+    settings change it is (``config.update`` / ``config.reset``). The
+    caller commits, then calls ``appsettings.invalidate()``."""
+    from purser import appsettings, clock
+
+    if type_key != UNCATEGORIZED_OTHER:
+        raise LedgerError(
+            f"kind must be {UNCATEGORIZED_OTHER}; a suggestion is snoozed or rejected with "
+            "decide_suggestion"
+        )
+    if decision not in DISMISS_DECISIONS:
+        raise LedgerError(f"decision must be one of {', '.join(DISMISS_DECISIONS)}")
+    key = appsettings.UNCATEGORIZED_OTHER_HIDDEN_KEY
+    if decision == "restore":
+        appsettings.reset_value(session, key, actor_token_id=actor_token_id)
+        return {"kind": type_key, "hidden": False, "until": None}
+    until = (
+        (clock.ledger_today() + timedelta(days=SNOOZE_DAYS)).isoformat()
+        if decision == "snooze"
+        else None
+    )
+    appsettings.set_values(session, {key: until or HIDDEN_ALWAYS}, actor_token_id=actor_token_id)
+    return {"kind": type_key, "hidden": True, "until": until}
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +509,15 @@ def _base() -> str:
 
 
 PAGE_PATH = "/needs-attention"
+RULES_PAGE_PATH = "/settings/categories/rules"
+
+
+def closed_target_message(rule: str, account: str) -> str:
+    """The warning for a rule whose target account is closed (decision 201)."""
+    return (
+        f"Rule {rule} sends rows to {account}, which is closed: "
+        "reopen the account or change the rule."
+    )
 
 
 def page_url(type_key: str, card: object | None = None) -> str:
@@ -398,6 +535,17 @@ def feed_settings_url(account_id: object) -> str:
     which the Purser UI forwards to the account's page with its feed settings
     in view (landing on ``/`` for the reason ``register_url`` gives)."""
     return f"{_base()}/?{urlencode([('attention', 'feed'), ('account', str(account_id))])}"
+
+
+def transactions_url(q: str, *, account: object | None = None) -> str:
+    """The Transactions page with the search ``q`` (and ``account``):
+    ``/?attention=transactions&q=<q>[&account=<id>]``, which the Purser UI
+    forwards to the page (landing on ``/`` because a browser that loads
+    ``/transactions`` directly reaches the REST route of that path)."""
+    query = [("attention", "transactions"), ("q", q)]
+    if account is not None:
+        query.append(("account", str(account)))
+    return f"{_base()}/?{urlencode(query)}"
 
 
 # What a sign-change item tells the person to do while Purser has no sign
@@ -463,7 +611,7 @@ UNKNOWN_KIND_HELP = "Suggestions of a kind this version of Purser has no heading
 
 def _title(kind: str) -> str:
     """A kind ``TYPES`` does not name reads as its words
-    ("price_change" -> "Price change")."""
+    ("sign_change" -> "Sign change")."""
     words = kind.replace("_", " ").strip()
     return words[:1].upper() + words[1:]
 
@@ -541,10 +689,16 @@ class _Tally:
     uncategorized: int
     uncategorized_recent: int
     adjustments: int
+    # The rows with no category that need no review (#796), and their dates.
+    uncategorized_other: dict[str, Any]
+    # The person snoozed or hid that recommendation (its count stays).
+    other_hidden: bool
     agent_pending: int
     confirmed: int
     days: int
     bank_logins: tuple[dict[str, Any], ...] = ()
+    split_entries: int = 0
+    rules_to_closed: int = 0
 
     def count(self, t: AttentionType) -> int:
         if t.kinds:
@@ -556,6 +710,13 @@ class _Tally:
             AGENT_PENDING: self.agent_pending,
             AUTO_CONFIRMED: self.confirmed,
             BANK_CONNECTIONS: len(self.bank_logins),
+            RULES_TO_CLOSED: self.rules_to_closed,
+            SPLIT_ENTRIES: self.split_entries,
+            # One recommendation, however many rows it is about, unless the
+            # person snoozed or hid it.
+            UNCATEGORIZED_OTHER: (
+                1 if self.uncategorized_other["count"] and not self.other_hidden else 0
+            ),
         }[t.source or ""]
 
     def counted(self, t: AttentionType) -> int:
@@ -570,9 +731,9 @@ class _Tally:
 
 def _tally(session: Session, account_ref: str | None) -> _Tally:
     """Count queries only: the suggestions by kind (one), late bills (one),
-    the review reasons and the recent uncategorized rows (one), agent
-    proposals (one) and what rules confirmed this week (one), plus resolving
-    ``account_ref``."""
+    the review reasons, the recent uncategorized rows and the rows with no
+    category that need no review (one), agent proposals (one) and what
+    rules confirmed this week (one), plus resolving ``account_ref``."""
     from purser import appsettings, clock, matching, review, split_backing
     from purser import ledger as ledger_service
     from purser import suggestions as suggestions_service
@@ -586,19 +747,27 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
     since = clock.ledger_today() - timedelta(days=days)
 
     uncategorized = recent = adjustments = agent_pending = 0
+    other: dict[str, Any] = {"count": 0}
     # The review counts are per real account (review.summary's per-account
     # block): a category's own filter has none.
     if account is None or not account.is_virtual:
-        flagged = review.flagged_rows().subquery("flagged")
-        is_uncategorized = flagged.c.reason == review.REASON_UNCATEGORIZED
+        # One statement over the predicate's rows: both reasons, the recent
+        # uncategorized ones, and the rows with no category that need no
+        # review (#796).
+        rows = review.review_rows().subquery("review_rows")
+        is_uncategorized = rows.c.reason == review.REASON_UNCATEGORIZED
+        is_other = review.is_uncategorized_other(rows)
         reasons = (
             select(
                 func.count().filter(is_uncategorized),
                 func.count().filter(and_(is_uncategorized, Transaction.date >= since)),
-                func.count().filter(flagged.c.reason == review.REASON_ADJUSTMENT),
+                func.count().filter(rows.c.reason == review.REASON_ADJUSTMENT),
+                func.count().filter(is_other),
+                func.min(Transaction.date).filter(is_other),
+                func.max(Transaction.date).filter(is_other),
             )
-            .select_from(flagged)
-            .join(Transaction, Transaction.id == flagged.c.id)
+            .select_from(rows)
+            .join(Transaction, Transaction.id == rows.c.id)
         )
         drafts = select(func.count(Transaction.id)).where(review.agent_draft_clause())
         if account_id is not None:
@@ -607,8 +776,11 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
             )
             reasons = reasons.where(on_account)
             drafts = drafts.where(on_account)
-        uncategorized, recent, adjustments = session.execute(reasons).one()
+        uncategorized, recent, adjustments, other_count, oldest, newest = session.execute(
+            reasons
+        ).one()
         agent_pending = int(session.scalar(drafts) or 0)
+        other = review.other_block(other_count, oldest, newest)
 
     from purser.feed import health
 
@@ -618,7 +790,12 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
         bank_logins = [
             login for login in bank_logins if login["connection_id"] == account.connection_id
         ]
+    from purser import merges
+    from purser import rules as rules_service
+
     return _Tally(
+        split_entries=merges.attention_count(session, account_id=account_id),
+        rules_to_closed=len(rules_service.closed_target_rules(session, account_id=account_id)),
         bank_logins=tuple(bank_logins),
         account_id=account_id,
         suggestions=suggestions_service.open_counts(session, account_ref=account_ref),
@@ -626,6 +803,8 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
         uncategorized=int(uncategorized),
         uncategorized_recent=int(recent),
         adjustments=int(adjustments),
+        uncategorized_other=other,
+        other_hidden=uncategorized_other_hidden(),
         agent_pending=agent_pending,
         # What schedules' rules confirmed and what the split attach step
         # attached (decision 180): one Done for you type.
@@ -944,13 +1123,94 @@ def picture(
                     }
                 )
 
+        elif t.source == RULES_TO_CLOSED:
+            # One warning per rule (decision 201). The person reopens the
+            # account or changes or pauses the rule: no action here.
+            from purser import rules as rules_service
+            from purser.api.rules import _Accounts, _render_predicate
+
+            paths = _Accounts(session)
+            closed_rules = rules_service.closed_target_rules(session, account_id=account_id)
+            for rule, target in closed_rules[:limit]:
+                when = _render_predicate(rule, paths)
+                items.append(
+                    {
+                        "id": str(rule.id),
+                        "rule": when,
+                        "account": target.path,
+                        "message": closed_target_message(when, target.path),
+                        "url": f"{_base()}{RULES_PAGE_PATH}",
+                        "actions": actions_for(RULES_TO_CLOSED, {"id": rule.id}),
+                    }
+                )
+
+        elif t.source == SPLIT_ENTRIES:
+            # One item per account: its waiting entries and its rows that
+            # could settle them, side by side; nothing is paired (rule 4).
+            from purser import merges
+
+            for found in merges.attention_items(session, account_id=account_id)[:limit]:
+                long_waiting = any(e["long_waiting"] for e in found["entries"])
+                items.append(
+                    {
+                        "id": found["account_id"],
+                        "account": found["account_name"],
+                        "entries": [
+                            {
+                                "transaction_id": e["transaction_id"],
+                                "line": e["line"],
+                                "date": e["date"].isoformat(),
+                                "amount": _money(e["amount"]),
+                                "waiting_days": e["waiting_days"],
+                            }
+                            for e in found["entries"]
+                        ],
+                        "bank_rows": [
+                            {
+                                "transaction_id": r["transaction_id"],
+                                "date": r["date"].isoformat(),
+                                "amount": _money(r["amount"]),
+                            }
+                            for r in found["rows"]
+                        ],
+                        **({"undone": len(found["undone"])} if found["undone"] else {}),
+                        "url": page_url(t.key, found["account_id"]),
+                        "actions": actions_for(
+                            SPLIT_ENTRIES,
+                            {
+                                "id": found["account_id"],
+                                "long_waiting": long_waiting,
+                                "has_entries": bool(found["entries"]),
+                            },
+                        ),
+                    }
+                )
+        elif t.source == UNCATEGORIZED_OTHER:
+            # One item: how many rows and from when to when, and the
+            # Transactions page searched to them. A row is categorized like
+            # any other (update_transaction); the item's actions hide the
+            # recommendation for 30 days or for good.
+            other = tally.uncategorized_other
+            items.append(
+                {
+                    "id": t.key,
+                    "rows": other["count"],
+                    "oldest_date": other["oldest_date"].isoformat(),
+                    "newest_date": other["newest_date"].isoformat(),
+                    # The search_transactions q that lists them (with account).
+                    "q": other["q"],
+                    "url": transactions_url(other["q"], account=account_id),
+                    "actions": actions_for(UNCATEGORIZED_OTHER, {"id": t.key}),
+                }
+            )
+
         elif t.source == AGENT_PENDING:
             # No items: each account's register lists its pending rows.
             group.update(review_accounts("agent_pending", status="pending"))
 
         elif t.source == AUTO_CONFIRMED:
-            # What schedules' rules settled and what the split attach step
-            # attached this week, newest first. Nothing to decide (Send to
+            # What schedules' rules settled and what the matcher settled of
+            # split entries this week, newest first. Nothing to decide (Send to
             # review and Undo are REST-only calls): no actions.
             from purser import split_backing
 

@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
 import { useFormatTimestamp } from "../../lib/clock";
 import { useIsAdmin } from "../../lib/useIsAdmin";
+import { Hint } from "../../components/Tooltip";
 import { Button, ErrorText } from "../../components/ui";
 import { latest as newest, relativeTime } from "../../lib/relativeTime";
 
@@ -67,13 +68,11 @@ export function SyncStatus() {
 
   return (
     <>
-      <Link
-        to="/settings/connections"
-        className="text-muted-foreground hover:text-foreground hover:underline"
-        title={latest ? formatTimestamp(latest) : undefined}
-      >
-        {ago ? `Bank feed synced ${ago}` : "Bank feed not synced yet"}
-      </Link>
+      <Hint text={latest && formatTimestamp(latest)}>
+        <Link to="/settings/connections" className="text-muted-foreground hover:text-foreground hover:underline">
+          {ago ? `Bank feed synced ${ago}` : "Bank feed not synced yet"}
+        </Link>
+      </Hint>
       {isAdmin && (
         <Button
           type="button"

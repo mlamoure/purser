@@ -170,29 +170,16 @@ TYPES: tuple[EventType, ...] = (
     ),
     _t(
         "account.balance_adjusted",
-        "path currency account_id as_of transaction_id raw_fetch_id split_cards suspect_sign[]",
-        # held_for_split_cards is one card's line amount when one card is
-        # open (#977).
-        amounts="amount held_for_split_cards",
+        "path currency account_id as_of transaction_id raw_fetch_id split_entries "
+        "split_cards suspect_sign[]",
+        # held_for_split_entries is one entry's leg when one entry waits
+        # (#977, #1042); held_for_split_cards / split_cards are its
+        # deprecated aliases (decision 180's names), kept for one release.
+        amounts="amount held_for_split_entries held_for_split_cards",
         decimals={
             "reported": BALANCE,
             "holdings_value": "the account's holdings, valued: an aggregate",
             "postings_before": BALANCE,
-        },
-    ),
-    _t(
-        # A brokerage account's opening cash set or moved (#688 slice 2,
-        # decision 183). The entry's own amounts go with withhold=amount;
-        # the broker's balance and holdings are aggregates. The target cash
-        # is no key of its own, but it is ``reported`` less
-        # ``holdings_value``: two balances the model lets agents see.
-        "account.opening_cash_set",
-        "path currency account_id reason date balance_date anchor raw_fetch_id transaction_id "
-        "true_ups_reversed[] reconciliation_affected",
-        amounts="amount previous_amount",
-        decimals={
-            "reported": BALANCE,
-            "holdings_value": "the account's holdings, valued: an aggregate",
         },
     ),
     _t(
@@ -206,14 +193,7 @@ TYPES: tuple[EventType, ...] = (
             "ledger_balance": BALANCE,
         },
     ),
-    _t(
-        "account.reconciliation_withdrawn",
-        "path currency reconciliation_id as_of basis adjustment_tx_id adjustment_accepted_at "
-        "reconciled_through",
-        amounts="adjustment",
-        decimals={"target_balance": BALANCE},
-    ),
-    # -- assets and valuations ----------------------------------------------------
+    # -- assets and loans ---------------------------------------------------------
     _t(
         "asset.value_changed",
         "path currency account_id as_of transaction_id kind reverses",
@@ -222,7 +202,6 @@ TYPES: tuple[EventType, ...] = (
         text="reference",
     ),
     _t("asset.stale", "account last_valued revalue_after_days"),
-    _t("valuation.recorded", "as_of source", decimals={"value": "an asset's value: a balance"}),
     # -- feeds ------------------------------------------------------------------
     _t(
         "balance.drift",
@@ -241,9 +220,14 @@ TYPES: tuple[EventType, ...] = (
         "pairs[].bank_row_id pairs[].outcome pairs[].raw_fetch_id pairs[].voided",
         amounts="pairs[].was pairs[].now",
     ),
-    _t("pending.vanished", "date", text="description"),
-    # A provider's error, which can quote the bank's own words.
-    _t("sync.failed", "provider deferred", text="error"),
+    _t(
+        "pending.vanished",
+        "date transfer_account_id transfer_destination retained_transfer_id",
+        text="description",
+    ),
+    # A provider's error, which can quote the bank's own words; access_refused
+    # is Purser's own words when the service refused Purser's access (#1098).
+    _t("sync.failed", "provider deferred access_refused", text="error"),
     # -- holdings and prices ------------------------------------------------------
     _t(
         "holdings.captured",
@@ -293,7 +277,20 @@ TYPES: tuple[EventType, ...] = (
         f"{_SPLIT_BACKING} from_id restored_id status reason",
         amounts="line_amount",
     ),
-    _t("transaction.split_backing_posted", "seq transaction_id from_id to_id to_status"),
+    # -- merges: bank rows settle split entries (#1042, decision 185) -----------
+    # The transaction.split_backing_* types above are decision 180's names,
+    # emitted beside these for a one-to-one settlement for one release
+    # (A11's deprecation plan), then retired.
+    _t(
+        "merge.created",
+        "merge_id account_id account kind automatic converted date split_ids[] row_ids[]",
+        amounts="amount",
+    ),
+    _t(
+        "merge.removed",
+        "merge_id account_id account kind reason split_ids[] row_ids[]",
+        amounts="amount",
+    ),
     # -- transfers --------------------------------------------------------------
     _t("transfer.confirmed", _TRANSFER_MERGE, amounts="remainder"),
     _t("transfer.auto_linked", _TRANSFER_MERGE, amounts="remainder"),
@@ -324,7 +321,7 @@ TYPES: tuple[EventType, ...] = (
     ),
     _t(
         "recurring.price_changed",
-        "schedule_id match_id fixed suggestion_id",
+        "schedule_id match_id fixed",
         amounts="old_estimate new_estimate delta",
         # The payee, or the schedule's name when it has none.
         payees="payee",

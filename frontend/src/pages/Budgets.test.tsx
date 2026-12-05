@@ -4,6 +4,7 @@ import { formatMoney } from "../lib/money";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
 import { accountOut, budgetDetail, budgetLineOut, budgetOut, budgetStatus, statusLine } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
+import { closeTip, focusTip, hoverTip } from "../test/tooltip";
 import Budgets from "./Budgets";
 
 const category = (path: string, name: string, type = "category_expense") =>
@@ -136,8 +137,10 @@ describe("Budgets page", () => {
       const row = document.querySelector(`[data-testid="budget-line"][data-category="${line.category}"]`)!;
       expect(row.querySelector('[data-col="budget"]')).toHaveTextContent(formatMoney(line.budget));
       expect(row.querySelector('[data-col="actual"]')).toHaveTextContent(formatMoney(line.actual));
-      expect(bar.querySelector("title")!.textContent).toContain(`${formatMoney(line.actual)} `);
-      expect(bar.querySelector("title")!.textContent).toContain(`of ${formatMoney(line.budget)}`);
+      const tip = await hoverTip(bar);
+      expect(tip.textContent).toContain(`${formatMoney(line.actual)} `);
+      expect(tip.textContent).toContain(`of ${formatMoney(line.budget)}`);
+      await closeTip();
       expect(bar.dataset.state).toBe(line.state);
     }
   });
@@ -251,7 +254,14 @@ describe("Budgets page", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { user } = renderWithProviders(<Budgets />);
     await screen.findByRole("heading", { name: "November 2026" });
-    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    // The active budget's Delete is switched off and says why (#1114).
+    const del = screen.getByRole("button", { name: "Delete" });
+    expect(del).toHaveAttribute("aria-disabled", "true");
+    expect(await focusTip(del)).toHaveTextContent(
+      "The active budget cannot be deleted. Archive it or make another budget active first.",
+    );
+    await user.click(del);
+    expect(confirm).not.toHaveBeenCalled();
     await user.selectOptions(screen.getByRole("combobox", { name: "Budget" }), "b-2");
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect(confirm).toHaveBeenCalledWith("Delete Tight and all its lines? This cannot be undone.");

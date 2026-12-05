@@ -14,7 +14,7 @@ stream, issue #170) and needs re-deriving from the archive:
   Content-hash idempotent, so it is safe to run repeatedly; with the
   account's ``feed_invert`` now set, purged rows re-land with corrected
   signs and their ORIGINAL hashes (hash-on-raw, decision 43). Ledger rows
-  only: balance valuations and holdings snapshots describe the moment each
+  only: reported balances and holdings snapshots describe the moment each
   fetch was made, which the live sync recorded, so a replay writes neither
   (#328).
 
@@ -420,6 +420,11 @@ def _trade_links(session: Session, doomed: list[uuid.UUID]) -> list[str]:
     would leave it impossible to reverse: the purge refuses them until the
     trade is reversed, which frees the row."""
     claimed = set(doomed) & ledger_service.trade_cash_lineage_set(session)
+    # A merge's record (#1042) carries a system leg on equity.split_clearing,
+    # not a trade's cash: the purge unmerges it first (A8).
+    from purser import merges
+
+    claimed -= set(merges.merge_of_rows(session, list(claimed)))
     described: list[str] = []
     for tx_id in sorted(claimed):
         head = session.get(Transaction, tx_id)
@@ -594,6 +599,12 @@ def execute_purge(
     # the same way: its backing rows come back (the clone landing here rejoins
     # the doomed set), so the replay re-lands them beside no split leg.
     doomed_set = set(doomed)
+    # A merge whose record rows include doomed rows (#1042 A8) is undone
+    # first: the split entries wait again, and the replay re-merges them by
+    # bank identity (``merges.remerge_after_replay``).
+    from purser import merges
+
+    merges.unmerge_for_purge(session, account_ids={account.id}, row_ids=doomed_set)
     for t in splits.splits_touching(session, account.id):
         if {b.id for b in splits.current_backers(session, t)} & doomed_set:
             splits.unsplit_transaction(session, tx_id=t.id, token=None)
@@ -610,13 +621,6 @@ def execute_purge(
     # shared guarded delete.
     deleted = guarded_delete(session, doomed + corrections)
     tx_deleted = deleted["transactions_deleted"]
-    # A brokerage account's opening cash (#688 slice 2) takes the purged
-    # rows' place at once, so the account's balance today does not move
-    # between the purge and the replay that re-lands them.
-    from purser.feed import opening_cash
-
-    opening_moved = opening_cash.reseat(session, account.id, skip_locked=False)
-
     summary = {
         "path": account.path,
         "since": since.isoformat() if since else None,
@@ -628,7 +632,6 @@ def execute_purge(
         # Kept with "keep", deleted with "include" (#786).
         "earlier_feed_rows": len(earlier),
         **deleted,
-        **({"opening_cash": opening_moved} if opening_moved else {}),
     }
     audit.record(
         session,
@@ -674,7 +677,7 @@ def execute_replay(
 ) -> dict[str, int]:
     """Re-import archived payloads oldest-first, committing per fetch so an
     interrupted replay keeps its progress (idempotent — a re-run skips).
-    ``replay=True``: ledger rows only, no valuations or holdings (#328)."""
+    ``replay=True``: ledger rows only, no reported balances or holdings (#328)."""
     from purser.feed import importer
 
     totals: dict[str, int] = {}
@@ -696,6 +699,21 @@ def execute_replay(
         connection_id = session.execute(
             select(RawFetch.connection_id).where(RawFetch.id == fetch_ids[0])
         ).scalar_one()
+        # A merge a purge undid is made again by its rows' bank identity
+        # (#1042 A8), once every row is back.
+        from purser import merges
+        from purser.models import Account
+
+        remade = merges.remerge_after_replay(
+            session,
+            account_ids=list(
+                session.execute(
+                    select(Account.id).where(Account.connection_id == connection_id)
+                ).scalars()
+            ),
+        )
+        if remade:
+            totals["merges_remade"] = remade
         audit.record(
             session,
             actor_token_id=actor_token_id,

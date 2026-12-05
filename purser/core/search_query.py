@@ -13,7 +13,8 @@ register's search box, REST ``q`` and MCP ``q``. Pure: no I/O.
   (a category's subtree included); ``amount:`` compares the magnitude of the
   row's account leg (``42.10``, ``>100``, ``<=20``, ``10..20``); ``date:``
   takes a year, a month or a day, a comparison or a range; ``status:`` one or
-  more statuses; ``is:`` ``needs-review`` ``debit`` ``credit``.
+  more statuses; ``is:`` ``needs-review`` ``debit`` ``credit``
+  (``-is:needs-review``: every row that does not need review).
 - Case, accents and punctuation are folded everywhere (``7-eleven`` is
   ``7 eleven``); letters and digits of every script are kept.
 - A ``word:`` that is not a field is ordinary text (bank descriptions
@@ -266,7 +267,10 @@ def _add_text(out: _Builder, where: str, raw: str, negated: bool, quoted: bool =
 
 
 def _apply(out: _Builder, name: str, value: str, negated: bool, quoted: bool) -> None:
-    if name in ("amount", "date", "status", "is") and negated:
+    # -is:needs-review is every other row (#796); the other is: flags have
+    # their opposite (is:debit, is:credit) to write instead.
+    minus_review = name == "is" and value.strip().lower() == "needs-review"
+    if negated and name in ("amount", "date", "status", "is") and not minus_review:
         raise QueryError(f"-{name}: is not supported; write the {name}: you want instead")
     if name == "payee" and not quoted and PAYEE_REF_RE.fullmatch(value):
         out.payee_refs.append((value, negated))
@@ -292,7 +296,10 @@ def _apply(out: _Builder, name: str, value: str, negated: bool, quoted: bool) ->
         if flag not in IS_VALUES:
             raise QueryError(f"is:{flag} is not supported; use {', '.join(IS_VALUES)}")
         if flag == "needs-review":
-            out.needs_review = True
+            wanted = not negated
+            if out.needs_review is not None and out.needs_review != wanted:
+                out.never = True
+            out.needs_review = wanted
         else:
             if out.direction is not None and out.direction != flag:
                 out.never = True

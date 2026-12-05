@@ -47,7 +47,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 from sqlalchemy.orm import Session
 
-from purser import audit, event_catalog, privacy
+from purser import audit, event_catalog, inert, privacy
 from purser import event_subscriptions as service
 from purser.mcp._registry import current_principal
 
@@ -119,6 +119,11 @@ async def _run[T](
         raise _error(ctx, exc) from None
     except privacy.DisclosureError as exc:
         raise MCPError(code=service.INVALID_PARAMS, message=f"Invalid params: {exc}") from None
+    except inert.InertError as exc:
+        # An inert copy (decision 200) sends no callback handshake.
+        raise MCPError(
+            code=service.UNSUPPORTED, message=str(exc), data={"reason": "inert"}
+        ) from None
 
 
 async def _list(ctx: ServerRequestContext[Any, Any], params: EventsParams) -> dict[str, Any]:

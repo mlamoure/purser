@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,10 +16,9 @@ from purser import history as history_service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.core import ledger as core
-from purser.db import get_session
+from purser.db import DbSession
 from purser.models import Posting, Transaction
 
-DbSession = Annotated[Session, Depends(get_session)]
 # Why a row needs review (decision 141); review.REASONS.
 ReviewReason = Literal["uncategorized", "reconciliation_adjustment"]
 
@@ -85,6 +84,44 @@ class VoidOut(BaseModel):
         )
 
 
+class MergeCoverOut(BaseModel):
+    """One split entry a merge's record covers (#1042)."""
+
+    transaction_id: uuid.UUID | None = Field(description="the split, as it stands now")
+    date: date_type | None
+    payee: str | None = None
+    line: int
+    amount: Decimal = Field(description="the leg the line books on the record's account")
+    memo: str | None = None
+
+
+class MergeRecordOut(BaseModel):
+    """Set on a bank row that is the record of a merge (#1042, decision
+    185): the split entries it settles, which the account's register no
+    longer lists. `DELETE /merges/{merge_id}` undoes it."""
+
+    merge_id: uuid.UUID
+    automatic: bool = Field(description="settled at import as a certain one-to-one match")
+    covers: list[MergeCoverOut]
+
+
+class SplitBriefLine(BaseModel):
+    """One line of a split as a list row carries it (#1080): enough to name
+    the row by its main line and list the others on hover."""
+
+    target: str = Field(description="category path, or [account path] for an account line")
+    amount: Decimal = Field(
+        description="the line's share of the row's amount, in the row's own sign: a line "
+        "running the row's way (a paycheck's gross pay) has the bank amount's sign"
+    )
+    unbacked: bool = Field(
+        default=False,
+        description="an account line no bank row settles yet: a split entry, counted on its "
+        "account until that account's own row settles it (#1042), as the detail's split "
+        "line says (#1114); false on a category line",
+    )
+
+
 class TransactionOut(BaseModel):
     """Flat view: the real-account delta plus category path.
 
@@ -141,10 +178,38 @@ class TransactionOut(BaseModel):
         "(decision 180): the register's 'no matching row yet' badge. Filled by the register "
         "list; false elsewhere and on every other row.",
     )
+    split_brief: list[SplitBriefLine] = Field(
+        default_factory=list,
+        description="A split's lines, largest first (#1080): the register names the row by "
+        "its largest line in the row's direction and lists the rest on hover. Filled by the "
+        "list (GET /transactions; the detail's split has the full lines); empty elsewhere and "
+        "on every other row.",
+    )
+    split_card_id: uuid.UUID | None = Field(
+        default=None,
+        description="An open 'split like last time?' card for this bank row (a split "
+        "suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and "
+        "POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.",
+    )
+    merge: MergeRecordOut | None = Field(
+        default=None,
+        description="Set on a bank row that settles split entries (a merge's record, #1042): "
+        "what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it.",
+    )
+    split_entry: str | None = Field(
+        default=None,
+        description="Seen from an account a split's [Account] line books to (#1042): waiting "
+        "(for that account's own bank row), kept (the feed will not send it), "
+        "covered_by_starting_balance (dated before the account's starting balance, which "
+        "counts it), before_feed, no_feed or imported. Filled by the "
+        "register list; null elsewhere.",
+    )
     has_linked_originals: bool = False  # voided bank rows hang off this row (unlink-able)
     # 'rule' | 'deterministic' | 'ai' | 'hand_entry' (a settled hand entry gave it,
     # decision 177) | 'person' (a person's choice on the pending row it posted
-    # from, #824 round 3) — filled only with ?with_category_provenance=true
+    # from, #824 round 3) | 'schedule' (a settled schedule occurrence gave it,
+    # decision 189) | 'match_undone' (an undone match gave back a category no
+    # writer recorded a source for) — filled only with ?with_category_provenance=true
     category_source: str | None = None
     # Computed by review.py's one predicate (#248, decision 141): clients
     # render these, never re-derive them from origin or category.
@@ -203,11 +268,6 @@ class TransactionOut(BaseModel):
     # balance a file import recorded there (#860), which then has
     # `opening_balance` true too: the file's figure, never edited.
     starting_balance: bool = False
-    # A brokerage account's opening cash (#688 slice 2): the cash it held
-    # before its first delivered transaction, derived from the broker's
-    # balance less its holdings and kept in step as transactions arrive.
-    # Also `starting_balance` (both book to equity.opening_balances).
-    opening_cash: bool = False
     opening_balance: bool = False
     void: VoidOut | None = Field(
         default=None,
@@ -231,6 +291,10 @@ class TransactionOut(BaseModel):
         balance_adjustment: bool = False,
         void: Any = None,
         split_unbacked: bool = False,
+        split_brief: list[dict[str, Any]] | None = None,
+        split_card_id: uuid.UUID | None = None,
+        merge: dict[str, Any] | None = None,
+        split_entry: str | None = None,
     ) -> "TransactionOut":
         """``securities_trade_locked`` None (a caller that did not look):
         a securities trade reads as locked, the safe answer."""
@@ -287,6 +351,10 @@ class TransactionOut(BaseModel):
             split_lines=transfers.split_lines(t),
             split_account_path=own.account.path if own is not None else None,
             split_unbacked=split_unbacked,
+            split_brief=[SplitBriefLine(**line) for line in split_brief or []],
+            split_card_id=split_card_id,
+            merge=MergeRecordOut(**merge) if merge is not None else None,
+            split_entry=split_entry,
             # Unlink undoes a transfer; a split's backing rows come back
             # through removing the split.
             has_linked_originals=has_linked_originals and is_transfer,
@@ -303,7 +371,6 @@ class TransactionOut(BaseModel):
             money_put_in=ledger.is_capital(t.postings),
             starting_balance=(starting := ledger.is_starting_balance(t.postings)),
             opening_balance=starting and t.origin == "import",
-            opening_cash=starting and ledger.is_opening_cash(t.postings),
             void=VoidOut.from_info(void) if void is not None else None,
             created_at=t.created_at,
         )
@@ -323,9 +390,15 @@ class SplitLineOut(BaseModel):
     )
     unbacked: bool = Field(
         default=False,
-        description="an account line no bank row backs yet: its leg is Purser's own until the "
-        "other account's row arrives and is attached (decision 180)",
+        description="an account line no bank row settles yet: a split entry, counted on its "
+        "account until that account's own row settles it (#1042)",
     )
+    merge_id: uuid.UUID | None = Field(
+        default=None,
+        description="the merge that settles (or keeps) this account line (#1042); "
+        "DELETE /merges/{merge_id} undoes it",
+    )
+    merge_kind: Literal["feed_rows", "kept"] | None = None
     backed_automatically: "BackedAutomaticallyOut | None" = Field(
         default=None,
         description="set when the rows backing this line were attached automatically at "
@@ -381,6 +454,7 @@ class TransactionDetail(TransactionOut):
         securities_trade_locked: bool | None = None,
         balance_adjustment: bool = False,
         void: Any = None,
+        merge: dict[str, Any] | None = None,
     ) -> "TransactionDetail":
         base = TransactionOut.from_model(
             t,
@@ -389,6 +463,7 @@ class TransactionDetail(TransactionOut):
             securities_trade_locked=securities_trade_locked,
             balance_adjustment=balance_adjustment,
             void=void,
+            merge=merge,
         )
         split = None
         if split_lines is not None and base.split_account_path is not None:
@@ -504,7 +579,165 @@ def _detail(session: Session, tx_id: uuid.UUID) -> TransactionDetail:
         securities_trade_locked=tx.id in locked,
         balance_adjustment=tx.id in adjusted,
         void=voids.describe(session, [tx.id]).get(tx.id),
+        merge=_merge_fields(session, [tx], None)[0].get(tx.id),
     )
+
+
+def _merge_fields(
+    session: Session, rows: list[Transaction], perspective_account_id: uuid.UUID | None
+) -> tuple[dict[uuid.UUID, dict[str, Any]], dict[uuid.UUID, str]]:
+    """A page's merge records (row id -> what it covers) and, seen from
+    ``perspective_account_id``, the state of each split entry still on it
+    (#1042)."""
+    from purser import merges
+
+    records: dict[uuid.UUID, dict[str, Any]] = {}
+    candidates = [
+        t.id for t in rows if t.split_account_id is None and ledger.has_clearing_leg(t.postings)
+    ]
+    for row_id, record in merges.merge_of_rows(session, candidates).items():
+        records[row_id] = {
+            "merge_id": record.id,
+            "automatic": record.automatic,
+            "covers": merges.covers(session, record),
+        }
+    states: dict[uuid.UUID, str] = {}
+    if perspective_account_id is not None:
+        cover = None
+        for t in rows:
+            if t.split_account_id is None or t.split_account_id == perspective_account_id:
+                continue
+            for entry in merges.split_entries(session, t):
+                if entry.account.id != perspective_account_id or entry.settled:
+                    continue
+                if cover is None:
+                    cover = merges.coverage(session, entry.account)
+                states[t.id] = merges.entry_state(entry, cover)
+                break
+    return records, states
+
+
+def _split_briefs(
+    session: Session, rows: list[Transaction]
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """A page's splits -> their lines, largest first (#1080): each leg but
+    the split account's own, as a category path or ``[account path]``, in
+    the row's sign. A settled line's leg sits on ``equity.split_clearing``
+    and is named by the account its merge settles, as the detail names it.
+
+    An account line is ``unbacked`` (#1114) as the detail's line is
+    (``_split_lines``): no live merge holds it (settled or kept) and no bank
+    row backs it the old way. The merges are read in one pass for the page;
+    the rare split a bank row still backs the old way (``superseded_by``
+    it) takes the detail's own lines for the flag."""
+    from purser import merges, transfers
+
+    owns = {t.id: splits.own_leg(t) for t in rows if t.split_account_id is not None}
+    legs = {
+        t.id: [p for p in t.postings if p is not owns[t.id]]
+        for t in rows
+        if owns.get(t.id) is not None
+    }
+    # Splits with an account line: one still on its account, or settled.
+    with_accounts = [
+        (t, legs[t.id])
+        for t in rows
+        if t.id in legs
+        and (
+            any(not p.account.is_virtual for p in legs[t.id]) or ledger.has_clearing_leg(legs[t.id])
+        )
+    ]
+    held = merges.assign_postings_many(session, with_accounts)
+    legacy_ids = (
+        set(
+            session.execute(
+                select(Transaction.superseded_by)
+                .where(
+                    Transaction.status == core.Status.VOID.value,
+                    Transaction.superseded_by.in_([t.id for t, _ in with_accounts]),
+                    transfers.linked_original_clause(),
+                )
+                .distinct()
+            ).scalars()
+        )
+        if with_accounts
+        else set()
+    )
+    # (target, amount) -> unbacked flags of the detail's lines, for those splits.
+    legacy: dict[uuid.UUID, list[tuple[str, Decimal, bool]]] = {
+        t.id: [
+            (
+                line["target"],
+                core.quantize(line["amount"]),
+                not line.get("backing_ids") and line.get("merge_kind") is None,
+            )
+            for line in splits.describe_lines(session, t)
+            if line["kind"] == "account"
+        ]
+        for t, _ in with_accounts
+        if t.id in legacy_ids
+    }
+    out: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for tx_id, postings in legs.items():
+        lines: list[tuple[str, Decimal, bool]] = []
+        for p in postings:
+            account = held[p.id][0] if p.id in held else p.account
+            amount = -Decimal(p.amount)
+            if account.is_virtual:
+                lines.append((str(account.path), amount, False))
+                continue
+            target = f"[{account.path}]"
+            unbacked = p.id not in held
+            described = legacy.get(tx_id)
+            if described is not None:
+                found = next(
+                    (d for d in described if d[0] == target and d[1] == core.quantize(amount)),
+                    None,
+                )
+                if found is not None:
+                    described.remove(found)
+                    unbacked = found[2]
+            lines.append((target, amount, unbacked))
+        lines.sort(key=lambda line: (-abs(line[1]), line[0]))
+        out[tx_id] = [
+            {"target": target, "amount": amount, "unbacked": unbacked}
+            for target, amount, unbacked in lines
+        ]
+    return out
+
+
+def _open_split_cards(session: Session, rows: list[Transaction]) -> dict[uuid.UUID, uuid.UUID]:
+    """A page's bank rows -> the open, unsnoozed "split like last time?"
+    card for each (#1080): one query for the page. A card names its row by
+    the first row of the row's correction chain (its fingerprint)."""
+    from sqlalchemy import or_
+
+    from purser import clock
+    from purser import lineage as bank_lineage
+    from purser import suggestions as suggestions_service
+    from purser.models import Suggestion
+
+    flat = [
+        t.id for t in rows if t.split_account_id is None and t.status == core.Status.POSTED.value
+    ]
+    if not flat:
+        return {}
+    roots = bank_lineage.correction_roots(session, flat)
+    by_fingerprint = {
+        suggestions_service.split_fingerprint(root): row_id for row_id, root in roots.items()
+    }
+    found = session.execute(
+        select(Suggestion.fingerprint, Suggestion.id).where(
+            Suggestion.kind == suggestions_service.KIND_SPLIT,
+            Suggestion.status == suggestions_service.STATUS_OPEN,
+            Suggestion.fingerprint.in_(by_fingerprint),
+            or_(
+                Suggestion.snooze_until.is_(None),
+                Suggestion.snooze_until <= clock.ledger_today(),
+            ),
+        )
+    ).all()
+    return {by_fingerprint[fingerprint]: card_id for fingerprint, card_id in found}
 
 
 def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
@@ -515,11 +748,12 @@ def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
     states = split_backing.line_states(session, tx)
     out = []
     for line in splits.describe_lines(session, tx):
+        line = {k: v for k, v in line.items() if k not in ("account_id", "legacy_backing_ids")}
         if line["kind"] == "account":
             state = states.get((line["target"], line["amount"]), {})
             line = {
                 **line,
-                "unbacked": not line.get("backing_ids"),
+                "unbacked": not line.get("backing_ids") and line.get("merge_kind") is None,
                 "backed_automatically": state.get("backed_automatically")
                 if line.get("backing_ids")
                 else None,
@@ -598,13 +832,20 @@ def create_transfer(
         disclose(
             Emits(
                 payee=True,
-                description=("items[].description", "items[].void.note", "did_you_mean"),
+                description=(
+                    "items[].description",
+                    "items[].void.note",
+                    "items[].merge.covers[].memo",
+                    "did_you_mean",
+                ),
                 amount=(
                     "items[].amount",
                     "items[].remainder_amount",
                     "items[].value_change",
                     "items[].balance_adjustment",
                     "items[].void.amount",
+                    "items[].merge.covers[].amount",
+                    "items[].split_brief[].amount",
                 ),
                 balance=("items[].balance",),
             )
@@ -630,7 +871,8 @@ def search_transactions(
                 "payee:py_... is that payee), plus account:, category:, "
                 "amount:>100 (magnitude; is:debit or is:credit for direction), "
                 "amount:10..20, date:2026-10, date:2026-01..2026-03, "
-                "status:pending,posted, is:needs-review. A malformed clause is a 422."
+                "status:pending,posted, is:needs-review (-is:needs-review: every other row). "
+                "A malformed clause is a 422."
             )
         ),
     ] = None,
@@ -671,7 +913,8 @@ def search_transactions(
         ),
     ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    # SQL OFFSET is a bigint: a larger value is a 422, not a 500 (#940).
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
 ) -> SearchPage:
     perspective_account_id: uuid.UUID | None = None
     if account is not None:
@@ -744,7 +987,7 @@ def search_transactions(
         entries = session.execute(
             select(AuditLog)
             .where(
-                AuditLog.action == "transaction.categorize",
+                AuditLog.action.in_(("transaction.categorize", "transaction.update")),
                 or_(
                     AuditLog.entity_id.in_(ids),
                     # before_after is encrypted (#137); the replacement id lives
@@ -772,6 +1015,9 @@ def search_transactions(
     from purser import split_backing
 
     waiting = split_backing.unbacked_waiting(session, rows)
+    records, entry_states = _merge_fields(session, rows, perspective_account_id)
+    briefs = _split_briefs(session, rows)
+    split_cards = _open_split_cards(session, rows)
     suggestion = None
     disclosure = getattr(request.state, "disclosure", None)
     withheld = disclosure.requested if disclosure is not None else frozenset()
@@ -792,6 +1038,10 @@ def search_transactions(
                 balance_adjustment=t.id in adjusted,
                 void=void_info.get(t.id),
                 split_unbacked=t.id in waiting,
+                split_brief=briefs.get(t.id),
+                split_card_id=split_cards.get(t.id),
+                merge=records.get(t.id),
+                split_entry=entry_states.get(t.id),
             )
             for t in rows
         ],
@@ -819,6 +1069,19 @@ class ReviewAccountSummary(BaseModel):
     agent_pending: int = Field(description="an agent's pending rows on this account")
 
 
+class UncategorizedOther(BaseModel):
+    """Live rows on an uncategorized category that are not flagged for review
+    (#796): a QIF, CSV or Quicken history, or rows a person or an agent
+    entered with no category (every such row when review_uncategorized is
+    off). A backlog to categorize when the person wants complete reports;
+    decision 141's needs review does not change."""
+
+    count: int
+    oldest_date: date_type | None
+    newest_date: date_type | None
+    q: str = Field(description="the search (GET /transactions q) that lists these rows")
+
+
 class ReviewSummary(BaseModel):
     total: int = Field(description="rows that need review, each counted once")
     uncategorized: int = Field(description="of them, bank-sync rows with no category")
@@ -830,6 +1093,10 @@ class ReviewSummary(BaseModel):
         description="an agent's pending rows: a separate count, not a review reason"
     )
     oldest_date: date_type | None = Field(description="the oldest row that needs review")
+    uncategorized_other: UncategorizedOther = Field(
+        description="rows with no category that do NOT need review (imported history, rows "
+        "a person or an agent entered): not part of total"
+    )
     accounts: list[ReviewAccountSummary] = Field(
         description="per real account; a transfer counts on both, so these must not be summed"
     )
@@ -922,6 +1189,88 @@ class PresentOut(BaseModel):
     count: int
 
 
+class CategorizeRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: str
+    category: str = Field(description="a category id or path, as PATCH /transactions/{id} takes")
+
+
+class CategorizeIn(BaseModel):
+    """Either `rows` (each transaction with its category) or
+    `transaction_ids` with one `category` for all of them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rows: list[CategorizeRow] | None = Field(None, description="each transaction and its category")
+    transaction_ids: list[str] | None = Field(
+        None, description="transactions that all take `category`"
+    )
+    category: str | None = Field(None, description="the category for every transaction_ids row")
+    dry_run: bool = Field(False, description="check every row and write nothing")
+
+
+CategorizeResultKind = Literal["changed", "unchanged", "refused"]
+
+
+class CategorizeResult(BaseModel):
+    transaction_id: str
+    result: CategorizeResultKind = Field(
+        description="changed: given the category (would be, on a dry run) · unchanged: it "
+        "already has it · refused: not changed (`reason`)"
+    )
+    category: str | None = Field(None, description="changed: the category it has now")
+    id: str | None = Field(
+        None,
+        description="changed: the transaction that carries the category now (a posted row's "
+        "replacement); not set on a dry run",
+    )
+    reason: str | None = Field(None, description="refused: why")
+
+
+class CategorizeOut(BaseModel):
+    dry_run: bool
+    batch_id: str | None = Field(
+        description="the audit request id every change of this call carries "
+        "(GET /audit?request_id=); null on a dry run"
+    )
+    counts: dict[str, int] = Field(description="how many rows had each result")
+    results: list[CategorizeResult] = Field(description="one per row, in the order given")
+
+
+@router.post("/categorize")
+def categorize(body: CategorizeIn, token: WriteToken, session: DbSession) -> CategorizeOut:
+    """Give many transactions their category in one call (#797): 1 to 500
+    rows, as `rows` of `{transaction_id, category}` or as `transaction_ids`
+    with one `category`. Each row is categorized as PATCH /transactions/{id}
+    with a category would (a pending row in place, a posted one by a reversal
+    and a replacement, one audit row each) and answers `changed`,
+    `unchanged` or `refused` with the reason; a refused row never stops the
+    others. A `[account]` transfer target, a split, a transfer, a row on a
+    closed account and a row that is not the current one are refused.
+    Every row it names stays locked until the call ends, changed or not:
+    a bank sync that meets one can deadlock with it, and the 409 that
+    ends it is safe to retry. A retry after a lost answer refuses the posted rows the first
+    call changed ("a later row replaced this one"). `batch_id` ties the
+    call's audit rows together (GET /audit?request_id=, admin). `dry_run`
+    checks every row the same way and writes nothing."""
+    from purser import categorize as categorize_service
+
+    try:
+        pairs = categorize_service.requested_rows(
+            rows=[row.model_dump() for row in body.rows] if body.rows is not None else None,
+            transaction_ids=body.transaction_ids,
+            category=body.category,
+        )
+        result = categorize_service.set_categories(
+            session, rows=pairs, token=token, dry_run=body.dry_run
+        )
+    except ledger.LedgerError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    session.commit()
+    return CategorizeOut(**result)
+
+
 @router.post("/present", dependencies=[disclose(NOTHING)])
 def present(body: PresentIn, token: ReadToken, session: DbSession) -> PresentOut:
     """Show the person transactions without passing their details through
@@ -972,6 +1321,7 @@ def selection(
                     "postings[].memo",
                     "split.lines[].memo",
                     "void.note",
+                    "merge.covers[].memo",
                 ),
                 amount=(
                     "amount",
@@ -981,6 +1331,7 @@ def selection(
                     "value_change",
                     "balance_adjustment",
                     "void.amount",
+                    "merge.covers[].amount",
                 ),
                 balance=("balance",),
             )
@@ -1221,9 +1572,24 @@ def split_transaction(
         raise _handle(exc) from exc
     if body.dry_run:
         session.rollback()
+        result["lines"] = [_line_state(line) for line in result.get("lines", [])]
     else:
         session.commit()
+        # The lines as GET shows them (unbacked, merge, automatic backing).
+        head = session.get(Transaction, uuid.UUID(str(result["transaction_id"])))
+        if head is not None and head.split_account_id is not None:
+            result["lines"] = _split_lines(session, head)
     return SplitResult(**result)
+
+
+def _line_state(line: dict[str, Any]) -> dict[str, Any]:
+    """A planned line's ``unbacked`` flag (a dry run writes nothing to read back)."""
+    if line.get("kind") != "account" or "unbacked" in line:
+        return line
+    return {
+        **line,
+        "unbacked": not line.get("backing_ids") and line.get("merge_kind") is None,
+    }
 
 
 @router.delete("/{tx_id}/split")
@@ -1324,16 +1690,18 @@ class VoidResult(TransactionDetail):
     void_id: uuid.UUID | None = Field(
         description="the void record restore undoes; null for an expected row and a dry run"
     )
-    reconciliation_affected: bool = Field(
-        description="the row is dated on or before the account's reconciled-through day, so "
-        "that reconciliation now reads stale (decision 61); reconcile again to re-check it"
-    )
     dry_run: bool = False
 
 
 _VOID_EMITS = Emits(
     payee=True,
-    description=("description", "postings[].memo", "split.lines[].memo", "void.note"),
+    description=(
+        "description",
+        "postings[].memo",
+        "split.lines[].memo",
+        "void.note",
+        "merge.covers[].memo",
+    ),
     amount=(
         "amount",
         "postings[].amount",
@@ -1342,6 +1710,7 @@ _VOID_EMITS = Emits(
         "value_change",
         "balance_adjustment",
         "void.amount",
+        "merge.covers[].amount",
     ),
     balance=("balance",),
 )
@@ -1358,8 +1727,8 @@ def void_transaction(
       identity, so no sync, backfill or refetch brings it back. `reason` is
       required. Refused (422, with what to do instead) on a transfer, a
       split, a recorded trade's cash, a row marked as a securities trade, a
-      true-up, a starting balance, an asset value change, a reconciliation
-      adjustment, a corrected row (void the row that stands now), a row a
+      true-up, a starting balance, an asset value change, a corrected row
+      (void the row that stands now), a row a
       match settles (reject or unmatch it first) and a closed account's row.
     - **pending**: voided; a match it held is settled as before. The reason
       is optional.
@@ -1390,7 +1759,6 @@ def void_transaction(
         **detail.model_dump(),
         voided_id=outcome.voided_id,
         void_id=outcome.void_id,
-        reconciliation_affected=outcome.reconciliation_affected,
         dry_run=outcome.dry_run,
     )
 

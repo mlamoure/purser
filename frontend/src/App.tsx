@@ -18,7 +18,7 @@ import Transactions from "./pages/Transactions";
 import Spending from "./pages/Spending";
 import Schedules from "./pages/Schedules";
 import Budgets from "./pages/Budgets";
-import ImportQif from "./pages/ImportQif";
+import ImportPage from "./pages/ImportPage";
 import Selection from "./pages/Selection";
 import SettingsLayout, {
   SettingsTabs,
@@ -35,13 +35,11 @@ import MarketData from "./pages/settings/MarketData";
 import Holdings from "./pages/Holdings";
 import AgentsApi from "./pages/settings/AgentsApi";
 import AskBefore from "./pages/settings/AskBefore";
-import AdminWebhooks from "./pages/settings/AdminWebhooks";
-import EventSubscriptions from "./pages/settings/EventSubscriptions";
+import Events from "./pages/settings/Events";
 import Tokens from "./pages/settings/Tokens";
 import Security from "./pages/settings/Security";
 import Users from "./pages/settings/Users";
 import AuditLog from "./pages/settings/AuditLog";
-import Advanced from "./pages/settings/Advanced";
 
 // Browser-tab names, the sidebar's labels (#818). Account registers name
 // their own tab after the account (AccountRegister), so only the list at
@@ -51,7 +49,7 @@ const PAGE_TITLES: [string, string][] = [
   ["/transactions", "Transactions"],
   ["/spending", "Spending"],
   ["/holdings", "Investments"],
-  ["/schedules", "Bills & forecast"],
+  ["/schedules", "Bills & income"],
   ["/budgets", "Budgets"],
   ["/import", "Import"],
   ["/selection", "Selected transactions"],
@@ -87,6 +85,8 @@ const MOVED_ROUTES: [string, string][] = [
   // Rules became a tab of Settings, Categories (#694).
   ["/settings/rules", "/settings/categories/rules"],
   ["/config/settings", "/settings/general"],
+  // Advanced's one card, the Needs attention window, moved to General (#1066).
+  ["/settings/advanced", "/settings/general"],
   ["/connections", "/settings/connections"],
   ["/tokens", "/settings/agents"],
   ["/users", "/settings/users"],
@@ -159,6 +159,13 @@ export default function App() {
 
   return (
     <AppShell>
+      {me.data.inert === true && (
+        // A copy started with PURSER_INERT (#813, decision 200): the session
+        // read already carries it, so the banner costs no request.
+        <p role="status" className="mb-4 rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-sm text-foreground">
+          This copy is inert: no bank syncs and no outbound calls
+        </p>
+      )}
       <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path={ATTENTION_PAGE} element={<NeedsAttentionPage />} />
@@ -169,7 +176,7 @@ export default function App() {
         <Route path="/spending" element={<Spending />} />
         <Route path="/schedules" element={<Schedules />} />
         <Route path="/budgets" element={<Budgets />} />
-        <Route path="/import" element={<ImportQif />} />
+        <Route path="/import" element={<ImportPage />} />
         <Route path="/selection" element={<Selection />} />
         <Route path="/settings" element={<SettingsLayout />}>
           <Route index element={<SettingsOverview />} />
@@ -184,21 +191,12 @@ export default function App() {
           <Route path="agents" element={<SettingsTabs />}>
             <Route index element={<AgentsApi />} />
             <Route path="sign-ins" element={<Tokens part="sessions" />} />
-            <Route
-              path="events"
-              element={
-                <div className="space-y-6">
-                  <EventSubscriptions />
-                  <AdminWebhooks />
-                </div>
-              }
-            />
+            <Route path="events" element={<Events />} />
             <Route path="ask-before" element={<AskBefore />} />
           </Route>
           <Route path="security" element={<Security />} />
           <Route path="users" element={<Users />} />
           <Route path="audit" element={<AuditLog />} />
-          <Route path="advanced" element={<Advanced />} />
         </Route>
         {MOVED_ROUTES.map(([from, to]) => (
           <Route key={from} path={from} element={<Moved to={to} />} />

@@ -103,12 +103,12 @@ describe("Settings, event subscriptions (#721)", () => {
     });
     renderWithProviders(<EventSubscriptions />);
 
-    expect(
-      await screen.findByText("No agent has a webhook subscription. Agents that poll are not listed."),
-    ).toBeInTheDocument();
-    // Events are not off: polling needs nothing; only webhooks wait for a receiver (#771).
-    expect(screen.getByText("Polling is on.")).toBeInTheDocument();
-    expect(screen.getByText("Webhooks need a receiver you allow.")).toBeInTheDocument();
+    expect(await screen.findByText("No agent has a subscription.")).toBeInTheDocument();
+    // Polling and what a delivery carries are the page's introduction (#1052);
+    // the card says only what is its own.
+    expect(screen.getByText(/only to an address you have allowed/)).toBeInTheDocument();
+    expect(screen.queryByText(/poll/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/webhook/i)).not.toBeInTheDocument();
     expect(screen.getByText(/not\s+Purser's own address/)).toBeInTheDocument();
     const field = await screen.findByLabelText("Event callback origins");
     fireEvent.change(field, {
@@ -166,8 +166,8 @@ describe("Settings, events: receivers agents asked for (#781)", () => {
     expect(within(waiting).getByText("my-agent")).toBeInTheDocument();
     expect(within(waiting).getByText("https://agent-gateway.example.com")).toBeInTheDocument();
     expect(within(waiting).getByText(/3 times so far/)).toBeInTheDocument();
-    // What allowing means, before the click.
-    expect(within(waiting).getByText(/events carry amounts,\s+dates and account paths/)).toBeInTheDocument();
+    // What allowing means, before the click (what an event carries is the page's introduction, #1052).
+    expect(within(waiting).getByText(/Allow it\s+only if you recognise the address/)).toBeInTheDocument();
     expect(screen.getByLabelText("Event callback origins")).toHaveValue("");
 
     await user.click(
@@ -219,7 +219,7 @@ describe("Settings, events: receivers agents asked for (#781)", () => {
     });
     renderWithProviders(<EventSubscriptions />);
 
-    expect(await screen.findByText(/the address it asks for appears here with an Allow button/)).toBeInTheDocument();
+    expect(await screen.findByText(/it appears under Waiting for you with an Allow button/)).toBeInTheDocument();
     expect(screen.queryByText("Waiting for you")).not.toBeInTheDocument();
     expect(screen.queryByText(/^Dismissed/)).not.toBeInTheDocument();
   });

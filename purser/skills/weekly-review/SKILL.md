@@ -95,7 +95,10 @@ Problems:
   "Set category" (recategorize it to what it really was; a split is made in
   the Purser UI) and "Accept"
   (`accept_reconciliation_adjustment(transaction_id, note)`), when the user
-  says it is right as it is.
+  says it is right as it is. When the user has since recorded the rows it
+  stood for, or the reconciliation was a mistake, it is voided like any row
+  (`void_transaction(transaction_id, reason="other", note=...)`): that undoes
+  the reconciliation.
 - **Bank sign changes** (`sign_changes`, kind `sign_change`): the bank sent
   again, with the opposite sign, transactions Purser already had, so it may
   have changed how it signs amounts on that account and new ones may be
@@ -107,6 +110,13 @@ Problems:
   change). Never change that setting or correct rows on your own initiative.
   "Acknowledge" (`decide_suggestion(suggestion_id, decision="accept")`) clears
   it once they have seen it; it comes back only for a newly re-sent row.
+- **Bank connections** (`bank_connections`): a bank login that needs the
+  user. Tell them what the item says and give its `url`; never ask for a
+  bank password.
+- **Rules to closed accounts** (`rules_to_closed_accounts`): an active rule
+  sends rows to an account that is closed, so it files nothing. Show the
+  item's `message`; the user reopens the account or changes or pauses the
+  rule (no buttons).
 
 To decide:
 
@@ -116,18 +126,19 @@ To decide:
     differs from the plan. Confirming accepts the bank's amount; rejecting
     means the matcher never pairs those two rows again. When the same bill
     keeps varying a little and the user says "always accept it", that is the
-    schedule's auto-confirm rule (the bills-and-card-statements skill), set
+    schedule's amount tolerance (the bills-and-card-statements skill), set
     only when they ask.
-  - `price_change`: a fixed bill (a subscription, say) now posts at a new
-    amount. Accepting updates the schedule's amount to the new price;
-    rejecting dismisses that price, which is not raised again.
+    A `match` with `draft.reason` = `price_changed` is a fixed bill (a
+    subscription, say) charged at a new amount: after confirming it,
+    `update_schedule(schedule_id, amount=...)` sets the new price when the
+    user says it changed.
 - **Possible transfers** (`possible_transfers`): two bank rows that may be one
-  movement between the user's accounts. Accepting merges them into one
+  movement between the user's accounts. Accepting confirms them as one
   transfer; rejecting means "not a transfer".
 - **Uncategorized transactions** (`uncategorized`): bank-sync rows with no
   category. `count` is all of them; `counted` is only those dated within the
   last `days` days (the look-back window, 90 unless the user changed it under
-  Settings -> Advanced), and only those add to `total`. Say both when they
+  Settings -> General), and only those add to `total`. Say both when they
   differ ("12 from the last 90 days, 340 in all"); older rows still need a
   category and stay listed, they just do not count. Lead with the recent
   ones. "Set category" is the button:
@@ -138,6 +149,19 @@ To decide:
   category=<path>, match_field="payee", match_mode="contains",
   match_text=<the same>)`. It stays a draft unless the user asked for it to
   run (`activate=true`).
+  Look across the rows for **one merchant under several payee names**: a
+  reference that changes with every charge (`Example Tips Ab`, `Example Tips
+  Cd`), a wallet word in front on one card only, a place name cut short.
+  Purser has no detector for this; you judge it. Propose one `rename` rule
+  that folds them into one payee: check it with `preview_rule(match_field=
+  "payee", match_mode="prefix", match_text=<the shared part>)` (`contains`
+  when the shared part is not at the start), then `propose_rule(type=
+  "rename", payee_name=<the one name>, match_field="payee",
+  match_mode="prefix", match_text=<the same>)`. Like every rule it does
+  nothing until it is activated. New rows then arrive under the one name;
+  applying it to history (Purser UI) makes payee memory read the old names
+  together, but past rows keep their names, so a categorize rule for them
+  needs the same `prefix` or `contains` predicate.
 - **Agent proposals** (`agent_proposals`): transactions an agent proposed,
   pending in their account's register. No items and no buttons: give each
   account's `url` from `accounts`, which opens those rows in its register.
@@ -161,11 +185,19 @@ Recommendations (optional; offer, never press):
   offered, or with changed lines, the splits-and-paychecks skill), then
   `transfer_link` and `trade_rule` (accepting creates a draft rule that does
   nothing until a person activates it in the Purser UI; say so).
+- **Other uncategorized transactions** (`uncategorized_other`): one item
+  saying how many transactions have no category without needing review
+  (`rows`, usually imported history), from `oldest_date` to `newest_date`.
+  Mention it once; if the user wants to work through them, page them with
+  `search_transactions` and its `q`, and categorize the ones they decide
+  (`update_transaction`, or a rule for a payee). If they would rather not
+  be reminded, its actions snooze it for 30 days or hide it for good
+  (`dismiss_recommendation`); the count stays in `describe`.
 
 Done for you:
 
 - **Confirmed automatically** (`confirmed_automatically`): bank rows a
-  schedule's auto-confirm rule settled in the last 7 days, with their
+  schedule's amount match settled on its own in the last 7 days, with their
   `variance`. Nothing to decide and no buttons; mention a difference that
   looks wrong and give its `url` (sending it back to review is done in the
   Purser UI).

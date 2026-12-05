@@ -320,19 +320,21 @@ def repairs_due(prev: Observation, now: Observation, window_start: date | None) 
     return due
 
 
-def login_problems(session: Session) -> list[dict[str, Any]]:
-    """Every bank login that needs the person now (a ``con.*`` issue at its
-    connection's latest completed sync), with its connection and provider,
-    for Needs attention's "Bank connections" type (#688): one type for
-    SimpleFIN logins (sign in again at the Bridge) and Plaid links (Repair
-    in Purser). ``action`` is ``inventory.login_action``'s. One query, however
-    many connections there are (Needs attention's counts back every page)."""
-    from purser.feed.inventory import login_action
+def _latest(session: Session) -> list[Any]:
+    """Per live connection, in connection order: its provider, its latest
+    completed sync's audit ``after`` and, when its newest ``sync.failed``
+    came after that sync, the failure's payload. One query; the failure is
+    looked up per connection among the rows after its latest completed sync
+    only (a LATERAL ``LIMIT 1``), never by sorting every failure written."""
+    from sqlalchemy import true
+
+    from purser.models import Event
 
     latest = (
         select(
             AuditLog.entity_id.label("connection_id"),
             AuditLog.before_after.label("before_after"),
+            AuditLog.at.label("at"),
         )
         .where(
             AuditLog.action == "connection.sync",
@@ -342,41 +344,47 @@ def login_problems(session: Session) -> list[dict[str, Any]]:
         .order_by(AuditLog.entity_id, AuditLog.at.desc(), AuditLog.id.desc())
         .subquery()
     )
-    rows = session.execute(
-        select(Connection.id, Connection.provider, latest.c.before_after)
-        .join(latest, latest.c.connection_id == Connection.id)
-        .where(Connection.status != "disabled")
-        .order_by(Connection.created_at, Connection.id)
-    ).all()
+    failed = (
+        select(Event.payload.label("payload"))
+        .where(
+            Event.type == "sync.failed",
+            Event.entity_type == "connection",
+            Event.entity_id == Connection.id,
+            (latest.c.at.is_(None)) | (Event.at > latest.c.at),
+        )
+        .order_by(Event.at.desc(), Event.id.desc())
+        .limit(1)
+        .lateral()
+    )
+    return list(
+        session.execute(
+            select(Connection.id, Connection.provider, latest.c.before_after, failed.c.payload)
+            .outerjoin(latest, latest.c.connection_id == Connection.id)
+            .outerjoin(failed, true())
+            .where(
+                Connection.status != "disabled",
+                (latest.c.connection_id.is_not(None)) | (failed.c.payload.is_not(None)),
+            )
+            .order_by(Connection.created_at, Connection.id)
+        ).all()
+    )
+
+
+def login_problems(session: Session) -> list[dict[str, Any]]:
+    """Every bank login that needs the person now (a ``con.*`` issue at its
+    connection's latest completed sync), with its connection and provider,
+    for Needs attention's "Bank connections" type (#688): one type for
+    SimpleFIN logins (sign in again at the Bridge) and Plaid links (Repair
+    in Purser). ``action`` is ``inventory.login_action``'s. A connection whose
+    service refused Purser's own access since then is one item too
+    (``access_refused``, #1098). One query, however many connections there
+    are (Needs attention's counts back every page)."""
+    from purser.feed.inventory import login_action
+
     out: list[dict[str, Any]] = []
-    for connection_id, provider, before_after in rows:
+    for connection_id, provider, before_after, failure in _latest(session):
         after = (before_after or {}).get("after") or {}
         seen = Observation.from_block(after.get(BLOCK_KEY))
-        if provider == "plaid" and not seen.logins and seen.stale:
-            # A Plaid link that has been unavailable (an institution outage,
-            # history never arriving) long enough for its accounts to go
-            # stale: nothing to repair, but the person should know (#688).
-            general = next(
-                (
-                    i
-                    for i in after.get("issues") or []
-                    if isinstance(i, dict) and str(i.get("code") or "").startswith("gen.")
-                ),
-                None,
-            )
-            if general is not None:
-                institution = next(iter(seen.stale.values())).get("institution")
-                out.append(
-                    {
-                        "connection_id": connection_id,
-                        "conn_id": general.get("conn_id"),
-                        "provider": provider,
-                        "institution": institution,
-                        "code": general.get("code"),
-                        "message": general.get("msg"),
-                        "action": "wait",
-                    }
-                )
         for conn_id, login in seen.logins.items():
             out.append(
                 {
@@ -389,66 +397,33 @@ def login_problems(session: Session) -> list[dict[str, Any]]:
                     "action": login_action(provider, login.get("code")),
                 }
             )
-        if provider == "plaid" and not seen.logins:
-            history = _history_attention(session, connection_id, after)
-            if history is not None:
-                out.append(history)
+        refused = (failure or {}).get("access_refused")
+        if refused:
+            out.append(
+                {
+                    "connection_id": connection_id,
+                    "conn_id": ACCESS_CODE,
+                    "provider": provider,
+                    "institution": None,
+                    "code": ACCESS_CODE,
+                    "message": str(refused),
+                    "action": login_action(provider, ACCESS_CODE),
+                }
+            )
     return out
 
 
-def _history_attention(
-    session: Session, connection_id: Any, after: dict[str, Any]
-) -> dict[str, Any] | None:
-    """A healthy Plaid link whose investment history needs a look (#688
-    slice 2): the latest sync left an account's rows waiting (no cash figure
-    Purser can trust to set its opening cash from), or a share movement
-    needs review, or its history has failed to come whole or to import
-    ``HISTORY_FAILURES_ATTENTION`` times in a row (#1013). The inventory's
-    ``check_history`` action, the same test."""
-    from sqlalchemy import func
+ACCESS_CODE = "con.access"
 
-    from purser.feed.inventory import (
-        CHECK_HISTORY,
-        HISTORY_CODE,
-        history_failures,
-        history_message,
-    )
-    from purser.feed.movements import unresolved_clause_excluded
-    from purser.feed.opening_cash import ATTENTION_REASONS
-    from purser.models import Account, PlaidItem, ShareMovement
 
-    block = after.get("investment_history")
-    waiting = (
-        sum(
-            1
-            for w in (block or {}).get("waiting") or []
-            if isinstance(w, dict) and w.get("reason") in ATTENTION_REASONS
-        )
-        if isinstance(block, dict)
-        else 0
-    )
-    to_review = session.scalar(
-        select(func.count())
-        .select_from(ShareMovement)
-        .join(Account, Account.id == ShareMovement.account_id)
-        .where(
-            Account.connection_id == connection_id,
-            ShareMovement.review.is_not(None),
-            ~unresolved_clause_excluded(),
-        )
-    )
-    failures = history_failures(connection_id, session)
-    if not waiting and not to_review and not failures:
-        return None
-    item = session.get(PlaidItem, connection_id)
+def access_refused(session: Session) -> dict[uuid.UUID, str]:
+    """Connections whose newest ``sync.failed`` since their latest completed
+    sync says the service refused Purser's own access (#1098, decision 203),
+    with the provider's words for it. It clears at the next completed sync."""
     return {
-        "connection_id": connection_id,
-        "conn_id": "history",
-        "provider": "plaid",
-        "institution": item.institution_name if item is not None else None,
-        "code": HISTORY_CODE,
-        "message": history_message(waiting, int(to_review or 0), failures),
-        "action": CHECK_HISTORY,
+        connection_id: str(failure["access_refused"])
+        for connection_id, _provider, _after, failure in _latest(session)
+        if (failure or {}).get("access_refused")
     }
 
 
@@ -458,6 +433,12 @@ def open_problems(session: Session) -> dict[str, list[dict[str, Any]]]:
     stale (with how many days old their balance is)."""
     out: dict[str, list[dict[str, Any]]] = {"needs_login": [], "failing": [], "stale": []}
     today = clock.ledger_today()
+    # A service that refused Purser's own access (#1098): no completed sync
+    # says so, so it is read from the failure (one query).
+    out["needs_login"].extend(
+        {"institution": None, "code": ACCESS_CODE, "message": message}
+        for message in access_refused(session).values()
+    )
     for connection_id in session.execute(
         select(Connection.id).where(Connection.status != "disabled").order_by(Connection.created_at)
     ).scalars():

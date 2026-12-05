@@ -54,10 +54,8 @@ class LotRuleError(LedgerError):
 
 
 class BuyLinkConflict(LedgerError):
-    """A buy that would count a purchase twice, or that cannot be the
-    purchase of the lot it links (REST 409, ``detail.code``; decision 167):
-    ``possible_duplicate`` (``lot_ids``: the unlinked lots acquired that day),
-    ``lot_linked`` (the lot is already another purchase or a vest),
+    """A buy that cannot be the purchase of the lot it links (REST 409,
+    ``detail.code``; decision 167): ``lot_linked`` (the lot is already another purchase or a vest),
     ``basis_differs`` (the lot's known basis is not the buy's cost) and
     ``link_not_absorbed`` (``day``: the first day the share count would
     differ because no recount absorbs the buy's shares)."""
@@ -510,7 +508,6 @@ def _record(
     split: tuple[int, int] | None = None,
     in_lieu_of: uuid.UUID | None = None,
     link_lot: str | None = None,
-    force_new_lot: bool = False,
 ) -> _Written:
     """Record one event; the caller holds the account lock. A buy or sell
     that moves cash posts (or links) its cash first (``holdings.cash``):
@@ -528,8 +525,8 @@ def _record(
     opens, the cash moves as for any buy, the shares are added on the buy's
     date and must be absorbed by a recount by the day the lot starts
     counting, and the lot takes the buy's cost as its basis when it has
-    none. A buy that would open a lot while an unlinked one acquired that
-    day exists is refused (``possible_duplicate``) unless ``force_new_lot``."""
+    none. A buy recorded without the link opens its own lot, whatever lots
+    that day already holds (decision 191)."""
     if position.closed_at is not None:
         raise _closed(position)
     if replaces is not None:
@@ -550,8 +547,6 @@ def _record(
     gross_quantity, withheld_quantity = _vest_counts(
         kind, quantity, gross_quantity, withheld_quantity
     )
-    if force_new_lot and kind != core.BUY:
-        raise LedgerError("force_new_lot applies to a buy")
     link = (
         _buy_link(
             session,
@@ -564,7 +559,6 @@ def _record(
             fees=fees,
             lot=lot,
             unallocated=unallocated,
-            force_new_lot=force_new_lot,
         )
         if link_lot is not None
         else None
@@ -611,8 +605,6 @@ def _record(
         if link is None
         else None
     )
-    if opening is not None and kind == core.BUY and not force_new_lot:
-        _refuse_buy_duplicate(session, position, opening.fact.acquired_on)
     # The shares first: the event as it will be ordered, after every event
     # recorded so far (its created_at is the insert's clock_timestamp()),
     # with the lot it opens and the dispositions it makes.
@@ -750,7 +742,6 @@ def _record(
                 if link is not None
                 else {}
             ),
-            **({"force_new_lot": True} if force_new_lot and opening is not None else {}),
             **({"started_lot_tracking": True} if opening is not None and not book.lots else {}),
             **(
                 {
@@ -891,7 +882,6 @@ def _buy_link(
     fees: Decimal | None,
     lot: LotSpec | None,
     unallocated: bool,
-    force_new_lot: bool,
 ) -> _Link:
     """Check that the buy can be the purchase of the lot ``ref`` names
     (decision 167): a live lot of this position adopted from a capture,
@@ -905,10 +895,9 @@ def _buy_link(
         raise LedgerError(
             "link_lot links the lot a buy is; a vest links its lot through record_vest"
         )
-    if unallocated or force_new_lot:
+    if unallocated:
         raise LedgerError(
-            "link_lot links an existing lot; unallocated and force_new_lot are for a buy that "
-            "links none"
+            "link_lot links an existing lot; unallocated is for a buy that links none"
         )
     if lot is not None and any(
         v is not None
@@ -1042,41 +1031,6 @@ def _fill_linked_basis(
     lot.cost_basis = link.fill.cost_basis
     lot.basis_source = link.fill.source
     session.flush()
-
-
-def _refuse_buy_duplicate(session: Session, position: Position, acquired: date) -> None:
-    """A buy that would open a lot while the position holds a live lot
-    acquired that day is refused (decision 167): a captured lot no purchase
-    links yet (link it), or a lot a purchase or a vest already is — another
-    standing event opened it, or a standing buy links it — so an agent's
-    retry is caught whichever was recorded first. ``force_new_lot`` opens a
-    lot for a genuinely different purchase of that day."""
-    reversal = aliased(PositionEvent)
-    found = list(
-        session.execute(
-            select(Lot.id)
-            .where(
-                Lot.position_id == position.id,
-                Lot.acquired_on == acquired,
-                Lot.voided_at.is_(None),
-                # A lot whose opening event was reversed is dead (and voided
-                # by the reversal): never a duplicate.
-                ~exists().where(reversal.reverses_id == Lot.opened_by_event_id),
-            )
-            .order_by(Lot.ordinal, Lot.id)
-        ).scalars()
-    )
-    if found:
-        raise BuyLinkConflict(
-            "possible_duplicate",
-            f"{position.symbol} already holds {len(found)} lot(s) acquired "
-            f"{acquired.isoformat()} ({', '.join(str(i) for i in found)}); if this purchase is "
-            "already recorded, do not record it again; if it is a captured lot no buy links "
-            "yet, pass link_lot (MCP: lot) to record this buy as its purchase (its shares are "
-            "then absorbed by the capture's count, not added twice); force_new_lot if this is "
-            "a different purchase",
-            lot_ids=tuple(found),
-        )
 
 
 def _vest_counts(
@@ -1404,7 +1358,6 @@ def record_event(
     gross_quantity: Decimal | None = None,
     withheld_quantity: Decimal | None = None,
     link_lot: str | None = None,
-    force_new_lot: bool = False,
 ) -> PositionEvent:
     """Record a ``set_quantity``, ``buy``, ``sell``, ``vest`` or
     ``transfer_out`` on a position (lots: ``_record``). A sale's
@@ -1414,8 +1367,7 @@ def record_event(
     ``replaces`` names a reversed event of this position and date that this
     one corrects: it takes that event's place in the day's order instead of
     going after the day's other events (#401). ``link_lot`` records a buy as
-    the purchase of a lot a capture adopted, and ``force_new_lot`` opens a
-    new lot beside an unlinked one of that day (decision 167)."""
+    the purchase of a lot a capture adopted (decision 167)."""
     return _record_event(
         session,
         position_id=position_id,
@@ -1441,7 +1393,6 @@ def record_event(
         gross_quantity=gross_quantity,
         withheld_quantity=withheld_quantity,
         link_lot=link_lot,
-        force_new_lot=force_new_lot,
     ).event
 
 
@@ -1471,7 +1422,6 @@ def _record_event(
     gross_quantity: Decimal | None = None,
     withheld_quantity: Decimal | None = None,
     link_lot: str | None = None,
-    force_new_lot: bool = False,
 ) -> _Written:
     account, position = lock_position(session, position_id)
     return _record(
@@ -1500,7 +1450,6 @@ def _record_event(
         gross_quantity=gross_quantity,
         withheld_quantity=withheld_quantity,
         link_lot=link_lot,
-        force_new_lot=force_new_lot,
     )
 
 
@@ -1711,7 +1660,6 @@ def record_buy(
     link_lot: str | None = None,
     lot: LotSpec | None = None,
     unallocated: bool = False,
-    force_new_lot: bool = False,
     force_cash: bool = False,
     note: str | None = None,
     token: ApiToken | None,
@@ -1721,7 +1669,7 @@ def record_buy(
 ) -> Purchase:
     """A ``buy`` on the account's open position in ``symbol`` (opened on
     ``trade_date`` when there is none), made through the REST path's
-    ``_record`` — its validation, lot link or lot, duplicate refusal,
+    ``_record`` — its validation, lot link or lot,
     double-count probe (``CashAlreadyRecorded``), ``transaction_id`` link and
     audit row (decision 167).
 
@@ -1790,7 +1738,6 @@ def record_buy(
             lot=lot,
             unallocated=unallocated,
             link_lot=link_lot,
-            force_new_lot=force_new_lot,
         )
         return position, written
 

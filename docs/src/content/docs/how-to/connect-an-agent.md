@@ -27,7 +27,7 @@ Recommended agent scopes: **`read + write`**.
 | --- | --- |
 | `read` | Every read tool and resource |
 | `write` | Every write, with your authority (audited and reversible) |
-| `admin` | Token and configuration management (REST only) |
+| `admin` | Token and configuration management (REST), and moving a bank feed to an account that already takes one (`map_feed_accounts` with `replace_feed`) |
 
 Your agent acts for you: with `write` it writes directly when carrying out
 your request, and proposes instead when acting on its own initiative (a draft
@@ -114,9 +114,10 @@ with you:
   already recorded, such as `update_transaction` or `skip_instance`. A write
   that only adds, such as `create_transaction` or `propose_rule`, is not.
 - **Idempotent**: repeating the call with the same arguments changes nothing
-  more, so a client may retry it safely (`reconcile_account`, `void_lot`).
-- **Open world**: the call reaches a system outside Purser. Only
-  `trigger_sync` and `refetch_feed` do: they fetch from SimpleFIN.
+  more, so a client may retry it safely (`void_lot`, `upsert_lots`).
+- **Open world**: the call reaches a system outside Purser. Only three do:
+  `trigger_sync` and `refetch_feed` fetch from SimpleFIN, and
+  `recategorize_with_ai` asks the AI provider you configured.
 
 Many clients let you allow read-only tools once and keep asking before the
 rest. The [MCP tools reference](../../reference/mcp-tools/) lists each tool's

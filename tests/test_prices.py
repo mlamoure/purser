@@ -1333,4 +1333,151 @@ class TestStatusRuns:
         from datetime import datetime
 
         assert datetime.fromisoformat(status["last_run_at"]) == newest
-        assert status["next_run_at"] is not None
+
+    def test_no_next_run_where_no_scheduler_runs(self, admin_client: TestClient) -> None:
+        """#814: a process that runs no scheduler (PURSER_DISABLE_SCHEDULER,
+        the API of a split serve/worker) reports no next run: nothing here
+        will fire it."""
+        from purser import scheduler
+
+        assert not scheduler.is_live()
+        assert admin_client.get("/prices/status").json()["next_run_at"] is None
+
+    def test_next_run_where_the_scheduler_runs(
+        self, admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import datetime
+
+        from purser import clock, scheduler
+
+        monkeypatch.setattr(scheduler, "is_live", lambda: True)
+        status = admin_client.get("/prices/status").json()
+        assert datetime.fromisoformat(status["next_run_at"]) == prices.next_run_at(
+            clock.ledger_now()
+        )
+
+
+def _networth_of(client: TestClient, account_id: str, day: date) -> Decimal:
+    """What net worth counts for the account on ``day``."""
+    from purser import networth
+
+    networth.consume_watermark()
+    account = client.get(f"/accounts/{account_id}").json()
+    resp = client.get("/networth", params={"as_of": day.isoformat()})
+    assert resp.status_code == 200, resp.text
+    for line in resp.json()["breakdown"]:
+        if line["path"] == account["path"]:
+            return Decimal(line["value"])
+    return Decimal(0)
+
+
+class TestDroppingProviderCloses:
+    """#1017: a provider's closes for a symbol that is not the listed
+    security a provider knows by that ticker can be dropped; the hand-entered
+    closes stay, and every read that values the holding uses them again."""
+
+    def _priced_wrongly(self, broker: str, admin_client: TestClient) -> str:
+        _tiingo(admin_client)
+        symbol = _symbol()
+        _hold(broker, symbol, "1000", days_ago=10)
+        resp = admin_client.post(
+            "/prices", json={"symbol": symbol, "date": _day(10), "close": "0.5"}
+        )
+        assert resp.status_code == 200, resp.text
+        prices.run_fetch(today=today(), client=_client(_windows([])))  # 10.5 every day
+        assert _networth_of(admin_client, broker, today()) == Decimal("10500.0000")
+        return symbol
+
+    def test_dropping_values_the_holding_from_its_own_closes_again(
+        self, broker: str, admin_client: TestClient
+    ) -> None:
+        symbol = self._priced_wrongly(broker, admin_client)
+        fetched = [d for d, _c, s in _stored(symbol) if s == "tiingo"]
+        resp = admin_client.delete(f"/prices/symbols/{symbol}/provider-closes")
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {
+            "symbol": symbol,
+            "dropped": len(fetched),
+            "first": min(fetched).isoformat(),
+            "last": max(fetched).isoformat(),
+            "accounts_reprojected": 1,
+            "feed_accounts_revalued": 0,
+            "skip_providers": False,
+        }
+        assert _stored(symbol) == [(today() - timedelta(days=10), Decimal("0.5"), "manual")]
+        positions = admin_client.get(f"/accounts/{broker}/positions").json()
+        (row,) = [p for p in positions if p["symbol"] == symbol]
+        assert Decimal(row["market_value"]) == Decimal("500") and row["price_source"] == "manual"
+        assert _networth_of(admin_client, broker, today()) == Decimal("500.0000")
+        status = admin_client.get("/prices/status").json()
+        (listed,) = [s for s in status["symbols"] if s["symbol"] == symbol]
+        assert listed["source"] == "manual" and Decimal(listed["close"]) == Decimal("0.5")
+        with db.get_sessionmaker()() as session:
+            row = session.execute(
+                select(AuditLog).where(AuditLog.action == "price.drop_provider_closes")
+            ).scalar_one()
+        assert row.before_after is not None
+        assert row.before_after["before"] == {
+            "symbol": symbol,
+            "closes": len(fetched),
+            "first": min(fetched).isoformat(),
+            "last": max(fetched).isoformat(),
+            "sources": {"tiingo": len(fetched)},
+        }
+        assert row.before_after.get("after") is None
+
+    def test_priced_by_hand_they_stay_dropped_else_the_provider_is_asked_again(
+        self, broker: str, admin_client: TestClient
+    ) -> None:
+        symbol = self._priced_wrongly(broker, admin_client)
+        assert admin_client.delete(f"/prices/symbols/{symbol}/provider-closes").status_code == 200
+        windows: list[tuple[str, str]] = []
+        prices.run_fetch(today=today(), client=_client(_windows(windows)))
+        assert windows, "a dropped symbol is asked again when it is not priced by hand"
+        resp = admin_client.put(f"/prices/symbols/{symbol}", json={"skip_providers": True})
+        assert resp.status_code == 200, resp.text
+        resp = admin_client.delete(f"/prices/symbols/{symbol}/provider-closes")
+        assert resp.json()["skip_providers"] is True and resp.json()["dropped"] > 0
+        windows.clear()
+        prices.run_fetch(today=today(), client=_client(_windows(windows)))
+        assert windows == []
+        assert _networth_of(admin_client, broker, today()) == Decimal("500.0000")
+
+    def test_nothing_to_drop_and_the_scope(self, broker: str, admin_client: TestClient) -> None:
+        symbol = _symbol()
+        resp = admin_client.delete(f"/prices/symbols/{symbol}/provider-closes")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["dropped"] == 0 and resp.json()["first"] is None
+        token = admin_client.post("/tokens", json={"name": "reader", "scopes": ["read"]}).json()
+        resp = admin_client.delete(
+            f"/prices/symbols/{symbol}/provider-closes",
+            headers={"Authorization": f"Bearer {token['token']}"},
+        )
+        assert resp.status_code == 403
+
+
+def test_a_fetch_in_flight_stores_nothing_for_a_symbol_priced_by_hand_meanwhile(
+    broker: str, admin_client: TestClient
+) -> None:
+    """#1017 review: the run works out its windows before any provider call;
+    a symbol marked priced by hand (and its provider closes dropped) while
+    the provider is being asked gets nothing stored when the answer comes."""
+    _tiingo(admin_client)
+    symbol = _symbol()
+    _hold(broker, symbol, "1000", days_ago=10)
+    resp = admin_client.post("/prices", json={"symbol": symbol, "date": _day(10), "close": "0.5"})
+    assert resp.status_code == 200, resp.text
+    answer = _windows([])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if f"/{symbol.lower()}/" in request.url.path:
+            put = admin_client.put(f"/prices/symbols/{symbol}", json={"skip_providers": True})
+            assert put.status_code == 200, put.text
+            drop = admin_client.delete(f"/prices/symbols/{symbol}/provider-closes")
+            assert drop.status_code == 200, drop.text
+        return answer(request)
+
+    result = prices.run_fetch(today=today(), client=_client(handler))
+    assert result.fetched == 0
+    assert _stored(symbol) == [(today() - timedelta(days=10), Decimal("0.5"), "manual")]
+    assert _networth_of(admin_client, broker, today()) == Decimal("500.0000")

@@ -60,6 +60,12 @@ REASON_UNCATEGORIZED = "uncategorized"
 REASON_ADJUSTMENT = "reconciliation_adjustment"
 REASONS = (REASON_UNCATEGORIZED, REASON_ADJUSTMENT)
 UNCATEGORIZED_PATHS = (UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME)
+# The search (decision 135) that lists ``uncategorized_other``'s rows: both
+# uncategorized categories (the clause matches either), less the rows that
+# need review, pending and posted only. The status clause keeps the
+# Transactions page's link to the counted rows: its default filter also
+# lists hand entries (expected rows), and a search's statuses intersect it.
+UNCATEGORIZED_OTHER_QUERY = "category:uncategorized -is:needs-review status:pending,posted"
 
 LIVE_STATUSES = ("pending", "posted")
 # A lineage is a handful of rows long; the walk stops here even if a cycle
@@ -85,18 +91,22 @@ def _one_real_leg(tx_id: Any) -> ColumnElement[bool]:
     return real == 1
 
 
-def flagged_rows(
+def review_rows(
     *, ids: Collection[uuid.UUID] | None = None, uncategorized: bool | None = None
-) -> Select[uuid.UUID, str]:
-    """THE predicate: ``(transaction id, reason)`` for every row that needs
-    review, or for those of ``ids`` that do. ``uncategorized`` overrides the
-    ``review_uncategorized`` setting (None reads it).
+) -> Select[uuid.UUID, str | None, bool]:
+    """Every row the predicate asks about — a live chain head with a posting
+    on an uncategorized category or the reconciliation-adjustment category —
+    as ``(transaction id, reason or None, on_uncategorized)``. A row with a
+    reason needs review (``flagged_rows``); one with none that is
+    ``on_uncategorized`` has no category and needs no review
+    (``uncategorized_other``, #796), so one statement can count both.
+    ``uncategorized`` overrides the ``review_uncategorized`` setting (None
+    reads it); with it off, no row has the uncategorized reason.
 
-    Self-contained SQL (its CTEs nest inside whatever statement uses it), so
-    a caller can filter, count or group by it in one statement."""
+    Self-contained SQL (its CTEs nest inside whatever statement uses it)."""
     if uncategorized is None:
         uncategorized = _uncategorized_enabled()
-    paths = [ADJUSTMENT_PATH, *(UNCATEGORIZED_PATHS if uncategorized else ())]
+    paths = [ADJUSTMENT_PATH, *UNCATEGORIZED_PATHS]
     is_adjustment = Account.path == ADJUSTMENT_PATH
     candidates = (
         select(
@@ -177,12 +187,31 @@ def flagged_rows(
     if uncategorized:
         whens.append((and_(cand.c.uncategorized, roots.c.from_feed), literal(REASON_UNCATEGORIZED)))
     reason = case(*whens, else_=None)
-    flagged = (
-        select(cand.c.id.label("id"), reason.label("reason"))
-        .join(roots, roots.c.id == cand.c.id)
-        .cte("review_flagged", nesting=True)
-    )
-    return select(flagged.c.id, flagged.c.reason).where(flagged.c.reason.is_not(None))
+    return select(
+        cand.c.id.label("id"),
+        reason.label("reason"),
+        cand.c.uncategorized.label("on_uncategorized"),
+    ).join(roots, roots.c.id == cand.c.id)
+
+
+def flagged_rows(
+    *, ids: Collection[uuid.UUID] | None = None, uncategorized: bool | None = None
+) -> Select[uuid.UUID, str]:
+    """THE predicate: ``(transaction id, reason)`` for every row that needs
+    review, or for those of ``ids`` that do: the rows of ``review_rows``
+    with a reason. ``uncategorized`` overrides the ``review_uncategorized``
+    setting (None reads it).
+
+    Self-contained SQL (its CTEs nest inside whatever statement uses it), so
+    a caller can filter, count or group by it in one statement."""
+    rows = review_rows(ids=ids, uncategorized=uncategorized).cte("review_flagged", nesting=True)
+    return select(rows.c.id, rows.c.reason).where(rows.c.reason.is_not(None))
+
+
+def is_uncategorized_other(rows: Any) -> ColumnElement[bool]:
+    """SQL: a row of ``review_rows`` (``rows``, its CTE or subquery) has no
+    category and needs no review (#796)."""
+    return and_(rows.c.reason.is_(None), rows.c.on_uncategorized)
 
 
 def needs_review_clause(*, uncategorized: bool | None = None) -> ColumnElement[bool]:
@@ -205,20 +234,65 @@ def review_reasons(session: Session, tx_ids: Collection[uuid.UUID]) -> dict[uuid
     }
 
 
-def counts(session: Session) -> dict[str, int]:
-    """How many rows need review, and for which reason."""
-    flagged = flagged_rows().subquery("flagged")
-    by_reason: dict[str, int] = {
-        reason: n
-        for reason, n in session.execute(
-            select(flagged.c.reason, func.count()).group_by(flagged.c.reason)
-        ).all()
-    }
+def counts(session: Session) -> dict[str, Any]:
+    """How many rows need review, and for which reason, and the rows with no
+    category that need none (``uncategorized_other``), in one statement."""
+    rows = review_rows().subquery("review_rows")
+    other = is_uncategorized_other(rows)
+    uncategorized, adjustments, other_count, oldest, newest = session.execute(
+        select(
+            func.count().filter(rows.c.reason == REASON_UNCATEGORIZED),
+            func.count().filter(rows.c.reason == REASON_ADJUSTMENT),
+            func.count().filter(other),
+            func.min(Transaction.date).filter(other),
+            func.max(Transaction.date).filter(other),
+        )
+        .select_from(rows)
+        .join(Transaction, Transaction.id == rows.c.id)
+    ).one()
     return {
-        "total": sum(by_reason.values()),
-        REASON_UNCATEGORIZED: by_reason.get(REASON_UNCATEGORIZED, 0),
-        REASON_ADJUSTMENT: by_reason.get(REASON_ADJUSTMENT, 0),
+        "total": uncategorized + adjustments,
+        REASON_UNCATEGORIZED: uncategorized,
+        REASON_ADJUSTMENT: adjustments,
+        "uncategorized_other": other_block(other_count, oldest, newest),
     }
+
+
+def other_block(count: int, oldest: Any, newest: Any) -> dict[str, Any]:
+    """``uncategorized_other``'s answer from its count and dates."""
+    return {
+        "count": int(count),
+        "oldest_date": oldest,
+        "newest_date": newest,
+        "q": UNCATEGORIZED_OTHER_QUERY,
+    }
+
+
+def uncategorized_other(session: Session, *, account_id: uuid.UUID | None = None) -> dict[str, Any]:
+    """The rows with no category that do not need review (#796): live chain
+    heads with a category or split line on ``expenses.uncategorized`` or
+    ``income.uncategorized`` that ``flagged_rows`` does not flag (a QIF, CSV
+    or Quicken history, a person's or an agent's row; every such row when
+    ``review_uncategorized`` is off). Counted with the oldest and newest
+    transaction date and the search that lists them (``q``), so a person can
+    see the backlog and open it; decision 141's
+    "needs review" is unchanged. ``account_id`` keeps the rows on that
+    account."""
+    rows = review_rows().subquery("review_rows")
+    stmt = (
+        select(func.count(), func.min(Transaction.date), func.max(Transaction.date))
+        .select_from(rows)
+        .join(Transaction, Transaction.id == rows.c.id)
+        .where(is_uncategorized_other(rows))
+    )
+    if account_id is not None:
+        stmt = stmt.where(
+            Transaction.id.in_(
+                select(Posting.transaction_id).where(Posting.account_id == account_id)
+            )
+        )
+    count, oldest, newest = session.execute(stmt).one()
+    return other_block(count, oldest, newest)
 
 
 def headline(block: dict[str, int]) -> str | None:
@@ -259,16 +333,24 @@ def summary(session: Session) -> dict[str, Any]:
     flagged = flagged_rows().cte("flagged")
     agent_draft = agent_draft_clause()
     is_flagged = flagged.c.id.is_not(None)
+    # The totals read every row the predicate asks about, so the rows with
+    # no category that need no review (#796) come in the same statement.
+    rows = review_rows().subquery("review_rows")
+    needs = rows.c.reason.is_not(None)
+    other = is_uncategorized_other(rows)
     totals = session.execute(
         select(
-            func.count(),
-            func.count().filter(flagged.c.reason == REASON_UNCATEGORIZED),
-            func.count().filter(flagged.c.reason == REASON_ADJUSTMENT),
-            func.count().filter(Transaction.status == "pending"),
-            func.min(Transaction.date),
+            func.count().filter(needs),
+            func.count().filter(rows.c.reason == REASON_UNCATEGORIZED),
+            func.count().filter(rows.c.reason == REASON_ADJUSTMENT),
+            func.count().filter(and_(needs, Transaction.status == "pending")),
+            func.min(Transaction.date).filter(needs),
+            func.count().filter(other),
+            func.min(Transaction.date).filter(other),
+            func.max(Transaction.date).filter(other),
         )
-        .select_from(flagged)
-        .join(Transaction, Transaction.id == flagged.c.id)
+        .select_from(rows)
+        .join(Transaction, Transaction.id == rows.c.id)
     ).one()
     accounts = session.execute(
         select(
@@ -300,6 +382,7 @@ def summary(session: Session) -> dict[str, Any]:
         "pending": totals[3],
         "oldest_date": totals[4],
         "agent_pending": session.scalar(select(func.count()).where(agent_draft)),
+        "uncategorized_other": other_block(totals[5], totals[6], totals[7]),
         "accounts": [
             dict(
                 zip(

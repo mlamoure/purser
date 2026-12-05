@@ -3,11 +3,13 @@
  * lighter segment after it, and a tick where spending would be if it kept
  * pace with the period. Custom SVG like the other charts, painted only with
  * theme tokens so both colour schemes work; the lines table below is its
- * accessible equivalent, and each bar carries its amounts as a tooltip. */
+ * accessible equivalent, and each bar's row shows its amounts as a Hint on
+ * hover (visual only: the svg is one image to a screen reader). */
 
 import type { ReactNode } from "react";
 import { formatMoney, moneySign } from "../../lib/money";
 import { useWidth } from "../../lib/useWidth";
+import { Hint } from "../../components/Tooltip";
 import type { PathName } from "../../lib/names";
 import { chartBars, stateLabel, type StatusLine } from "./model";
 
@@ -76,77 +78,79 @@ export function BudgetChart({
       const nameChars = Math.floor((width - amounts.length * CHAR_W - 16) / CHAR_W);
       const beyond = Math.max(bar.actual, bar.scheduledEnd) > bar.track + 0.5;
       rows.push(
-        <g
-          key={line.category}
-          transform={`translate(0 ${y})`}
-          data-testid="budget-bar"
-          data-category={line.category}
-          data-state={line.state}
-        >
-          <title>{barDescription(line, label)}</title>
-          <text x={0} y={13} fontSize={12} fill="currentColor">
-            {shorten(label, nameChars)}
-          </text>
-          <text
-            x={width}
-            y={13}
-            fontSize={12}
-            textAnchor="end"
-            className={over ? "fill-destructive" : "fill-muted-foreground"}
+        <Hint key={line.category} announced align="start" text={barDescription(line, label)}>
+          <g
+            transform={`translate(0 ${y})`}
+            data-testid="budget-bar"
+            data-category={line.category}
+            data-state={line.state}
           >
-            {amounts}
-          </text>
-          {/* The track: the budget. A zero budget has none. */}
-          <rect
-            data-part="track"
-            x={0}
-            y={BAR_Y}
-            width={Math.max(bar.track, 0)}
-            height={BAR_H}
-            rx={3}
-            fill="var(--color-muted)"
-            stroke="var(--color-muted-foreground)"
-            strokeOpacity={0.35}
-          />
-          {bar.scheduledEnd > bar.actual && (
+            {/* The whole row takes the pointer, so its Hint opens beside a short bar too. */}
+            <rect x={0} y={0} width={width} height={ROW_H - 4} fill="transparent" />
+            <text x={0} y={13} fontSize={12} fill="currentColor">
+              {shorten(label, nameChars)}
+            </text>
+            <text
+              x={width}
+              y={13}
+              fontSize={12}
+              textAnchor="end"
+              className={over ? "fill-destructive" : "fill-muted-foreground"}
+            >
+              {amounts}
+            </text>
+            {/* The track: the budget. A zero budget has none. */}
             <rect
-              data-part="scheduled"
-              x={bar.actual}
+              data-part="track"
+              x={0}
               y={BAR_Y}
-              width={bar.scheduledEnd - bar.actual}
+              width={Math.max(bar.track, 0)}
               height={BAR_H}
-              fill={projected ? "var(--color-warning)" : fill}
-              fillOpacity={projected ? 0.55 : 0.35}
+              rx={3}
+              fill="var(--color-muted)"
+              stroke="var(--color-muted-foreground)"
+              strokeOpacity={0.35}
             />
-          )}
-          {bar.actual > 0 && (
-            <rect data-part="actual" x={0} y={BAR_Y} width={bar.actual} height={BAR_H} rx={3} fill={fill} />
-          )}
-          {/* Where the budget ends, when the bar runs past it. */}
-          {beyond && bar.track > 0 && (
-            <line
-              x1={bar.track}
-              x2={bar.track}
-              y1={BAR_Y - 3}
-              y2={BAR_Y + BAR_H + 3}
-              stroke="var(--color-foreground)"
-              strokeWidth={1.5}
-            />
-          )}
-          {bar.tick != null && (
-            <line
-              data-part="pace"
-              x1={bar.tick}
-              x2={bar.tick}
-              y1={BAR_Y - 4}
-              y2={BAR_Y + BAR_H + 4}
-              stroke="var(--color-foreground)"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeDasharray="3 2"
-            />
-          )}
-        </g>,
+            {bar.scheduledEnd > bar.actual && (
+              <rect
+                data-part="scheduled"
+                x={bar.actual}
+                y={BAR_Y}
+                width={bar.scheduledEnd - bar.actual}
+                height={BAR_H}
+                fill={projected ? "var(--color-warning)" : fill}
+                fillOpacity={projected ? 0.55 : 0.35}
+              />
+            )}
+            {bar.actual > 0 && (
+              <rect data-part="actual" x={0} y={BAR_Y} width={bar.actual} height={BAR_H} rx={3} fill={fill} />
+            )}
+            {/* Where the budget ends, when the bar runs past it. */}
+            {beyond && bar.track > 0 && (
+              <line
+                x1={bar.track}
+                x2={bar.track}
+                y1={BAR_Y - 3}
+                y2={BAR_Y + BAR_H + 3}
+                stroke="var(--color-foreground)"
+                strokeWidth={1.5}
+              />
+            )}
+            {bar.tick != null && (
+              <line
+                data-part="pace"
+                x1={bar.tick}
+                x2={bar.tick}
+                y1={BAR_Y - 4}
+                y2={BAR_Y + BAR_H + 4}
+                stroke="var(--color-foreground)"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeDasharray="3 2"
+              />
+            )}
+          </g>
+        </Hint>,
       );
       y += ROW_H;
     }

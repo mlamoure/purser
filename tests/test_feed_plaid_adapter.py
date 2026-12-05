@@ -332,10 +332,11 @@ class TestClient:
                 fetched_at=datetime(2026, 11, 29, tzinfo=UTC),
                 client=client,
             )
-        assert [c["endpoint"] for c in bundle["calls"]] == [
-            "/item/get",
-            "/investments/holdings/get",
-        ]
+        endpoints = [c["endpoint"] for c in bundle["calls"]]
+        assert endpoints[:2] == ["/item/get", "/investments/holdings/get"]
+        # The holdings came: the whole 24 months of history follows.
+        assert set(endpoints[2:]) == {plaid_provider.TRANSACTIONS_GET}
+        assert bundle["calls"][2]["params"]["start_date"] == "2024-11-29"
         assert set(f.hosts) == {"https://sandbox.plaid.com"}
         for _endpoint, headers, body in f.calls:
             assert headers["plaid-client-id"] == fake.CLIENT_ID
@@ -344,7 +345,7 @@ class TestClient:
         archived = json.dumps(bundle)
         assert fake.SECRET not in archived and fake.CLIENT_ID not in archived
         assert fake.ACCESS_TOKEN_MARK not in archived
-        assert all(c["params"] == {} for c in bundle["calls"])
+        assert all(c["params"] == {} for c in bundle["calls"][:2])
 
     def test_bodies_are_archived_verbatim(self) -> None:
         f = fake.FakePlaid().standard()
@@ -414,112 +415,7 @@ class TestClient:
         assert plaid.parse('{"a": 46.32}') == {"a": Decimal("46.32")}
 
 
-def _malformed(answers: dict[str, tuple[int, object]]) -> plaid.PlaidError:
-    """The PlaidError fetch_bundle raises with the standard Item but these
-    answers."""
-    f = fake.FakePlaid().standard()
-    for endpoint, (status, body) in answers.items():
-        f.answer(endpoint, body, status=status)
-    with (
-        httpx.Client(transport=f.transport()) as client,
-        pytest.raises(plaid.PlaidError) as exc,
-    ):
-        plaid_provider.fetch_bundle(
-            KEYS, "tok", fetched_at=datetime(2026, 11, 29, tzinfo=UTC), client=client
-        )
-    return exc.value
-
-
-def _holding_value(value: str) -> str:
-    """The holdings answer as text with the IRA's first holding worth
-    ``value`` (written verbatim: no Decimal can carry 1e400 into dumps)."""
-    text = fake.dumps(fake.holdings_body())
-    marker = '"institution_value": 320.75'
-    assert marker in text
-    return text.replace(marker, f'"institution_value": {value}', 1)
-
-
-class TestMalformedAnswers:
-    """An answer Purser cannot read is refused where it arrives, as a
-    ``PlaidError`` (#961), so the sync takes its worded error path instead of
-    crashing outside it."""
-
-    @pytest.mark.parametrize(
-        ("answers", "code"),
-        [
-            # A 200 that is no JSON (a proxy's HTML page) or no JSON object.
-            ({"/item/get": (200, "<html><body>Bad gateway</body></html>")}, None),
-            ({"/item/get": (200, "[1, 2]")}, None),
-            ({"/investments/holdings/get": (200, "<html></html>")}, None),
-            # An error code that is no string, at the top or in the Item.
-            ({"/item/get": (400, {"error_type": "ITEM_ERROR", "error_code": ["X"]})}, None),
-            (
-                {
-                    "/item/get": (
-                        200,
-                        {"item": {"item_id": "i", "error": {"error_code": ["ITEM_LOCKED"]}}},
-                    )
-                },
-                "ITEM_ERROR_CODE_NOT_A_STRING",
-            ),
-            ({"/item/get": (200, {"item": "not an object"})}, "ITEM_NOT_AN_OBJECT"),
-            ({"/item/get": (200, {"item": {"error": 7}})}, "ITEM_ERROR_NOT_AN_OBJECT"),
-            # Numbers no column holds.
-            ({"/investments/holdings/get": (200, _holding_value("1e400"))}, "NUMBER_OUT_OF_RANGE"),
-            (
-                {"/investments/holdings/get": (200, _holding_value("1" * 21))},
-                "NUMBER_OUT_OF_RANGE",
-            ),
-        ],
-    )
-    def test_is_an_invalid_response(self, answers: dict, code: str | None) -> None:
-        exc = _malformed(answers)
-        assert exc.error_type == plaid.INVALID_RESPONSE
-        assert exc.error_code == code
-        assert not exc.rate_limited and not exc.keys_rejected
-
-    def test_numbers_inside_the_columns_pass(self) -> None:
-        f = fake.FakePlaid().standard()
-        f.answer("/investments/holdings/get", _holding_value("9999999999999.9999"))
-        with httpx.Client(transport=f.transport()) as client:
-            bundle = plaid_provider.fetch_bundle(
-                KEYS, "tok", fetched_at=datetime(2026, 11, 29, tzinfo=UTC), client=client
-            )
-        assert len(bundle["calls"]) == 2
-
-    def test_an_unreadable_account_list_leaves_the_known_accounts_standing(self) -> None:
-        f = fake.FakePlaid().standard()
-        f.answer(
-            "/investments/holdings/get",
-            fake.error_body("ITEM_ERROR", "PRODUCT_NOT_READY"),
-            status=400,
-        )
-        f.answer("/accounts/get", "<html></html>")
-        known = [{"account_id": "acct-ira", "name": "Example IRA", "type": "investment"}]
-        with httpx.Client(transport=f.transport()) as client:
-            bundle = plaid_provider.fetch_bundle(
-                KEYS,
-                "tok",
-                fetched_at=datetime(2026, 11, 29, tzinfo=UTC),
-                known=known,
-                client=client,
-            )
-        endpoints = [c["endpoint"] for c in bundle["calls"]]
-        assert endpoints == ["/item/get", "/investments/holdings/get", "purser/known_accounts"]
-        assert [a["id"] for a in plaid_provider.account_set(bundle)["accounts"]] == ["acct-ira"]
-
-    def test_keys_a_header_cannot_carry_are_refused_before_any_call(self) -> None:
-        f = fake.FakePlaid().standard()
-        odd = plaid.Keys(environment="sandbox", client_id=fake.CLIENT_ID, secret="s\u00e9cret")
-        with (
-            httpx.Client(transport=f.transport()) as client,
-            pytest.raises(plaid.PlaidError) as exc,
-        ):
-            plaid.request(odd, "/item/get", {"access_token": "tok"}, client=client)
-        assert exc.value.error_code == plaid.KEYS_NOT_SENDABLE
-        assert "s\u00e9cret" not in str(exc.value)
-        assert f.calls == []
-
+class TestArchivedAnswers:
     def test_an_archived_error_code_that_is_no_string_reads_as_no_code(self) -> None:
         """An archive written before the check is still readable."""
         assert plaid_provider.issue_for(["ITEM_LOCKED"])[0] == "gen.unavailable"
@@ -574,21 +470,10 @@ class TestMasks:
 
 
 class TestWithoutHoldings:
-    """When the holdings do not come (review of #882), the accounts still do,
-    marked as listed without their holdings, and the bodies are scrubbed."""
+    """When the holdings do not come, no account is listed (#688, decision
+    192): the login's issue says what to do, and the bodies are scrubbed."""
 
-    def test_accounts_from_accounts_get_are_listed_without_holdings(self) -> None:
-        known = [
-            {
-                "account_id": "acct-ira",
-                "name": "Example IRA",
-                "mask": "1111",
-                "type": "investment",
-                "subtype": "ira",
-                "currency": "USD",
-                "balance_date": "2026-11-20T00:00:00+00:00",
-            },
-        ]
+    def test_a_refused_holdings_call_lists_no_account(self) -> None:
         out = plaid_provider.account_set(
             fake.bundle(
                 ("/item/get", 200, fake.item_body()),
@@ -597,65 +482,28 @@ class TestWithoutHoldings:
                     400,
                     fake.error_body("ITEM_ERROR", "PRODUCT_NOT_READY"),
                 ),
-                ("/accounts/get", 200, {"accounts": fake.holdings_body()["accounts"]}),
-                ("purser/known_accounts", 200, known),
             )
         )
-        accounts = by_id(out)
-        assert set(accounts) == {"acct-ira", "acct-401k"}
-        ira = accounts["acct-ira"]
-        assert ira[plaid_provider.HOLDINGS_MISSING] is True and ira["holdings"] == []
-        assert plaid_provider.REPORTED_CASH not in ira
-        # Aged from the last time holdings came, not from this fetch.
-        assert datetime.fromtimestamp(ira["balance-date"], UTC).date().isoformat() == "2026-11-20"
-        assert out["connections"][0][plaid_provider.OTHER_ACCOUNTS] == 1
+        assert out["accounts"] == []
         assert [e["code"] for e in out["errlist"]] == ["gen.not_ready"]
 
-    def test_known_accounts_stand_in_with_no_balance(self) -> None:
-        known = [
-            {
-                "account_id": "acct-ira",
-                "name": "Example IRA",
-                "mask": "1111",
-                "type": "investment",
-                "subtype": "ira",
-                "currency": "USD",
-                "balance_date": "2026-11-20T00:00:00+00:00",
-            },
-            {
-                "account_id": "acct-checking",
-                "name": "Example Checking",
-                "mask": "0000",
-                "type": "depository",
-                "subtype": "checking",
-                "currency": "USD",
-                "balance_date": "2026-11-20T00:00:00+00:00",
-            },
-        ]
+    def test_a_login_that_needs_the_person_lists_no_account(self) -> None:
         out = plaid_provider.account_set(
-            fake.bundle(
-                ("/item/get", 200, fake.item_body(error_code="ITEM_LOGIN_REQUIRED")),
-                ("purser/known_accounts", 200, known),
-            )
+            fake.bundle(("/item/get", 200, fake.item_body(error_code="ITEM_LOGIN_REQUIRED")))
         )
-        (ira,) = out["accounts"]
-        assert ira["name"] == "Example IRA" and ira["balance"] is None
-        assert ira[plaid_provider.MASK] == "1111"
-        assert ira[plaid_provider.HOLDINGS_MISSING] is True
-        assert out["connections"][0][plaid_provider.OTHER_ACCOUNTS] == 1
+        assert out["accounts"] == []
+        assert [e["code"] for e in out["errlist"]] == ["con.auth"]
 
     def test_bodies_are_scrubbed_of_every_secret(self) -> None:
         f = fake.FakePlaid().standard()
         echo = fake.error_body("ITEM_ERROR", "PRODUCT_NOT_READY")
         echo["error_message"] = f"echo {fake.ACCESS_TOKEN_MARK} {fake.CLIENT_ID} {fake.SECRET}"
         f.answer("/investments/holdings/get", echo, status=400)
-        f.answer("/accounts/get", echo, status=400)
         with httpx.Client(transport=f.transport()) as client:
             bundle = plaid_provider.fetch_bundle(
                 KEYS,
                 fake.ACCESS_TOKEN_MARK,
                 fetched_at=datetime(2026, 11, 29, tzinfo=UTC),
-                known=[{"account_id": "acct-ira", "name": "Example IRA"}],
                 client=client,
             )
         archived = json.dumps(bundle)
@@ -665,7 +513,4 @@ class TestWithoutHoldings:
         assert [c["endpoint"] for c in bundle["calls"]] == [
             "/item/get",
             "/investments/holdings/get",
-            "/accounts/get",
-            "purser/known_accounts",
         ]
-        assert bundle["calls"][-1]["source"] == "purser"

@@ -1171,7 +1171,7 @@ class Drill:
                         page.get_by_role("button", name="Continue", exact=True).click()
                     else:
                         self.map_accounts(page)
-                page.get_by_text("Import bank history (optional)", exact=True).wait_for()
+                page.get_by_text("Import history (optional)", exact=True).wait_for()
                 page.get_by_role("button", name="Skip for now", exact=True).click()
                 actions.append("Skip (or do) the history import")
                 page.get_by_role("button", name="Create agent token", exact=True).click()
@@ -1179,6 +1179,8 @@ class Drill:
                 body = page.locator("body").inner_text()
                 found = re.search(r"\bpurser_[A-Za-z0-9_\-]{20,}", body)
                 self.token = found.group(0) if found else ""
+                # The steps follow once the server's MCP address loads (#874).
+                page.get_by_role("button", name="Claude Code", exact=True).first.wait_for()
                 self.client_instructions(page)
                 actions.append(
                     "Create the agent token and run the command Purser shows for the client"

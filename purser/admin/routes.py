@@ -4,11 +4,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, select, text
-from sqlalchemy.orm import Session
 
 from purser import appsettings, audit, crypto, network
 from purser.admin import password, security, service, setup_code
@@ -22,10 +21,8 @@ from purser.admin.auth import (
 from purser.admin.oidc import STATE_TTL_SECONDS, LoginAttempt, OidcClient, state_cookie
 from purser.admin.throttle import LoginThrottle, LoginThrottled
 from purser.config import get_settings
-from purser.db import get_session
+from purser.db import DbSession
 from purser.models import ApiToken, EncryptionCanary, User
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
 users_router = APIRouter(prefix="/users", tags=["users"])
@@ -584,6 +581,8 @@ def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
         "token_name": token.name,
         "scopes": token.scopes,
         "redacted_reads": security.withholds_external_ids(token.kind, token.scopes),
+        # A copy started inert (#813, decision 200): the web app's banner.
+        "inert": get_settings().inert,
     }
 
 

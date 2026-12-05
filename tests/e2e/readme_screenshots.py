@@ -378,8 +378,11 @@ def seed_investments_and_property(session: Client, today: Day) -> None:
         owed = Decimal(318000) - Decimal(910) * (13 - month)
         session.json(
             "POST",
-            f"/accounts/{mortgage['id']}/valuations",
-            {"as_of": (today - timedelta(days=30 * month)).isoformat(), "value": str(-owed)},
+            f"/accounts/{mortgage['id']}/reconcile",
+            {
+                "as_of": (today - timedelta(days=30 * month)).isoformat(),
+                "statement_balance": str(owed),
+            },
         )
     session.json("PATCH", f"/accounts/{mortgage['id']}", {"secured_by_id": house["id"]})
 
@@ -501,8 +504,9 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     shoot_overview(page, out / "dashboard.png")
     written.append(out / "dashboard.png")
 
-    # The register (#824): the balance chart above the rows, the hand entry
-    # on top tagged "Manual entry", its "More actions" menu open.
+    # The register (#824): the Balance card, its history and its 30-day
+    # forecast (#1144), above the rows, the hand entry on top tagged "Manual
+    # entry", its "More actions" menu open.
     settle(page, f"/accounts/{checking}")
     hand = page.get_by_role("row").filter(has_text=str(HAND_ENTRY["payee"]))
     expect(hand.get_by_text("Manual entry")).to_be_visible()
@@ -539,12 +543,13 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     save("account.png", tall=True, height=bottom["y"] + bottom["height"] + 24, wait=2600)
 
     settle(page, "/schedules")
-    expect(page.get_by_role("img", name="Forecast", exact=False)).to_be_visible()
-    # The forecast, drawn in, and the first account's table, not the whole
-    # page: the image ends under that account's card.
-    first = page.get_by_role("region", name="Checking", exact=True).bounding_box()
+    checking_group = page.get_by_role("region", name="Checking", exact=True)
+    expect(checking_group.get_by_role("link", name="View forecast for Checking")).to_be_visible()
+    # Bills & income (#1144): the first account's scheduled transactions, not
+    # the whole page: the image ends under that account's card.
+    first = checking_group.bounding_box()
     assert first is not None
-    save("schedules.png", tall=True, height=first["y"] + first["height"] + 24, wait=2600)
+    save("schedules.png", tall=True, height=first["y"] + first["height"] + 24, wait=600)
 
     # Budgets (#706): seed-demo's active budget on the month the page opens
     # on, the current one, which seed-demo fills up to the ledger day (#733).
@@ -649,7 +654,7 @@ def seed_attention() -> None:
             "category": "expenses.utilities.electric_gas",
             "rrule": "FREQ=MONTHLY",
             "dtstart": today.isoformat(),
-            "auto_confirm": "any",
+            "amount_match": "any",
         },
     )
     assert isinstance(gas, dict)

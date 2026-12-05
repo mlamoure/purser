@@ -15,7 +15,7 @@ Every token carries one or more scopes:
 | Scope | Grants |
 | --- | --- |
 | `read` | Financial reads: transactions, ledger and bank balances, reports, tools and resources. |
-| `write` | Every write: transactions, matches, transfers, rules, schedules, suggestions, valuations, holdings. |
+| `write` | Every write: transactions, matches, transfers, rules, schedules, suggestions, value changes, holdings. |
 | `admin` | Token and configuration management. |
 
 The recommended default for an agent is **`read + write`**.
@@ -39,8 +39,8 @@ administrator.
 The safety net for an agent's writes is undo, not a review queue in front of
 every change. Posted transactions are immutable: a correction is a linked
 reversal pair, so nothing an agent does erases history. Every write is
-recorded in the audit log against the token that made it, and the register
-marks agent-made rows as agent-made.
+recorded in the audit log against the token that made it, and a row's
+**History** in the register says who made it.
 
 Proposing is the agent's choice per call. When it carries out your request, it
 writes directly. When it acts on its own initiative — a pattern it noticed, a
@@ -118,8 +118,9 @@ setup_code`) and type it into the wizard.
   locks you out nor changes the code, and every one of those log lines is
   valid. With several API replicas, each prints the same code.
 - **Spent by setup.** Creating the administrator deletes the code in the same
-  transaction. After that the route answers "setup already completed" to
-  everyone, with or without a code, and no code is printed again.
+  transaction. After that the route answers `409` "setup already completed"
+  to every request, whatever code it carries (a request with no code at all is
+  refused `422` as incomplete), and no code is printed again.
 - **Guessing.** A wrong code is refused (`403`) and recorded in the audit log
   with the client's address, never with the code that was tried. After five
   wrong codes from one address, that address must wait (`429` with
@@ -402,8 +403,9 @@ is throttled per client address, apart from sign-in, so someone who locked
 sign-in out trying old passwords can still use a code. It is deliberately not
 throttled per email: that would let anyone who knows your email keep you from
 using your code, and the code's 80 bits are what stop guessing. A lockout lasts
-at most 15 minutes, and `docker compose restart purser` clears it. Each refused
-attempt is audited with the email as entered, never the code.
+at most 15 minutes, and `docker compose restart purser` clears it. Each wrong
+code is audited with the email as entered, never the code; once an address must
+wait, only the first refusal of that wait is audited.
 
 ### What an admin API token can and cannot do
 

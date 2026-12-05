@@ -1,6 +1,7 @@
 import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../test/api";
+import { configOut, networkOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import Wizard from "./Wizard";
 
@@ -42,6 +43,7 @@ describe("Wizard (first-run flow across the steps)", () => {
     mockApi({
       "POST /auth/setup": ok({ status: "created" }, 201),
       "GET /auth/encryption-key": ok(KEY),
+      "GET /config": ok(configOut()), // the bank step: which providers are on
       "POST /auth/encryption-key/ack": ok({ status: "acknowledged" }),
       "POST /connections": ok(CONNECTION, 201),
       "POST /connections/{connection_id}/sync": ok({}),
@@ -52,7 +54,9 @@ describe("Wizard (first-run flow across the steps)", () => {
         return ok({});
       },
       "GET /accounts": ok([]), // the mapping form's and the import step's account pickers
+      "GET /categories": ok([]), // the import step's category picker
       "POST /tokens": ok({ token: "synthetic-agent-token" }, 201),
+      "GET /config/network": ok(networkOut()), // the agent's connection steps (#874)
     });
     const { user, container } = renderWithProviders(<Wizard />);
 
@@ -68,9 +72,9 @@ describe("Wizard (first-run flow across the steps)", () => {
     await user.click(screen.getByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: "Continue" }));
 
-    // 3. Connect SimpleFIN — the key is gone from the page
+    // 3. Connect a bank feed — the key is gone from the page
     expect(
-      await screen.findByRole("heading", { name: "Connect your bank feed (SimpleFIN)" }),
+      await screen.findByRole("heading", { name: "Connect your bank feed" }),
     ).toBeInTheDocument();
     expect(screen.queryByText(KEY.key)).not.toBeInTheDocument();
     await user.type(screen.getByRole("textbox"), "  synthetic-setup-token  ");
@@ -110,7 +114,7 @@ describe("Wizard (first-run flow across the steps)", () => {
 
     // 5. Import history — skipped
     expect(
-      await screen.findByRole("heading", { name: "Import bank history (optional)" }),
+      await screen.findByRole("heading", { name: "Import history (optional)" }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Skip for now" }));
 
@@ -128,13 +132,14 @@ describe("Wizard (first-run flow across the steps)", () => {
     mockApi({
       "POST /auth/setup": ok({ status: "created" }, 201),
       "GET /auth/encryption-key": fail(410, "encryption key already acknowledged"),
+      "GET /config": ok(configOut()), // the bank step: which providers are on
     });
     const { user, container } = renderWithProviders(<Wizard />);
 
     await createAdmin(user, container);
 
     expect(
-      await screen.findByRole("heading", { name: "Connect your bank feed (SimpleFIN)" }),
+      await screen.findByRole("heading", { name: "Connect your bank feed" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Record your encryption key" })).not.toBeInTheDocument();
   });
@@ -143,16 +148,18 @@ describe("Wizard (first-run flow across the steps)", () => {
     mockApi({
       "POST /auth/setup": ok({ status: "created" }, 201),
       "GET /auth/encryption-key": fail(410, "encryption key already acknowledged"),
+      "GET /config": ok(configOut()), // the bank step: which providers are on
       "GET /accounts": ok([]),
+      "GET /categories": ok([]),
     });
     const { user, container } = renderWithProviders(<Wizard />);
     await createAdmin(user, container);
-    await screen.findByRole("heading", { name: "Connect your bank feed (SimpleFIN)" });
+    await screen.findByRole("heading", { name: "Connect your bank feed" });
 
     await user.click(screen.getByRole("button", { name: "Skip for now" }));
 
     expect(
-      await screen.findByRole("heading", { name: "Import bank history (optional)" }),
+      await screen.findByRole("heading", { name: "Import history (optional)" }),
     ).toBeInTheDocument();
     expect(apiMock.POST).not.toHaveBeenCalledWith("/connections", expect.anything());
   });
@@ -161,18 +168,20 @@ describe("Wizard (first-run flow across the steps)", () => {
     mockApi({
       "POST /auth/setup": ok({ status: "created" }, 201),
       "GET /auth/encryption-key": fail(410, "encryption key already acknowledged"),
+      "GET /config": ok(configOut()), // the bank step: which providers are on
       "POST /connections": fail(400, "setup token already claimed"),
       "GET /accounts": ok([]),
+      "GET /categories": ok([]),
     });
     const { user, container } = renderWithProviders(<Wizard />);
     await createAdmin(user, container);
-    await screen.findByRole("heading", { name: "Connect your bank feed (SimpleFIN)" });
+    await screen.findByRole("heading", { name: "Connect your bank feed" });
     await user.type(screen.getByRole("textbox"), "synthetic-setup-token");
     await user.click(screen.getByRole("button", { name: "Connect & fetch" }));
     expect(await screen.findByText("setup token already claimed")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Skip for now" })); // the feed
-    await screen.findByRole("heading", { name: "Import bank history (optional)" });
+    await screen.findByRole("heading", { name: "Import history (optional)" });
     await user.click(screen.getByRole("button", { name: "Skip for now" })); // the import
 
     expect(await screen.findByRole("heading", { name: "Connect your AI agent" })).toBeInTheDocument();
@@ -184,6 +193,7 @@ describe("Wizard (first-run flow across the steps)", () => {
     mockApi({
       "POST /auth/setup": ok({ status: "created" }, 201),
       "GET /auth/encryption-key": fail(410, "encryption key already acknowledged"),
+      "GET /config": ok(configOut()), // the bank step: which providers are on
       "POST /connections": ok(CONNECTION, 201),
       "POST /connections/{connection_id}/sync": () => ++attempts === 1
         ? fail(502, "accounts fetch failed with HTTP 503")
@@ -192,7 +202,7 @@ describe("Wizard (first-run flow across the steps)", () => {
     });
     const { user, container } = renderWithProviders(<Wizard />);
     await createAdmin(user, container);
-    await screen.findByRole("heading", { name: "Connect your bank feed (SimpleFIN)" });
+    await screen.findByRole("heading", { name: "Connect your bank feed" });
     await user.type(screen.getByRole("textbox"), "synthetic-setup-token");
     await user.click(screen.getByRole("button", { name: "Connect & fetch" }));
     expect(await screen.findByText("accounts fetch failed with HTTP 503")).toBeInTheDocument();

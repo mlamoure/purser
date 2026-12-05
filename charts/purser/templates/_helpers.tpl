@@ -118,6 +118,14 @@ Host/Origin allowlist, which answers 421 to a host it does not list.
   value: {{ printf "https://%s" .Values.ingress.host | quote }}
 {{- end }}
 {{- /* The root filesystem is read-only; skip pointless bytecode writes. */}}
+{{- /* A Quicken data file upload is on /tmp twice while it is read (the
+multipart spool and the route's private copy, #875), so the upload limit is
+half of tmpSizeLimit: a larger upload is refused with 413 instead of filling
+the volume and getting the pod evicted. */}}
+{{- if not (hasKey $env "PURSER_QUICKEN_MAX_FILE_BYTES") }}
+- name: PURSER_QUICKEN_MAX_FILE_BYTES
+  value: {{ div (include "purser.tmpBytes" . | atoi) 2 | toString | quote }}
+{{- end }}
 {{- if not (hasKey $env "PYTHONDONTWRITEBYTECODE") }}
 - name: PYTHONDONTWRITEBYTECODE
   value: "1"
@@ -148,4 +156,19 @@ volumes:
   - name: tmp
     emptyDir:
       sizeLimit: {{ .Values.tmpSizeLimit }}
+{{- end -}}
+
+{{/*
+tmpSizeLimit in bytes: a whole number, optionally with a Kubernetes suffix
+(Ki, Mi, Gi, Ti or k, M, G, T).
+*/}}
+{{- define "purser.tmpBytes" -}}
+{{- $q := toString .Values.tmpSizeLimit -}}
+{{- $n := regexFind "^[0-9]+" $q -}}
+{{- $units := dict "" 1 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
+{{- $unit := trimPrefix $n $q -}}
+{{- if or (not $n) (not (hasKey $units $unit)) -}}
+{{- fail (printf "tmpSizeLimit %q: give a whole number with Ki, Mi, Gi or Ti (or k, M, G, T), e.g. 1Gi" $q) -}}
+{{- end -}}
+{{- mul (atoi $n) (get $units $unit) | toString -}}
 {{- end -}}

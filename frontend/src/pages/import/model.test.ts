@@ -1,203 +1,185 @@
 import { describe, expect, it } from "vitest";
-import { counts, previewAccount } from "../../test/fixtures";
+import { counts, previewAccount, previewResponse } from "../../test/fixtures";
 import {
-  allResolved,
-  buildAccountMap,
-  buildOptions,
-  CREATE,
-  layoutColumns,
-  mergePreview,
-  SKIP,
-  sniffFormat,
-  suggestPath,
-  type Mapping,
+  BALANCE_ONLY,
+  NO_CATEGORY,
+  OWN_PATH,
+  accountNeed,
+  categoryChoice,
+  categoryGroup,
+  chooseCategory,
+  detectKind,
+  fileProblem,
+  formatBytes,
+  nothingNew,
+  rowsToImport,
+  startingRequest,
+  toSend,
+  type FileCategory,
+  type Preview,
+  type Request,
 } from "./model";
 
-const mapping = (over: Partial<Mapping> = {}): Mapping => ({
-  target: "",
-  cutoff: "",
-  invert: false,
-  cutoffTouched: false,
-  invertTouched: false,
-  newName: "Everyday Checking",
-  newType: "checking",
-  newPath: "assets.everyday_checking",
+const category = (over: Partial<FileCategory> = {}): FileCategory => ({
+  name: "Auto:Fuel",
+  kind: null,
+  entries: 2,
+  total: "-18.0000",
+  mapped: false,
+  balance_only: false,
+  resolves_to: [{ path: "expenses.auto.fuel", entries: 2, total: "-18.0000", exists: false }],
+  suggested_path: null,
+  existing_category: null,
+  error: null,
   ...over,
 });
 
-describe("sniffFormat", () => {
-  it("reads a leading ! header as QIF", () => {
-    expect(sniffFormat("\n  !Type:Bank\nD01/02/2026\n")).toBe("qif");
-  });
+const request = (over: Partial<Request> = {}): Request => ({
+  account_map: {},
+  category_map: {},
+  account_options: {},
+  balance_only_categories: [],
+  ...over,
+});
 
-  it("reads a comma in the first line as CSV", () => {
-    expect(sniffFormat("Date,Payee,Amount\r\n01/02/2026,Coffee Shop,-12.34\r\n")).toBe("csv");
+describe("detectKind", () => {
+  it("knows Quicken's data file by its SQLite header, whatever its name", () => {
+    expect(detectKind("data", "SQLite format 3\u0000")).toBe("quicken");
+    expect(detectKind("export.csv", "SQLite format 3\u0000")).toBe("quicken");
   });
-
-  it("falls back to QIF", () => {
-    expect(sniffFormat("")).toBe("qif");
-    expect(sniffFormat("D01/02/2026\nT-12.34, with a comma later\n")).toBe("qif");
+  it("goes by the name, then the text", () => {
+    expect(detectKind("checking.QIF", "Date,Amount")).toBe("qif");
+    expect(detectKind("activity.csv", "!Type:Bank")).toBe("csv");
+    expect(detectKind("download", "!Type:Bank\n")).toBe("qif");
+    expect(detectKind("download", "Date,Payee,Amount\n")).toBe("csv");
   });
 });
 
-describe("layoutColumns", () => {
-  it("returns the header columns of an unrecognised CSV layout", () => {
-    const err = { detail: { code: "csv_layout_unrecognized", columns: ["Day", "Value"] } };
-    expect(layoutColumns(err)).toEqual(["Day", "Value"]);
+describe("fileProblem", () => {
+  it("reads the Quicken preview's codes", () => {
+    expect(fileProblem(422, { detail: { code: "damaged", message: "x" } }).title).toBe("The file is damaged");
+    expect(fileProblem(422, { detail: { code: "not_a_database", message: "x" } }).title).toBe(
+      "This is not a Quicken for Mac data file",
+    );
+    expect(fileProblem(503, { detail: "busy" }).title).toBe("Purser could not start reading the file");
   });
-
-  it("ignores every other error", () => {
-    expect(layoutColumns({ detail: "line 3: unparseable date" })).toBeNull();
-    expect(layoutColumns({ detail: { code: "something_else", columns: ["Day"] } })).toBeNull();
-    expect(layoutColumns({ detail: null })).toBeNull();
-    expect(layoutColumns(undefined)).toBeNull();
+  it("rounds the body limit a 413 names, with advice for the file's type", () => {
+    const quicken = fileProblem(413, { detail: "request body too large: the limit is 33554432 bytes" }, "quicken");
+    expect(quicken.advice).toContain("The limit is 32 MB.");
+    expect(quicken.advice).toContain("purser import-quicken");
+    const csv = fileProblem(413, { detail: "request body too large: the limit is 33554432 bytes" }, "csv");
+    expect(csv.advice).toContain("PURSER_MAX_REQUEST_BYTES");
+    expect(csv.advice).not.toContain("import-quicken");
   });
-});
-
-describe("suggestPath", () => {
-  it("puts credit cards and loans under liabilities, the rest under assets", () => {
-    expect(suggestPath("Travel Card", "credit_card")).toBe("liabilities.travel_card");
-    expect(suggestPath("Car Loan", "loan")).toBe("liabilities.car_loan");
-    expect(suggestPath("Rainy-Day Fund", "savings")).toBe("assets.rainy_day_fund");
-  });
-
-  it("falls back to `account` for a name with no usable characters", () => {
-    expect(suggestPath("???", "cash")).toBe("assets.account");
+  it("shows a parse error's own sentence", () => {
+    expect(fileProblem(422, { detail: "QIF line 41: bad date" }).detail).toBe("QIF line 41: bad date");
   });
 });
 
-describe("mergePreview", () => {
-  it("seeds a new file account from the preview", () => {
-    const a = previewAccount({
-      name: "Travel Card",
-      type: "credit_card",
-      mapped: { id: "a-9", path: "liabilities.travel_card", type: "credit_card" },
-      default_cutoff: "2026-03-01",
-      sign: { positive: "150.00", negative: "0.00", net: "150.00", suspect: true },
-    });
-
-    expect(mergePreview({}, [a])).toEqual({
-      "Travel Card": {
-        target: "a-9",
-        cutoff: "2026-03-01",
-        invert: true,
-        cutoffTouched: false,
-        invertTouched: false,
-        newName: "Travel Card",
-        newType: "credit_card",
-        newPath: "liabilities.travel_card",
-      },
-    });
-  });
-
-  it("names the single account of a headerless file", () => {
-    const merged = mergePreview({}, [previewAccount({ name: "__default__", type: "checking" })]);
-
-    expect(merged.__default__).toMatchObject({
-      target: "",
-      newName: "Imported account",
-      newPath: "assets.imported_account",
-    });
-  });
-
-  it("adopts new cutoff/invert suggestions until the user edits them", () => {
-    const suggestion = previewAccount({
-      default_cutoff: "2026-03-01",
-      sign: { positive: "90.00", negative: "0.00", net: "90.00", suspect: true },
-    });
-
-    const untouched = mergePreview({ "Everyday Checking": mapping({ target: "a-1" }) }, [suggestion]);
-    expect(untouched["Everyday Checking"]).toMatchObject({
-      target: "a-1",
-      cutoff: "2026-03-01",
-      invert: true,
-    });
-
-    const edited = mapping({
-      target: "a-1",
-      cutoff: "2026-01-15",
-      cutoffTouched: true,
-      invert: false,
-      invertTouched: true,
-    });
-    const kept = mergePreview({ "Everyday Checking": edited }, [suggestion]);
-    expect(kept["Everyday Checking"]).toEqual(edited);
-  });
-
-  it("keeps the current cutoff when the preview offers none", () => {
-    const merged = mergePreview({ "Everyday Checking": mapping({ cutoff: "2026-02-01" }) }, [
-      previewAccount({ default_cutoff: null }),
-    ]);
-
-    expect(merged["Everyday Checking"].cutoff).toBe("2026-02-01");
+describe("formatBytes", () => {
+  it("reads like a file browser", () => {
+    expect(formatBytes(18 * 1024)).toBe("18 KB");
+    expect(formatBytes(67_318_579)).toBe("64.2 MB");
   });
 });
 
-describe("buildAccountMap", () => {
-  const accounts = [
-    previewAccount({ name: "Mapped" }),
-    previewAccount({ name: "Skipped" }),
-    previewAccount({ name: "Creating" }),
-    previewAccount({ name: "Unmapped" }),
-    previewAccount({ name: "No row" }),
-  ];
-  const mappings = {
-    Mapped: mapping({ target: "a-1" }),
-    Skipped: mapping({ target: SKIP }),
-    Creating: mapping({ target: CREATE }),
-    Unmapped: mapping({ target: "" }),
-  };
-
-  it("sends chosen targets, and a CSV skip as null", () => {
-    expect(buildAccountMap("csv", mappings, accounts)).toEqual({ Mapped: "a-1", Skipped: null });
+describe("categories", () => {
+  it("places a category by the request: its own path, a category, No category, balance-only", () => {
+    const c = category();
+    expect(categoryChoice(c, request())).toBe(OWN_PATH);
+    let r = chooseCategory(request(), c.name, "expenses.transportation.fuel");
+    expect(r.category_map).toEqual({ "Auto:Fuel": "expenses.transportation.fuel" });
+    r = chooseCategory(r, c.name, NO_CATEGORY);
+    expect(r.category_map).toEqual({ "Auto:Fuel": null });
+    expect(categoryChoice(c, r)).toBe(NO_CATEGORY);
+    r = chooseCategory(r, c.name, BALANCE_ONLY);
+    expect(r.category_map).toEqual({});
+    expect(r.balance_only_categories).toEqual(["Auto:Fuel"]);
+    r = chooseCategory(r, c.name, OWN_PATH);
+    expect(r).toEqual(request());
   });
 
-  it("has no skip for QIF", () => {
-    expect(buildAccountMap("qif", mappings, accounts)).toEqual({ Mapped: "a-1" });
-  });
-});
-
-describe("buildOptions", () => {
-  it("sends each mapped row's cutoff (blank as null) and invert", () => {
-    const accounts = [previewAccount({ name: "A" }), previewAccount({ name: "B" }), previewAccount({ name: "C" })];
-    const mappings = {
-      A: mapping({ cutoff: "2026-03-01" }),
-      B: mapping({ cutoff: "", invert: true }),
-    };
-
-    expect(buildOptions(mappings, accounts)).toEqual({
-      A: { cutoff: "2026-03-01", invert: false },
-      B: { cutoff: null, invert: true },
-    });
-  });
-});
-
-describe("allResolved", () => {
-  const accounts = [previewAccount({ name: "A" }), previewAccount({ name: "B" })];
-
-  it("is true once every account has a target or a skip", () => {
-    expect(allResolved(accounts, { A: mapping({ target: "a-1" }), B: mapping({ target: SKIP }) })).toBe(true);
-  });
-
-  it("needs no target for an investment-only account (#274)", () => {
-    const brokerage = previewAccount({
-      name: "B",
-      counts: counts({ in_file: 7, skipped_investment: 7 }),
-    });
-    const both = [previewAccount({ name: "A" }), brokerage];
-    expect(allResolved(both, { A: mapping({ target: "a-1" }), B: mapping({ target: "" }) })).toBe(true);
-    expect(allResolved(both, { A: mapping({ target: "a-1" }), B: mapping({ target: SKIP }) })).toBe(true);
-    expect(allResolved(both, { A: mapping({ target: "a-1" }), B: mapping({ target: CREATE }) })).toBe(false);
-    // A QIF skip simply leaves it out of account_map.
+  it("groups a name that yields no path apart until the request places it", () => {
+    const bad = category({ name: "???", resolves_to: [], error: "yields no path" });
+    expect(categoryGroup(bad, request(), new Set())).toBe("unplaced");
+    expect(categoryGroup(bad, request({ category_map: { "???": null } }), new Set())).toBe("matched");
+    expect(categoryGroup(category(), request(), new Set())).toBe("new");
+    const known = new Set(["expenses.transportation.fuel"]);
     expect(
-      buildAccountMap("qif", { A: mapping({ target: "a-1" }), B: mapping({ target: SKIP }) }, both),
-    ).toEqual({ A: "a-1" });
+      categoryGroup(category(), request({ category_map: { "Auto:Fuel": "expenses.transportation.fuel" } }), known),
+    ).toBe("matched");
+  });
+});
+
+describe("accounts", () => {
+  it("needs the person for a match to confirm, an unknown type, a feed gap or a file with no account", () => {
+    const base = previewAccount({ name: "Example Card", transactions: 3 }) as Preview["accounts"][number];
+    expect(accountNeed(base)).toBeNull();
+    expect(
+      accountNeed({
+        ...base,
+        closed: true,
+        existing_account: { id: "x", path: "liabilities.card", match: "name", closed: false, review: "closed in the file" },
+      }),
+    ).toContain("Same account?");
+    expect(accountNeed({ ...base, suggested_type: null, quicken_type: "Asset" })).toContain("“Asset”");
+    expect(accountNeed({ ...base, name: "__default__" })).toContain("names no account");
   });
 
-  it("is false while any account is unmapped or mid-create, or there are none", () => {
-    expect(allResolved(accounts, { A: mapping({ target: "a-1" }), B: mapping({ target: "" }) })).toBe(false);
-    expect(allResolved(accounts, { A: mapping({ target: "a-1" }), B: mapping({ target: CREATE }) })).toBe(false);
-    expect(allResolved(accounts, { A: mapping({ target: "a-1" }) })).toBe(false);
-    expect(allResolved([], {})).toBe(false);
+  it("needs the person for an account the starting request left out, and words a QIF closed match", () => {
+    const base = previewAccount({ name: "Joint-Checking", transactions: 2 }) as Preview["accounts"][number];
+    expect(accountNeed(base, { "Joint-Checking": null })).toContain("another account of the file takes its suggested path");
+    expect(accountNeed(base, { "Joint-Checking": { create: {} } })).toBeNull();
+    // Left unmapped by the starting request: a name no path can be made from.
+    expect(accountNeed(base, {})).toContain("No account path can be made");
+    const qif = {
+      ...base,
+      existing_account: { id: "x", path: "liabilities.old_card", match: "name", closed: true, review: "is closed" },
+    } as Preview["accounts"][number];
+    expect(accountNeed(qif)).toContain("is closed and takes no new rows");
+  });
+});
+
+describe("review", () => {
+  it("counts the rows the commit books and says when nothing is new", () => {
+    expect(rowsToImport(counts({ in_file: 214, skipped_cutoff: 3, would_import: 211 }))).toBe(211);
+    const old = previewResponse([previewAccount({ counts: counts({ in_file: 3, skipped_dedup: 3 }) })]) as Preview;
+    expect(nothingNew(old)).toBe(true);
+    const fresh = {
+      ...previewResponse([previewAccount({ counts: counts({ in_file: 3, would_import: 1, skipped_dedup: 2 }) })]),
+      new_transactions: 1,
+    } as Preview;
+    expect(nothingNew(fresh)).toBe(false);
+    // A promotion posts an earlier expected row: not "nothing new".
+    const promoted = previewResponse([
+      previewAccount({ counts: counts({ in_file: 3, promoted: 1, skipped_dedup: 2 }) }),
+    ]) as Preview;
+    expect(nothingNew(promoted)).toBe(false);
+  });
+});
+
+describe("requests", () => {
+  it("starts from the preview's suggestion", () => {
+    const preview = {
+      ...previewResponse([]),
+      suggested_request: { account_map: { A: "assets.a" }, category_map: { X: null }, account_options: {} },
+    } as Preview;
+    expect(startingRequest(preview)).toEqual({
+      account_map: { A: "assets.a" },
+      category_map: { X: null },
+      account_options: {},
+      balance_only_categories: [],
+    });
+  });
+
+  it("sends no investment half when every investment account is left out", () => {
+    const preview = {
+      ...previewResponse([{ ...previewAccount({ name: "Plan" }), investment: true } as never]),
+    } as Preview;
+    const investments = { security_map: {}, skip_providers: [] };
+    expect(toSend(request({ account_map: { Plan: null }, investments }), preview).investments).toBeNull();
+    expect(toSend(request({ account_map: { Plan: "assets.plan" }, investments }), preview).investments).toBe(
+      investments,
+    );
   });
 });

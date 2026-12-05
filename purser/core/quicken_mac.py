@@ -58,8 +58,8 @@ nothing it carries is run or compiled: views, triggers and extensions are off
 on the connection; its catalog is read first and a file that defines a view,
 or in which a name the reader uses is not a plain table (or has a computed
 column), is refused; an authorizer lets the connection read only the tables
-and columns named here; and values, numbers, the metadata label and reading
-time are bounded.
+and columns named here; and SQLite's memory, values, numbers, the metadata
+label and reading time are bounded.
 Dates outside :data:`EARLIEST_DATE` .. :data:`LATEST_DATE` are not dates.
 mypy-strict (``purser.core``).
 """
@@ -209,6 +209,27 @@ _LIMITS: tuple[tuple[int, int], ...] = (
     (sqlite3.SQLITE_LIMIT_ATTACHED, 0),
     (sqlite3.SQLITE_LIMIT_WORKER_THREADS, 0),
 )
+# The most memory SQLite itself may hold while a file is read: its page
+# cache and the scratch space of its sorts (kept in memory, never in a file).
+# About the file's size for a file that is all rows, against about twenty
+# times the file for the rows the reader builds in Python, so an honest file
+# never reaches it first; a crafted one that makes SQLite allocate more is
+# refused in words. SQLite's heap limit is one for the whole process
+# (Purser's only SQLite use is reading these files), and it can only be
+# lowered.
+_HEAP_LIMIT = 256 * 1024 * 1024
+# The longest name the file may give something many rows point at: a payee
+# (and its internal name), an account and its currency, a security and its
+# ticker, a category's label and its whole ``Parent:Child`` path. The read
+# keeps one string per name, but the commit's archive and the planner copy it
+# once per row, so a long one costs rows times its length. Real names are
+# well under 100 characters; a file past this is not one Quicken wrote. A
+# memo, a note or a check number belongs to one row and is not bounded here.
+_NAME_LIMIT = 1024
+# How deep a category may nest (Quicken nests a few levels), and the most
+# categories a file may name (the import's own cap, read no further).
+_CATEGORY_DEPTH_LIMIT = 32
+_CATEGORY_LIMIT = core_qif.MAX_FILE_CATEGORIES
 # The largest metadata property list the reader decodes for its label.
 _METADATA_LIMIT = 256 * 1024
 # The longest text a stored number may have, and the largest and smallest
@@ -237,9 +258,8 @@ class QuickenFileError(Exception):
 
     ``code`` names the case for callers that branch on it: ``not_found``,
     ``not_quicken``, ``not_a_database``, ``unsupported_schema``, ``in_use``,
-    ``damaged``, ``too_large`` (the read went past a limit of the child
-    process that reads it, ``purser.quicken_reader``) or ``unavailable`` (no
-    such process could be started).
+    ``damaged`` or ``too_large`` (reading it needed more memory than Purser
+    allows, :data:`_HEAP_LIMIT`).
     """
 
     def __init__(self, code: str, message: str) -> None:
@@ -523,6 +543,53 @@ def _unreadable(path: Path, why: str) -> QuickenFileError:
     )
 
 
+def shared_name(path: Path, value: Any) -> str | None:
+    """A name many rows point at (see :data:`_NAME_LIMIT`), read as
+    ``_text`` reads it; a longer one refuses the file. Both readers read
+    every such name through it."""
+    text = _text(value)
+    if text is not None and len(text) > _NAME_LIMIT:
+        raise _unreadable(
+            path, f"a name is longer than {_NAME_LIMIT:,} characters ({_shown(text, 40)})"
+        )
+    return text
+
+
+def too_many_categories(path: Path, count: int) -> None:
+    """Stop reading categories past the import's cap (both readers)."""
+    if count > _CATEGORY_LIMIT:
+        raise _unreadable(path, f"it names more than {_CATEGORY_LIMIT:,} categories")
+
+
+def category_paths(
+    path: Path, tags: Mapping[Any, tuple[str | None, Any, Any, Any]]
+) -> dict[Any, str | None]:
+    """Each category's ``Parent:Child`` path (``tags``: key -> label, parent
+    key, ...), built once so every line of a category shares one string. A
+    chain that loops ends where it repeats. A category nested deeper than
+    :data:`_CATEGORY_DEPTH_LIMIT`, or whose path is longer than
+    :data:`_NAME_LIMIT`, refuses the file. Both readers use it."""
+    paths: dict[Any, str | None] = {}
+    for key in tags:
+        parts: list[str] = []
+        seen: set[Any] = set()
+        current: Any = key
+        while current is not None and current in tags and current not in seen:
+            if len(seen) == _CATEGORY_DEPTH_LIMIT:
+                raise _unreadable(
+                    path, f"a category nests more than {_CATEGORY_DEPTH_LIMIT} levels deep"
+                )
+            seen.add(current)
+            label, current = tags[current][0], tags[current][1]
+            if label:
+                parts.append(label)
+        joined = ":".join(reversed(parts))
+        if len(joined) > _NAME_LIMIT:
+            raise _unreadable(path, f"a category's path is longer than {_NAME_LIMIT:,} characters")
+        paths[key] = joined or None
+    return paths
+
+
 def _wrong_kind(path: Path) -> QuickenFileError:
     """A value of a kind Quicken does not write where a key or a number
     belongs (text as a row's key, a number too large to use)."""
@@ -626,13 +693,15 @@ def _harden(
     connection: sqlite3.Connection, reads: Mapping[str, Collection[str]], budget: float
 ) -> None:
     """Make the connection run nothing the file carries: no views, triggers
-    or extensions, untrusted schema, defensive, query-only; bound the size of
-    a value and of a statement, attach nothing; stop any read that outlasts
-    ``budget`` seconds; and authorize only what the reader reads."""
+    or extensions, untrusted schema, defensive, query-only; bound SQLite's
+    memory, the size of a value and of a statement, attach nothing; stop any
+    read that outlasts ``budget`` seconds; and authorize only what the reader
+    reads."""
+    connection.execute(f"PRAGMA hard_heap_limit = {_HEAP_LIMIT}")
     connection.execute("PRAGMA trusted_schema = OFF")
     connection.execute("PRAGMA query_only = ON")
     # SQLite's scratch space (sorting, temporary b-trees) in memory, where the
-    # child's address-space limit counts it, never in a file.
+    # heap limit counts it, never in a file.
     connection.execute("PRAGMA temp_store = MEMORY")
     for option, enabled in (
         (sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True),
@@ -870,6 +939,12 @@ def _open(
                 yield connection, notes
             except sqlite3.Error as exc:
                 raise _sqlite_error(path, exc) from exc
+    except MemoryError as exc:  # SQLite's heap limit, or the process's memory
+        raise QuickenFileError(
+            "too_large",
+            f"{path} cannot be read: reading it needed more memory than Purser allows. "
+            "Export the registers from Quicken as CSV and import that instead",
+        ) from exc
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -928,7 +1003,7 @@ def _model_version(connection: sqlite3.Connection) -> str | None:
         metadata.get("NSStoreModelVersionIdentifiers") if isinstance(metadata, dict) else None
     )
     if isinstance(identifiers, list) and identifiers and isinstance(identifiers[0], str):
-        return identifiers[0][:80]
+        return _shown(identifiers[0], 80)
     return None
 
 
@@ -1055,7 +1130,7 @@ def read(path: Path, *, standalone: bool = False) -> QuickenFile:
         _check_schema(path, columns, version, _views(connection))
         kinds = _entity_kinds(path, connection, version)
         try:
-            result = _read(connection, columns, kinds)
+            result = _read(path, connection, columns, kinds)
         except (ValueError, TypeError, ArithmeticError) as exc:
             raise _wrong_kind(path) from exc
     result.model_version = version
@@ -1090,16 +1165,22 @@ def _unique_names(raw: Sequence[tuple[int, str | None]]) -> dict[_Key, str]:
     names: dict[_Key, str] = {}
     taken: set[str] = set()
     for pk, name in raw:
-        label = name or f"Account {pk}"
+        # The key as shown: a long one would make a name rows share past
+        # ``_NAME_LIMIT``.
+        key = _shown(str(pk), 40)
+        label = name or f"Account {key}"
         if label in taken:
-            label = f"{label} ({pk})"
+            label = f"{label} ({key})"
         taken.add(label)
         names[_pk(pk)] = label
     return names
 
 
 def _read(
-    connection: sqlite3.Connection, columns: dict[str, set[str]], kinds: dict[int, str]
+    path: Path,
+    connection: sqlite3.Connection,
+    columns: dict[str, set[str]],
+    kinds: dict[int, str],
 ) -> QuickenFile:
     stats = {
         "accounts": 0,
@@ -1120,7 +1201,7 @@ def _read(
 
     # Accounts.
     account_rows = list(connection.execute(_select("ZACCOUNT", columns) + " ORDER BY Z_PK"))
-    names = _unique_names([(int(r[0]), _text(r[1])) for r in account_rows])
+    names = _unique_names([(int(r[0]), shared_name(path, r[1])) for r in account_rows])
     accounts: dict[_Key, QuickenAccount] = {}
     for pk, _name, type_name, closed, closed_date, currency in account_rows:
         quicken_type = _text(type_name) or ""
@@ -1131,7 +1212,7 @@ def _read(
             investment=is_investment_type(quicken_type),
             closed=bool(closed),
             closed_on=to_date(closed_date) if closed else None,
-            currency=(_text(currency) or "USD").upper(),
+            currency=(shared_name(path, currency) or "USD").upper(),
         )
     stats["accounts"] = len(accounts)
     stats["duplicate_account_names"] = sum(
@@ -1140,7 +1221,7 @@ def _read(
 
     # Payees: pk -> (name, internal name).
     payees: dict[_Key, tuple[str | None, str | None]] = {
-        _pk(pk): (_text(name), _text(internal))
+        _pk(pk): (shared_name(path, name), shared_name(path, internal))
         for pk, name, internal in connection.execute(_select("ZUSERPAYEE", columns))
     }
 
@@ -1149,12 +1230,15 @@ def _read(
     for pk, ent, name, parent, internal, tag_type in connection.execute(_select("ZTAG", columns)):
         if kinds.get(ent) != "CategoryTag":
             continue
+        too_many_categories(path, len(tags) + 1)
         tags[_pk(pk)] = (
-            _text(name) or _text(internal),
+            shared_name(path, name) or shared_name(path, internal),
             parent if isinstance(parent, int) else None,
-            _text(internal),
+            shared_name(path, internal),
             tag_type,
         )
+
+    paths = category_paths(path, tags)
 
     def tag_path(pk: _Key | None) -> str | None:
         """``Parent:Child`` for a category, None for none or Quicken's own
@@ -1164,16 +1248,7 @@ def _read(
         label, parent, internal, tag_type = tags[pk]
         if parent is None and tag_type == 0 and _UNCATEGORIZED in (internal, label):
             return None
-        parts: list[str] = []
-        seen: set[_Key] = set()
-        current: _Key | None = pk
-        while current is not None and current in tags and current not in seen:
-            seen.add(current)
-            label, parent, _internal, _type = tags[current]
-            if label:
-                parts.append(label)
-            current = parent
-        return ":".join(reversed(parts)) or None
+        return paths[pk]
 
     def tag_root(pk: int) -> str | None:
         """The internal name (else the label) of a category's top ancestor."""
@@ -1189,9 +1264,9 @@ def _read(
 
     category_kinds: dict[str, str] = {}
     for pk, (_label, _parent, _internal, tag_type) in tags.items():
-        path = tag_path(pk)
-        if path is not None and tag_type in (1, 2):
-            category_kinds[path] = "expense" if tag_type == 1 else "income"
+        category = tag_path(pk)
+        if category is not None and tag_type in (1, 2):
+            category_kinds[category] = "expense" if tag_type == 1 else "income"
 
     # Transactions, in date order.
     rows: dict[_Key, _Row] = {}
@@ -1412,6 +1487,7 @@ def to_qif_file(source: QuickenFile) -> core_qif.QifFile:
     result = core_qif.QifFile()
     result.accounts = [(a.name, a.suggested_type or UNKNOWN_TYPE) for a in source.accounts]
     result.investment_accounts = {a.name for a in source.accounts if a.investment}
+    result.category_kinds = dict(source.category_kinds)
     for name, rows in source.transactions.items():
         out: list[core_qif.QifTransaction] = []
         for row in rows:

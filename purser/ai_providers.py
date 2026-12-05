@@ -230,6 +230,9 @@ def _request(
     URL, a header value HTTP cannot carry) becomes AiProviderError —
     sanitized, never the API key. The timeout is per request, so it holds
     for an injected client too."""
+    from purser import inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
     try:
         with nullcontext(client) if client is not None else httpx.Client() as http:
             resp = http.request(
@@ -609,6 +612,9 @@ def check_connection(
     through the same path categorization uses. Every message is built from
     status codes, exception types and the host name, never from the key or
     the provider's response body."""
+    from purser import inert
+
+    inert.refuse()  # before the host name is resolved (decision 200)
     key_sent = bool(settings.ai_api_key)
     try:
         url = base_url(settings)

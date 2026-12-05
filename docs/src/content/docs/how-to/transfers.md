@@ -11,10 +11,16 @@ payment whose bank sides differ by its interest is the one variation: it adds a
 single interest/fee posting (see
 [Confirm a split loan payment](../../how-to/transfers/#confirm-a-split-loan-payment)).
 
+If you have already split a bank row, its individual lines stay with the split.
+To settle an account line against a bank row, use **Merge** on the split entry.
+
 ## Deterministic auto-linking
 
 At import (and on the daily sweep), Purser looks for opposite-amount pairs
-across accounts whose dates are at most 3 days apart. A pair is
+across accounts whose dates are at most the household's **transfer window**
+apart: 5 days unless an administrator changes it under Settings -> General
+(**Transfer window**, 0 to 7 days; `transfer_window_days` in
+`PUT /config`). A pair is
 **auto-linked** only when the amount-and-window match is joined by a
 **signal**:
 
@@ -31,14 +37,40 @@ When a signal is present the two one-sided rows merge into a single transfer
 and the originals are voided with links back. This is deterministic by design
 — no scoring, no guessing.
 
+A pair links on its own only when it is the **only** candidate for both its
+rows, counting both kinds: another bank row of exactly the opposite amount, and
+a transfer waiting for its other side (below). When a row has two candidates
+inside the window (on two accounts, two the same day, or a bank row and a
+waiting transfer), nothing links or joins on its own, whatever the text, a
+`transfer_link` rule or a categorize rule's `[account]` says: each pair becomes
+a card, and you choose.
+A pending row counts as a candidate too, unless it is the pending copy of a
+posted row already there. Candidates are listed nearest date first. A link
+already made stays when a second row arrives later.
+
 Every auto-merge is **logged, evented, badged, and reversible**: it writes an
 audit row, emits a `transfer.auto_linked` event whose `signal` names what
 linked it — `rule:<rule id>`, `name` or `schedule:<schedule id>`, the first
 that applies — shows a badge in the register, and can be undone with unlink.
 The auto path acts on **posted rows only**; pending pairs stay confirm-first
-until they post. Turn it off entirely with the `PURSER_TRANSFER_AUTO_LINK`
-setting (Settings -> General, default on) — then every candidate waits for
-you.
+until they post. To have every pair wait for you instead, choose **Recommend
+(needs approval)** under Settings -> General -> **When a bank row arrives for
+something Purser already recorded** (`auto_match`; the default is **Match on
+its own when certain**). That one option covers bills, hand entries and split
+entries too, and a categorize rule or an AI answer naming the other account
+then leaves the pair to its card as well (when that account has its own bank
+feed, before its row has even arrived). Under Recommend a bank row for a
+transfer you recorded yourself waits for your approval too: until you accept
+its card, the transfer's side and the bank row both count.
+
+Pairs farther apart than the window, up to **7 days**, are recommended:
+they become candidates (below) and are not linked on their own, whatever their
+text and under either matching choice, unless a `transfer_link` rule's own
+wider window covers the pair (see
+[Declared pairs and their window](../../how-to/transfers/#declared-pairs-and-their-window)).
+Past 7 days Purser neither links nor recommends a pair on its own, a rule's own
+window aside; you can still link any two rows yourself (see
+[Link two rows by hand](../../how-to/transfers/#link-two-rows-by-hand)).
 
 ## Scheduled transfers
 
@@ -53,7 +85,7 @@ an **active** transfer schedule:
 - has **exactly** the pair's amount — an estimated instance whose amount
   differs from the bank's is not a signal; link those by name, by rule, or by
   confirming;
-- is dated within the 3-day window of **both** legs.
+- is dated within the transfer window of **both** legs.
 
 The bank legs of a transfer often post a day or more apart, and the nightly
 job matches expectations before it links transfers, so the first leg is
@@ -76,8 +108,9 @@ again, so the payment links when its bank rows arrive.
 
 ## Confirm-first candidates
 
-An amount-and-window pair with **no** signal is a **candidate**, not an
-auto-link: it looks like a transfer but Purser will not merge it silently. A
+An amount-and-window pair with **no** signal, and any pair farther apart than
+the window but at most 7 days apart (or within the wider window of a
+`transfer_link` rule declaring it), is a **candidate**, not an auto-link: it looks like a transfer but Purser will not merge it silently. A
 bank row already matched to an expected transfer is still listed with its
 counterpart, and confirming the pair carries the match onto the transfer.
 Posted rows pair first, as the auto-linker pairs them; a pending row pairs
@@ -88,15 +121,21 @@ candidate search. A coincidentally equal debit is not evidence that an earned
 credit moved between your accounts. Explicit confirmation remains available
 when you have verified that the bank mislabeled a genuine transfer.
 
-A bank row the categorize pass categorized after it posted stays a transfer
-leg: correcting a posted row writes a reversal and a replacement, and the
-replacement carries the bank line on — it links, absorbs, and gets its card,
-just as the original would have. A row **you** (or an agent) categorized by
-hand stays out of every automatic link: the category you chose is a
-decision, and only an explicit confirm or `[account]` edit makes it part of a
-transfer. Editing only its description or payee is no such decision — the
-row stays uncategorized and still links. Confirming ids you read before the
-categorize pass corrected one of them links the replacement.
+Transfer recommendations ignore categories. A bank row a rule, payee memory,
+the AI, you or an agent categorized is a candidate exactly as an uncategorized
+one is: it gets the **Possible transfers** card and the register's **Link
+transfer**. Correcting a posted row writes a reversal and a replacement, and
+the replacement carries the bank line on. Linking on its own is narrower: a row
+the categorize pass categorized (a rule, payee memory or the AI) links, absorbs
+and gets its card just as the original would have, but a row **you** (or an
+agent) categorized by hand is never linked automatically. The category you
+chose is a decision, so a pair that would link on its own is offered as a card
+instead, when its newer row is at most 60 days old; an older pair appears only
+in the register's **Link transfer** list. Editing only its description or payee is no such decision: the row
+stays uncategorized and still links. Linking a pair makes the row a transfer,
+so its category goes; unlink gives the two rows back as they were. Confirming
+ids you read before the categorize pass corrected one of them links the
+replacement.
 
 You meet candidates in two places:
 
@@ -119,6 +158,17 @@ To merge a pair yourself, use the card, the register's Link transfer, or
 `confirm_transfer` (MCP) / `POST /matching/confirm-transfer`. Or leave it as
 two categorized rows.
 
+### Link two rows by hand
+
+`confirm_transfer` links any two one-sided rows of opposite amounts on two
+accounts, whatever their dates. In the register, choose **Transfer to X** as
+a row's category: when X has a row of the opposite amount within the transfer
+window, the two are merged as before. When it has none there but has such rows
+farther away, the register lists up to five of them, nearest first: **Link**
+one, or choose **None** to record the row as a transfer to X on its own. The
+list is `GET /matching/transfer-partners?transaction_id=...&account=...`, a
+plain read.
+
 ### Not a transfer
 
 Rejecting a candidate is remembered, and not only by the inbox. Purser never
@@ -139,7 +189,7 @@ retired the pending yet), the replacement a correction writes, and the copy
 an unlink brings back — so it holds for the same bank lines, and rejecting
 by the old ids or the new ones is the same rejection.
 
-The register's ✗ rejects through the pair's card when it has one. For an older
+The register's **Not a transfer** button rejects through the pair's card when it has one. For an older
 pair with no card, it uses:
 
 ```bash
@@ -191,13 +241,13 @@ When two of your accounts transfer to each other regularly but the bank text
 carries no signal, declare the pair with a `transfer_link`
 [rule](../../how-to/rules/#declaring-a-transfer-pair) — or accept the one a confirm
 proposed. For that pair the name signal is no longer needed, and the rule can
-also set the pair's own date window with `window_days` (0 to 14 days; 3 when
-unset). A card autopay whose
-two sides post 4 days apart links once its pair rule has `window_days` of 4 or
-more, while every pair you have not declared keeps the 3-day window.
+also set the pair's own date window with `window_days` (0 to 14 days; the
+household's transfer window when unset). A card autopay whose
+two sides post 9 days apart links once its pair rule has `window_days` of 9 or
+more, while every pair you have not declared keeps the household's window.
 
 A wider window never takes a row from a closer pair already in your ledger:
-each pass links everything within 3 days first, exactly as it would without
+each pass links everything within the household's window first, exactly as it would without
 the rule, and pairs the declared accounts farther apart only among the rows
 left without a partner. Activating the rule asks you to confirm how many
 historical pairs it will link, counted with its window.
@@ -285,10 +335,21 @@ this way: unlink them so their bank rows come back as separate transactions
 
 ## Absorb and unlink
 
-**Absorb** handles the late-arriving side: when an imported row matches an
-existing transfer's unbacked side and carries a name signal (or the pair is
-declared, within the rule's window), it is voided into that transfer instead
-of duplicating it (a `transfer.absorbed` event). A side a bank row already
+**Absorb** handles the late-arriving side. A transfer can wait for its other
+side: a rule or the AI made a row a transfer to your card, you converted one,
+or you typed the transfer. When the card's own row arrives with **exactly**
+the waiting side's amount, dated within the transfer window of the transfer,
+it is voided into that transfer instead of duplicating it, whatever its text
+says (a `transfer.absorbed` event whose `signal` is `rule:<rule id>`, `name`
+or `amount`, the first that applies). It joins on its own only when it is the
+only candidate of that side and that side is its only candidate (a bank row
+of the opposite amount on another account counts as one too), and matching is
+**Match on its own when certain**; otherwise, and for a row you or an agent
+categorized by hand, it is a card (Link as transfer joins it), which says that
+until you decide, the transfer's side and the bank row both count. A row
+farther away, up to 7 days (or a `transfer_link` rule's own window), is only a
+card, and only when nothing inside the window is a candidate for it. `confirm_transfer` with the transfer and the row joins them
+whatever the dates. A side a bank row already
 accounts for is never absorbed into: the side of a merged bank row, and the
 own side of a bank row you (or the categorize pass) converted to
 `[account]` — so a second, real payment of the same amount from that

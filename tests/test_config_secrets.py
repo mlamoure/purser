@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-import structlog
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
 from typer.testing import CliRunner
@@ -445,7 +444,6 @@ ROLE_COMMANDS = (
     ["admin", "purge-feed-rows", "assets.example"],
     ["admin", "replay-archive", "00000000-0000-0000-0000-000000000000"],
     ["admin", "purge-retired-rows", "assets.example"],
-    ["admin", "withdraw-reconciliation", "assets.example"],
 )
 
 
@@ -615,9 +613,6 @@ def test_role_commands_and_rotation_with_only_file_variables(
 
     def run(*args: str) -> str:
         _restart()
-        # A fresh logger per run: the cached one would print to the previous
-        # CliRunner's closed stdout (a test artifact, not a product path).
-        clean_env.setattr(cli, "log", structlog.get_logger("purser.cli"))
         result = CliRunner().invoke(cli.app, list(args))
         assert old not in result.output and new not in result.output
         assert result.exit_code == 0, result.output
@@ -639,7 +634,6 @@ def test_role_commands_and_rotation_with_only_file_variables(
 
         set_key(old)
         _restart()
-        clean_env.setattr(cli, "log", structlog.get_logger("purser.cli"))
         result = CliRunner().invoke(cli.app, ["migrate"])
         assert result.exit_code == 1
         assert result.output.startswith(

@@ -10,11 +10,13 @@ broker's list already holds).
 A capture is the broker's view on an as-of day: each grant and its vests not
 yet delivered. ``plan_awards`` compares it with what Purser holds:
 
-- a new grant, new scheduled vests, a re-estimated scheduled quantity, more
-  cancelled units, a newer reported vested count: changes, applied;
-- a grant whose symbol, grant date or granted units differ, fewer cancelled
-  units, a listed vest Purser already marked vested or forfeited, a schedule
-  that exceeds the grant: conflicts, never applied;
+- a new grant, more granted units (dividend units a broker adds each quarter,
+  #913, decision 199), new scheduled vests, a re-estimated scheduled
+  quantity, more cancelled units, a newer reported vested count: changes,
+  applied;
+- a grant whose symbol or grant date differ, fewer granted units, fewer
+  cancelled units, a listed vest Purser already marked vested or forfeited, a
+  schedule that exceeds the grant: conflicts, never applied;
 - a scheduled vest after the as-of day that a COMPLETE capture does not list:
   ``scheduled_vest_missing`` (forfeit it explicitly if it is gone); one on or
   before the as-of day is counted as due and unrecorded (record the vest);
@@ -78,7 +80,7 @@ class KnownAward:
 
 @dataclass(frozen=True)
 class Change:
-    # new_award | new_vest | reschedule | cancel | reported_vested
+    # new_award | grant_increase | new_vest | reschedule | cancel | reported_vested
     kind: str
     award: int | None = None  # the capture's award index
     award_id: UUID | None = None
@@ -246,11 +248,19 @@ def entitlement(
     )
 
 
-def _within(a: AwardIn, known: KnownAward | None, cancelled: Decimal, as_of: date) -> bool:
-    """Whether the award as the capture would leave it fits its grant: the
+def _excess(a: AwardIn, known: KnownAward | None, cancelled: Decimal, as_of: date) -> str | None:
+    """What does not fit when the award as the capture would leave it exceeds
+    its grant, in units, or None when it fits: the
     reported baseline (kept from Purser when the capture omits it), the
     vests Purser recorded, the capture's schedule replacing the scheduled
-    vests it lists, and the cancelled units."""
+    vests it lists, and the cancelled units.
+
+    The baseline is dated where commit leaves it: a newly reported count at
+    the capture's ``as_of`` (``reported_vested`` restamps it), the same count
+    as Purser's at Purser's ``reported_as_of`` (no change is planned, so the
+    date stays). Dating an unchanged count at ``as_of`` counted a vest recorded
+    between the two dates inside the baseline here and after it once stored,
+    and left the award over its grant (#1120 review)."""
     listed = {(v.vest_date, v.ordinal) for v in a.schedule}
     vests: list[VestFact] = [VestFact(v.vest_date, "scheduled", v.quantity) for v in a.schedule]
     for v in known.vests if known else ():
@@ -259,19 +269,52 @@ def _within(a: AwardIn, known: KnownAward | None, cancelled: Decimal, as_of: dat
         vests.append(VestFact(v.vest_date, v.status, v.quantity, v.vested_gross))
     baseline: Decimal | None
     baseline_as_of: date | None
-    if a.reported_vested is not None:
+    if a.reported_vested is not None and (
+        known is None or a.reported_vested != known.reported_vested
+    ):
         baseline, baseline_as_of = a.reported_vested, as_of
     elif known is not None:
         baseline, baseline_as_of = known.reported_vested, known.reported_as_of
     else:
         baseline, baseline_as_of = None, None
-    return not entitlement(
+    e = entitlement(
         granted=a.granted,
         cancelled=cancelled,
         reported_vested=baseline,
         reported_as_of=baseline_as_of,
         vests=vests,
-    ).over
+    )
+    if not e.over:
+        return None
+    total = e.vested + e.scheduled + e.cancelled
+    since = Decimal(0)
+    if baseline is not None and baseline_as_of is not None:
+        since = sum(
+            (
+                v.gross if v.gross is not None else v.quantity
+                for v in vests
+                if v.status == "vested" and v.vest_date > baseline_as_of
+            ),
+            Decimal(0),
+        )
+    figures = (
+        f"scheduled {_units(e.scheduled)} and cancelled {_units(e.cancelled)} come to "
+        f"{_units(total)}, more than the {_units(e.granted)} granted"
+    )
+    if baseline is not None and baseline_as_of is not None and since > 0:
+        return (
+            f"vested {_units(e.vested)} (the broker's {_units(baseline)} as of "
+            f"{baseline_as_of.isoformat()} plus {_units(since)} Purser recorded after it), "
+            f"{figures}. The vests recorded since the broker's count are not in it: the "
+            "broker's next statement with the updated vested count, or a larger grant, "
+            "applies; or reverse a recorded vest if it was wrong"
+        )
+    return f"vested {_units(e.vested)}, {figures}"
+
+
+def _units(quantity: Decimal) -> str:
+    """A unit count as a person writes it: no trailing zeros (``250``, ``0.5``)."""
+    return format(quantity.normalize(), "f") if quantity else "0"
 
 
 def plan_awards(
@@ -293,12 +336,12 @@ def plan_awards(
     for a in awards:
         k = by_ref.get(a.grant_ref)
         cancelled = a.cancelled if a.cancelled is not None else (k.cancelled if k else Decimal(0))
-        if not _within(a, k, cancelled, as_of):
+        excess = _excess(a, k, cancelled, as_of)
+        if excess is not None:
             conflicts.append(
                 Conflict(
                     "schedule_exceeds_grant",
-                    f"award {a.index}: its schedule, vested and cancelled units add up to more "
-                    "than were granted",
+                    f"award {a.index}: {excess}",
                     a.index,
                     k.id if k else None,
                 )
@@ -325,19 +368,26 @@ def plan_awards(
                 )
             )
             continue
-        if k.granted != a.granted:
+        if a.granted < k.granted:
             conflicts.append(
                 Conflict(
                     "grant_changed",
-                    f"award {a.index}: granted units differ from Purser's ({a.granted} vs "
-                    f"{k.granted}); a grant's size does not change — check the grant, or "
-                    "correct the award (PATCH /awards/{id}) if Purser's was wrong",
+                    f"award {a.index}: the broker shows fewer granted units ({a.granted}) than "
+                    f"Purser ({k.granted}); Purser expects a grant only to grow (dividend units) — "
+                    "check the grant, or correct the award (PATCH /awards/{id}) if Purser's was "
+                    "wrong",
                     a.index,
                     k.id,
                 )
             )
             continue
         award_changes: list[Change] = []
+        if a.granted > k.granted:
+            # First, so the award's other changes are applied to its new size
+            # (``_excess`` checked the whole award against the capture's).
+            award_changes.append(
+                Change("grant_increase", a.index, k.id, quantity=a.granted, before=k.granted)
+            )
         if a.cancelled is not None and a.cancelled != k.cancelled:
             if a.cancelled < k.cancelled:
                 conflicts.append(

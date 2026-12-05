@@ -2,6 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { meQuery } from "../../lib/me";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
+import { networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import Tokens from "./Tokens";
 
@@ -39,6 +40,8 @@ const currentSession = token({
 /** Render the page for an admin (or member) session: the create form is
  * admin-only, read from the "me" query App loads first. */
 function renderTokens(admin = true, part: "api" | "sessions" = "api") {
+  // An admin's API tab names the address agents connect to (#874).
+  if (admin && part === "api") mockApi({ "GET /config/network": ok(networkOut()) });
   const view = renderWithProviders(<Tokens part={part} />);
   const session: Record<string, unknown> = {
     scopes: admin ? ["read", "write", "admin"] : ["read", "write"],
@@ -85,10 +88,10 @@ describe("Tokens: create", () => {
     expect(await navigator.clipboard.readText()).toBe("synthetic-token-value");
   });
 
-  it("shows the full MCP URL, ready to copy", async () => {
+  it("shows the full MCP URL the server gives agents, ready to copy", async () => {
     mockApi({ "GET /tokens": ok([]) });
     const { user } = renderTokens();
-    const url = `${window.location.origin}/mcp`;
+    const url = networkOut().mcp_url;
 
     // Wait for the admin view: the session is seeded just after the first render.
     const copy = await screen.findByRole("button", { name: "Copy MCP URL" });

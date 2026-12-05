@@ -58,7 +58,7 @@ class TestNetworkReport:
         assert body["public_url_is_local"] is True
         assert body["request_host_accepted"] is True
         assert str(body["guide_url"]).endswith(
-            "/tutorials/ai-setup/#use-purser-from-another-machine-on-the-home-network"
+            "/how-to/docker-compose/#reach-purser-from-other-machines"
         )
 
     def test_home_network_reports_the_address_and_the_names(

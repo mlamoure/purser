@@ -25,7 +25,7 @@ from purser.admin import feed_repair
 from purser.admin.feed_repair import RepairRefused
 from purser.db import get_sessionmaker
 from purser.feed import importer
-from purser.models import Account, Posting, RawFetch, Transaction, Valuation
+from purser.models import Account, Posting, RawFetch, Transaction
 from tests.conftest import now, today
 
 from .test_feed import (
@@ -57,14 +57,16 @@ def _tx_rows(client: TestClient, account: str) -> list[dict]:
     ).json()["items"]
 
 
-def _valuations(account_id: uuid.UUID) -> list[tuple[date, Decimal, str]]:
+def _register(account_id: uuid.UUID) -> list[tuple[date, Decimal]]:
+    """The account's live rows, (date, amount), in order."""
     with get_sessionmaker()() as session:
         rows = session.execute(
-            select(Valuation.as_of, Valuation.value, Valuation.source)
-            .where(Valuation.account_id == account_id)
-            .order_by(Valuation.as_of, Valuation.value)
+            select(Transaction.date, Posting.amount)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .where(Posting.account_id == account_id)
+            .order_by(Transaction.date, Posting.amount)
         ).all()
-    return [(as_of, Decimal(value), source) for as_of, value, source in rows]
+    return [(on, Decimal(amount)) for on, amount in rows]
 
 
 def _content_hashes(account_path: str) -> set[str]:
@@ -476,15 +478,13 @@ class TestReplay:
         assert totals2["imported"] == 0
         assert len(_tx_rows(harness.client, "assets.college_savings")) == 2
 
-    def test_replay_records_no_valuations_the_live_imports_already_did(
+    def test_replay_records_no_reported_balance_the_live_imports_already_did(
         self, harness: FeedHarness
     ) -> None:
         """#328: a loan's reported balance describes the moment its fetch was
-        made, and the live import already recorded it. Replaying two archived
-        fetches with different balances used to compare each OLD balance with
-        the LATEST valuation and insert it again as a new valuation dated the
-        old fetch's day; a replay now records none. The live path is unchanged:
-        a later sync with a new balance still records one."""
+        made, and the live import already recorded it (decision 190: as a
+        "Balance the lender reported" row). A replay records none; a later
+        sync with a new balance still moves the loan to it."""
         harness.use_payload(payload_of([], account_id="Loan X", balance="-50000.00"))
         cid = harness.connect()
         resp = harness.client.post(
@@ -516,11 +516,8 @@ class TestReplay:
                     session, raw, window_start=(now() - timedelta(days=days_ago + 7)).date()
                 )
             session.commit()
-        live = _valuations(loan_id)
-        assert live == [
-            ((now() - timedelta(days=20)).date(), Decimal("-50000.0000"), "api"),
-            ((now() - timedelta(days=5)).date(), Decimal("-49500.0000"), "api"),
-        ]
+        live = _register(loan_id)
+        assert live
 
         with get_sessionmaker()() as session:
             _connection, fetch_ids = feed_repair.replay_plan(session, cid, None)
@@ -528,15 +525,14 @@ class TestReplay:
             totals = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
         assert totals["fetches_replayed"] == 2
         assert totals["holdings_snapshots"] == 0
-        assert _valuations(loan_id) == live  # no valuation rows inserted
+        assert _register(loan_id) == live  # no rows posted
 
-        # The live sync path still values the loan by its reported balance.
+        # The live sync path still moves the loan to its reported balance.
         harness.use_payload(payload_of([], account_id="Loan X", balance="-49000.00"))
         harness.sync(cid)
-        after_sync = _valuations(loan_id)
-        assert len(after_sync) == 3
-        assert after_sync[:2] == live
-        assert after_sync[2][1:] == (Decimal("-49000.0000"), "api")
+        after_sync = _register(loan_id)
+        assert len(after_sync) == len(live) + 1
+        assert sum((amount for _on, amount in after_sync), Decimal(0)) == Decimal("-49000.00")
 
 
 def _card_rows(prefix: str, days: list[int], amount: str) -> list[dict]:

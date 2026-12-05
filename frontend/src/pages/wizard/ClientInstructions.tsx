@@ -1,5 +1,8 @@
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { QueryState } from "../../components/QueryState";
 import { Segmented } from "../../components/Segmented";
+import { networkQuery } from "../settings/Reachability";
 import { CopyButton } from "./CopyButton";
 
 /** The MCP clients Purser documents, in the order people most often use them. */
@@ -61,11 +64,14 @@ export function claudeDesktopConfig(mcpUrl: string, token: string): string {
 }
 
 /** Copy-paste setup for each supported MCP client, with the token filled in
- * and the server address taken from this browser's. Shown wherever a token
- * has just been minted: the wizard's last step and Settings -> Agents & API. */
+ * and the address the server gives agents (#874: the same one "Where agents
+ * connect" shows, not this browser's). Shown wherever a token has just been
+ * minted, by an admin: the wizard's last step and Settings -> Agents & API. */
 export function ClientInstructions({ token }: { token: string }) {
   const [client, setClient] = useState("claude-code");
-  const mcpUrl = `${window.location.origin}/mcp`;
+  const network = useQuery(networkQuery);
+  if (!network.data) return <QueryState query={network} what="the address agents connect to" />;
+  const mcpUrl = network.data.mcp_url;
   const genericConfig = JSON.stringify(
     {
       mcpServers: {
@@ -178,8 +184,8 @@ export function ClientInstructions({ token }: { token: string }) {
       )}
 
       <p className="text-xs text-muted-foreground">
-        The address above is the one this browser used. If your agent runs on another machine,
-        open Purser at the address that machine will use, or change the host in the snippet.
+        The address above is the one Purser gives out (<code>PURSER_PUBLIC_URL</code>). If your
+        agent reaches Purser at another address, change the host in the snippet.
       </p>
     </div>
   );

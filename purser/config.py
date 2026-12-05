@@ -1,8 +1,7 @@
 """Application settings, sourced from PURSER_* environment variables."""
 
-from decimal import Decimal
 from functools import lru_cache
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -46,6 +45,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     # Set when running a dedicated `purser worker` so the API process skips jobs.
     disable_scheduler: bool = False
+    # A copy started inert (#813, decision 200): no scheduler and no outbound
+    # call (purser.inert); for a restored backup or a rehearsal copy.
+    inert: bool = False
     host: str = "0.0.0.0"
     port: int = 8000
     # External base URL of this instance (cookie security + OIDC redirect URI).
@@ -92,12 +94,6 @@ class Settings(BaseSettings):
     # spooled to disk, so they have their own limit; every other request
     # keeps max_request_bytes. 0 turns it off.
     quicken_max_file_bytes: int = 1024 * 1024 * 1024
-    # The Quicken file is read in a child process under kernel limits (#878,
-    # purser.quicken_reader): the most address space it may use (a genuine
-    # file needs about 32 times its size), and the most seconds it may take
-    # (a minute plus two seconds per MiB of the file, at most this).
-    quicken_reader_max_memory_bytes: int = Field(default=4 * 1024**3, ge=256 * 1024**2)
-    quicken_reader_max_seconds: int = Field(default=900, ge=10)
     # The most rows one file import (QIF, CSV or a Quicken data file's
     # registers; preview or commit) takes, a split row counting one per
     # split line (#970). The parsers stop at the first line past it. 0 turns
@@ -123,16 +119,6 @@ class Settings(BaseSettings):
     # default: an unknown subject gets "account not provisioned" instead of
     # a write-scoped account minted for anyone the OP will issue a token to.
     oidc_auto_provision: bool = False
-    # Deterministic transfer auto-linking at import (DESIGN §5): exact
-    # opposite amounts within the window PLUS a transfer-style name signal
-    # merge automatically (evented, audited, unlink-able). Off = everything
-    # stays a confirm-first candidate.
-    transfer_auto_link: bool = True
-    # Attach an exact, unique bank row to the split line it is the other side
-    # of at import, without asking (#627, decision 180). Off by default: a
-    # wrong attach is balance-neutral and invisible to the drift check, so
-    # every case is a split_backing card, one click to accept.
-    split_backing_auto_attach: bool = False
     # Optional AI categorization (BYO provider). Off by default; the core is
     # fully functional without it (DESIGN §11). `local` is a model the user
     # runs behind an OpenAI-compatible API (decision 133): same code path as
@@ -151,10 +137,12 @@ class Settings(BaseSettings):
     # (categorize.BRACKET_MIN_CONFIDENCE). 0 to 1.
     ai_min_confidence: float = Field(default=0.7, ge=0, le=1)
     # The most transactions the automatic categorization pass (after a sync,
-    # POST /categorize/run) sends to the AI provider in one ledger day (#776,
-    # decision 161), newest first; the rest wait for a later day. 0 sends
-    # none. Rules and payee memory are not limited, and neither is a request
-    # a person makes for chosen transactions (POST /categorize/ask).
+    # POST /categorize/run) and asks by an API token (POST /categorize/ask,
+    # MCP recategorize_with_ai; dry runs included, #876) together send to the
+    # AI provider in one ledger day (#776, decision 161); the pass goes newest
+    # first and the rest wait for a later day. 0 sends none. Rules and payee
+    # memory are not limited, and neither is a person signed in to the web app
+    # asking about chosen transactions.
     ai_daily_limit: int = Field(default=200, ge=0, le=10000)
     # Flag bank-sync rows with no category as needing review (#694, decision
     # 141). Reconciliation adjustments are flagged whatever this says.
@@ -189,15 +177,6 @@ class Settings(BaseSettings):
     # entry point. On only to test it. The release that ships Plaid is
     # expected to remove this switch.
     plaid_enabled: bool = False
-    # A fixed-amount schedule posting at a new price (#715, decision 146): a
-    # difference counts when it reaches the smaller of the amount and the
-    # percent of the scheduled amount; it is a price change once the latest
-    # `price_change_confirm_after` charges are all at the new amount; and new
-    # schedules start with `price_change_default` (alert | ask | ignore).
-    price_change_min_amount: Decimal = Decimal("1.00")
-    price_change_min_percent: Decimal = Decimal("2")
-    price_change_confirm_after: int = Field(default=2, ge=1, le=6)
-    price_change_default: Literal["alert", "ask", "ignore"] = "alert"
     # Where MCP event webhooks may be delivered (#721, decision 150): exact
     # https origins (scheme, host, port), comma-separated in the
     # environment. Empty by default, so webhook delivery is off until an

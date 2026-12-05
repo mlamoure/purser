@@ -30,6 +30,29 @@ if TYPE_CHECKING:
 
 PROTOCOL_VERSION = 2  # what fetch_accounts asks the server for
 
+# Account-set extension keys (#688): what a provider states beyond
+# SimpleFIN's AccountSet (which never sends an ``x-`` key), named once.
+STATED_TYPE = "x-provider-type"  # the Purser account type its own type states
+MASK = "x-mask"  # never in a name or a token's read (#961, decision 100)
+REPORTED_CASH = "x-reported-cash"  # the currency positions' total
+UNVESTED = "x-unvested"  # a holding reports fewer vested units than it holds
+SKIPPED_ROWS = "x-skipped-rows"  # rows that became nothing, by reason
+OTHER_ACCOUNTS = "x-other-accounts"  # connections entry: accounts not read
+HISTORY = "x-history"  # connections entry: the investment-history answer
+TRADE = "x-trade"  # a row: a buy, a sell or a cancel (the trade mark)
+
+
+def stated_identity(stated: str) -> str:
+    """The stored identity of a row whose provider states its id (the
+    reserved ``identity`` row key): the keyed hash of its SHA-256, as
+    ``transactions.content_hash`` stores every identity (decision 36)."""
+    import hashlib
+
+    from purser import crypto
+
+    return crypto.keyed_hash(hashlib.sha256(stated.encode()).hexdigest())
+
+
 # Error code prefixes the spec defines: General, Connection, Account. A code
 # with any other prefix is treated as a naked "gen." (the spec tells
 # consumers to fall back to the prefix for unknown subcodes).

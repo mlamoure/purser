@@ -15,13 +15,8 @@ carries only the endpoint, the HTTP status and Plaid's ``error_type``,
 request fields.
 
 Numbers: every response is parsed with ``parse_float=Decimal`` (guardrail 1),
-so no float exists between the wire and the ledger. Nesting is bounded
-(``MAX_DEPTH``): a body nested deeper than any answer Plaid documents is no
-JSON Purser reads, never a ``RecursionError`` further on.
-
-Text: ``storable`` is the one check every string taken from Plaid passes
-before Purser keeps it: Postgres stores no NUL character and no text that is
-not valid Unicode (a lone surrogate, as a ``\\ud800`` escape decodes to).
+so no float exists between the wire and the ledger. An answer Purser cannot
+read raises and fails the sync like any other error.
 """
 
 import json
@@ -54,10 +49,7 @@ _ENDPOINT = re.compile(r"/[a-z_]+(?:/[a-z_]+)+")
 KEY_ERROR_CODES = frozenset(
     {"INVALID_API_KEYS", "INVALID_CLIENT_ID", "INVALID_SECRET", "UNAUTHORIZED_ENVIRONMENT"}
 )
-# Purser's own refusals, never Plaid's (#961): stored keys a request header
-# cannot carry (``error_type`` ``PURSER``), and an answer whose shape or
-# numbers Purser cannot read (``error_type`` ``INVALID_RESPONSE``).
-KEYS_NOT_SENDABLE = "KEYS_NOT_PRINTABLE_ASCII"
+# Purser's own refusal, never Plaid's: a success whose body is no JSON.
 INVALID_RESPONSE = "INVALID_RESPONSE"
 
 
@@ -144,18 +136,12 @@ class Response:
         return parse(self.text)
 
     def error(self) -> PlaidError | None:
-        """The error this answer carries, or None for a success. A 2xx whose
-        body is no JSON object, or any answer whose ``error_code`` is no
-        string, is ``INVALID_RESPONSE`` (#961): no caller reads into it."""
+        """The error this answer carries, or None for a success."""
         body = _safe_parse(self.text)
-        code = body.get("error_code") if isinstance(body, dict) else None
-        if (self.ok and not isinstance(body, dict)) or not isinstance(code, str | None):
-            return PlaidError(
-                self.endpoint, status=self.status, error_type=INVALID_RESPONSE, error_code=None
-            )
+        body = body if isinstance(body, dict) else {}
+        code = body.get("error_code")
         if self.ok and not code:
             return None
-        body = body if isinstance(body, dict) else {}
         return PlaidError(
             self.endpoint,
             status=self.status,
@@ -165,49 +151,10 @@ class Response:
         )
 
 
-# The deepest nesting Purser reads in a Plaid body. Plaid's answers nest a few
-# levels (an answer, its list, an object, a nested object such as a holding's
-# tax lots); the walks over a parsed answer recurse once per level, so a
-# deeper body is refused here rather than ending in a RecursionError.
-MAX_DEPTH = 32
-
-
 def parse(text: str) -> Any:
     """A Plaid body as JSON with every fractional number a ``Decimal``.
-    ``ValueError`` when it is no JSON, or nested deeper than ``MAX_DEPTH``."""
-    try:
-        value = json.loads(text, parse_float=Decimal)
-    except RecursionError:
-        raise ValueError("a Plaid body nested too deeply to read") from None
-    if _deeper_than(value, MAX_DEPTH):
-        raise ValueError("a Plaid body nested too deeply to read")
-    return value
-
-
-def _deeper_than(value: Any, limit: int) -> bool:
-    """Whether ``value`` nests objects or arrays more than ``limit`` deep
-    (iterative: it never recurses itself)."""
-    stack: list[tuple[Any, int]] = [(value, 1)]
-    while stack:
-        node, depth = stack.pop()
-        children = node.values() if isinstance(node, dict) else node
-        if depth > limit:
-            return True
-        stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
-    return False
-
-
-def storable(value: str) -> bool:
-    """Whether Postgres can store ``value`` as text: no NUL character, and
-    valid Unicode (no lone surrogate). The one text check for strings taken
-    from Plaid."""
-    if "\x00" in value:
-        return False
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+    ``ValueError`` when it is no JSON."""
+    return json.loads(text, parse_float=Decimal)
 
 
 def _safe_parse(text: str) -> Any:
@@ -219,9 +166,8 @@ def _safe_parse(text: str) -> Any:
 
 def _text(value: Any) -> str | None:
     """A code Plaid states (``error_type``, ``error_code``, ``request_id``),
-    or None when it is no text Purser can store: it reaches events, audit
-    rows and log lines."""
-    return value if isinstance(value, str) and value and storable(value) else None
+    or None when it is no text."""
+    return value if isinstance(value, str) and value else None
 
 
 def _http() -> httpx.Client:
@@ -243,13 +189,11 @@ def request(
     """POST ``body`` to ``endpoint`` at the keys' environment and return the
     answer, error or not. A transport failure raises ``PlaidError`` with the
     exception's type only (its text can carry the request)."""
+    from purser import inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
     if not _ENDPOINT.fullmatch(endpoint):
         raise ValueError(f"not a Plaid endpoint: {endpoint!r}")
-    if not (sendable(keys.client_id) and sendable(keys.secret)):
-        # Keys stored before ``set_keys`` refused them (#961): httpx would
-        # raise UnicodeEncodeError building the headers, outside every
-        # caller's error path.
-        raise PlaidError(endpoint, status=None, error_type="PURSER", error_code=KEYS_NOT_SENDABLE)
     headers = {
         "Content-Type": "application/json",
         "PLAID-CLIENT-ID": keys.client_id,

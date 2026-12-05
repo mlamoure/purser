@@ -3,9 +3,10 @@
 import * as React from "react";
 import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../lib/utils";
+import { Hint } from "./Tooltip";
 
 export const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+  "inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50",
   {
     variants: {
       variant: {
@@ -27,11 +28,31 @@ export function Button({
   className,
   variant,
   size,
+  disabled,
+  disabledReason,
+  onClick,
   ...props
-}: React.ComponentProps<"button"> & VariantProps<typeof buttonVariants>) {
+}: React.ComponentProps<"button"> &
+  VariantProps<typeof buttonVariants> & {
+    /** Why the button is switched off, shown as its Hint while `disabled`
+     * (#1114). A natively disabled button takes no hover or focus, so this
+     * one is `aria-disabled` instead: it keeps both, a click does nothing,
+     * and the reason describes it for a screen reader. */
+    disabledReason?: string | null;
+  }) {
+  const explained = !!disabled && !!disabledReason;
   // ComponentProps carries `ref` (a plain prop in React 19), so a caller can
   // hold the button to return focus to it.
-  return <button className={cn(buttonVariants({ variant, size }), className)} {...props} />;
+  const button = (
+    <button
+      className={cn(buttonVariants({ variant, size }), className)}
+      disabled={explained ? undefined : disabled}
+      aria-disabled={explained || undefined}
+      onClick={explained ? (e) => e.preventDefault() : onClick}
+      {...props}
+    />
+  );
+  return explained ? <Hint text={disabledReason}>{button}</Hint> : button;
 }
 
 export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
@@ -59,8 +80,12 @@ export function Card({ className, ...props }: React.ComponentProps<"div">) {
   );
 }
 
-export function CardTitle({ className, ...props }: React.HTMLAttributes<HTMLHeadingElement>) {
-  return <h2 className={cn("mb-4 text-base font-semibold", className)} {...props} />;
+export function CardTitle({
+  className,
+  as: Heading = "h2",
+  ...props
+}: React.HTMLAttributes<HTMLHeadingElement> & { as?: "h2" | "h3" }) {
+  return <Heading className={cn("mb-4 text-base font-semibold", className)} {...props} />;
 }
 
 const badgeVariants = cva(

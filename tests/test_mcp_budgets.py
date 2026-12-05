@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 
+from purser.audit import oldest_first
 from purser.core import budgets as core
 from purser.db import get_sessionmaker
 from purser.models import AuditLog
@@ -112,7 +113,9 @@ def _change_rows(budget_id: str) -> list[str]:
                     AuditLog.entity_id == uuid.UUID(budget_id),
                     AuditLog.kind == "change",
                 )
-                .order_by(AuditLog.at)
+                # Rows one transaction writes share ``at``; ``seq`` is the
+                # order they were written in (#800).
+                .order_by(*oldest_first())
             ).scalars()
         ]
 

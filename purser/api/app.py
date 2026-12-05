@@ -2,23 +2,20 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 import purser
 from purser.config import get_settings
-from purser.db import get_session
+from purser.db import DbSession
 from purser.logging import configure_logging
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 API_DESCRIPTION = """\
 Purser is a privately hosted finance back-end for your personal AI agent.
@@ -71,6 +68,45 @@ async def ltree_refusal_handler(request: Request, exc: Exception) -> JSONRespons
     if message is None:
         raise exc
     return JSONResponse(status_code=422, content={"detail": message})
+
+
+async def inert_handler(request: Request, exc: Exception) -> JSONResponse:
+    """An outbound call on a copy started inert (#813, decision 200): 409
+    ``inert`` with what is off. Every path that reaches it refused before it
+    wrote anything (``purser.inert`` lists how), so nothing of it is kept."""
+    from purser import inert
+
+    return JSONResponse(
+        status_code=409, content={"detail": {"code": inert.CODE, "message": str(exc)}}
+    )
+
+
+async def pool_busy_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Every database connection stayed in use for ``db.POOL_TIMEOUT``
+    seconds (#941): answer 503 "try again" promptly instead of a 500.
+
+    A write may have committed before the route needed a connection again,
+    so a write is told to check before retrying. The audit middleware sends
+    this answer before it records the call: the call row would wait on the
+    same full pool (``audit_pool_busy``)."""
+    from purser.db import POOL_TIMEOUT
+    from purser.logging import get_logger
+
+    get_logger(__name__).warning(
+        "database connections all in use",
+        path=request.scope.get("path"),
+        consequence="the request was answered 503; the client may retry",
+    )
+    request.state.audit_pool_busy = True
+    detail = "Purser is busy: every database connection is in use."
+    if request.method in ("GET", "HEAD"):
+        detail += " Try again."
+        headers = {"Retry-After": str(POOL_TIMEOUT)}
+    else:
+        # No Retry-After: it would invite an automatic retry of the write.
+        detail += " The change may already have completed: check before trying again."
+        headers = {}
+    return JSONResponse(status_code=503, content={"detail": detail}, headers=headers)
 
 
 def create_app() -> FastAPI:
@@ -156,6 +192,10 @@ def create_app() -> FastAPI:
 
     app.add_middleware(ForwardedHeaders, trusted=network.trusted_proxies())
     app.add_exception_handler(DBAPIError, ltree_refusal_handler)
+    app.add_exception_handler(PoolTimeout, pool_busy_handler)
+    from purser.inert import InertError
+
+    app.add_exception_handler(InertError, inert_handler)
     app.add_exception_handler(RequestValidationError, validation_handler)
 
     from purser.admin.routes import audit_router, auth_router, tokens_router, users_router
@@ -171,7 +211,8 @@ def create_app() -> FastAPI:
     from purser.api.feed import router as feed_router
     from purser.api.lots import router as lots_router
     from purser.api.matching import router as matching_router
-    from purser.api.networth import holdings_router, valuations_router
+    from purser.api.merges import router as merges_router
+    from purser.api.networth import holdings_router
     from purser.api.networth import router as networth_router
     from purser.api.plaid import router as plaid_router
     from purser.api.positions import prices_router
@@ -203,6 +244,7 @@ def create_app() -> FastAPI:
     app.include_router(feed_router)
     app.include_router(plaid_router)
     app.include_router(matching_router)
+    app.include_router(merges_router)
     app.include_router(schedules_router)
     app.include_router(budgets_router)
     app.include_router(suggestions_router)
@@ -210,7 +252,6 @@ def create_app() -> FastAPI:
     app.include_router(forecast_router)
     app.include_router(networth_router)
     app.include_router(holdings_router)
-    app.include_router(valuations_router)
     app.include_router(positions_router)
     app.include_router(lots_router)
     app.include_router(prices_router)
@@ -258,8 +299,10 @@ def create_app() -> FastAPI:
     def healthz(session: DbSession) -> JSONResponse:
         """Liveness and readiness, and which build answers (#951): the
         version, the commit and build time the image was stamped with
-        (``unknown`` outside a stamped build) and the database's schema
-        revision. Public, like the version in ``/openapi.json``."""
+        (``unknown`` outside a stamped build), the database's schema
+        revision, and ``inert``: whether this copy was started with
+        PURSER_INERT (decision 200). Public, like the version in
+        ``/openapi.json``."""
         from purser import build
 
         try:
@@ -273,8 +316,18 @@ def create_app() -> FastAPI:
         except Exception:
             session.rollback()
             schema = None
+        from purser import inert
+
         return JSONResponse(
-            content={"status": "ok", "database": "ok", **build.info(), "schema_revision": schema}
+            content={
+                "status": "ok",
+                "database": "ok",
+                **build.info(),
+                "schema_revision": schema,
+                # Started with PURSER_INERT (#813, decision 200): no
+                # scheduler, no outbound call.
+                "inert": inert.active(),
+            }
         )
 
     _mount_spa(app)

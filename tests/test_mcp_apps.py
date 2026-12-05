@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from mcp.shared.exceptions import MCPError as McpError
 from sqlalchemy import Engine
 
-from tests.conftest import today
+from tests.conftest import MCP_HTTP_TIMEOUT, today
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
     _mcp_call,
@@ -65,7 +65,9 @@ def _read_resource(url: str, token: str, uri: str) -> dict[str, Any]:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -91,7 +93,9 @@ def _list_resources(url: str, token: str) -> list[str]:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -323,7 +327,9 @@ def _mcp_call_raw(url: str, token: str, tool: str, args: dict[str, Any]) -> dict
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -345,7 +351,9 @@ def _tool_meta(url: str, token: str, tool_name: str) -> dict[str, Any] | None:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):

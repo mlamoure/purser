@@ -234,6 +234,12 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
         headers=writer,
     )
     assert missing.status_code == 422 and "withheld_quantity" in missing.text
+    # force_new_lot is retired (#911, decision 191): an unknown field.
+    forced = admin_client.post(
+        f"/awards/{award['id']}/vests", json={**vest, "force_new_lot": True}, headers=writer
+    )
+    assert forced.status_code == 422, forced.text
+    assert [e["type"] for e in forced.json()["detail"]] == ["extra_forbidden"]
     assert admin_client.get(f"/accounts/{broker}/positions").json() == []
     dry = admin_client.post(
         f"/awards/{award['id']}/vests", json={**vest, "dry_run": True}, headers=writer
@@ -258,7 +264,7 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
 
 def test_a_buy_links_the_captured_lot_over_rest(admin_client: TestClient, broker: str) -> None:
     """POST /positions/{id}/events kind buy with link_lot (#639, decision
-    167): 409s with their codes, the link on the event and on the lot."""
+    167): refusals with their codes, the link on the event and on the lot."""
     bought_on = _as_of() - timedelta(days=4)
     row = {"external_ref": "LOT-P", "acquired_on": bought_on.isoformat(), "quantity": "4"}
     _commit(admin_client, broker, _body("SYNP", [row]))
@@ -272,11 +278,18 @@ def test_a_buy_links_the_captured_lot_over_rest(admin_client: TestClient, broker
         "fees": "1",
         "funded_from": "cash",
     }
+    # Unlinked, the purchase the capture already counted would put more
+    # shares in lots than the position holds (decision 191: no other guard).
     beside = admin_client.post(f"/positions/{position_id}/events", json=buy)
-    assert beside.status_code == 409, beside.text
-    detail = beside.json()["detail"]
-    assert detail["code"] == "possible_duplicate" and len(detail["lot_ids"]) == 1
-    lot_id = detail["lot_ids"][0]
+    assert beside.status_code == 422, beside.text
+    assert beside.json()["detail"]["code"] == "coverage"
+    # force_new_lot is retired: an unknown field like any other.
+    forced = admin_client.post(
+        f"/positions/{position_id}/events", json={**buy, "force_new_lot": True}
+    )
+    assert forced.status_code == 422, forced.text
+    assert [e["type"] for e in forced.json()["detail"]] == ["extra_forbidden"]
+    [lot_id] = [x["id"] for x in admin_client.get(f"/positions/{position_id}/lots").json()["lots"]]
     wrong = admin_client.post(
         f"/positions/{position_id}/events", json={**buy, "link_lot": "LOT-P", "price": "30"}
     )

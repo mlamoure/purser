@@ -180,7 +180,46 @@ def _assert_one_predicate(client: TestClient, session: Session) -> dict[str, str
     batch = client.get("/transactions/review-batch", params={"limit": 25}).json()
     assert batch["total"] == len(flagged)
     assert {r["id"]: r["reason"] for r in batch["rows"]}.items() <= flagged.items()
+    _assert_uncategorized_other(client, set(flagged), summary["uncategorized_other"])
     return flagged
+
+
+# The Transactions page's default status filter (frontend Transactions.tsx).
+PAGE_STATUSES = ["pending", "posted", "hand_entered"]
+
+
+def _ids(client: TestClient, **params: object) -> set[str]:
+    """Every row of the register's default view (live chain heads) the
+    filter keeps, paged through."""
+    ids: set[str] = set()
+    offset = 0
+    while True:
+        page = client.get("/transactions", params={**params, "limit": 200, "offset": offset})
+        assert page.status_code == 200, page.text
+        body = page.json()
+        ids |= {str(t["id"]) for t in body["items"]}
+        offset += len(body["items"])
+        if offset >= body["total"] or not body["items"]:
+            return ids
+
+
+def _assert_uncategorized_other(
+    client: TestClient, flagged: set[str], other: dict[str, Any]
+) -> None:
+    """#796: the rows with no category that need no review are the rows of
+    both uncategorized categories less the flagged ones, and its search
+    lists exactly them."""
+    rows = (
+        _ids(client, category="expenses.uncategorized")
+        | _ids(client, category="income.uncategorized")
+    ) - flagged
+    assert other["count"] == len(rows)
+    assert _ids(client, q=other["q"]) == rows
+    # What the web app's link lists: the Transactions page sends its default
+    # statuses, which include the hand entries waiting for their bank row.
+    assert _ids(client, q=other["q"], status=PAGE_STATUSES) == rows
+    if not rows:
+        assert other["oldest_date"] is None and other["newest_date"] is None
 
 
 # --------------------------------------------------------------------------
@@ -540,9 +579,15 @@ class TestReconciliationAdjustment:
         assert audits[0]["after"]["adjustment_tx_id"] == adjustment
         assert audits[0]["after"]["note"] == "Synthetic: bank fee"
 
-        history = client.get(f"/accounts/{seeded['checking']}/reconciliations").json()
-        assert history[0]["adjustment_accepted_at"] is not None
-        assert history[0]["adjustment_accepted_by"] == body["accepted_by"]
+        with migrated_engine.connect() as conn:
+            accepted_by = conn.execute(
+                text(
+                    "SELECT adjustment_accepted_by FROM account_reconciliations"
+                    " WHERE adjustment_tx_id = :t"
+                ),
+                {"t": adjustment},
+            ).scalar_one()
+        assert str(accepted_by) == body["accepted_by"]
 
     def test_accepting_by_the_row_a_correction_left(
         self, seeded: dict[str, str], client: TestClient, db_session: Session
@@ -827,3 +872,276 @@ class TestSurfaces:
             review.headline({"total": 1, UNCATEGORIZED: 1, ADJUSTMENT: 0})
             == "1 transaction needs review (1 with no category)"
         )
+
+
+# --------------------------------------------------------------------------
+# Rows with no category that need no review (#796)
+# --------------------------------------------------------------------------
+
+
+def _file_row(
+    session: Session,
+    *,
+    category: str = "expenses.uncategorized",
+    amount: str = "-12.00",
+    days_ago: int = 0,
+    status: str = "posted",
+) -> uuid.UUID:
+    """A QIF/CSV-shaped row: origin import with no bank fetch."""
+    from purser import ledger
+    from purser.core import ledger as core
+
+    tx = ledger.create_flat_transaction(
+        session,
+        account_ref="assets.checking",
+        category_ref=category,
+        amount=Decimal(amount),
+        date=today() - timedelta(days=days_ago),
+        payee_name="Synthetic File Payee",
+        requested_status=core.Status(status),
+        origin=core.Origin.IMPORT,
+        token=None,
+        content_hash=uuid.uuid4().hex,
+    )
+    session.flush()
+    return tx.id
+
+
+class TestUncategorizedOther:
+    def _world(self, client: TestClient, session: Session) -> dict[str, Any]:
+        """Bank rows (flagged), file rows, a hand-entered row, and rows that
+        never count: categorized, expected, corrected away."""
+        bank = _feed_row(session, days_ago=1)
+        old_file = _file_row(session, days_ago=400)
+        file_income = _file_row(session, category="income.uncategorized", amount="30.00")
+        _file_row(session, category="expenses.dining", days_ago=500)
+        _file_row(session, status="expected", days_ago=900)
+        corrected = _file_row(session, days_ago=700)
+        _correct(session, corrected, "expenses.groceries")
+        session.commit()
+        manual = _manual(client)
+        # A purchase entered ahead of the bank with no category: expected,
+        # so never counted (and never listed by the link).
+        _manual(client, status="expected")
+        return {"bank": bank, "rows": {old_file, file_income, uuid.UUID(manual["id"])}}
+
+    def test_counts_the_rows_that_need_no_review_on_every_read(
+        self, seeded: dict[str, str], client: TestClient, db_session: Session
+    ) -> None:
+        world = self._world(client, db_session)
+        flagged = _assert_one_predicate(client, db_session)
+        assert flagged == {str(world["bank"]): UNCATEGORIZED}
+        summary = client.get("/transactions/review-summary").json()
+        assert summary["total"] == 1
+        assert summary["uncategorized_other"] == {
+            "count": 3,
+            "oldest_date": (today() - timedelta(days=400)).isoformat(),
+            "newest_date": today().isoformat(),
+            "q": "category:uncategorized -is:needs-review status:pending,posted",
+        }
+        assert {str(i) for i in world["rows"]} == _ids(client, q=review.UNCATEGORIZED_OTHER_QUERY)
+        assert {str(i) for i in world["rows"]} == _ids(
+            client, q=review.UNCATEGORIZED_OTHER_QUERY, status=PAGE_STATUSES
+        )
+
+        from purser.mcp.tools_read import _review_summary
+
+        described = _review_summary(db_session)
+        assert described["needs_review"] == 1
+        assert described["uncategorized_other"]["count"] == 3
+        assert (
+            described["uncategorized_other"]["oldest_date"]
+            == summary["uncategorized_other"]["oldest_date"]
+        )
+
+        # On one account: only its rows.
+        savings = review.uncategorized_other(db_session, account_id=uuid.UUID(seeded["savings"]))
+        assert savings["count"] == 0
+
+    def test_with_review_of_bank_rows_off_the_bank_rows_count_here(
+        self, seeded: dict[str, str], client: TestClient, db_session: Session
+    ) -> None:
+        self._world(client, db_session)
+        assert client.put("/config", json={"review_uncategorized": False}).status_code == 200
+        _assert_one_predicate(client, db_session)
+        db_session.expire_all()
+        assert review.uncategorized_other(db_session)["count"] == 4
+        assert client.delete("/config/review_uncategorized").status_code == 200
+
+    def test_needs_attention_shows_one_recommendation_hidden_at_zero(
+        self, seeded: dict[str, str], client: TestClient, db_session: Session
+    ) -> None:
+        from purser import attention
+        from purser.mcp.tools_attention import headline
+
+        def other_type(summary: dict[str, Any]) -> dict[str, Any]:
+            return next(t for t in summary["types"] if t["key"] == "uncategorized_other")
+
+        _feed_row(db_session)
+        db_session.commit()
+        empty = attention.picture(db_session)
+        assert "uncategorized_other" not in {g["key"] for g in empty["groups"]}
+        assert other_type(attention.summary(db_session))["count"] == 0
+
+        self._world(client, db_session)
+        db_session.expire_all()
+        before = attention.summary(db_session)
+        picture = attention.picture(db_session)
+        group = next(g for g in picture["groups"] if g["key"] == "uncategorized_other")
+        assert (group["level"], group["count"], group["counted"]) == ("recommended", 1, 0)
+        (item,) = group["items"]
+        assert item["rows"] == 3
+        assert [(a["label"], a["tool"], a["arguments"]) for a in item["actions"]] == [
+            (
+                "Snooze 30d",
+                "dismiss_recommendation",
+                {"kind": "uncategorized_other", "decision": "snooze"},
+            ),
+            (
+                "Don't show this again",
+                "dismiss_recommendation",
+                {"kind": "uncategorized_other", "decision": "never"},
+            ),
+        ]
+        assert item["oldest_date"] == (today() - timedelta(days=400)).isoformat()
+        assert item["q"] == review.UNCATEGORIZED_OTHER_QUERY
+        assert "attention=transactions" in item["url"] and "q=category" in item["url"]
+        # Never a problem and never counted: the total is the bank rows'.
+        assert other_type(before) | {"count": 1, "counted": 0} == other_type(before)
+        assert picture["total"] == before["counted"] == sum(t["counted"] for t in before["types"])
+        recommended = next(lv for lv in before["levels"] if lv["key"] == "recommended")
+        assert recommended["counted"] == 0
+        assert "Other uncategorized transactions 3" in headline(picture)
+        narrowed = attention.picture(db_session, kind="uncategorized_other")
+        assert headline(narrowed, kind="uncategorized_other", title=group["title"]).startswith(
+            "Other uncategorized transactions (recommendations, not counted): 3 transactions."
+        )
+
+    def test_a_file_import_says_how_many_rows_have_no_category(
+        self, seeded: dict[str, str], client: TestClient, db_session: Session
+    ) -> None:
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            "D3/1/2024\nT-10.00\nPSynthetic One\n^\n"
+            "D3/2/2024\nT-11.00\nPSynthetic Two\n^\n"
+            "D3/3/2024\nT-12.00\nPSynthetic Three\nLDining\n^\n"
+        )
+        resp = client.post(
+            "/import/qif", json={"content": qif, "account_map": {"Checking": "assets.checking"}}
+        )
+        assert resp.status_code == 200, resp.text
+        result = resp.json()
+        assert result["imported"] == 3
+        assert result["uncategorized"] == 2
+        again = client.post(
+            "/import/qif", json={"content": qif, "account_map": {"Checking": "assets.checking"}}
+        ).json()
+        assert again["imported"] == 0 and again["uncategorized"] == 0
+        db_session.expire_all()
+        assert review.uncategorized_other(db_session)["count"] == 2
+
+    def test_an_uncleared_imported_row_counts_in_neither_number(
+        self, seeded: dict[str, str], client: TestClient, db_session: Session
+    ) -> None:
+        # A file that marks rows: the unmarked one is uncleared and lands
+        # expected, which the recommendation never counts, so the import's
+        # number leaves it out too.
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            "D3/1/2024\nT-10.00\nPSynthetic Cleared\nC*\n^\n"
+            "D3/2/2024\nT-11.00\nPSynthetic Uncleared\n^\n"
+        )
+        result = client.post(
+            "/import/qif", json={"content": qif, "account_map": {"Checking": "assets.checking"}}
+        ).json()
+        assert (result["imported"], result["uncleared"]) == (2, 1)
+        assert result["uncategorized"] == 1
+        db_session.expire_all()
+        assert review.uncategorized_other(db_session)["count"] == 1
+
+
+class TestDismissUncategorizedOther:
+    """#796 review: the recommendation can be snoozed for 30 days or hidden
+    for good, and shown again; only the recommendation goes, never the
+    count."""
+
+    def _shown(self, client: TestClient) -> int:
+        summary = client.get("/attention/summary").json()
+        return int(next(t for t in summary["types"] if t["key"] == "uncategorized_other")["count"])
+
+    def _dismiss(self, client: TestClient, decision: str, **headers: str) -> Any:
+        return client.post(
+            "/attention/dismiss",
+            json={"kind": "uncategorized_other", "decision": decision},
+            headers=headers,
+        )
+
+    def test_snooze_hides_it_for_30_days_and_the_count_stays(
+        self,
+        seeded: dict[str, str],
+        client: TestClient,
+        db_session: Session,
+        pinned_clock: Any,
+        migrated_engine: Engine,
+    ) -> None:
+        from purser import appsettings, attention
+        from purser.mcp.tools_attention import headline
+
+        _file_row(db_session, days_ago=10)
+        db_session.commit()
+        assert self._shown(client) == 1
+        resp = self._dismiss(client, "snooze")
+        assert resp.status_code == 200, resp.text
+        until = (today() + timedelta(days=30)).isoformat()
+        assert resp.json() == {"kind": "uncategorized_other", "hidden": True, "until": until}
+        assert self._shown(client) == 0
+        db_session.expire_all()
+        picture = attention.picture(db_session)
+        assert "uncategorized_other" not in {g["key"] for g in picture["groups"]}
+        assert "Other uncategorized" not in headline(picture)
+        # The count is still there for anyone who looks.
+        other = client.get("/transactions/review-summary").json()["uncategorized_other"]
+        assert other["count"] == 1
+        from purser.mcp.tools_read import _review_summary
+
+        assert _review_summary(db_session)["uncategorized_other"]["count"] == 1
+        # Audited as the settings change it is.
+        assert [a["after"] for a in _audits(migrated_engine, "config.update")] == [
+            {"uncategorized_other_hidden": until}
+        ]
+        # The 30th day later it shows again.
+        pinned_clock.advance(timedelta(days=29))
+        appsettings.invalidate()
+        assert self._shown(client) == 0
+        pinned_clock.advance(timedelta(days=1))
+        assert self._shown(client) == 1
+
+    def test_never_hides_it_until_restored(
+        self,
+        seeded: dict[str, str],
+        client: TestClient,
+        db_session: Session,
+        migrated_engine: Engine,
+    ) -> None:
+        _file_row(db_session)
+        db_session.commit()
+        assert self._dismiss(client, "never").json()["until"] is None
+        assert self._shown(client) == 0
+        assert self._dismiss(client, "restore").json() == {
+            "kind": "uncategorized_other",
+            "hidden": False,
+            "until": None,
+        }
+        assert self._shown(client) == 1
+        assert len(_audits(migrated_engine, "config.reset")) == 1
+
+    def test_it_takes_write_scope_and_this_type_only(
+        self, seeded: dict[str, str], client: TestClient
+    ) -> None:
+        token = client.post("/tokens", json={"name": "reader", "scopes": ["read"]}).json()["token"]
+        assert self._dismiss(client, "snooze", Authorization=f"Bearer {token}").status_code == 403
+        for body in (
+            {"kind": "category_rules", "decision": "snooze"},
+            {"kind": "uncategorized_other", "decision": "forever"},
+        ):
+            assert client.post("/attention/dismiss", json=body).status_code == 422

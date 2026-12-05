@@ -277,18 +277,18 @@ def test_recurring_price_changed(ledger: TestClient, migrated_engine: Engine) ->
 def test_recurring_price_changed_on_a_fixed_amount(
     ledger: TestClient, migrated_engine: Engine
 ) -> None:
-    """#715's variant: a fixed amount's new price, with its card."""
-    from tests import test_price_changes as pc
+    """A fixed schedule's amount updated to a new price (decision 197)."""
+    from tests import test_amount_option as option
 
     ledger.post(
         "/categories",
         json={"name": "Streaming", "type": "category_expense", "path": "expenses.streaming"},
     )
-    schedule = pc._charges(ledger, migrated_engine, [pc.OLD, pc.NEW, pc.NEW])
-    pc._run(ledger)
-    datas = validate_all("recurring.price_changed")
-    fixed = next(d for d in datas if d["fixed"])
-    assert fixed["schedule_id"] == schedule["id"] and fixed["suggestion_id"]
+    schedule = option._schedule(ledger)
+    resp = ledger.patch(f"/schedules/{schedule['id']}", json={"amount": option.NEW})
+    assert resp.status_code == 200, resp.text
+    (fixed,) = [d for d in validate_all("recurring.price_changed") if d["fixed"]]
+    assert fixed["schedule_id"] == schedule["id"] and "suggestion_id" not in fixed
     assert fixed["match_id"] is None and fixed["category"] == "expenses.streaming"
 
 

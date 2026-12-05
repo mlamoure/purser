@@ -66,6 +66,16 @@ def _field_key(key: str) -> str:
     return key
 
 
+# A grouped answer (spending by payee, category or month, #939) names each
+# group under ``key`` (and ``name`` on REST): the payee's name when grouped by
+# payee, which the key alone cannot tell from a category path or a month.
+# ``_NO_PAYEE`` is the group of rows without one (``ledger.reporting``).
+_NO_PAYEE = "(none)"
+_GROUP_LISTS = ("groups", "rows")
+_GROUP_UNITS = {"payee": "payees", "category": "categories", "month": "months"}
+_PAYEE_GROUP_PATHS = {f"{name}[].{key}" for name in _GROUP_LISTS for key in ("key", "name")}
+
+
 _ACCOUNT_KEYS = {"account", "account_path", "account_id", "account_ref"}
 _DATE_KEYS = {"date", "day", "start", "end", "start_date", "end_date", "from_date", "to_date"}
 _FIELDS = {
@@ -157,6 +167,7 @@ def summarize(value: Any, *, requested: dict[str, Any] | None = None) -> dict[st
     nodes = 0
     partial = has_text
     truncated = False
+    grouped_by = body.get("group_by") if isinstance(body, dict) else None
 
     def walk(obj: Any, path: str = "", key: str = "") -> None:
         nonlocal nodes, partial, truncated
@@ -208,6 +219,10 @@ def summarize(value: Any, *, requested: dict[str, Any] | None = None) -> dict[st
                 partial = True
             if obj == "[withheld]":
                 return
+            if grouped_by == "payee" and path in _PAYEE_GROUP_PATHS:
+                if obj == _NO_PAYEE:
+                    return  # the group of rows without a payee names no one
+                key = "payee"
             key = _field_key(key)
             if key in {"payee", "payee_name"} and isinstance(obj, str) and obj.startswith("py_"):
                 types.add("Merchant references")
@@ -234,6 +249,9 @@ def summarize(value: Any, *, requested: dict[str, Any] | None = None) -> dict[st
         if len(lists) == 1:
             unit, values = lists[0]
             count = len(values)
+        groups = [body[key] for key in _GROUP_LISTS if isinstance(body.get(key), list)]
+        if grouped_by in _GROUP_UNITS and len(groups) == 1:
+            unit, count = _GROUP_UNITS[grouped_by], len(groups[0])
         # An aggregate is an answer, not an arbitrary count of its JSON keys.
     coverage = {}
     requested_accounts: set[str] = set()

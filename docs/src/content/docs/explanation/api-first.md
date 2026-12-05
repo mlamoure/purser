@@ -85,18 +85,18 @@ questions about operating Purser from this documentation.
 ## The Purser UI
 
 The web UI covers setup, connections, settings, tokens and auditing. It also
-provides account registers, schedules, positions and a forecast chart for
-direct inspection. Its sidebar lists **Overview**, **Needs attention**
+provides account registers (each account's page charts its balance history
+and its forecast), schedules and positions for direct inspection. Its sidebar lists **Overview**, **Needs attention**
 (everything that waits for you, with how many on its link), **Transactions**
 (every account at once, with the
 [search syntax](../../how-to/search-transactions/)), **Spending**, **Bills &
-forecast**, **Budgets**, **Investments** (every brokerage account's positions
+income**, **Budgets**, **Investments** (every brokerage account's positions
 in one place), your accounts (each opens its register; **All accounts** lists
 them), **Import**, and one **Settings**
 area: Connections, Categories (with Rules and AI categorization as
-its tabs), Market data, Agents & API (with Tokens, Sign-ins, Events and Ask me before as its tabs), General, Users, Security, Audit log and Advanced. A member sees the sections their own
-access works in; the admin-only ones (General, Users, Security, Audit log,
-Advanced) are hidden from them. Your agent is the intended interface for day-to-day work.
+its tabs), Market data, Agents & API (with Tokens, Sign-ins, Events and Ask me before as its tabs), General, Users, Security and Audit log. A member sees the sections their own
+access works in; the admin-only ones (General, Users, Security, Audit log)
+are hidden from them. Your agent is the intended interface for day-to-day work.
 [Grafana](../../how-to/grafana/) supplies broader dashboards over the stable read
 schema. Both use the same underlying financial data and public interfaces.
 

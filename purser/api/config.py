@@ -15,7 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -25,10 +25,10 @@ from purser.admin.auth import AdminToken, ReadToken
 from purser.api.middleware import PEER_TRUSTED
 from purser.appsettings import SyncSchedule
 from purser.config import Settings, get_settings
-from purser.db import get_session
+from purser.core import matching as core_matching
+from purser.db import DbSession
 from purser.logging import get_logger
 
-DbSession = Annotated[Session, Depends(get_session)]
 log = get_logger(__name__)
 
 router = APIRouter(prefix="/config", tags=["config"])
@@ -43,6 +43,7 @@ NULLABLE_KEYS = frozenset(
 )
 AiProvider = Literal["none", "openai", "local", "anthropic"]
 AskBefore = Literal["never", "when_supported", "always"]
+AutoMatch = Literal["recommend", "when_certain"]
 # Per provider answer: long enough for a model on modest hardware, short
 # enough that one stuck call cannot hold a sync's categorize pass for an hour.
 AI_TIMEOUT_MIN_SECONDS = 5
@@ -55,10 +56,12 @@ AI_DAILY_LIMIT_MAX = 10000
 class ConfigValues(BaseModel):
     # ai_api_key / oidc_client_secret are deliberately absent (write-only secrets).
     sync_schedule: SyncSchedule
-    transfer_auto_link: bool
-    # Attach an exact, unique row to a split's account line without asking
-    # (#627, decision 180); off = every case is a split_backing card.
-    split_backing_auto_attach: bool
+    # When a bank row arrives for something Purser already recorded (#1047,
+    # decision 186): recommend (needs approval) · when_certain (default).
+    auto_match: AutoMatch
+    # The household's transfer window (#798, decision 195): 0 to 7 days, 5
+    # by default.
+    transfer_window_days: int
     ai_provider: str
     ai_model: str | None
     ai_base_url: str
@@ -89,11 +92,6 @@ class ConfigValues(BaseModel):
     price_stale_days: int
     # Feed freshness (#480): days a bank balance may age before feed.stale.
     feed_stale_days: int
-    # Price changes on fixed-amount schedules (#715, decision 146).
-    price_change_min_amount: Decimal
-    price_change_min_percent: Decimal
-    price_change_confirm_after: int
-    price_change_default: Literal["alert", "ask", "ignore"]
     # The household time zone (#471, decision 105): an IANA name whose
     # calendar date is the ledger day. Job times stay UTC.
     timezone: str
@@ -150,12 +148,35 @@ class ConfigUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sync_schedule: SyncSchedule | None = None
-    transfer_auto_link: bool | None = None
+    auto_match: AutoMatch | None = Field(
+        None,
+        description="When a bank row arrives for something Purser already recorded (the other "
+        "side of a transfer, a scheduled bill, a hand entry, a split entry): recommend = every "
+        "match waits for approval; when_certain = a certain match settles on its own, listed "
+        "with Undo. DELETE /config/auto_match returns to when_certain.",
+    )
+    transfer_window_days: (
+        Annotated[
+            int,
+            Field(strict=True, ge=0, le=core_matching.TRANSFER_WINDOW_SETTING_MAX_DAYS),
+        ]
+        | None
+    ) = Field(
+        None,
+        description="How many days apart two bank rows of exactly opposite amounts on two "
+        "accounts may be and still be paired as a transfer: linked on their own when certain "
+        "(a transfer word, a rule, a transfer schedule), otherwise recommended. Pairs farther "
+        f"apart, up to {core_matching.TRANSFER_RECOMMEND_DAYS} days, are recommended, not linked "
+        "on their own, unless a transfer_link rule's own window covers the pair. "
+        f"0 to {core_matching.TRANSFER_WINDOW_SETTING_MAX_DAYS}; "
+        "DELETE /config/transfer_window_days returns to "
+        f"{core_matching.TRANSFER_WINDOW_DEFAULT_DAYS}.",
+    )
     split_backing_auto_attach: bool | None = Field(
         None,
-        description="Attach a bank row to the split's account line it is the other side of "
-        "at import, without asking, when it is certain (an exact, unique, posted row; "
-        "decision 180). Off by default: every case is a split_backing suggestion.",
+        description="Retired (#1042): a split entry settles as an ordinary match, "
+        "automatically when certain. Setting it is refused.",
+        deprecated=True,
     )
     ai_provider: AiProvider | None = Field(
         None,
@@ -186,9 +207,11 @@ class ConfigUpdate(BaseModel):
         ge=AI_DAILY_LIMIT_MIN,
         le=AI_DAILY_LIMIT_MAX,
         description="The most transactions the automatic categorization pass (after a sync, "
-        "POST /categorize/run) sends to the AI provider in one ledger day, newest first; the "
-        "rest wait for a later day. 0 sends none. Rules and payee memory are not limited, "
-        "and neither is POST /categorize/ask.",
+        "POST /categorize/run) and asks by an API token (POST /categorize/ask with a token, "
+        "MCP recategorize_with_ai; dry runs included) together send to the AI provider in one "
+        "ledger day; the pass goes newest first and its rest wait for a later day. 0 sends "
+        "none. Rules and payee memory are not limited, and neither is a person signed in to "
+        "the web app asking about chosen transactions.",
     )
     review_uncategorized: bool | None = Field(
         None,
@@ -220,26 +243,6 @@ class ConfigUpdate(BaseModel):
     price_api_key: str | None = None
     price_stale_days: int | None = Field(None, ge=1, le=365)
     feed_stale_days: int | None = Field(None, ge=1, le=90)
-    price_change_min_amount: Decimal | None = Field(
-        None,
-        ge=0,
-        decimal_places=2,
-        max_digits=12,
-        description="A fixed schedule's charge differs when the difference reaches this "
-        "amount or price_change_min_percent of the scheduled amount, whichever is smaller",
-    )
-    price_change_min_percent: Decimal | None = Field(
-        None, gt=0, le=100, decimal_places=2, max_digits=5, description="See min_amount"
-    )
-    price_change_confirm_after: int | None = Field(
-        None,
-        ge=1,
-        le=6,
-        description="How many latest charges must agree on a new price before it alerts",
-    )
-    price_change_default: Literal["alert", "ask", "ignore"] | None = Field(
-        None, description="on_price_change for schedules created without one"
-    )
     timezone: str | None = Field(
         None, description="IANA time zone name (e.g. America/New_York); the ledger day follows it"
     )
@@ -337,8 +340,8 @@ def _config_out(session: Session) -> ConfigOut:
     return ConfigOut(
         values=ConfigValues(
             sync_schedule=appsettings.sync_schedule(),
-            transfer_auto_link=eff.transfer_auto_link,
-            split_backing_auto_attach=eff.split_backing_auto_attach,
+            auto_match=appsettings.auto_match(),
+            transfer_window_days=appsettings.transfer_window_days(),
             ai_provider=eff.ai_provider,
             ai_model=eff.ai_model,
             ai_base_url=eff.ai_base_url,
@@ -359,10 +362,6 @@ def _config_out(session: Session) -> ConfigOut:
             price_fallback_provider=eff.price_fallback_provider,
             price_stale_days=eff.price_stale_days,
             feed_stale_days=eff.feed_stale_days,
-            price_change_min_amount=Decimal(str(eff.price_change_min_amount)),
-            price_change_min_percent=Decimal(str(eff.price_change_min_percent)),
-            price_change_confirm_after=eff.price_change_confirm_after,
-            price_change_default=eff.price_change_default,
             timezone=eff.timezone,
             ask_before=appsettings.ask_before(),
             event_callback_origins=list(eff.event_callback_origins),
@@ -432,7 +431,10 @@ class NetworkOut(BaseModel):
         )
     )
     guide_url: str = Field(
-        description="The setup guide's section on reaching Purser from another machine."
+        description=(
+            "The Docker Compose how-to's section on reaching Purser from other machines: "
+            "this machine only, the home network and beyond."
+        )
     )
     port_reach: network.PortReach = Field(
         description=(
@@ -585,6 +587,14 @@ def _bind_price_keys(changes: dict[str, Any]) -> None:
 
 @router.put("")
 def update_config(body: ConfigUpdate, admin: AdminToken, session: DbSession) -> ConfigOut:
+    retired = body.model_fields_set & appsettings.RETIRED_KEYS
+    if retired:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"{', '.join(sorted(retired))} is retired (#1042): a split entry settles as an "
+            "ordinary match, automatically when certain; every automatic match is listed "
+            "under Done for you, with Undo",
+        )
     if "price_api_key" in body.model_fields_set:
         _check_price_api_key(body.price_api_key)
     if "price_fallback_api_key" in body.model_fields_set:
@@ -642,7 +652,7 @@ def update_config(body: ConfigUpdate, admin: AdminToken, session: DbSession) -> 
 @router.delete("/{key}")
 def reset_config(key: str, admin: AdminToken, session: DbSession) -> ConfigOut:
     # The Plaid keys are not config keys here: they change only through
-    # /plaid/keys, from an administrator's own browser sign-in (#688).
+    # /plaid/keys, which takes admin scope (decision 206).
     if (
         key not in appsettings.ALL_KEYS
         or key in appsettings.PRICE_KEY_BINDINGS.values()

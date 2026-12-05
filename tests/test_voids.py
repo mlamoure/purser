@@ -155,7 +155,7 @@ class TestVoidADuplicateFeedRow:
         assert voided["void"]["duplicate_of"] == dup.first_id
         assert voided["void"]["amount"] == "-12.9900"
         assert voided["description"] == "STREAMCO 0423 (voided)"
-        assert voided["reconciliation_affected"] is False
+        assert "reconciliation_affected" not in voided
 
         # The balance, the drift check, net worth: one charge.
         assert _balance(client, dup.account) == before_balance + Decimal("12.99")
@@ -652,15 +652,21 @@ class TestGuards:
         )
         assert edited.description == "edited"
 
-    def test_a_reconciled_period_is_allowed_and_flagged(
-        self, db_session: Session, token: ApiToken
-    ) -> None:
+    def test_a_reconciled_period_is_allowed(self, db_session: Session, token: ApiToken) -> None:
+        """Nothing about a reconciliation holds a void back (decision 215)."""
+        from purser import reconciliation
+
         book = _Book(db_session)
         row = book.bank("-12.99", days_ago=10)
-        book.checking.reconciled_through = today() - timedelta(days=3)
-        db_session.flush()
-        assert _void(db_session, row, token, dry_run=True).reconciliation_affected is True
-        assert _void(db_session, row, token).reconciliation_affected is True
+        reconciliation.reconcile(
+            db_session,
+            account_id=book.checking.id,
+            as_of=today() - timedelta(days=3),
+            statement_balance=Decimal("500.00"),
+            token=token,
+            today=today(),
+        )
+        assert _void(db_session, row, token).voided_id is not None
 
 
 class TestPools:
@@ -1069,34 +1075,37 @@ class TestDuplicateOfAPending:
 
 
 class TestPayeeMemory:
-    """Finding 4: payee memory counts each row once as it stands now; a
-    correction's history and a void's rows add no votes."""
+    """Finding 4: payee memory reads each row as it stands now; a
+    correction's history and a void's rows are never the last choice
+    (#1134: the category last chosen for the payee on the account)."""
 
-    def test_corrections_and_voids_add_no_votes(self, db_session: Session, token: ApiToken) -> None:
+    def test_corrections_and_voids_are_never_the_last_choice(
+        self, db_session: Session, token: ApiToken
+    ) -> None:
         book = _Book(db_session)
         row = book.bank("-12.99", payee="Streamco")
         assert row.payee_id is not None
-        assert categorize.payee_memory(db_session, row.payee_id) is None
-        # A recategorization (original + reversal + replacement) is one row.
+
+        def memory(*, inflow: bool = False) -> uuid.UUID | None:
+            assert row.payee_id is not None
+            return categorize.payee_memory(
+                db_session, row.payee_id, account=book.checking, inflow=inflow
+            )
+
+        assert memory() == book.category.id
+        # A recategorization (original + reversal + replacement): only the
+        # replacement stands, and the reversal is no money-in choice.
         other = ledger.ensure_category_path(db_session, "expenses.memory", actor_token_id=None)
         head = ledger.update_transaction(
             db_session, tx_id=row.id, token=token, category_ref=str(other.id)
         )
-        assert categorize.payee_memory(db_session, row.payee_id) is None
-        # Voided, it counts nothing; one live row of the category is below
-        # the threshold either way.
+        assert memory() == other.id
+        assert memory(inflow=True) is None
+        # Voided, the row says nothing.
         _void(db_session, head, token)
-        assert categorize.payee_memory(db_session, row.payee_id) is None
-        second = book.bank("-12.99", payee="Streamco")
-        ledger.update_transaction(
-            db_session, tx_id=second.id, token=token, category_ref=str(other.id)
-        )
-        assert categorize.payee_memory(db_session, row.payee_id) is None
-        third = book.bank("-12.99", payee="Streamco")
-        ledger.update_transaction(
-            db_session, tx_id=third.id, token=token, category_ref=str(other.id)
-        )
-        assert categorize.payee_memory(db_session, row.payee_id) == other.id
+        assert memory() is None
+        book.bank("-12.99", payee="Streamco")
+        assert memory() == book.category.id
 
 
 class TestRestoreAPostedPending:
@@ -1587,11 +1596,10 @@ class TestAVoidedPendingNeverHoldsBackItsPosting:
 
 
 class TestTheOneCallRemedy:
-    """Round 3, item 2: the remedy a refused void names is one call, reset;
-    on a reconciled account it is refused, changing nothing, when it would
-    move the reconciled balance, and so is a plain DELETE."""
+    """Round 3, item 2: the remedy a refused void names is one call, reset.
+    A reconciliation never refuses it, nor a plain DELETE (decision 215)."""
 
-    def test_reconciled_and_the_figure_would_move(self, harness: FeedHarness) -> None:
+    def test_reconciled_and_the_figure_moves(self, harness: FeedHarness) -> None:
         _cid, account, _first_id, _again_id = _first_sync_duplicate(harness)
         client = harness.client
         balance = client.get(f"/accounts/{account}").json()["bank_snapshot"]["comparison"][
@@ -1616,23 +1624,13 @@ class TestTheOneCallRemedy:
         )
         assert resp.status_code == 201, resp.text
         starting = _starting_amount(account)
-        before = _balance(client, account)
+        assert starting is not None
         resp = client.post(f"/accounts/{account}/starting-balance", json={"reset": True})
-        assert resp.status_code == 422
-        detail = resp.json()["detail"]
-        assert detail["code"] == "reconciled" and "nothing was changed" in detail["message"]
-        # No amount in it (a refusal is not scrubbed by withhold).
-        assert starting is not None and f"{abs(starting):.2f}" not in detail["message"]
-        resp = client.delete(f"/accounts/{account}/starting-balance")
-        assert resp.status_code == 422 and resp.json()["detail"]["code"] == "reconciled"
-        assert "reset true" in resp.json()["detail"]["message"]
-        assert "force=true" in resp.json()["detail"]["message"]
-        assert _starting_amount(account) == starting
-        assert _balance(client, account) == before
+        assert resp.status_code == 200, resp.text
+        assert _starting_amount(account) == starting + Decimal("5.00")
+        assert _difference(client, account) == 0
 
-    def test_force_removes_it_on_a_reconciled_account(self, harness: FeedHarness) -> None:
-        """Fix 1 of round 4: the refusal is the default; force removes it
-        anyway (decision 61) and says the reconciliation is affected."""
+    def test_remove_on_a_reconciled_account(self, harness: FeedHarness) -> None:
         _cid, account, _a, _b = _first_sync_duplicate(harness)
         client = harness.client
         balance = client.get(f"/accounts/{account}").json()["bank_snapshot"]["comparison"][
@@ -1646,24 +1644,15 @@ class TestTheOneCallRemedy:
         assert starting is not None and starting != 0
         before = _balance(client, account)
         resp = client.delete(f"/accounts/{account}/starting-balance")
-        assert resp.status_code == 422 and resp.json()["detail"]["code"] == "reconciled"
-        resp = client.delete(
-            f"/accounts/{account}/starting-balance", params={"force": "true", "dry_run": "true"}
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["reconciliation_affected"] is True
-        assert _starting_amount(account) == starting
-        resp = client.delete(f"/accounts/{account}/starting-balance", params={"force": "true"})
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body["status"] == "removed" and body["reconciliation_affected"] is True
+        assert body["status"] == "removed" and "reconciliation_affected" not in body
         assert _balance(client, account) == before - starting
         assert _starting_amount(account) is None
 
     def test_reconciled_after_a_replay_resets_in_place(self, harness: FeedHarness) -> None:
         """The reviewer's case: reconciled after the starting balance was set,
-        then a purge and a replay. The same ledger gives the same figure, so
-        the reset is allowed on the reconciled account and the void goes
+        then a purge and a replay. The reset goes through and the void goes
         through with the account still on the bank's balance."""
         cid, account, _a, _b = _first_sync_duplicate(harness)
         client = harness.client
@@ -1681,7 +1670,6 @@ class TestTheOneCallRemedy:
         with db.get_sessionmaker()() as session:
             _c, fetch_ids = feed_repair.replay_plan(session, cid, None)
             feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
-        assert client.delete(f"/accounts/{account}/starting-balance").status_code == 422
         resp = client.post(f"/accounts/{account}/starting-balance", json={"reset": True})
         assert resp.status_code == 200, resp.text
         items = _items(client, account)

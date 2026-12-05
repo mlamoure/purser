@@ -189,20 +189,20 @@ class TestHeldPairing:
         # Earlier, so greedy date order would take it if the hold were a post-filter.
         elsewhere = self._input(brokerage, "275", 19)
         counterpart = self._input(savings, "275", 21)
-        pairs = core_matching.detect_transfer_pairs([held, elsewhere, counterpart])
+        pairs = core_matching.detect_transfer_pairs([held, elsewhere, counterpart], window=3)
         assert [(p.outgoing_id, p.incoming_id) for p in pairs] == [(held.id, counterpart.id)]
 
     def test_two_held_legs_never_pair(self) -> None:
         checking, savings = uuid.uuid4(), uuid.uuid4()
         out = self._input(checking, "-275", 20, held_for=savings)
         inc = self._input(savings, "275", 21, held_for=checking)
-        assert core_matching.detect_transfer_pairs([out, inc]) == []
+        assert core_matching.detect_transfer_pairs([out, inc], window=3) == []
 
     def test_unheld_rows_still_pair_with_a_held_counterpart(self) -> None:
         checking, savings = uuid.uuid4(), uuid.uuid4()
         out = self._input(checking, "-275", 20)
         inc = self._input(savings, "275", 21, held_for=checking)
-        (pair,) = core_matching.detect_transfer_pairs([out, inc])
+        (pair,) = core_matching.detect_transfer_pairs([out, inc], window=3)
         assert (pair.outgoing_id, pair.incoming_id) == (out.id, inc.id)
 
     @given(
@@ -225,13 +225,13 @@ class TestHeldPairing:
             for a, amount, day, held in specs
         ]
         by_id = {i.id: i for i in inputs}
-        pairs = core_matching.detect_transfer_pairs(inputs)
+        pairs = core_matching.detect_transfer_pairs(inputs, window=3)
         used = [p.outgoing_id for p in pairs] + [p.incoming_id for p in pairs]
         assert len(used) == len(set(used)), "a row paired twice"
         for pair in pairs:
             out, inc = by_id[pair.outgoing_id], by_id[pair.incoming_id]
             assert out.amount == -inc.amount and out.amount < 0
-            assert abs((inc.date - out.date).days) <= core_matching.TRANSFER_WINDOW_DAYS
+            assert abs((inc.date - out.date).days) <= 3
             assert out.account_id != inc.account_id
             assert out.pair_account_id is None or inc.pair_account_id is None
             assert out.pair_account_id in (None, inc.account_id)
@@ -515,7 +515,7 @@ class TestScheduleSignal:
         harness.use_payload(two_account_payload([], []))
         connection_id = harness.connect_and_map_both()
         instance_id = _june_instance(_transfer_schedule(client, name="College fund"))
-        assert client.put("/config", json={"transfer_auto_link": False}).status_code == 200
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
 
         harness.use_payload(two_account_payload([OUT_ROW], []))
         harness.sync(connection_id)
@@ -531,6 +531,14 @@ class TestScheduleSignal:
 
         merged = _transfer_row(client)
         assert _row(migrated_engine, held_row).superseded_by == merged["id"]
+        # Under Recommend (#1047) the instance's match waits for approval: it
+        # follows the bank line into the merge as a proposal.
+        ((_, state, proposed_row),) = [
+            m for m in _matches(migrated_engine, instance_id) if m[1] == "proposed"
+        ]
+        assert proposed_row == merged["id"]
+        proposal = client.get("/matching/proposed").json()[0]
+        assert client.post(f"/matching/{proposal['id']}/confirm").status_code == 200
         assert _row(migrated_engine, instance_id).superseded_by == merged["id"]
         assert _balances(client) == {
             "assets.checking": Decimal("-275.00"),
@@ -555,8 +563,9 @@ class TestScheduleSignal:
         harness.use_payload(two_account_payload([OUT_ROW], [IN_ROW]))
         harness.sync(connection_id)
         assert len(_auto_links(migrated_engine)) == 1
-        proposal = client.get("/matching/proposed").json()[0]
-        assert client.post(f"/matching/{proposal['id']}/confirm").status_code == 200
+        # The occurrence's amount is exactly the bank's: its schedule's amount
+        # match (exact, #1047) settles it on its own.
+        assert client.get("/matching/proposed").json() == []
 
         with get_sessionmaker()() as session:
             schedule = session.get(Schedule, uuid.UUID(schedule_id))
@@ -574,9 +583,11 @@ class TestScheduleSignal:
 def test_instance_outside_the_window_is_no_signal(
     harness: Harness, client: TestClient, migrated_engine: Engine
 ) -> None:
-    """The ±3-day transfer window bounds the schedule signal (decision 66
-    widens declared pairs only): an instance four days from a leg vouches
-    for nothing, and the pair stays a confirm-first candidate."""
+    """The household's transfer window bounds the schedule signal (decision
+    66 widens declared pairs only; set to 3 days here, decision 195): an
+    instance four days from a leg vouches for nothing, and the pair stays a
+    confirm-first candidate."""
+    assert client.put("/config", json={"transfer_window_days": 3}).status_code == 200
     harness.use_payload(two_account_payload([], []))
     connection_id = harness.connect_and_map_both()
     _june_instance(_transfer_schedule(client, name="College fund", day=16), day=16)
@@ -588,13 +599,33 @@ def test_instance_outside_the_window_is_no_signal(
     assert len(client.get("/matching/transfer-candidates").json()) == 1
 
 
+def test_an_instance_four_days_from_a_leg_vouches_under_the_default_window(
+    harness: Harness, client: TestClient, migrated_engine: Engine
+) -> None:
+    """The same rows as above under the household's default window (5,
+    decision 195): the instance four days from a leg covers the pair, which
+    links on its own with the schedule as its signal."""
+    harness.use_payload(two_account_payload([], []))
+    connection_id = harness.connect_and_map_both()
+    schedule_id = _transfer_schedule(client, name="College fund", day=16)
+    _june_instance(schedule_id, day=16)
+    late_out = {**OUT_ROW, "posted": _epoch(19)}
+    late_in = {**IN_ROW, "posted": _epoch(20)}
+    harness.use_payload(two_account_payload([late_out], [late_in]))
+    harness.sync(connection_id)
+    (link,) = _auto_links(migrated_engine)
+    assert link["signal"] == f"schedule:{schedule_id}"
+
+
 def test_widened_declared_pair_links_a_held_leg_and_counts_it(
     harness: Harness, client: TestClient, migrated_engine: Engine
 ) -> None:
     """Decision 66 and 65 together: a transfer_link rule's widened window
     pairs a held leg too (second stage), its activation count includes that
     pair because it is the pass's own plan, and the merge carries the
-    instance's settlement."""
+    instance's settlement. The household's window is 3 days here (decision
+    195)."""
+    assert client.put("/config", json={"transfer_window_days": 3}).status_code == 200
     harness.use_payload(two_account_payload([], []))
     connection_id = harness.connect_and_map_both()
     instance_id = _june_instance(_transfer_schedule(client, name="College fund"))
@@ -606,7 +637,7 @@ def test_widened_declared_pair_links_a_held_leg_and_counts_it(
     ((_, state, held_row),) = _matches(migrated_engine, instance_id)
     assert state == "proposed"
 
-    # The savings leg posts five days later: past the ±3-day window, so
+    # The savings leg posts five days later: past the 3-day window, so
     # neither the schedule nor the standard stage links it.
     late_in = {**IN_ROW, "posted": _epoch(25)}
     harness.use_payload(two_account_payload([OUT_ROW], [late_in]))
@@ -671,9 +702,9 @@ def test_an_override_to_the_bank_amount_makes_the_instance_vouch(
     (link,) = _auto_links(migrated_engine)
     assert link["signal"] == f"schedule:{schedule_id}"
     merged = _transfer_row(client)
-    assert _row(migrated_engine, instance_id).superseded_by is None
-    proposal = client.get("/matching/proposed").json()[0]
-    assert client.post(f"/matching/{proposal['id']}/confirm").status_code == 200
+    # The overridden amount is exactly the bank's: the schedule's amount match
+    # (exact, #1047) settles the instance on its own.
+    assert client.get("/matching/proposed").json() == []
     assert _row(migrated_engine, instance_id).superseded_by == merged["id"]
     assert [(s, p) for _, s, p in _matches(migrated_engine, instance_id)] == [
         ("confirmed", merged["id"])

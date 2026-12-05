@@ -13,7 +13,7 @@ from fastapi import HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from purser import quicken_investments, quicken_reader
+from purser import quicken_investments
 from purser.admin import security
 from purser.api.import_models import (
     BALANCE_ONLY_DOC,
@@ -21,6 +21,7 @@ from purser.api.import_models import (
     BalanceOnlyRow,
     CategoryOverride,
 )
+from purser.core import quicken_mac_investments
 from purser.models import ApiToken
 
 
@@ -65,6 +66,16 @@ _CATEGORY_MAP_DOC = (
     "Unmapped: Quicken's dividend and interest categories go to `income.dividends` and "
     "`income.interest`, any other to its own name under `income` or `expenses`."
 )
+_REPLACE_CLOSES_DOC = (
+    "Replace a close already recorded by hand for the same symbol and date when the file's "
+    "differs. Without it such a close is kept, and the preview counts it in `to_keep`."
+)
+_SKIP_PROVIDERS_DOC = (
+    "Symbols the price providers are never asked for: their closes are entered by hand (a plan "
+    "fund, a token, a private holding). Set before the first price fetch, so a listed security "
+    "that shares the ticker never prices the holding. Each must be a symbol a security of the "
+    "file is recorded under. The same setting as `PUT /prices/symbols/{symbol}`."
+)
 _SECURITY_MAP_DOC = (
     "Quicken security name -> the ticker symbol its position is recorded under. Needed for a "
     "security the file gives no usable ticker (a plan's own fund); optional otherwise, where "
@@ -77,7 +88,7 @@ class InvestmentPreviewRequest(BaseModel):
         default={}, description=_ACCOUNT_MAP_DOC
     )
     security_map: dict[str, str] = Field(default={}, description=_SECURITY_MAP_DOC)
-    category_map: dict[str, str] = Field(default={}, description=_CATEGORY_MAP_DOC)
+    category_map: dict[str, str | None] = Field(default={}, description=_CATEGORY_MAP_DOC)
     category_overrides: list[CategoryOverride] | None = Field(
         default=None,
         description="Payee-level overrides for the accounts' income and cash rows, first match "
@@ -93,6 +104,8 @@ class InvestmentPreviewRequest(BaseModel):
         "`month_end`: of those, each month's last close and the close in effect on every day "
         "a share count changed.",
     )
+    replace_closes: bool = Field(default=False, description=_REPLACE_CLOSES_DOC)
+    skip_providers: list[str] = Field(default=[], description=_SKIP_PROVIDERS_DOC)
 
 
 class InvestmentImportRequest(InvestmentPreviewRequest):
@@ -282,13 +295,18 @@ class InvestmentFileAccount(BaseModel):
 class InvestmentCloseCounts(BaseModel):
     to_record: int
     to_replace: int
+    # Closes recorded by hand that differ from the file's and stay, as the
+    # request does not ask to replace them (#926).
+    to_keep: int
     already: int
 
 
 class InvestmentSecurity(BaseModel):
     """A security some file account holds or held. ``symbol`` is what its
     position is recorded under; ``needs_symbol`` asks for a ``security_map``
-    entry. ``closes`` counts the file's closes this request records."""
+    entry. ``closes`` counts the file's closes this request records.
+    ``skip_providers``: the price providers are never asked for the symbol
+    after this request (#1017)."""
 
     security: str
     ticker: str | None
@@ -301,6 +319,7 @@ class InvestmentSecurity(BaseModel):
     last_quote: date | None
     closes: InvestmentCloseCounts | None
     close_disagreements: int
+    skip_providers: bool = False
 
 
 class InvestmentBalance(BaseModel):
@@ -524,7 +543,9 @@ class InvestmentImportResult(BaseModel):
     splits_recorded: int
     closes_recorded: int
     closes_replaced: int
+    closes_kept: int = 0  # recorded by hand, differing from the file's, left alone (#926)
     closes_unchanged: int
+    skip_providers_set: list[str] = []  # symbols this import marked priced by hand (#1017)
     cash_rows_recorded: int
     securities_days_recorded: int
     income_rows_recorded: int
@@ -559,6 +580,8 @@ class InvestmentOptions(BaseModel):
     security_map: dict[str, str] = Field(default={}, description=_SECURITY_MAP_DOC)
     account_options: dict[str, InvestmentAccountOptions] = {}
     price_dates: Literal["all", "month_end"] = "all"
+    replace_closes: bool = Field(default=False, description=_REPLACE_CLOSES_DOC)
+    skip_providers: list[str] = Field(default=[], description=_SKIP_PROVIDERS_DOC)
 
 
 def _targets(
@@ -619,14 +642,16 @@ def investment_half(
     wanted: InvestmentOptions | None = body.investments
     if wanted is None:
         return None
-    from purser.api.quicken import _targets as register_targets
+    from purser.api.import_models import service_targets as register_targets
     from purser.api.quicken import service_request
 
-    source = quicken_reader.read_investments(path, standalone=standalone)
+    source = quicken_mac_investments.read(path, standalone=standalone)
     options = quicken_investments.WholeFileOptions(
         security_map=wanted.security_map,
         account_options=_options(wanted.account_options),
         price_dates=wanted.price_dates,
+        replace_closes=wanted.replace_closes,
+        skip_providers=wanted.skip_providers,
     )
     cutoffs = {
         name: option.cutoff for name, option in service_options(body.account_options).items()

@@ -59,7 +59,16 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, clock, crypto, networth, qif_import, quicken_import
+from purser import (
+    audit,
+    balances,
+    clock,
+    crypto,
+    import_mapping,
+    networth,
+    qif_import,
+    quicken_import,
+)
 from purser import ledger as ledger_service
 from purser.config import get_settings
 from purser.core import holdings as core
@@ -145,7 +154,7 @@ def suggested_symbol(security: quicken.Security) -> str | None:
 
 
 def category_path(
-    file_category: str | None, amount: Decimal, category_map: dict[str, str]
+    file_category: str | None, amount: Decimal, category_map: dict[str, str | None]
 ) -> str | None:
     """The category path a file category resolves to for a row of ``amount``:
     its ``category_map`` entry, else Purser's own for Quicken's dividend and
@@ -311,6 +320,35 @@ def _symbols(source: quicken.InvestmentFile, security_map: dict[str, str]) -> di
         else:
             out[name] = suggested_symbol(security)
     return out
+
+
+def _skip_providers(
+    session: Session, symbols: dict[str, str | None], wanted: Collection[str]
+) -> tuple[set[str], list[str]]:
+    """The request's ``skip_providers`` (#1017): symbols whose closes the
+    person enters by hand, marked so before the first price fetch, so a
+    listed security that shares the ticker never prices the holding. Each
+    must be a symbol a security of the file is recorded under. Returns every
+    symbol of the file the providers skip after this request, and the ones
+    the request marks that were not marked yet."""
+    recorded = {symbol for symbol in symbols.values() if symbol is not None}
+    marked: set[str] = set()
+    for raw in wanted:
+        try:
+            symbol = core.normalize_symbol(raw)
+        except ValueError as exc:
+            raise LedgerError(f"skip_providers {raw!r}: {exc}") from exc
+        if symbol not in recorded:
+            raise LedgerError(
+                f"skip_providers: no security of the file is recorded under {symbol!r}"
+            )
+        marked.add(symbol)
+    already = {
+        symbol
+        for symbol, setting in prices.symbol_settings(session).items()
+        if setting.price_by_hand and symbol in recorded
+    }
+    return already | marked, sorted(marked - already)
 
 
 # ---------------------------------------------------------------------------
@@ -646,26 +684,44 @@ def _label(file_category: str | None) -> str | None:
 
 
 def _stored_amounts(
-    session: Session, account_id: uuid.UUID, hashes: Sequence[str]
+    session: Session, account_id: uuid.UUID | None, hashes: Sequence[str]
 ) -> dict[str, Decimal]:
-    """Of ``hashes``, the ones a transaction already carries, with what that
-    transaction posts on ``account_id`` (zero when nothing)."""
-    out: dict[str, Decimal] = {}
+    """Of ``hashes``, the ones a transaction already carries, with what the
+    row that carries it now posts on ``account_id`` (zero when nothing, and
+    for an account not created yet, None): a
+    row a person corrected is read at its correction, a void one at zero
+    (``lineage.current_rows``, #925)."""
+    from purser import lineage
+
+    carried: dict[str, uuid.UUID] = {}
     wanted = list(hashes)
     for start in range(0, len(wanted), 1000):
         chunk = wanted[start : start + 1000]
-        for content_hash, amount in session.execute(
-            select(Transaction.content_hash, func.coalesce(func.sum(Posting.amount), 0))
-            .outerjoin(
-                Posting,
-                (Posting.transaction_id == Transaction.id) & (Posting.account_id == account_id),
+        for content_hash, row_id in session.execute(
+            select(Transaction.content_hash, Transaction.id).where(
+                Transaction.content_hash.in_(chunk)
             )
-            .where(Transaction.content_hash.in_(chunk))
-            .group_by(Transaction.content_hash)
         ):
             if content_hash is not None:
-                out[content_hash] = Decimal(amount)
-    return out
+                carried[content_hash] = row_id
+    if not carried:
+        return {}
+    heads = lineage.current_rows(session, set(carried.values()))
+    posted: dict[uuid.UUID, Decimal] = {}
+    head_ids = sorted(set(heads.values()))
+    for start in range(0, len(head_ids), 1000):
+        for row_id, amount in session.execute(
+            select(Posting.transaction_id, func.sum(Posting.amount))
+            .join(Transaction, Transaction.id == Posting.transaction_id)
+            .where(
+                Posting.transaction_id.in_(head_ids[start : start + 1000]),
+                Posting.account_id == account_id,
+                Transaction.status.in_(["pending", "posted"]),
+            )
+            .group_by(Posting.transaction_id)
+        ):
+            posted[row_id] = Decimal(amount)
+    return {h: posted.get(heads[row_id], ZERO) for h, row_id in carried.items()}
 
 
 def _balance_before(session: Session, account_id: uuid.UUID, day: date_type) -> Decimal:
@@ -697,7 +753,7 @@ def _plan_cash(
     source: quicken.InvestmentFile,
     plan: _AccountPlan,
     groups: dict[str, _Mapped],
-    category_map: dict[str, str],
+    category_map: dict[str, str | None],
     *,
     today: date_type,
     matcher: core_overrides.Matcher | None = None,
@@ -890,9 +946,13 @@ def _plan_cash(
                 )
             )
     cash.entries.sort(key=lambda e: (e.on, e.kind, e.description))
-    if account is None:
-        return
-    stored = _stored_amounts(session, account.id, [e.content_hash for e in cash.entries])
+    # A row is recorded when a transaction carries its hash, on whichever
+    # account: an account the commit creates included, so the preview counts
+    # what the commit writes (#1127 review: an earlier import booked the
+    # rows into another account).
+    stored = _stored_amounts(
+        session, account.id if account is not None else None, [e.content_hash for e in cash.entries]
+    )
     for entry in cash.entries:
         if entry.content_hash not in stored:
             continue
@@ -1258,18 +1318,43 @@ def _planned_closes(
     return out, disagreements
 
 
+def _unreplaced(
+    session: Session, planned: dict[str, dict[date_type, Decimal]], *, replace: bool
+) -> tuple[dict[str, dict[date_type, Decimal]], dict[str, int]]:
+    """The planned closes less the ones that would replace a different
+    manual close already stored for the same symbol and date (#926), and
+    per symbol how many those are. A close entered by hand is left alone
+    unless the request asks to replace it (``replace_closes``): the audit
+    trail says how many closes an import replaced, not their old values."""
+    if replace:
+        return planned, {}
+    stored = prices.manual_closes(session, planned)
+    out: dict[str, dict[date_type, Decimal]] = {}
+    kept: dict[str, int] = {}
+    for symbol, by_date in planned.items():
+        have = stored.get(symbol, {})
+        rest = {day: close for day, close in by_date.items() if have.get(day, close) == close}
+        if len(rest) < len(by_date):
+            kept[symbol] = len(by_date) - len(rest)
+        if rest:
+            out[symbol] = rest
+    return out, kept
+
+
 def _close_counts(
-    session: Session, planned: dict[str, dict[date_type, Decimal]]
+    session: Session, planned: dict[str, dict[date_type, Decimal]], kept: dict[str, int]
 ) -> dict[str, dict[str, int]]:
     stored = prices.manual_closes(session, planned)
     out: dict[str, dict[str, int]] = {}
-    for symbol, by_date in planned.items():
+    for symbol in sorted({*planned, *kept}):
+        by_date = planned.get(symbol, {})
         have = stored.get(symbol, {})
         new = sum(1 for day in by_date if day not in have)
         changed = sum(1 for day, close in by_date.items() if day in have and have[day] != close)
         out[symbol] = {
             "to_record": new,
             "to_replace": changed,
+            "to_keep": kept.get(symbol, 0),
             "already": len(by_date) - new - changed,
         }
     return out
@@ -1511,12 +1596,23 @@ def _plans(
     source: quicken.InvestmentFile,
     mapping: Sequence[_Mapped],
     symbols: dict[str, str | None],
-    category_map: dict[str, str],
+    category_map: dict[str, str | None],
     *,
     today: date_type,
     context: _Context | None = None,
 ) -> list[_AccountPlan]:
     context = context or _Context()
+    # One path per file category, as the register half roots it (#821).
+    category_map = qif_import.rooted_map(
+        (
+            (line.category, line.amount)
+            for lines in source.cash_lines.values()
+            for line in lines
+            if line.category is not None and line.category not in _INCOME_CATEGORIES
+        ),
+        source.category_kinds,
+        category_map,
+    )
     limit = get_settings().import_max_override_checks
     if context.matcher is not None and limit:
         # Refuse before any matching a request whose overrides could cost
@@ -1706,15 +1802,18 @@ def _securities(
     plans: Sequence[_AccountPlan],
     closes: dict[str, dict[date_type, Decimal]],
     disagreements: dict[str, int],
+    kept: dict[str, int],
+    by_hand: Collection[str],
 ) -> list[dict[str, Any]]:
     """Every security a file account holds or held, with the symbol it is
-    recorded under and, for the mapped ones, its closes."""
+    recorded under and, for the mapped ones, its closes and whether the
+    price providers skip its symbol after this request (``by_hand``)."""
     held: dict[str, set[str]] = {}
     for (owner, held_name), position in source.positions.items():
         if position.changes:
             held.setdefault(held_name, set()).add(owner)
     mapped_names = {name for plan in plans for name in plan.names}
-    counts = _close_counts(session, closes)
+    counts = _close_counts(session, closes, kept)
     out: list[dict[str, Any]] = []
     for name in sorted(held):
         security = source.securities[name]
@@ -1734,6 +1833,7 @@ def _securities(
                 "last_quote": quotes[-1][0] if quotes else None,
                 "closes": counts.get(symbol) if symbol is not None and in_use else None,
                 "close_disagreements": disagreements.get(symbol, 0) if symbol else 0,
+                "skip_providers": symbol is not None and symbol in by_hand,
             }
         )
     return out
@@ -2106,22 +2206,27 @@ def preview(
     *,
     account_map: dict[str, Target] | None = None,
     security_map: dict[str, str] | None = None,
-    category_map: dict[str, str] | None = None,
+    category_map: dict[str, str | None] | None = None,
     category_overrides: Sequence[core_overrides.Override] | None = None,
     account_options: dict[str, AccountOptions] | None = None,
     price_dates: str = "all",
+    replace_closes: bool = False,
+    skip_providers: Collection[str] = (),
     context: _Context | None = None,
     balance_only_categories: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """What the file holds and what a commit of this request would record.
     Writes nothing. A ``category_map`` target the commit refuses is named in
     ``category_errors`` (#984); ``balance_only_categories`` sends cash rows
-    to the balance-adjustments category, as the register half does (#983)."""
+    to the balance-adjustments category, as the register half does (#983).
+    A manual close already stored is kept unless ``replace_closes`` (#926);
+    ``skip_providers`` marks symbols priced by hand (#1017)."""
     _check_price_dates(price_dates)
     today = clock.ledger_today()
     names = qif_import.check_balance_only(balance_only_categories, category_map)
     mapping = _mapping(session, source, account_map or {}, account_options or {})
     symbols = _symbols(source, security_map or {})
+    by_hand, _marks = _skip_providers(session, symbols, skip_providers)
     context = _request_context(session, source, account_map or {}, category_overrides, context)
     plans = _plans(
         session,
@@ -2132,12 +2237,15 @@ def preview(
         today=today,
         context=context,
     )
-    closes, disagreements = _planned_closes(source, plans, price_dates=price_dates, today=today)
+    planned, disagreements = _planned_closes(source, plans, price_dates=price_dates, today=today)
+    closes, kept = _unreplaced(session, planned, replace=replace_closes)
     return {
         "file": _summary(source),
         "warnings": file_warnings(source),
         "accounts": _file_accounts(source, plans),
-        "securities": _securities(session, source, symbols, plans, closes, disagreements),
+        "securities": _securities(
+            session, source, symbols, plans, closes, disagreements, kept, by_hand
+        ),
         "categories": _categories(session, plans),
         "category_errors": sorted(
             qif_import.category_map_errors(session, category_map or {}).values()
@@ -2290,10 +2398,12 @@ def commit(
     *,
     account_map: dict[str, Target],
     security_map: dict[str, str] | None = None,
-    category_map: dict[str, str] | None = None,
+    category_map: dict[str, str | None] | None = None,
     category_overrides: Sequence[core_overrides.Override] | None = None,
     account_options: dict[str, AccountOptions] | None = None,
     price_dates: str = "all",
+    replace_closes: bool = False,
+    skip_providers: Collection[str] = (),
     close_closed: bool = False,
     token: ApiToken | None,
     context: _Context | None = None,
@@ -2314,6 +2424,7 @@ def commit(
     if not mapping:
         raise LedgerError("account_map maps no investment account: nothing to import")
     symbols = _symbols(source, security_map or {})
+    by_hand, marks = _skip_providers(session, symbols, skip_providers)
     categories = qif_import.balance_map(category_map, names)
     context = _request_context(session, source, account_map, category_overrides, context)
 
@@ -2392,8 +2503,24 @@ def commit(
         if start is not None:
             starts[account.id] = start
 
+    # The symbols priced by hand, before any fetch can ask a provider (#1017).
+    settings = prices.symbol_settings(session)
+    for symbol in marks:
+        setting = settings.get(symbol)
+        prices.set_symbol_settings(
+            session,
+            symbol=symbol,
+            skip_providers=True,
+            aliases=dict(setting.aliases) if setting is not None else {},
+            token=token,
+        )
+
     # The closes, then one projection per account that anything reached.
-    closes, disagreements = _planned_closes(source, plans, price_dates=price_dates, today=today)
+    planned, disagreements = _planned_closes(source, plans, price_dates=price_dates, today=today)
+    for symbol in sorted(planned):
+        # Held from the read of the stored closes to the commit (#415).
+        projection.lock_symbol(session, symbol)
+    closes, kept = _unreplaced(session, planned, replace=replace_closes)
     revalued = _revalued(session, closes, today=today)  # before the closes are in (#897)
     stored = prices.record_closes(
         session, closes, token=token, source_note=SOURCE_NOTE, today=today, project=False
@@ -2469,6 +2596,13 @@ def commit(
     # Cash: ordinary posted rows, each marking the balances it moves.
     cash_written = _write_cash(session, plans, token=token)
 
+    # Older cash may have landed before an account's horizon: its starting
+    # balance gives way by exactly those rows, as after the register half
+    # (decision 123, #888). Never raises.
+    from purser import starting_balance
+
+    reseated = starting_balance.reseat_all(session) if any(cash_written.values()) else []
+
     closed, left_open = (
         _close_closed(session, plans, token=token, today=today) if close_closed else ([], [])
     )
@@ -2485,7 +2619,9 @@ def commit(
         "splits_recorded": recorded["splits"],
         "closes_recorded": stored.new,
         "closes_replaced": stored.changed,
+        "closes_kept": sum(kept.values()),
         "closes_unchanged": stored.unchanged,
+        "skip_providers_set": marks,
         "cash_rows_recorded": sum(cash_written.values()),
         "securities_days_recorded": cash_written.get(quicken.SECURITIES, 0),
         "income_rows_recorded": cash_written.get(quicken.CASH_INCOME, 0),
@@ -2514,6 +2650,7 @@ def commit(
             "price_dates": price_dates,
             "source_note": SOURCE_NOTE,
             "raw_fetch_id": str(archived.id) if archived is not None else None,
+            **({"starting_balances": reseated} if reseated else {}),
         },
     )
     # What stands now: the plans again, against what was just written.
@@ -2525,7 +2662,9 @@ def commit(
         "accounts": [view for view in _file_accounts(source, after) if view["plan"] is not None],
         "securities": [
             row
-            for row in _securities(session, source, symbols, plans, closes, disagreements)
+            for row in _securities(
+                session, source, symbols, plans, closes, disagreements, kept, by_hand
+            )
             if row["mapped"]
         ],
         "categories": _categories(session, after),
@@ -2703,6 +2842,8 @@ class WholeFileOptions:
     security_map: dict[str, str] = field(default_factory=dict)
     account_options: dict[str, AccountOptions] = field(default_factory=dict)
     price_dates: str = "all"
+    replace_closes: bool = False
+    skip_providers: list[str] = field(default_factory=list)
 
 
 def _whole_file_request(
@@ -2751,7 +2892,7 @@ def _whole_file_request(
                     f"not {kind!r}, for its holdings to be recorded"
                 )
             label = getattr(target, "name", None) or name
-            path = getattr(target, "path", None) or quicken_import.suggested_path(label, kind)
+            path = getattr(target, "path", None) or import_mapping.suggested_path(label, kind)
             if path is None:
                 raise LedgerError(
                     f"no account path can be made from the name {label!r}; "
@@ -2770,7 +2911,7 @@ def _whole_file_request(
             cash_cutoff=given.cash_cutoff if given.cash_cutoff is not None else cutoffs.get(name),
         )
     if to_create:
-        found = quicken_import._check_new_paths(session, to_create)
+        found = import_mapping.check_new_paths(session, to_create, quicken_import.FORMAT)
         for name, account in found.items():
             targets[name] = account.path
     return targets, own
@@ -2828,7 +2969,7 @@ def preview_whole_file(
     *,
     account_map: dict[str, Any],
     cutoffs: dict[str, date_type | None],
-    category_map: dict[str, str],
+    category_map: dict[str, str | None],
     options: WholeFileOptions,
     register_source: Any = None,
     register_request: dict[str, Any] | None = None,
@@ -2853,6 +2994,8 @@ def preview_whole_file(
         category_overrides=(register_request or {}).get("category_overrides"),
         account_options=own,
         price_dates=options.price_dates,
+        replace_closes=options.replace_closes,
+        skip_providers=options.skip_providers,
         context=_whole_file_context(
             session, source, account_map, register_source, register_request, before_register=True
         ),
@@ -2866,7 +3009,7 @@ def commit_whole_file(
     *,
     account_map: dict[str, Any],
     cutoffs: dict[str, date_type | None],
-    category_map: dict[str, str],
+    category_map: dict[str, str | None],
     options: WholeFileOptions,
     close_closed: bool,
     token: ApiToken | None,
@@ -2898,6 +3041,8 @@ def commit_whole_file(
         category_overrides=(register_request or {}).get("category_overrides"),
         account_options=own,
         price_dates=options.price_dates,
+        replace_closes=options.replace_closes,
+        skip_providers=options.skip_providers,
         close_closed=close_closed,
         token=token,
         context=_whole_file_context(
@@ -2905,6 +3050,24 @@ def commit_whole_file(
         ),
         balance_only_categories=(register_request or {}).get("balance_only_categories"),
     )
+
+
+def merge_new_transactions(result: dict[str, Any], half: dict[str, Any] | None) -> None:
+    """``new_transactions`` of a one-request answer counts the investment
+    half's cash rows too (#1127 review): every transaction the request adds,
+    whichever half writes it. A preview counts each plan's ``rows_to_record``,
+    a commit what it recorded."""
+    if half is None:
+        return
+    if "cash_rows_recorded" in half:
+        added = int(half["cash_rows_recorded"])
+    else:
+        added = sum(
+            account["plan"]["cash"]["rows_to_record"]
+            for account in half.get("accounts", [])
+            if account.get("plan")
+        )
+    result["new_transactions"] = result.get("new_transactions", 0) + added
 
 
 def merge_override_report(result: dict[str, Any], half: dict[str, Any] | None) -> None:

@@ -11,7 +11,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,19 +21,17 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import SECURITIES_PATH
 from purser.models import Rule
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 # Strict: a window is a whole number of days, so 5.5, "5" and true are all
 # refused here (422) rather than coerced (decision 66).
 WindowDays = Annotated[int, Field(strict=True, ge=0, le=core_matching.TRANSFER_WINDOW_MAX_DAYS)]
 _WINDOW_DAYS_DOC = (
     "transfer_link rules only: the most days apart the declared pair's two legs may post "
-    f"and still link, 0 to {core_matching.TRANSFER_WINDOW_MAX_DAYS}. Omit for the standard "
-    f"{core_matching.TRANSFER_WINDOW_DAYS}-day window; 0 means same-day legs only. Widening "
+    f"and still link, 0 to {core_matching.TRANSFER_WINDOW_MAX_DAYS}. Omit for the household's "
+    "transfer window (Settings, 5 days unless changed); 0 means same-day legs only. Widening "
     "it puts more history in scope at activation, which the activation confirm counts."
 )
 
@@ -49,9 +47,12 @@ class _Accounts:
     def __init__(self, session: Session) -> None:
         from purser.models import Account
 
-        rows = session.execute(select(Account.id, Account.path, Account.is_virtual)).all()
+        rows = session.execute(
+            select(Account.id, Account.path, Account.is_virtual, Account.closed_at)
+        ).all()
         self._paths: dict[uuid.UUID, str] = {row[0]: str(row[1]) for row in rows}
         self.real = frozenset(row[0] for row in rows if not row[2])
+        self.closed = frozenset(row[0] for row in rows if row[3] is not None)
         self._session = session
         self._payees: dict[uuid.UUID, str] = {}
 
@@ -143,8 +144,7 @@ class RuleOut(BaseModel):
     window_days: int | None = Field(
         description=(
             "transfer_link rules: the date window the declared pair links within "
-            f"({core_matching.TRANSFER_WINDOW_DAYS}, the standard window, when the rule "
-            "sets none). Null for other types."
+            "(the household's transfer window when the rule sets none). Null for other types."
         )
     )
     payee_scope: str | None = Field(
@@ -158,6 +158,11 @@ class RuleOut(BaseModel):
         default=False,
         description="categorize rules that mark matching rows as a securities trade "
         "(equity.securities) rather than a category.",
+    )
+    target_closed: bool = Field(
+        default=False,
+        description="a categorize rule whose target account is closed: it files nothing until "
+        "the account is reopened or the rule changed (Needs attention warns, decision 201).",
     )
 
     @classmethod
@@ -174,6 +179,8 @@ class RuleOut(BaseModel):
             window_days=window_of(rule),
             payee_scope=payee_scope_of(rule, paths),
             securities_trade=is_securities_rule(rule, paths),
+            target_closed=rule.type == rules_service.TYPE_CATEGORIZE
+            and rule.category_id in paths.closed,
         )
 
 

@@ -656,8 +656,10 @@ async def whats_new(
     names its basis: posted_only when that bank's balance leaves pending
     charges out, else pending_inclusive; pinned: true when an admin pinned
     that basis instead of it being learned), pending transactions the bank dropped
-    without posting (counted; those above the threshold itemized — a dropped
-    refund is money to chase), symbols entered in Purser whose price turned
+    without a usable bank posting (transfers needing review name the destination
+    in review_transfer_to at any amount; retained_transfer_id identifies a transfer still
+    in the register alongside any new bank rows; other rows above the threshold are itemized),
+    symbols entered in Purser whose price turned
     stale or that have none (stale_prices; record_price fixes one), feed
     positions the feed sends with no value that no recorded close prices
     (unpriced_holdings; record_price under the ticker values one, except
@@ -675,15 +677,17 @@ async def whats_new(
     should not),
     the active budget's spending lines that went over or are projected to
     (budget: a count and the largest overages, each with its period), bank
-    rows the import attached on its own to the split line they were the
-    other side of (splits_backed: a count and the largest, each with the
-    split's transaction_id; detach a wrong one with split_transaction; only
-    when the household turned automatic attach on), attaches taken back
-    because the row turned out to be one side of a transfer
-    (splits_unattached: the row is back and a split_backing suggestion
-    asks), the week's expected bills, sync failures, and bank feed problems open
-    now (feed: logins that need the user to log in again at the bank,
-    accounts the bank fails to deliver, accounts whose bank balance has
+    rows the import matched on its own to the split entry they settle
+    (splits_backed: a count and the largest, each with the split's
+    transaction_id; get_transaction names the merge, unmerge undoes a wrong
+    one), automatic matches taken back because the row turned out to be one
+    side of a transfer (splits_unattached: the row is back and a
+    split_backing suggestion asks), the week's expected bills, sync
+    failures, and bank feed problems open now (feed: logins that need the
+    user to log in again at the bank, a connection whose SimpleFIN Bridge
+    refused Purser's access (code con.access: renew it at the Bridge),
+    accounts the bank fails to deliver,
+    accounts whose bank balance has
     stopped updating; repeated on every call until fixed).
     Pass the returned cursor on your next call to get only new material; a
     first call without a cursor looks back 7 days. Every line carries its
@@ -718,7 +722,17 @@ async def whats_new(
             parts.append(f"{drifted['account']} balance drift {drifted['delta']} vs bank{on}")
         vanished = payload["pendings_vanished"]
         if vanished["count"]:
-            parts.append(f"{vanished['count']} pending transaction(s) dropped without posting")
+            if any("retained_transfer_id" in line for line in vanished["notable"]):
+                parts.append(
+                    "Check the bank register against the retained transfer: both may count. "
+                    "To undo its link, reopen any closed account and choose Unlink transfer."
+                )
+            elif any("review_transfer_to" in line for line in vanished["notable"]):
+                parts.append(
+                    "Check the posted bank row before assigning the original transfer destination"
+                )
+            else:
+                parts.append(f"{vanished['count']} pending transaction(s) dropped without posting")
         for stale in payload["stale_prices"]:
             since = stale.get("price_as_of")
             parts.append(
@@ -765,15 +779,12 @@ async def whats_new(
             )
         backed = payload["splits_backed"]
         if backed["count"]:
-            parts.append(
-                f"{backed['count']} bank row(s) attached to the split line they were the other "
-                "side of"
-            )
+            parts.append(f"{backed['count']} bank row(s) matched to the split entry they settle")
         unattached = payload["splits_unattached"]
         if unattached["count"]:
             parts.append(
-                f"{unattached['count']} automatic split attach(es) taken back: the row looks like "
-                "one side of a transfer; a suggestion asks"
+                f"{unattached['count']} automatic split entry match(es) taken back: the row looks "
+                "like one side of a transfer; a suggestion asks"
             )
         upcoming = payload["upcoming"]
         if upcoming["count"]:
@@ -831,11 +842,11 @@ async def balance_history(
     | 1y | all (or pass start and end for an explicit window, which wins).
     Adaptive density chosen server-side and reported in `density` — 30d is a
     true daily series. `series`, `current`, `low` and `high` are the balance
-    the account reports, by `method`: postings, postings+holdings (brokerage:
-    cash plus holdings market value) or valuation (loan). `low`/`high` are
+    the account reports, by `method`: postings, or postings+holdings
+    (brokerage: cash plus holdings market value). `low`/`high` are
     the lowest and highest END-OF-DAY balance over EVERY day with activity in
-    the window (a transaction, and for brokerage a holdings snapshot, for a
-    loan a valuation), not just the returned points, so they stay true under
+    the window (a transaction, and for brokerage a holdings snapshot), not
+    just the returned points, so they stay true under
     downsampling, and the order of one day's rows (pay posted before its
     deductions) never creates one; `movers` names the biggest balance
     movements. Full per-transaction resolution is behind series_uri: the

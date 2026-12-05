@@ -57,7 +57,12 @@ describe("ComingUpCard", () => {
 
     expect(transactionCalls()[0]).toEqual({ status: ["expected"], start: "2026-11-17", end: "2026-12-17", limit: 8 });
     expect(await within(card).findByText("Checking stays above $800.00 for the next 30 days.")).toBeInTheDocument();
-    expect(within(card).getByRole("link", { name: "Bills & forecast" })).toHaveAttribute("href", "/schedules");
+    // The forecast line opens the account's forecast (#1144).
+    expect(within(card).getByRole("link", { name: "Checking stays above $800.00 for the next 30 days." })).toHaveAttribute(
+      "href",
+      "/accounts/a-chk?forecast=30",
+    );
+    expect(within(card).getByRole("link", { name: "Bills & income" })).toHaveAttribute("href", "/schedules");
     // Savings is not a checking account: no forecast read for it.
     expect(apiMock.GET).not.toHaveBeenCalledWith("/forecast", { params: { query: { account: "a-sav", days: 30 } } });
   });
@@ -124,7 +129,8 @@ describe("ComingUpCard", () => {
     renderWithProviders(<ComingUpCard />);
     const line = await screen.findByText(/falls to/);
     expect(line).toHaveTextContent("Checking falls to $150.00 on Nov 25, 2026, below its minimum balance of $250.00.");
-    expect(line).toHaveClass("text-warning");
+    expect(line.closest("p")).toHaveClass("text-warning");
+    expect(line.closest("a")).toHaveAttribute("href", "/accounts/a-chk?forecast=30");
   });
 
   it("warns when checking falls below zero", async () => {

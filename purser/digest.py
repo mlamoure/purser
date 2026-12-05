@@ -189,11 +189,18 @@ def _vanished_lines(
     notable: list[tuple[Decimal, dict[str, Any]]] = []
     for event in event_rows:
         tx = txs.get(event.entity_id) if event.entity_id else None
-        leg = _real_leg(tx) if tx is not None else None
-        if tx is None or leg is None:
+        if tx is None:
+            continue
+        own = (event.payload or {}).get("transfer_account_id")
+        leg = (
+            next((p for p in tx.postings if str(p.account_id) == own), None)
+            if own
+            else _real_leg(tx)
+        )
+        if leg is None:
             continue
         amount = Decimal(leg.amount)
-        if abs(amount) > materiality:
+        if own or abs(amount) > materiality:
             notable.append(
                 (
                     abs(amount),
@@ -204,10 +211,23 @@ def _vanished_lines(
                         **({"description": tx.description} if not tx.payee else {}),
                         "amount": str(amount),
                         "transaction_id": str(tx.id),
+                        **(
+                            {
+                                "review_transfer_to": event.payload["transfer_destination"],
+                                "account": str(leg.account.path),
+                            }
+                            if own
+                            else {}
+                        ),
+                        **(
+                            {"retained_transfer_id": event.payload["retained_transfer_id"]}
+                            if event.payload.get("retained_transfer_id")
+                            else {}
+                        ),
                     },
                 )
             )
-    notable.sort(key=lambda entry: entry[0], reverse=True)
+    notable.sort(key=lambda entry: ("review_transfer_to" in entry[1], entry[0]), reverse=True)
     return {
         "count": len(event_rows),
         "notable": [line for _, line in notable[:PENDINGS_VANISHED_CAP]],
@@ -231,11 +251,11 @@ def _overage(payload: dict[str, Any]) -> Decimal:
 
 
 def _splits_backed(event_rows: list[Event]) -> dict[str, Any]:
-    """Bank rows the import attached on its own to the split line they were
-    the other side of (``transaction.split_backing_added`` with
-    ``automatic``; #627, decision 180): counted, the largest itemized with
-    the split's id, so an agent can say what it did and detach one with
-    split_transaction if it is wrong."""
+    """Bank rows the import matched on its own to the split entry they
+    settle (``transaction.split_backing_added`` with ``automatic``, emitted
+    beside ``merge.created`` for a one-to-one settlement, #1042 A11):
+    counted, the largest itemized with the split's id, so an agent can say
+    what it did and unmerge one if it is wrong."""
     lines = sorted(
         (
             {
@@ -258,7 +278,7 @@ def _splits_backed(event_rows: list[Event]) -> dict[str, Any]:
 
 
 def _splits_unattached(event_rows: list[Event]) -> dict[str, Any]:
-    """Automatic attaches the import took back because the transfer planner
+    """Automatic matches the import took back because the transfer planner
     would now pair the row (``transaction.split_backing_removed`` with reason
     ``transfer_counterpart``; #627 review): the row is back as it was and its
     card waits in the inbox. Counted, the first few itemized."""

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
@@ -138,11 +138,12 @@ export function NetWorthCard() {
     return rows.map((p) => ({ date: p.as_of, balance: p.net_worth }));
   }, [series.data]);
 
-  // Replay the draw-in once per range, not on a background refetch.
+  // Replay the draw-in once per range, when its data is in, not on a
+  // background refetch (#1152): until then the previous range's chart (the
+  // placeholder data) stays, dimmed. The key changes in the same render as
+  // the data, so the new chart never shows undrawn for a frame.
   const [drawKey, setDrawKey] = useState(range);
-  useEffect(() => {
-    if (series.data && !series.isPlaceholderData) setDrawKey(range);
-  }, [series.data, series.isPlaceholderData, range]);
+  if (series.data && !series.isPlaceholderData && drawKey !== range) setDrawKey(range);
 
   const change = points
     ? sumMoney([points[points.length - 1].balance, negateMoney(points[0].balance)])
@@ -164,10 +165,11 @@ export function NetWorthCard() {
         currency="USD"
         label={
           points
-            ? `Net worth ${changePhrase(range, points[0].date)}: ${formatMoney(points[0].balance)} on ${formatDate(points[0].date)} to ${formatMoney(points[points.length - 1].balance)} on ${formatDate(points[points.length - 1].date)}`
+            ? `Net worth ${changePhrase(drawKey, points[0].date)}: ${formatMoney(points[0].balance)} on ${formatDate(points[0].date)} to ${formatMoney(points[points.length - 1].balance)} on ${formatDate(points[points.length - 1].date)}`
             : "Net worth"
         }
         drawKey={drawKey}
+        stale={series.isPlaceholderData}
         loading={loading}
         error={
           series.error
@@ -182,33 +184,35 @@ export function NetWorthCard() {
             : "Not enough history yet to draw a trend."
         }
         range={{ value: range, options: RANGE_OPTIONS, onChange: setRange }}
-        header={(hovered) => (
+        title={
           <div className="space-y-1">
             <h2 className="text-sm font-medium text-muted-foreground">Net worth</h2>
             <p className="text-3xl font-semibold leading-tight tracking-tight">
               {formatMoney(networth.data?.net_worth)}
             </p>
-            {hovered ? (
-              <p className="text-sm text-muted-foreground">
-                {formatMoney(hovered.balance)} on {formatDate(hovered.date)}
-              </p>
-            ) : change && points ? (
-              <p className="text-sm text-muted-foreground" data-testid="networth-change">
-                <span
-                  className={cn(
-                    "font-semibold",
-                    moneySign(change) > 0 && "text-success",
-                    moneySign(change) < 0 && "text-destructive",
-                  )}
-                >
-                  {formatMoney(change, { signDisplay: "always" })}
-                  {pctText}
-                </span>{" "}
-                {changePhrase(range, points[0].date)}
-              </p>
-            ) : null}
           </div>
-        )}
+        }
+        header={(hovered) =>
+          hovered ? (
+            <span className="text-sm text-muted-foreground">
+              {formatMoney(hovered.balance)} on {formatDate(hovered.date)}
+            </span>
+          ) : change && points ? (
+            <span className="text-sm text-muted-foreground" data-testid="networth-change">
+              <span
+                className={cn(
+                  "font-semibold",
+                  moneySign(change) > 0 && "text-success",
+                  moneySign(change) < 0 && "text-destructive",
+                )}
+              >
+                {formatMoney(change, { signDisplay: "always" })}
+                {pctText}
+              </span>{" "}
+              {changePhrase(drawKey, points[0].date)}
+            </span>
+          ) : null
+        }
       />
 
       <div className="flex flex-wrap gap-x-8 gap-y-3 border-t border-border pt-4">

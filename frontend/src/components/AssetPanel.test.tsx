@@ -79,6 +79,8 @@ describe("AssetPanel (#566, #567)", () => {
     });
     const { user } = renderWithProviders(<AssetPanel account={house} />);
     await user.click(screen.getByRole("button", { name: "Record value" }));
+    // An entry on a date shifts every later day (decision 215).
+    expect(screen.getByText(/Enter values oldest first/)).toBeInTheDocument();
     await user.type(screen.getByLabelText("Value"), "662500.00");
     await user.clear(screen.getByLabelText("Value date"));
     await user.type(screen.getByLabelText("Value date"), "2026-11-01");
@@ -201,6 +203,69 @@ describe("AssetPanel (#566, #567)", () => {
         body: { secured_by_id: null },
       }),
     );
+  });
+});
+
+describe("AssetPanel on a loan (#815)", () => {
+  it("offers only the balance forms, in a loan's words", () => {
+    mockApi({ ...CLOCK });
+    renderWithProviders(<AssetPanel account={carLoan} />);
+    expect(screen.getByRole("region", { name: "Loan balance" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Record balance" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Change balance" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Sell or dispose/ })).not.toBeInTheDocument();
+  });
+
+  it("says a feed-mapped loan follows its lender", () => {
+    mockApi({ ...CLOCK });
+    renderWithProviders(<AssetPanel account={{ ...carLoan, connection_id: "conn-1" }} />);
+    expect(screen.getByText(/follows its lender/)).toBeInTheDocument();
+  });
+
+  it("records the lender's balance through reconcile", async () => {
+    mockApi({
+      ...CLOCK,
+      "POST /accounts/{account_id}/reconcile": ok({ as_of: "2026-11-21", adjustment: "-60.2500" }),
+    });
+    const { user } = renderWithProviders(<AssetPanel account={carLoan} />);
+    await user.click(screen.getByRole("button", { name: "Record balance" }));
+    await user.type(screen.getByLabelText("Balance"), "9060.25");
+    await user.type(screen.getByLabelText("Balance source"), "Lender statement");
+    await user.click(screen.getByRole("button", { name: "Save balance" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/reconcile", {
+        params: { path: { account_id: "a-carloan" } },
+        body: {
+          as_of: "2026-11-21",
+          statement_balance: "9060.25",
+          basis: "posted",
+          component: "balance",
+          dry_run: false,
+          note: "Lender statement",
+        },
+      }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent("Balance set");
+  });
+
+  it("records a change with no kind to choose", async () => {
+    mockApi({
+      ...CLOCK,
+      "POST /accounts/{account_id}/value-changes": ok({ balance: "-9120.0000" }, 201),
+    });
+    const { user } = renderWithProviders(<AssetPanel account={carLoan} />);
+    await user.click(screen.getByRole("button", { name: "Change balance" }));
+    expect(screen.queryByLabelText("Change kind")).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Change amount"), "-120.00");
+    await user.click(screen.getByRole("button", { name: "Save change" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/value-changes", {
+        params: { path: { account_id: "a-carloan" } },
+        body: { as_of: "2026-11-21", amount: "-120.00", kind: "revaluation" },
+      }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent("Balance now");
   });
 });
 

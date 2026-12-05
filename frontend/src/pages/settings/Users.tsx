@@ -5,6 +5,7 @@ import { useFormatTimestamp } from "../../lib/clock";
 import { meQuery } from "../../lib/me";
 import { QueryState } from "../../components/QueryState";
 import type { components } from "../../api/schema";
+import { Hint } from "../../components/Tooltip";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
 import { CopyButton } from "../wizard/CopyButton";
 
@@ -198,29 +199,31 @@ export default function Users() {
                         </Button>
                       )}
                       {u.password_reset_expires_at && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          title={`The code works until ${formatTimestamp(u.password_reset_expires_at)}`}
-                          disabled={cancelReset.isPending}
-                          onClick={() => {
-                            setResetError(null);
-                            cancelReset.mutate(u);
-                          }}
-                        >
-                          Cancel reset code
-                        </Button>
+                        <Hint text={`The code works until ${formatTimestamp(u.password_reset_expires_at)}`}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={cancelReset.isPending}
+                            onClick={() => {
+                              setResetError(null);
+                              cancelReset.mutate(u);
+                            }}
+                          >
+                            Cancel reset code
+                          </Button>
+                        </Hint>
                       )}
                       {u.has_oidc && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          title={u.oidc_issuer ? `Linked through ${u.oidc_issuer}` : undefined}
-                          disabled={unlink.isPending}
-                          onClick={() => confirmUnlink(u)}
-                        >
-                          Unlink SSO
-                        </Button>
+                        <Hint text={u.oidc_issuer && `Linked through ${u.oidc_issuer}`}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={unlink.isPending}
+                            onClick={() => confirmUnlink(u)}
+                          >
+                            Unlink SSO
+                          </Button>
+                        </Hint>
                       )}
                     </Td>
                   </tr>

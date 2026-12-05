@@ -35,8 +35,9 @@ REAL_TYPES = {"checking", "savings", "cash", "credit_card", "brokerage", "proper
 CATEGORY_TYPES = {"category_expense", "category_income"}
 # The account types a floor (`min_balance`, the forecast.shortfall threshold)
 # applies to: cash-flow accounts whose forecast is their postings projected
-# forward (§6). Brokerage, property and loan forecasts open from a market
-# value or a stated valuation that moves on its own, and categories have no
+# forward (§6). Brokerage forecasts open from a market value that moves on
+# its own, property and loans move by stated balances (decisions 113 and
+# 190) rather than cash flow, and categories have no
 # forecast, so a floor there is refused rather than stored and never useful
 # (#466).
 FLOOR_TYPES = frozenset({"checking", "savings", "cash", "credit_card"})
@@ -110,6 +111,14 @@ OPENING_PATH = "equity.opening_balances"
 # budgets leaves its subtree out and shows it on its own line
 # (``ledger.reporting``).
 BALANCE_ADJUSTMENTS_PATH = "expenses.reconciliation_adjustments"
+# Where a settled split entry's money waits between the split's date and its
+# bank row's date (#1042, decision 185): a merge re-points the split's
+# [Account] leg and the bank row's category leg here, so the destination's
+# postings are the bank's rows on the bank's dates and the split's own
+# account and categories never move. Its balance is zero once both dates
+# have passed; between them it is money in transit, which net worth counts.
+# A system account: never a category a person, a rule or a classifier picks.
+SPLIT_CLEARING_PATH = "equity.split_clearing"
 # The subtree the system accounts live in. Nothing else may: a category under
 # equity.securities, or an ``equity`` category, would share the subtree that
 # path-based reports and filters read, and mix with trade cash there.
@@ -138,6 +147,18 @@ def is_category(account: Account) -> bool:
     return account.is_virtual and account.type in CATEGORY_TYPES
 
 
+def is_split_clearing(account: Account | None) -> bool:
+    """``equity.split_clearing``, the account a merge re-points legs to."""
+    return account is not None and account.path == SPLIT_CLEARING_PATH
+
+
+def has_clearing_leg(postings: "Iterable[Posting]") -> bool:
+    """A row with a leg on ``equity.split_clearing``: a merge's record row
+    (a bank row whose category leg a merge moved there) or a split whose
+    [Account] line a merge settled (#1042)."""
+    return any(is_split_clearing(p.account) for p in postings)
+
+
 def has_system_leg(postings: "Iterable[Posting]") -> bool:
     """A row with a leg on a system account: a securities trade's cash
     (decision 103) or a change in an asset's value (decision 113). Such a row
@@ -158,23 +179,6 @@ def is_starting_balance(postings: "Iterable[Posting]") -> bool:
     opening balance a file import recorded there (origin ``import``, issue
     #860); both are neither income nor spending."""
     return any(p.account is not None and p.account.path == OPENING_PATH for p in postings)
-
-
-def is_opening_cash(postings: "Iterable[Posting]") -> bool:
-    """A brokerage account's opening cash (#688 slice 2): Purser's entry
-    against equity.opening_balances on a brokerage account, derived from the
-    broker's cash and kept in step as the account's transactions arrive."""
-    legs = list(postings)
-    return is_starting_balance(legs) and any(
-        p.account is not None and p.account.type == "brokerage" for p in legs
-    )
-
-
-OPENING_CASH_REFUSAL = (
-    "this row is the brokerage account's opening cash: Purser derives it from the cash "
-    "the broker reported (its balance less its holdings) less the account's rows, and "
-    "moves it only when those rows change, so it is not edited, voided or matched"
-)
 
 
 def is_capital(postings: "Iterable[Posting]") -> bool:
@@ -268,7 +272,16 @@ def _system_leg_rows() -> Any:
     return (
         select(Posting.transaction_id.label("id"))
         .join(Account, Account.id == Posting.account_id)
-        .where(Account.is_virtual.is_(True), Account.type.in_(SYSTEM_TYPES))
+        .join(Transaction, Transaction.id == Posting.transaction_id)
+        .where(
+            Account.is_virtual.is_(True),
+            Account.type.in_(SYSTEM_TYPES),
+            # A split whose [Account] line a merge settled carries a leg on
+            # equity.split_clearing (#1042): it is still the person's split,
+            # seen through its own leg by the matcher (a net-pay schedule
+            # settles against it), never trade cash.
+            Transaction.split_account_id.is_(None),
+        )
     )
 
 
@@ -387,8 +400,6 @@ def refuse_trade_cash_lineage(
             f"{OPENING_PATH}, so it cannot {what}; reconcile the account to a statement "
             "(reconcile_account) if its balance is wrong"
         )
-    if found and is_opening_cash(tx.postings):
-        raise LedgerError(f"transaction {tx.id}: {OPENING_CASH_REFUSAL}")
     if found and is_starting_balance(tx.postings):
         raise LedgerError(
             f"transaction {tx.id} is an account's starting balance: it is Purser's own "
@@ -467,6 +478,23 @@ def capital_account(session: Session) -> Account:
             "tracked account paid. Not a category."
         ),
         needed_for="money put into an asset needs that path for the system capital account",
+    )
+
+
+def split_clearing_account(session: Session) -> Account:
+    """``equity.split_clearing``, where a merge re-points a settled split
+    entry's leg and its bank row's category leg (#1042, decision 185).
+    Migration 0089 seeds it; recreated here, audited, if it is ever
+    missing."""
+    return _system_account(
+        session,
+        path=SPLIT_CLEARING_PATH,
+        name="Split entries in transit",
+        description=(
+            "System account: a split entry's money between the split's date and the date of "
+            "the bank row that settled it. Zero once both dates have passed. Not a category."
+        ),
+        needed_for="a merge needs that path for the system split-clearing account",
     )
 
 
@@ -800,10 +828,7 @@ def update_account(
                 account.hidden_at = datetime.now(UTC)
         else:
             account.hidden_at = None
-    earlier_feed = False
     if feed_start_set:
-        old_start = account.feed_start
-        earlier_feed = old_start is not None and (feed_start is None or feed_start < old_start)
         account.feed_start = feed_start
     if feed_invert is not None:
         account.feed_invert = feed_invert
@@ -864,14 +889,6 @@ def update_account(
         from purser import schedules as schedules_service
 
         schedules_service.resize_card_payments(session, account, actor_token_id=actor_token_id)
-    if earlier_feed:
-        # A Plaid account's feed start moved earlier (#688 slice 2): its
-        # older rows come from Purser's archive now, and the next sync asks
-        # Plaid for the whole window once more. A later feed start removes
-        # nothing (decision 40): rows already imported stay.
-        from purser.feed import importer
-
-        importer.feed_start_moved_earlier(session, account)
     return account
 
 

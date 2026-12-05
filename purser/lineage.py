@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, aliased
 
 from purser import voids
 from purser.db import id_in
-from purser.models import Account, Match, Posting, Transaction
+from purser.models import Account, Event, Match, Posting, Transaction
 
 # A chain is a handful of corrections long; the walks stop here even if a
 # cycle could ever be built by hand.
@@ -89,13 +89,21 @@ def _sightings() -> tuple[Any, Any, Any]:
     settled = select(Match.id).where(
         Match.expected_id == earlier.id, Match.posted_id == earlier.superseded_by
     )
+    # A bank entry converted while pending has two real legs but still is
+    # its bank's original sighting. Posted conversions put the event on a
+    # replacement which has no source fetch.
+    converted = exists().where(
+        Event.type == "transfer.converted",
+        Event.entity_id == earlier.id,
+        earlier.source_fetch_id.is_not(None),
+    )
     stmt = (
         select(earlier.id, later.id)
         .join(later, later.id == earlier.superseded_by)
         .where(
             earlier.status == "void",
             ~settled.exists(),
-            _one_real_leg(earlier.id),
+            _one_real_leg(earlier.id) | converted,
             _one_real_leg(later.id),
         )
         .order_by(earlier.created_at, earlier.id)

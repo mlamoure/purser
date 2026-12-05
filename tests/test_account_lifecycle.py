@@ -18,10 +18,10 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from purser import ledger, matching, networth, transfers
+from purser import assets, ledger, matching, networth, transfers
 from purser.core import ledger as core
 from purser.feed import service as feed_service
-from purser.models import Account, ApiToken, AuditLog, Connection, User, Valuation
+from purser.models import Account, ApiToken, AuditLog, Connection, User
 from tests.conftest import now, today
 
 # --------------------------------------------------------------------------
@@ -320,7 +320,7 @@ class TestClosePreconditions:
                 "rrule": "FREQ=MONTHLY;BYMONTHDAY=1",
                 "amount_type": "fixed",
                 "amount": "-1000.00",
-                "category_path": seeded["dining"],
+                "category": seeded["dining"],
             },
         )
         assert sched.status_code == 201, sched.text
@@ -588,12 +588,12 @@ class TestFeedStart:
 
 
 # --------------------------------------------------------------------------
-# Net worth valuation/holdings cutoff at the close date
+# Net worth cutoff at the close date
 # --------------------------------------------------------------------------
 
 
 class TestNetWorthCutoff:
-    def test_closed_valuation_account_drops_out_after_close_date(self, db_session: Session) -> None:
+    def test_a_closed_loan_drops_out_after_close_date(self, db_session: Session) -> None:
         suffix = uuid.uuid4().hex[:10]
         token = _commit_token(db_session, suffix)
         account = ledger.create_account(
@@ -607,26 +607,30 @@ class TestNetWorthCutoff:
         # which `close_account` stamps in UTC (issue #140): the test's day is
         # that same UTC day.
         as_of_val = today() - timedelta(days=30)
-        db_session.add(
-            Valuation(
-                account_id=account.id, as_of=as_of_val, value=Decimal("-500000"), source="manual"
-            )
+        assets.record_value_change(
+            db_session,
+            account_ref=str(account.id),
+            as_of=as_of_val,
+            amount=Decimal("-500000"),
+            token=token,
         )
-        db_session.flush()
 
-        # Before close: valuation counts.
+        # Before close: the loan counts.
         before = networth.net_worth_at(db_session, today() - timedelta(days=1))
         assert account.id in {b["account_id"] for b in before["breakdown"]}
 
         ledger.close_account(
-            db_session, account_id=account.id, adjustment_category=None, token=token
+            db_session,
+            account_id=account.id,
+            adjustment_category="expenses.adjustments",
+            token=token,
         )
         # Read the stamp back instead of recomputing "today": it is the exact
         # value the cutoff compares against, so the assertions hold even if the
         # run straddles a UTC midnight.
         assert account.closed_at is not None
         close_date = account.closed_at.date()
-        # From the close date onward: the property drops out (postings are 0).
+        # From the close date onward: the loan drops out (postings are 0).
         after = networth.net_worth_at(db_session, close_date)
         assert account.id not in {b["account_id"] for b in after["breakdown"]}
         # History before the close date is untouched.
@@ -654,20 +658,18 @@ class TestCloseOnAPastDay:
         self, db_session: Session
     ) -> None:
         account, token = self._account(db_session)
-        db_session.add(
-            Valuation(
-                account_id=account.id,
-                as_of=today() - timedelta(days=400),
-                value=Decimal("-9000"),
-                source="manual",
-            )
+        assets.record_value_change(
+            db_session,
+            account_ref=str(account.id),
+            as_of=today() - timedelta(days=400),
+            amount=Decimal("-9000"),
+            token=token,
         )
-        db_session.flush()
         closed_on = today() - timedelta(days=200)
         ledger.close_account(
             db_session,
             account_id=account.id,
-            adjustment_category=None,
+            adjustment_category="expenses.adjustments",
             token=token,
             closed_on=closed_on,
         )

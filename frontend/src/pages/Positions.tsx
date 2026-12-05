@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
 import { formatMoney } from "../lib/money";
@@ -6,6 +6,7 @@ import { formatDate } from "../lib/dates";
 import { useLedgerToday } from "../lib/clock";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from "../components/ui";
 import { QueryState } from "../components/QueryState";
+import { Hint } from "../components/Tooltip";
 import type { components } from "../api/schema";
 
 type PositionOut = components["schemas"]["PositionOut"];
@@ -127,6 +128,7 @@ function PositionRow({
   // (prefilled, it would ride along with a sell-out or a backdated count).
   const [costBasis, setCostBasis] = useState("");
   const basisHint = p.cost_basis != null ? `Basis (now ${fmtQuantity(p.cost_basis)})` : "Basis (unknown)";
+  const basisHelp = useId();
   const [error, setError] = useState<string | null>(null);
   const save = useMutation({
     mutationFn: async () => {
@@ -176,29 +178,35 @@ function PositionRow({
         </Td>
         <Td className="text-right">
           {editing ? (
-            <span className="flex justify-end gap-1">
-              <Input
-                aria-label={`Quantity of ${p.symbol}`}
-                className="w-28"
-                value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
-              />
-              <Input
-                aria-label={`As of for ${p.symbol}`}
-                type="date"
-                className="w-36"
-                max={today}
-                value={asOf || today}
-                onChange={(e) => setAsOf(e.target.value)}
-              />
-              <Input
-                aria-label={`Cost basis of ${p.symbol} (total, optional)`}
-                title="The total cost basis of the shares after this count. Left empty, a re-count of the same number of shares keeps the basis, a new count makes it unknown, and 0 shares have none."
-                className="w-36"
-                placeholder={basisHint}
-                value={costBasis}
-                onChange={(e) => setCostBasis(e.target.value)}
-              />
+            <span className="flex flex-col items-end gap-1">
+              <span className="flex justify-end gap-1">
+                <Input
+                  aria-label={`Quantity of ${p.symbol}`}
+                  className="w-28"
+                  value={quantity}
+                  onChange={(e) => setQuantity(e.target.value)}
+                />
+                <Input
+                  aria-label={`As of for ${p.symbol}`}
+                  type="date"
+                  className="w-36"
+                  max={today}
+                  value={asOf || today}
+                  onChange={(e) => setAsOf(e.target.value)}
+                />
+                <Input
+                  aria-label={`Cost basis of ${p.symbol} (total, optional)`}
+                  aria-describedby={basisHelp}
+                  className="w-36"
+                  placeholder={basisHint}
+                  value={costBasis}
+                  onChange={(e) => setCostBasis(e.target.value)}
+                />
+              </span>
+              <span id={basisHelp} className="max-w-md text-left text-xs text-muted-foreground">
+                The total cost basis of the shares after this count. Left empty, a re-count of the same number of shares
+                keeps the basis, a new count makes it unknown, and 0 shares have none.
+              </span>
             </span>
           ) : (
             fmtQuantity(p.quantity)
@@ -206,10 +214,12 @@ function PositionRow({
         </Td>
         <Td className="text-right">
           {p.price ? (
-            <span title={`${p.price_source ?? ""} close of ${formatDate(p.price_as_of)}`}>
-              {fmtQuantity(p.price)}
-              <span className="ml-1 text-xs text-muted-foreground">{formatDate(p.price_as_of)}</span>
-            </span>
+            <Hint focusable text={[p.price_source, "close of", formatDate(p.price_as_of)].filter(Boolean).join(" ")}>
+              <span>
+                {fmtQuantity(p.price)}
+                <span className="ml-1 text-xs text-muted-foreground">{formatDate(p.price_as_of)}</span>
+              </span>
+            </Hint>
           ) : (
             "—"
           )}
@@ -218,19 +228,21 @@ function PositionRow({
           {p.market_value != null ? (
             formatMoney(p.market_value, { currency })
           ) : p.value_out_of_range ? (
-            <Badge
-              variant="amber"
-              title="At this close the value is too large to store, so it adds nothing to the balance. Check the share count."
+            <Hint
+              focusable
+              text="At this close the value is too large to store, so it adds nothing to the balance. Check the share count."
             >
-              check the share count
-            </Badge>
+              <Badge variant="amber">check the share count</Badge>
+            </Hint>
           ) : (
             <Badge variant="amber">no price</Badge>
           )}
           {p.stale_price && (
-            <Badge variant="amber" className="ml-1" title="The newest close is older than the staleness threshold">
-              stale
-            </Badge>
+            <Hint focusable text="The newest close is older than the staleness threshold">
+              <Badge variant="amber" className="ml-1">
+                stale
+              </Badge>
+            </Hint>
           )}
         </Td>
         <Td className="text-right text-muted-foreground">
@@ -248,62 +260,66 @@ function PositionRow({
             </span>
           ) : (
             <span className="flex gap-1">
-              <Button
-                size="sm"
-                variant="outline"
-                title="Record the share count on a date (a set_quantity event)"
-                onClick={() => {
-                  setQuantity(fmtQuantity(p.quantity));
-                  setAsOf("");
-                  setCostBasis("");
-                  setSplitting(false);
-                  setBuying(false);
-                  setEditing(true);
-                }}
-              >
-                Set quantity
-              </Button>
-              {p.closed_at == null && (
+              <Hint text="Record the share count on a date (a set_quantity event)">
                 <Button
                   size="sm"
-                  variant="ghost"
-                  aria-label={`Record buy of ${p.symbol}`}
-                  title="Record a purchase: the shares, and the cash it used when it came from this account"
+                  variant="outline"
                   onClick={() => {
-                    setEditing(false);
+                    setQuantity(fmtQuantity(p.quantity));
+                    setAsOf("");
+                    setCostBasis("");
                     setSplitting(false);
-                    setBuying(true);
+                    setBuying(false);
+                    setEditing(true);
                   }}
                 >
-                  Record buy
+                  Set quantity
                 </Button>
+              </Hint>
+              {p.closed_at == null && (
+                <Hint text="Record a purchase: the shares, and the cash it used when it came from this account">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Record buy of ${p.symbol}`}
+                    onClick={() => {
+                      setEditing(false);
+                      setSplitting(false);
+                      setBuying(true);
+                    }}
+                  >
+                    Record buy
+                  </Button>
+                </Hint>
               )}
               {p.closed_at == null && !holdsNothing && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Record split of ${p.symbol}`}
-                  title="Record a stock split: every share becomes a ratio of shares on its effective date"
-                  onClick={() => {
-                    setEditing(false);
-                    setBuying(false);
-                    setSplitting(true);
-                  }}
-                >
-                  Record split
-                </Button>
+                <Hint text="Record a stock split: every share becomes a ratio of shares on its effective date">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Record split of ${p.symbol}`}
+                    onClick={() => {
+                      setEditing(false);
+                      setBuying(false);
+                      setSplitting(true);
+                    }}
+                  >
+                    Record split
+                  </Button>
+                </Hint>
               )}
               {holdsNothing && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Close ${p.symbol}`}
-                  title="This position holds nothing: close it, keeping its history read-only"
-                  disabled={close.isPending}
-                  onClick={() => close.mutate()}
-                >
-                  Close
-                </Button>
+                <Hint text="This position holds nothing: close it, keeping its history read-only">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Close ${p.symbol}`}
+                    disabled={close.isPending}
+                    onClick={() => close.mutate()}
+                  >
+                    Close
+                  </Button>
+                </Hint>
               )}
             </span>
           )}
@@ -380,11 +396,14 @@ function lotLabel(lot: LotOut): string {
   return `Lot acquired ${formatDate(lot.acquired_on)} (${parts.join(", ")})`;
 }
 
+/** The lot select's placeholder while several lots could be the purchase. */
+const CHOOSE = "choose";
+
 /** A purchase (#639, decision 167): the shares on the trade date, and its
  * cost leaving this account's cash when it was paid from it. On a position
  * that tracks lots, a purchase whose lot a capture already holds is that lot
- * ("This purchase is lot..."): it is linked, never added beside it; a new
- * lot beside an unlinked one of that day needs "a different purchase". */
+ * ("This purchase is lot..."): it is linked, never added beside it. "A new
+ * lot" records a different purchase of that day (decision 191). */
 function RecordBuy({
   p,
   onDone,
@@ -402,7 +421,6 @@ function RecordBuy({
   const [fromCash, setFromCash] = useState(false);
   // undefined: not chosen yet (the one candidate is preselected); "": a new lot.
   const [lotChoice, setLotChoice] = useState<string | undefined>(undefined);
-  const [forceNew, setForceNew] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const day = tradeDate || today;
@@ -426,13 +444,16 @@ function RecordBuy({
   const candidates = (lots.data?.lots ?? []).filter((lot) =>
     linkable(lot, day),
   );
+  // undefined: several candidates and no choice yet ("Choose…"); "": a new lot.
   const chosen =
     lotChoice !== undefined &&
     (lotChoice === "" || candidates.some((l) => l.id === lotChoice))
       ? lotChoice
       : candidates.length === 1
         ? candidates[0].id
-        : "";
+        : candidates.length === 0
+          ? ""
+          : undefined;
   const record = useMutation({
     mutationFn: async () => {
       const { data, error: err } = await api.POST("/positions/{position_id}/events", {
@@ -445,9 +466,6 @@ function RecordBuy({
           ...(fees.trim() ? { fees: fees.trim() } : {}),
           funded_from: fromCash ? "cash" : "none",
           ...(chosen ? { link_lot: chosen } : {}),
-          ...(!chosen && candidates.length > 0 && forceNew
-            ? { force_new_lot: true }
-            : {}),
         },
       });
       if (err) throw new Error(refusal(err));
@@ -519,9 +537,14 @@ function RecordBuy({
           <select
             id={`buy-lot-${p.id}`}
             className={selectClass}
-            value={chosen}
+            value={chosen ?? CHOOSE}
             onChange={(e) => setLotChoice(e.target.value)}
           >
+            {chosen === undefined && (
+              <option value={CHOOSE} disabled>
+                Choose…
+              </option>
+            )}
             {candidates.map((lot) => (
               <option key={lot.id} value={lot.id}>
                 {lotLabel(lot)}
@@ -529,16 +552,6 @@ function RecordBuy({
             ))}
             <option value="">A new lot</option>
           </select>
-          {!chosen && (
-            <label className="flex items-center gap-1 text-sm">
-              <input
-                type="checkbox"
-                checked={forceNew}
-                onChange={(e) => setForceNew(e.target.checked)}
-              />
-              It is a different purchase: open a new lot beside the captured one
-            </label>
-          )}
         </div>
       )}
       <div className="flex gap-1">
@@ -549,7 +562,7 @@ function RecordBuy({
             !quantity.trim() ||
             !price.trim() ||
             (p.tracks_lots && lots.isLoading) ||
-            (!chosen && candidates.length > 0 && !forceNew)
+            chosen === undefined
           }
           onClick={() => record.mutate()}
         >
@@ -562,7 +575,9 @@ function RecordBuy({
       <p className="text-xs text-muted-foreground">
         The shares count from the trade date. A purchase whose lot your
         broker&apos;s lot list already holds is that lot: linking it keeps one
-        lot, and the capture&apos;s count already includes the shares. The cost
+        lot, and the capture&apos;s count already includes the shares (as a new
+        lot, the buy is refused when a later count already holds them, and
+        otherwise adds them again). The cost
         leaves this account&apos;s cash only when it was paid from it; a payroll
         plan purchase is not.
       </p>
@@ -651,14 +666,15 @@ function RecordSplit({
           value={effective || today}
           onChange={(e) => setEffective(e.target.value)}
         />
-        <Input
-          aria-label={`Cash in lieu for ${p.symbol} (optional)`}
-          title="The cash the broker paid for the fractional share the split left, if any"
-          className="w-40"
-          placeholder="Cash in lieu (optional)"
-          value={cashInLieu}
-          onChange={(e) => setCashInLieu(e.target.value)}
-        />
+        <Hint text="The cash the broker paid for the fractional share the split left, if any">
+          <Input
+            aria-label={`Cash in lieu for ${p.symbol} (optional)`}
+            className="w-40"
+            placeholder="Cash in lieu (optional)"
+            value={cashInLieu}
+            onChange={(e) => setCashInLieu(e.target.value)}
+          />
+        </Hint>
         {p.tracks_lots && cashInLieu.trim() && (
           <select
             aria-label="Lots the fractional share comes from"

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,11 +14,9 @@ from purser import webhooks as service
 from purser.admin import security
 from purser.admin.auth import AdminToken, ReadToken
 from purser.api.disclosure import NOTHING, Emits, disclose
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Event, WebhookDelivery, WebhookSubscription
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 events_router = APIRouter(prefix="/events", tags=["events"])
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -169,6 +167,17 @@ class SubscriptionOut(BaseModel):
         description="Stored values this server cannot decrypt (filters, openclaw): a "
         "subscription whose filters cannot be read is held until they are set again.",
     )
+    failing_since: datetime | None = Field(
+        default=None,
+        description="Since when its receiver has not accepted a delivery (it did not answer, "
+        "or answered other than 2xx): the last time one was accepted, or when the first one "
+        "tried was queued if none ever was. Null while deliveries get through.",
+    )
+    given_up: int = Field(
+        default=0,
+        description="Deliveries given up since failing_since: after five attempts, or still "
+        "undelivered 24 hours after they were queued. 0 while deliveries get through.",
+    )
 
 
 class WebhookTestOut(BaseModel):
@@ -263,8 +272,16 @@ def replay_events(
     return out
 
 
-def _out(subscription: WebhookSubscription) -> SubscriptionOut:
-    return SubscriptionOut.model_validate(service.describe(subscription))
+def _out(
+    subscription: WebhookSubscription, health: dict[uuid.UUID, dict[str, Any]]
+) -> SubscriptionOut:
+    return SubscriptionOut.model_validate(
+        {**service.describe(subscription), **health.get(subscription.id, {})}
+    )
+
+
+def _one(session: Session, subscription: WebhookSubscription) -> SubscriptionOut:
+    return _out(subscription, service.receiver_health(session, [subscription.id]))
 
 
 def _dump(model: BaseModel | None) -> dict[str, Any] | None:
@@ -294,13 +311,14 @@ def create_subscription(
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _out(subscription)
+    return _one(session, subscription)
 
 
 @router.get("", dependencies=[disclose(NOTHING)])
 def list_subscriptions(token: AdminToken, session: DbSession) -> list[SubscriptionOut]:
-    rows = session.execute(select(WebhookSubscription)).scalars()
-    return [_out(s) for s in rows]
+    rows = list(session.execute(select(WebhookSubscription)).scalars())
+    health = service.receiver_health(session, [s.id for s in rows])
+    return [_out(s, health) for s in rows]
 
 
 @router.get("/event-types", dependencies=[disclose(NOTHING)])
@@ -337,7 +355,7 @@ def update_subscription(
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _out(subscription)
+    return _one(session, subscription)
 
 
 @router.delete("/{subscription_id}")
@@ -501,10 +519,15 @@ def approve_callback_request(
     """Allow the origin an agent asked for: it joins the allowed callback
     origins (event_callback_origins) and the request is removed. The agent
     then subscribes again. Admin scope, so a person in the web UI or a token
-    with the admin scope can do it."""
+    with the admin scope can do it. An origin the list cannot hold (a
+    wildcard) answers 422 with the reason; dismiss that request."""
     from purser import event_callback_requests
 
-    done = event_callback_requests.approve(session, request_id, actor_token_id=token.id)
+    try:
+        done = event_callback_requests.approve(session, request_id, actor_token_id=token.id)
+    except ValueError as exc:  # the allowlist refuses the origin (#871)
+        session.rollback()
+        raise HTTPException(422, str(exc)) from exc
     if done is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no callback request with that id")
     return CallbackApprovalOut.model_validate(done)

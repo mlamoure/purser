@@ -7,6 +7,7 @@ Synthetic data only. Feed rows are dated relative to today: the pending
 lifecycle and the card window count from it.
 """
 
+import itertools
 import uuid
 from collections.abc import Iterator
 from datetime import timedelta
@@ -134,17 +135,21 @@ class TestReimport:
         assert _balance(client, RETIREMENT) == D("600.00")
         assert _balance(client, CHECKING) == D("2500.00")
 
-        assert client.delete(f"/transactions/{head}/split").status_code == 200
+        _unmerge_all(client, head)
+        assert client.delete(f"/transactions/{_head(head)}/split").status_code == 200
         stats = harness.sync(cid)
         assert stats["imported"] == 0, stats
         assert _balance(client, RETIREMENT) == D("600.00")
         assert _balance(client, CHECKING) == D("2500.00")
-        # split: reversal + replacement; unsplit: reversal + replacement + 2 clones
-        assert _count(migrated_engine, "SELECT COUNT(*) FROM transactions") == rows_before + 6
+        # split, its merge's re-point, the unmerge's and the unsplit: each a
+        # reversal + replacement; the pending records changed in place.
+        assert _count(migrated_engine, "SELECT COUNT(*) FROM transactions") == rows_before + 8
 
     def test_a_pending_backing_row_that_posts_under_a_new_identity_counts_once(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
+        """A pending record whose bank posts it under a new identity: the
+        posted row takes its place in the merge (#1042 A4)."""
         pay = [_row("pay", 5, "2500.00", PAYROLL)]
         cid = _connect(
             harness,
@@ -163,31 +168,26 @@ class TestReimport:
             harness,
             {"Demo Checking": pay, "Demo 401k": [_row("fa2", 3, "600.00", "CONTRIB POSTED")]},
         )
-        harness.sync(cid)
+        stats = harness.sync(cid)
+        assert stats["merges_carried"] == 1, stats
         assert _balance(client, RETIREMENT) == D("600.00")  # not 1200
         with migrated_engine.connect() as conn:
-            posted_id, superseded = conn.execute(
-                text(
-                    "SELECT t.id, t.superseded_by FROM transactions t JOIN postings p "
-                    "ON p.transaction_id = t.id JOIN accounts a ON a.id = p.account_id "
-                    "WHERE a.path = :p AND t.origin = 'import' AND t.status = 'void' "
-                    "AND t.id <> :fund"
-                ),
-                {"p": RETIREMENT, "fund": fund["id"]},
-            ).one()
             pending_next = conn.execute(
                 text("SELECT superseded_by FROM transactions WHERE id = :id"), {"id": fund["id"]}
             ).scalar()
-        assert str(superseded) == head and pending_next == posted_id
-        detail = client.get(f"/transactions/{head}").json()
-        assert detail["split"]["lines"][2]["backing_ids"] == [str(posted_id)]
-        # Un-split brings back the posted row, not the pending.
-        body = client.delete(f"/transactions/{head}/split").json()
-        (clone,) = body["restored_ids"]
-        assert client.get(f"/transactions/{clone}").json()["status"] == "posted"
+        posted = _head(str(pending_next))
+        (record,) = _live(client, RETIREMENT)
+        assert record["id"] == posted and record["merge"] is not None
+        detail = client.get(f"/transactions/{_head(head)}").json()
+        assert detail["split"]["lines"][2]["backing_ids"] == [posted]
+        # Undone, the posted row comes back with its category; the pending stays void.
+        _unmerge_all(client, _head(head))
+        body = client.delete(f"/transactions/{_head(head)}/split").json()
+        assert body["restored_ids"] == []
+        assert client.get(f"/transactions/{_head(posted)}").json()["status"] == "posted"
         assert _balance(client, RETIREMENT) == D("600.00")
 
-    def test_a_backing_row_posted_under_the_same_identity_is_skipped(
+    def test_a_backing_row_posted_under_the_same_identity_carries_the_merge(
         self, harness: FeedHarness
     ) -> None:
         pay = [_row("pay", 5, "2500.00", PAYROLL)]
@@ -201,8 +201,62 @@ class TestReimport:
         posted = {k: v for k, v in fund.items() if k != "pending"}
         _serve_accounts(harness, {"Demo Checking": pay, "Demo 401k": [posted]})
         stats = harness.sync(cid)
-        assert stats["imported"] == 0, stats
+        # The posted row takes the pending's identity and its place.
+        assert stats["imported"] == 1 and stats["merges_carried"] == 1, stats
         assert _balance(client, RETIREMENT) == D("600.00")
+        (record,) = _live(client, RETIREMENT)
+        assert record["status"] == "posted" and record["merge"] is not None
+        again = harness.sync(cid)
+        assert again["imported"] == 0 and _balance(client, RETIREMENT) == D("600.00")
+
+    def test_a_pending_record_posted_for_another_amount_is_unmerged(
+        self, harness: FeedHarness
+    ) -> None:
+        """A4: the posted amount differs: the merge is undone, the entry
+        waits again, and Needs attention says so."""
+        pay = [_row("pay", 5, "2500.00", PAYROLL)]
+        cid = _connect(
+            harness,
+            {"Demo Checking": pay, "Demo 401k": [_row("fa", 4, "600.00", "CONTRIB", pending=True)]},
+        )
+        harness.sync(cid)
+        client = harness.client
+        (pay_row,) = _live(client, CHECKING)
+        (fund,) = _live(client, RETIREMENT)
+        client.put(f"/transactions/{pay_row['id']}/split", json={"lines": _lines([fund["id"]])})
+        _serve_accounts(
+            harness,
+            {"Demo Checking": pay, "Demo 401k": [_row("fa2", 3, "590.00", "CONTRIB POSTED")]},
+        )
+        stats = harness.sync(cid)
+        assert stats["merges_undone"] == 1, stats
+        # The entry counts again beside the posted row: 600 + 590.
+        assert _balance(client, RETIREMENT) == D("1190.00")
+        (item,) = client.get("/merges", params={"account": RETIREMENT}).json()
+        assert len(item["undone"]) == 1 and len(item["entries"]) == 1
+
+    def test_a_pending_record_that_vanishes_is_unmerged(self, harness: FeedHarness) -> None:
+        pay = [_row("pay", 5, "2500.00", PAYROLL)]
+        cid = _connect(
+            harness,
+            {"Demo Checking": pay, "Demo 401k": [_row("fa", 4, "600.00", "CONTRIB", pending=True)]},
+        )
+        harness.sync(cid)
+        client = harness.client
+        (pay_row,) = _live(client, CHECKING)
+        (fund,) = _live(client, RETIREMENT)
+        client.put(f"/transactions/{pay_row['id']}/split", json={"lines": _lines([fund["id"]])})
+        _serve_accounts(harness, {"Demo Checking": pay, "Demo 401k": []})
+        stats = harness.sync(cid)
+        assert stats["merges_undone"] == 1, stats
+        assert _balance(client, RETIREMENT) == D("600.00")  # the entry alone, waiting
+
+
+# Hypothesis examples share one database (admin_client resets it per test,
+# not per example), so every example needs its own payees: a random tag
+# reduced modulo 10,000 collided now and then and failed the nightly run
+# (#1040).
+_TAGS = itertools.count(1)
 
 
 def _qif(tag: int, pay: Decimal, contribution: Decimal) -> str:
@@ -241,7 +295,7 @@ class TestReimportProperty:
             client.post("/accounts", json={"name": name, "type": type_, "path": path})
         for name, type_, path in (("Salary", "category_income", SALARY),):
             client.post("/categories", json={"name": name, "type": type_, "path": path})
-        tag = uuid.uuid4().int % 10_000
+        tag = next(_TAGS)
         body = {
             "content": _qif(tag, pay, contribution),
             "account_map": {"Checking": CHECKING, "Retirement": RETIREMENT},
@@ -265,10 +319,25 @@ class TestReimportProperty:
         assert resp.status_code == 200, resp.text
         if unsplit:
             head = resp.json()["transaction_id"]
-            assert client.delete(f"/transactions/{head}/split").status_code == 200
+            _unmerge_all(client, head)
+            assert client.delete(f"/transactions/{_head(head)}/split").status_code == 200
         again = client.post("/import/qif", json=body).json()
         assert again["imported"] == 0, again
         assert (_balance(client, CHECKING), _balance(client, RETIREMENT)) == balances
+
+
+def _head(tx_id: str) -> str:
+    from purser import lineage
+
+    with purser.db.get_sessionmaker()() as session:
+        found = lineage.current_rows(session, [uuid.UUID(tx_id)])
+    return str(found[uuid.UUID(tx_id)])
+
+
+def _unmerge_all(client: TestClient, head: str) -> None:
+    detail = client.get(f"/transactions/{_head(head)}").json()
+    for merge_id in {line.get("merge_id") for line in detail["split"]["lines"]} - {None}:
+        assert client.delete(f"/merges/{merge_id}").status_code == 200
 
 
 def _cards(client: TestClient, status: str = "all") -> list[dict[str, Any]]:
@@ -445,6 +514,88 @@ class TestSplitLikeLastTime:
         split_id = resp.json()["split_transaction_id"]
         assert client.get(f"/transactions/{split_id}").json()["split_lines"] == 2
 
+    def _history(
+        self, harness: FeedHarness, splits: list[tuple[int, str, str]]
+    ) -> tuple[str, list[dict]]:
+        """Paychecks a person split, each ``(days_ago, amount, gross)``: the
+        gross to Salary, the rest to Taxes. Returns the connection and the
+        feed rows, for a later sync to extend."""
+        rows = [
+            _row(f"split{i}", days, amount, PAYROLL) for i, (days, amount, _) in enumerate(splits)
+        ]
+        cid = _connect(harness, {"Demo Checking": rows, "Demo 401k": []})
+        harness.sync(cid)
+        live = _live(harness.client, CHECKING)
+        for days, amount, gross in splits:
+            day = (today() - timedelta(days=days)).isoformat()
+            (row,) = [r for r in live if r["date"] == day]
+            taxes = str(D(amount) - D(gross))
+            lines = [{"category": SALARY, "amount": gross}, {"category": TAXES, "amount": taxes}]
+            resp = harness.client.put(f"/transactions/{row['id']}/split", json={"lines": lines})
+            assert resp.status_code == 200, resp.text
+        return cid, rows
+
+    def _sync_new(self, harness: FeedHarness, cid: str, rows: list[dict], new: list[dict]) -> None:
+        _serve_accounts(harness, {"Demo Checking": rows + new, "Demo 401k": []})
+        harness.sync(cid)
+
+    def test_the_closest_split_wins_over_the_newest(self, harness: FeedHarness) -> None:
+        """#1078: a bonus split after the last paycheck does not become the
+        next paycheck's template."""
+        cid, rows = self._history(
+            harness, [(40, "3000.00", "3900.00"), (20, "45000.00", "70000.00")]
+        )
+        self._sync_new(harness, cid, rows, [_row("pay", 6, "3010.00", PAYROLL)])
+        (card,) = _cards(harness.client, "open")
+        assert D(card["draft"]["template_amount"]) == D("3000.00")
+        lines = {line["target"]: D(line["amount"]) for line in card["draft"]["lines"]}
+        assert lines == {SALARY: D("3910.00"), TAXES: D("-900.00")}
+
+    @pytest.mark.parametrize(
+        "amount",
+        [
+            "45000.00",  # a bonus beside paychecks
+            "250.00",  # a reimbursement beside paychecks
+            "-3000.00",  # money going the other way
+        ],
+    )
+    def test_no_card_when_nothing_is_close(self, harness: FeedHarness, amount: str) -> None:
+        cid, rows = self._history(harness, [(40, "3000.00", "3900.00")])
+        self._sync_new(harness, cid, rows, [_row("other", 6, amount, PAYROLL)])
+        assert _cards(harness.client) == []
+
+    def test_a_paycheck_moving_a_few_percent_still_gets_its_card(
+        self, harness: FeedHarness
+    ) -> None:
+        cid, rows = self._history(harness, [(40, "3000.00", "3900.00")])
+        self._sync_new(harness, cid, rows, [_row("pay", 6, "3240.00", PAYROLL)])
+        (card,) = _cards(harness.client, "open")
+        assert D(card["draft"]["template_amount"]) == D("3000.00")
+
+    def test_an_equal_amount_tie_takes_the_newest(self, harness: FeedHarness) -> None:
+        cid, rows = self._history(harness, [(40, "3000.00", "3900.00"), (25, "3000.00", "4000.00")])
+        self._sync_new(harness, cid, rows, [_row("pay", 6, "3000.00", PAYROLL)])
+        (card,) = _cards(harness.client, "open")
+        lines = {line["target"]: D(line["amount"]) for line in card["draft"]["lines"]}
+        assert lines == {SALARY: D("4000.00"), TAXES: D("-1000.00")}
+
+    def test_an_open_card_from_a_far_off_split_is_withdrawn(
+        self, harness: FeedHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A card made before #1078 from the newest split, however far off its
+        amount, is withdrawn at the next sweep."""
+        from purser import splits
+
+        cid, rows = self._history(harness, [(20, "45000.00", "70000.00")])
+        with monkeypatch.context() as before_1078:
+            before_1078.setattr(splits, "TEMPLATE_MAX_DIFFERENCE", D("1"))
+            self._sync_new(harness, cid, rows, [_row("pay", 6, "3010.00", PAYROLL)])
+        (card,) = _cards(harness.client, "open")
+        assert D(card["draft"]["template_amount"]) == D("45000.00")
+        harness.sync(cid)
+        (closed,) = _cards(harness.client)
+        assert closed["status"] == "withdrawn"
+
     def test_a_qif_imported_last_split_proposes_nothing(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
@@ -476,6 +627,151 @@ class TestSplitLikeLastTime:
         )
         harness.sync(cid)
         assert _cards(harness.client) == []
+
+
+class TestRegisterRow:
+    """#1080: a list row carries what its category cell needs: a split's
+    lines (target and amount, a settled [Account] line by its account) and
+    the id of an open "split like last time?" card for the row, with no
+    query per row."""
+
+    def _paychecks(self, harness: FeedHarness) -> str:
+        """Two hand-split paychecks whose 401(k) line a contribution row
+        settles, then two newer paychecks that each get a card."""
+        rows = {
+            "Demo Checking": [
+                _row("pay1", 30, "2500.00", PAYROLL),
+                _row("pay2", 16, "2500.00", PAYROLL),
+                _row("pay3", 9, "2500.00", PAYROLL),
+                _row("pay4", 8, "2500.00", PAYROLL),
+            ],
+            "Demo 401k": [
+                _row("c1", 29, "600.00", "CONTRIB"),
+                _row("c2", 15, "600.00", "CONTRIB"),
+            ],
+        }
+        cid = _connect(harness, rows)
+        harness.sync(cid)
+        client = harness.client
+        contributions = {r["date"]: r["id"] for r in _live(client, RETIREMENT)}
+        pays = sorted(_live(client, CHECKING), key=lambda r: r["date"])
+        for pay, contribution in zip(pays[:2], sorted(contributions), strict=True):
+            resp = client.put(
+                f"/transactions/{pay['id']}/split",
+                json={"lines": _lines([contributions[contribution]])},
+            )
+            assert resp.status_code == 200, resp.text
+        harness.sync(cid)
+        return cid
+
+    def test_a_split_row_lists_its_lines_and_a_settled_line_by_its_account(
+        self, harness: FeedHarness
+    ) -> None:
+        self._paychecks(harness)
+        splits = [r for r in _live(harness.client, CHECKING) if r["split_lines"]]
+        assert len(splits) == 2
+        for row in splits:
+            assert {(line["target"], D(line["amount"])) for line in row["split_brief"]} == {
+                (SALARY, D("4000.00")),
+                (TAXES, D("-900.00")),
+                (f"[{RETIREMENT}]", D("-600.00")),
+            }
+            assert row["split_card_id"] is None
+        flat = [r for r in _live(harness.client, CHECKING) if not r["split_lines"]]
+        assert flat and all(r["split_brief"] == [] for r in flat)
+        # A caller that withholds amounts gets the lines' targets, not their amounts.
+        resp = harness.client.get(
+            "/transactions", params={"account": CHECKING, "withhold": "amount"}
+        )
+        assert resp.status_code == 200, resp.text
+        (withheld, _) = [r for r in resp.json()["items"] if r["split_lines"]]
+        assert {line["target"] for line in withheld["split_brief"]} == {
+            SALARY,
+            TAXES,
+            f"[{RETIREMENT}]",
+        }
+        assert all(line.get("amount") is None for line in withheld["split_brief"])
+
+    def test_an_account_line_says_whether_a_bank_row_settles_it(self, harness: FeedHarness) -> None:
+        """#1114: a list row's account line carries `unbacked`, as the
+        detail's line does: a settled line is not, one no row settles is,
+        and a category line never is."""
+        self._paychecks(harness)
+        client = harness.client
+        newest = max(
+            (r for r in _live(client, CHECKING) if not r["split_lines"]), key=lambda r: r["date"]
+        )
+        resp = client.put(f"/transactions/{newest['id']}/split", json={"lines": _lines([])})
+        assert resp.status_code == 200, resp.text
+        splits = [r for r in _live(client, CHECKING) if r["split_lines"]]
+        assert len(splits) == 3
+        waiting = []
+        for row in splits:
+            detail = client.get(f"/transactions/{row['id']}").json()
+            described = {
+                (line["target"], D(line["amount"])): line["unbacked"]
+                for line in detail["split"]["lines"]
+            }
+            briefed = {
+                (line["target"], D(line["amount"])): line["unbacked"] for line in row["split_brief"]
+            }
+            assert briefed == described
+            assert briefed[(SALARY, D("4000.00"))] is False
+            assert briefed[(TAXES, D("-900.00"))] is False
+            waiting.append(briefed[(f"[{RETIREMENT}]", D("-600.00"))])
+        assert sorted(waiting) == [False, False, True]
+
+    def test_a_row_with_an_open_card_names_it_until_it_is_decided(
+        self, harness: FeedHarness
+    ) -> None:
+        self._paychecks(harness)
+        client = harness.client
+        cards = {c["draft"]["transaction_id"]: c["id"] for c in _cards(client, "open")}
+        assert len(cards) == 2
+        named = {r["id"]: r["split_card_id"] for r in _live(client, CHECKING) if r["split_card_id"]}
+        assert {_head(row_id): card for row_id, card in cards.items()} == named
+        snoozed, rejected = sorted(cards.values())
+        resp = client.post(f"/suggestions/{snoozed}/decide", json={"decision": "snooze"})
+        assert resp.status_code == 200, resp.text
+        resp = client.post(f"/suggestions/{rejected}/decide", json={"decision": "reject"})
+        assert resp.status_code == 200, resp.text
+        # A snoozed card is hidden on its row as in the inbox; a decided one is gone.
+        assert [r for r in _live(client, CHECKING) if r["split_card_id"]] == []
+
+    def test_the_list_does_not_query_per_row(self, harness: FeedHarness) -> None:
+        from sqlalchemy import event
+
+        self._paychecks(harness)
+        client = harness.client
+        dates = sorted({r["date"] for r in _live(client, CHECKING)})
+        statements: list[str] = []
+
+        def seen(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+            statements.append(statement)
+
+        def count(start: str, end: str) -> int:
+            statements.clear()
+            engine = purser.db.get_engine()
+            event.listen(engine, "before_cursor_execute", seen)
+            try:
+                resp = client.get(
+                    "/transactions",
+                    params={"account": CHECKING, "start": start, "end": end, "limit": 200},
+                )
+            finally:
+                event.remove(engine, "before_cursor_execute", seen)
+            assert resp.status_code == 200, resp.text
+            items = resp.json()["items"]
+            shown = len(statements)
+            splits = sum(1 for r in items if r["split_brief"])
+            cards = sum(1 for r in items if r["split_card_id"])
+            assert splits == cards == len(items) // 2
+            return shown
+
+        # One split and one card, then two of each: the same statements.
+        one = count(dates[1], dates[2])
+        both = count(dates[0], dates[3])
+        assert both == one
 
 
 @pytest.fixture(scope="module")
@@ -532,30 +828,46 @@ class TestMcp:
         before = client.get(f"/transactions/{head}").json()
         assert before["split"]["lines"][2]["unbacked"] is True
         backed = [*lines[:2], {**lines[2], "backing_ids": [contribution["id"]]}]
-        # Same lines, only backing_ids differ: the row is attached without a
-        # correction pair, so the split keeps its id (decision 180).
-        resplit, detail = _mcp_call(
+        # Same lines, only backing_ids differ: the line and the row are
+        # merged (#1042); the merge re-points the split's line, so a posted
+        # split gets a new id.
+        (resplit,) = _mcp_call(
             live_server.url,
             operator.json()["token"],
-            [
-                ("split_transaction", {"transaction_id": head, "lines": backed}),
-                ("get_transaction", {"transaction_id": head}),
-            ],
+            [("split_transaction", {"transaction_id": head, "lines": backed})],
         )
         assert resplit["backing_added"] == [contribution["id"]]
-        assert resplit["transaction_id"] == head and "replaces_id" not in resplit
+        head = resplit["transaction_id"]
+        record = _head(contribution["id"])
+        (detail,) = _mcp_call(
+            live_server.url,
+            operator.json()["token"],
+            [("get_transaction", {"transaction_id": head})],
+        )
         assert detail["split"]["account"] == CHECKING
-        assert detail["split"]["lines"][2] == {
+        line = detail["split"]["lines"][2]
+        merge_id = line.pop("merge_id")
+        assert line == {
             "category": f"[{RETIREMENT}]",
             "amount": "-600.0000",
-            "backing_ids": [contribution["id"]],
+            "backing_ids": [record],
         }
-        (unsplit,) = _mcp_call(
+        (refused,) = _mcp_call(
             live_server.url,
             operator.json()["token"],
             [("unsplit_transaction", {"transaction_id": head})],
         )
-        assert len(unsplit["restored_ids"]) == 1
+        assert "unmerge" in str(refused)
+        (unmerged,) = _mcp_call(
+            live_server.url, operator.json()["token"], [("unmerge", {"merge_id": merge_id})]
+        )
+        (unsplit,) = _mcp_call(
+            live_server.url,
+            operator.json()["token"],
+            [("unsplit_transaction", {"transaction_id": _head(head)})],
+        )
+        assert unmerged["unmerged"] is True
+        assert unsplit["transaction_id"]
         assert _balance(client, RETIREMENT) == D("600.00")
         assert (
             _count(
@@ -565,9 +877,6 @@ class TestMcp:
             == 1
         )
         assert (
-            _count(
-                migrated_engine,
-                "SELECT COUNT(*) FROM audit_log WHERE action = 'transaction.split_attach'",
-            )
+            _count(migrated_engine, "SELECT COUNT(*) FROM audit_log WHERE action = 'merge.create'")
             == 1
         )

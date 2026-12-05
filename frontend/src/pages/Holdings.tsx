@@ -9,6 +9,7 @@ import { GainText, pctText } from "../components/HoldingsCard";
 import { PageHeader } from "../components/PageHeader";
 import { QueryState } from "../components/QueryState";
 import { StatTile } from "../components/StatTile";
+import { Hint } from "../components/Tooltip";
 import { Badge, Card, CardTitle, Table, Td, Th } from "../components/ui";
 import { fmtQuantity } from "./Positions";
 
@@ -38,9 +39,9 @@ function Flags({ line }: { line: Line }) {
   return (
     <>
       {line.manual_price && (
-        <Badge className="ml-2" title="This price was entered by hand">
-          manual price
-        </Badge>
+        <Hint focusable text="This price was entered by hand">
+          <Badge className="ml-2">manual price</Badge>
+        </Hint>
       )}
       {line.stale_price && (
         <Badge variant="amber" className="ml-2">
@@ -53,9 +54,11 @@ function Flags({ line }: { line: Line }) {
         </Badge>
       )}
       {line.unpriceable && (
-        <Badge variant="amber" className="ml-2" title="The feed sent a description, not a ticker">
-          not a ticker
-        </Badge>
+        <Hint focusable text="The feed sent a description, not a ticker">
+          <Badge variant="amber" className="ml-2">
+            not a ticker
+          </Badge>
+        </Hint>
       )}
       {line.value_out_of_range && (
         <Badge variant="amber" className="ml-2">

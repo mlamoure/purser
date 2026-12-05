@@ -20,6 +20,7 @@ import { useIsAdmin } from "../../lib/useIsAdmin";
 import { ClientInstructions } from "../wizard/ClientInstructions";
 import { CopyButton } from "../wizard/CopyButton";
 import ChangePassword from "./ChangePassword";
+import { networkQuery } from "./Reachability";
 
 const SCOPES = [
   ["read", "Read everything (accounts, transactions, reports)"],
@@ -84,8 +85,10 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
   const nameId = useId();
   const expiryId = useId();
   const createHintId = useId();
-  // Served by this same origin (the SPA calls the API relatively).
-  const mcpUrl = `${window.location.origin}/mcp`;
+  // The address the server gives agents (#874), as "Where agents connect"
+  // shows it. Admin only, like the route; a member's card does not name it.
+  const network = useQuery({ ...networkQuery, enabled: isAdmin && part === "api" });
+  const mcpUrl = network.data?.mcp_url;
   const [name, setName] = useState("");
   // The recommended default for agents (DESIGN §9): read + write.
   const [scopes, setScopes] = useState<string[]>(["read", "write"]);
@@ -285,10 +288,15 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
             >
               llms.txt (agent guide)
             </a>
-            . MCP clients connect to{" "}
-            <code className="break-all rounded bg-muted px-1">{mcpUrl}</code>{" "}
-            using the same Bearer tokens.{" "}
-            <CopyButton text={mcpUrl} label="Copy MCP URL" />
+            .
+            {mcpUrl && (
+              <>
+                {" "}MCP clients connect to{" "}
+                <code className="break-all rounded bg-muted px-1">{mcpUrl}</code>{" "}
+                using the same Bearer tokens.{" "}
+                <CopyButton text={mcpUrl} label="Copy MCP URL" />
+              </>
+            )}
           </p>
           <div className="mb-4 space-y-1">
             <Label htmlFor={nameId}>Token name</Label>
@@ -395,9 +403,8 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
         <Card>
           <CardTitle>Connect an agent</CardTitle>
           <p className="text-sm text-muted-foreground">
-            Only an admin can create API tokens. MCP clients connect to{" "}
-            <code className="break-all rounded bg-muted px-1">{mcpUrl}</code>{" "}
-            with one. You can sign out your other browser sessions under{" "}
+            Only an admin can create API tokens; the admin who gives you one can tell you the
+            address agents connect to. You can sign out your other browser sessions under{" "}
             <Link to="/settings/agents/sign-ins" className="underline">
               Sign-ins
             </Link>

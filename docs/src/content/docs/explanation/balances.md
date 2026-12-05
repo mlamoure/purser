@@ -1,12 +1,12 @@
 ---
 title: Balances
-description: Why a balance is recorded rather than recomputed, the three methods that produce one, and why you should never derive a balance by summing rows.
+description: Why a balance is recorded rather than recomputed, the two methods that produce one, and why you should never derive a balance by summing rows.
 ---
 
 A balance in Purser is **recorded, not recomputed**. Every surface that shows
 one — the register's Balance column, the account headline, the REST endpoints,
 the agent tools — reads a stored number rather than adding up transactions on
-demand. This page explains what is stored, the three ways a balance is
+demand. This page explains what is stored, the two ways a balance is
 produced, and the one rule that matters if you are an agent.
 
 ## The rule
@@ -46,26 +46,26 @@ Two consequences worth knowing:
   touches. A transfer has two. This is why a balance is only meaningful from a
   named account's perspective.
 
-## The three methods
+## The two methods
 
 What a surface reports as an account's balance depends on the account type, and
 the answer says which method produced it: `method` in MCP `account_balance` and
 `balance_history` and in `GET /accounts/{id}/balance`, and `balance_method` on
 the REST account rows. MCP `list_accounts` and `describe` carry
-`balance_method` only on an account an overlay values (`valuation` or
-`postings+holdings`).
+`balance_method` only on an account the holdings overlay values
+(`postings+holdings`).
 
 | Method | Applies to | What it means |
 | --- | --- | --- |
 | `postings` | checking, savings, cash, credit cards | The stored running balance alone. An account that starts from the bank's balance has its [starting balance](../../how-to/starting-balance/) as its first row: what it held before the first transaction the feed delivered. |
 | `postings` | property (a hand-valued asset) | Its value is a ledger: a change in value is an entry against `equity.revaluation`, and reconciling sets the value on a date. See [Track a house or other asset](../../how-to/hand-valued-assets/). |
-| `valuation` | loan | The latest valuation **replaces** the postings sum. A mortgage's feed reports a balance, not a transaction history, so the postings sum is not the debt. |
+| `postings` | loan | Its balance is its register, like any account. A lender feed that reports only a balance adds a dated "Balance the lender reported" row whenever the lender's figure differs from the register on the day of the sync; a payment you enter counts; reconciling sets the balance on a date. See [Loans](#loans). |
 | `postings+holdings` | brokerage | The latest holdings market value is **added to** the postings sum. Brokerage cash is real money the feed already reported, so it is not discarded. The holdings come from the feed's snapshots or, for an account whose holdings are [entered in Purser](../../how-to/manual-holdings/), from its positions priced at the newest close. |
 
-When an overlay produced the answer, `balance_as_of` names the date of the
-valuation or snapshot used, and `postings_balance` carries the cash-only figure
+When the holdings overlay produced the answer, `balance_as_of` names the date
+of the snapshot used, and `postings_balance` carries the cash-only figure
 alongside. Closed accounts always answer from postings: closing zeroes the
-account, and a stale valuation or snapshot must not resurrect it.
+account, and a stale snapshot must not resurrect it.
 
 Net worth uses these same rules, so an account page and `net_worth` agree.
 
@@ -81,7 +81,7 @@ future-dated rows:
   `list_accounts`. Includes every `pending` and `posted` row regardless of
   date, because that is what your bank's "current balance" means.
 
-Both apply the same overlays. The difference only shows up when the ledger
+Both apply the same overlay. The difference only shows up when the ledger
 holds a future-dated row — a pending charge that has not settled, or a
 scheduled entry you posted early. Forecasts start from the **right now** basis
 for exactly this reason: a future-dated pending row must not vanish from a
@@ -100,16 +100,15 @@ The window defaults to the last 90 days. Points are oldest-first. Past 5000
 points the response sets `truncated` rather than quietly dropping the tail.
 
 This is the **postings history** for every account type, and its `method` is
-always `postings`. A price move or a new valuation has no transaction, so it
-has no point here: a brokerage account's `opening` and points are its cash, and
-a loan's are its postings. For what an account is worth over time, chart it.
+always `postings`. A price move has no transaction, so it has no point here: a
+brokerage account's `opening` and points are its cash. For what an account is worth over time, chart it.
 
 ### Charting a balance
 
 To chart what an account is worth day by day, use
 `GET /accounts/{id}/balance/history?range=1y`. Each point is the
-account's reported end-of-day balance by the same three methods (a brokerage
-account's cash plus its holdings, a loan's valuations), on dates sampled across
+account's reported end-of-day balance by the same two methods (a brokerage
+account's cash plus its holdings), on dates sampled across
 the window: daily for a year, weekly for five, at most `max_points` (default
 400, up to 1000). `range` is one of `1m`, `3m`, `6m`, `ytd`, `1y`, `5y` or
 `all`, ending today; `start` and `end` override it. The window starts no
@@ -125,20 +124,19 @@ date onward the account reads from postings.
 
 `low` and `high` rank every day with activity in the window, not only the
 sampled points: a day with a transaction and, for a brokerage account, a day
-with a holdings snapshot, for a loan a day with a valuation, plus the close
-date. Between those days the reported balance does not move, so a sparse
+with a holdings snapshot, plus the close date. Between those days the reported balance does not move, so a sparse
 series cannot hide an extreme.
 
 ## Reconciled balances
 
-Reconciling an account records a statement balance for a date and posts one
-adjustment for any difference. It compares against the same chain-head rows the
-running balance uses, on a basis you choose: posted rows only, or posted plus
-pending. The claim keeps its target, so every read of the account re-checks it
-and reports a `difference` when a later write moved that date's balance.
-Manual brokerage accounts require `component: "cash"` and reconcile only
-cash, excluding securities and unvested awards. Share price changes leave
-the cash claim unchanged. See
+Reconciling an account posts one adjustment for the difference between a
+statement balance and the register on that date, and records it. It compares
+against the same chain-head rows the running balance uses, on a basis you
+choose: posted rows only, or posted plus pending. Nothing re-checks it
+afterwards (decision 215): a later write moves the balance like any other, and
+voiding the adjustment undoes the reconciliation. Manual brokerage accounts
+require `component: "cash"` and reconcile only cash, excluding securities and
+unvested awards; share price changes never move cash. See
 [Reconcile an account](../../how-to/reconcile-an-account/).
 
 An adjustment corrects the record, so it keeps the balance right on its date
@@ -146,35 +144,29 @@ without counting as spending or income: it goes to the one
 [balance-adjustments category](../../explanation/categories/#balance-adjustments),
 which every spending report leaves out and shows on its own line.
 
-## Recording a valuation
+## Loans
 
-A loan balance is its latest valuation. The feed records one for a
-synced account; record one yourself with `POST /accounts/{id}/valuations`, or
-from an agent with the MCP tool `record_valuation` (both write scope), giving
-the date and the value on that date.
+A loan is a ledger like any other account: its balance is its register, so a
+payment you enter, an interest charge and the lender's own rows all count, and
+the balance on any date is what the register says on that date.
 
-Only loan accounts take a valuation. Any other account is refused with a
-`422` that says where its balance comes from instead: its transactions, plus
-its latest holdings snapshot for a brokerage account. A hand-valued asset
-(type `property`) is a ledger: record a change or set its value on a date
-([Track a house or other asset](../../how-to/hand-valued-assets/)). To bring a checking,
-savings, cash or credit-card balance to a statement, see
-[Reconcile an account](../../how-to/reconcile-an-account/).
+A loan with a lender feed follows the lender, the way an asset with a bank feed
+follows its bank: after each sync its balance is the lender's figure. When the
+lender's figure differs from the register on the day of the sync, Purser posts
+the difference as one dated row labelled **Balance the lender reported**. An
+entry you make on such a loan is kept, but the row of the next sync on or after
+the entry's date brings the balance back to the lender's figure (an entry dated
+in the future counts until then); rows the lender sends import as usual,
+and the row covers whatever they and your entries leave the register short
+of. A loan with no feed counts every entry you make. These rows are filed
+against `equity.revaluation`, like an asset's change in value: never spending
+or income.
 
-`value` is in the ledger's sign by default, the way Purser stores it: positive
-for something you own, negative for money you owe. To enter a loan figure the
-way its statement prints it, add `"convention": "statement"`, and Purser
-negates it exactly as reconciliation does:
-
-| Account | On the date | You send | Purser stores |
-| --- | --- | --- | --- |
-| Loan | 250000.00 owed | `"value": "-250000.00"` | `-250000.0000` |
-| Loan | 250000.00 owed | `"value": "250000.00", "convention": "statement"` | `-250000.0000` |
-| Loan | 250000.00 owed | `"value": "250000.00"` | rejected with `422` |
-
-A positive `value` on a loan is rejected unless you say it is the statement's
-figure: recorded as given, it would turn the debt into an asset in
-net worth. The answer's `value` is always the stored figure, in ledger sign.
+To state the balance yourself, reconcile the loan to the lender's figure, with
+the amount owed as the statement prints it (positive), or record a change in
+ledger sign (negative when the amount owed grew): see
+[Reconcile an account](../../how-to/reconcile-an-account/). A wrong change is
+undone by its reversal.
 
 ## For agents
 
@@ -193,17 +185,15 @@ total across rows use `spending_summary`. In no case should you add up
 naive call cannot blow your context: `30d` is a true daily series, `90d` lands
 on every third day, `1y` on every fourteenth. Its `series`, `current`, `low`
 and `high` are the balance the account reports, by the `method` it names (a
-brokerage account's cash plus its holdings, a loan's valuations). `low` and
-`high` are computed over **every** day with activity in the window rather
-than the returned points — a transaction, and a holdings snapshot or a
-valuation for those accounts — so they stay true even when the series is
+brokerage account's cash plus its holdings). `low` and `high` are computed
+over **every** day with activity in the window rather than the returned
+points — a transaction, and a holdings snapshot for a brokerage account — so they stay true even when the series is
 sparse: a low on the 19th is reported correctly by a series that never
 contains the 19th. `movers` names the biggest movements. Full per-transaction
 resolution is behind `series_uri`, which serves exactly the window the tool
 summarized (for `all`, the whole history): up to 5000 points, oldest first,
 with `truncated` set past that. It is the postings history, like
-`/balance/series`: for a brokerage account it is the cash alone, for a loan
-its postings.
+`/balance/series`: for a brokerage account it is the cash alone.
 
 `low` and `high` are **end-of-day** balances: each day counts with the balance
 it closed at, never with a value it passed through on the way. Purser orders

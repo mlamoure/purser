@@ -33,12 +33,16 @@ import {
   SuggestionCards,
   TypeHeading,
   UncategorizedCounts,
+  UncategorizedOther,
   useAutoConfirmed,
   useBankLogins,
+  useClosedTargetRules,
+  ClosedTargetRulesList,
   useLateBills,
   useReviewSummary,
   type Sort,
 } from "../components/AttentionTypes";
+import { listedForAttention, SplitEntriesList, useSplitEntries } from "../components/register/Merge";
 
 const selectClass = "h-9 min-w-0 max-w-full rounded-md border border-border bg-card px-2 text-sm";
 
@@ -105,7 +109,7 @@ export default function NeedsAttentionPage() {
         subtitle="Problems to check, decisions to make, and optional recommendations, by type."
         actions={
           <Link to="/schedules" className="font-medium text-primary hover:underline">
-            Bills &amp; forecast
+            Bills &amp; income
           </Link>
         }
       />
@@ -256,6 +260,22 @@ function TypeBody({
     case "bank_connections":
       // A bank login is not one account's: the account filter does not apply.
       return <BankConnectionsBody nothing={nothing} />;
+    case "rules_to_closed_accounts":
+      return <ClosedTargetRulesBody nothing={nothing} />;
+    case "split_entries":
+      return <SplitEntriesBody account={account} focus={focus} nothing={nothing} />;
+    case "uncategorized_other":
+      return (
+        <BodyState query={review} what="the transactions">
+          {(data) =>
+            data.uncategorized_other.count > 0 || account ? (
+              <UncategorizedOther other={data.uncategorized_other} account={account} />
+            ) : (
+              nothing
+            )
+          }
+        </BodyState>
+      );
     case "suggestions":
       return <SuggestionCards type={type} account={account} sort={sort} focus={focus} />;
     default:
@@ -263,11 +283,42 @@ function TypeBody({
   }
 }
 
+function ClosedTargetRulesBody({ nothing }: { nothing: React.ReactNode }) {
+  const rules = useClosedTargetRules();
+  return (
+    <BodyState query={rules} what="the rules">
+      {(rows) => (rows.length ? <ClosedTargetRulesList rules={rows} /> : nothing)}
+    </BodyState>
+  );
+}
+
 function BankConnectionsBody({ nothing }: { nothing: React.ReactNode }) {
   const logins = useBankLogins();
   return (
     <BodyState query={logins} what="the bank connections">
       {(rows) => (rows.length ? <BankConnectionsList logins={rows} /> : nothing)}
+    </BodyState>
+  );
+}
+
+/** Split entries to merge (#1042): one item per destination account with
+ * bank rows that could settle its entries, or an entry waiting long. */
+function SplitEntriesBody({
+  account,
+  focus,
+  nothing,
+}: {
+  account: string;
+  focus: string | null;
+  nothing: React.ReactNode;
+}) {
+  const read = useSplitEntries(account);
+  return (
+    <BodyState query={read} what="the split entries">
+      {(groups) => {
+        const listed = listedForAttention(groups);
+        return listed.length ? <SplitEntriesList groups={listed} focus={focus} /> : nothing;
+      }}
     </BodyState>
   );
 }

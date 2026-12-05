@@ -1,6 +1,6 @@
 ---
 title: Split a transaction
-description: Spread one bank row over categories and accounts the way Quicken does — a paycheck's gross pay, taxes, benefits and 401(k) contributions — back account lines with their own downloaded rows, and remove a split.
+description: Spread one bank row over categories and accounts the way Quicken does — a paycheck's gross pay, taxes, benefits and 401(k) contributions — settle account lines with their own downloaded rows, merge one contribution with several paychecks, and remove a split.
 ---
 
 A **split** spreads one bank row over several **lines**. Each line is a
@@ -30,7 +30,7 @@ A line is `{category, amount, memo, backing_ids}`:
   may be zero.
 - `memo` is optional text for the line, up to 500 characters.
 - `backing_ids` (account lines only, at most 50 across the split) — see
-  [Back an account line](#back-an-account-line).
+  [Settle an account line](#settle-an-account-line).
 
 A paycheck that deposited `2500.00` into checking:
 
@@ -41,8 +41,9 @@ A paycheck that deposited `2500.00` into checking:
 | `[assets.retirement_401k]` | `-600.00` |
 | **Total** (the deposit) | `2500.00` |
 
-Checking keeps `+2500.00`; the 401(k) account shows `+600.00`; spending
-reports count `900.00` of taxes and `4000.00` of salary.
+Checking keeps `+2500.00`; the 401(k) account shows `+600.00` at once (the
+line is a **split entry** there); spending reports count `900.00` of taxes
+and `4000.00` of salary.
 
 ## Split in the app
 
@@ -50,10 +51,20 @@ In an account register, choose **Split…** from a row's more-actions menu
 (**⋯**); a row that is already split opens from its **Split** button. Pick a category or an
 account for each line (accounts are in the picker's Transfers group), type
 its amount and an optional memo, and add or remove lines. **Left to assign**
-shows how much of the row is not on a line yet; **Save split** stays disabled until
-it reaches zero, and **Put the rest on Uncategorized** adds what is left as a
+shows how much of the row is not on a line yet; **Save split** stays switched off until
+it reaches zero (hovering it, or moving to it with Tab, says why), and **Put the rest on Uncategorized** adds what is left as a
 line on the uncategorized placeholder, so you can finish it later. A split
-row shows **Split (n)** in the category column; clicking it opens the editor
+row reads as its main line and the number of other lines in the category
+column, for example **Salary & wages +2** or **To Example Savings +1**: the
+main line is the largest line running the row's way (the largest positive
+line on a deposit, the largest negative one on a payment). Hovering it (or
+moving to it with Tab) shows a card with every line, grouped as **Income**,
+**Expenses** and **Transfers** with each group's subtotal (a split whose lines
+are all of one kind shows each line's share instead), and the total, which is
+the bank amount: **Deposited to** or **Paid from** the account. An account line
+whose own bank row has not arrived yet says **Waiting for its bank row**. In
+the register of an account one of its lines books to, the row reads **Split
+from** the account it splits, and its card marks that account's line. Clicking it opens the editor
 again, where **Remove split** turns it back into an ordinary row after you
 confirm (**Keep split** or Escape leaves it as it is).
 
@@ -63,7 +74,9 @@ confirm (**Keep split** or Escape leaves it as it is).
 | --- | --- |
 | REST | `PUT /transactions/{id}/split` with `{"lines": [...], "dry_run": false}` |
 | REST | `DELETE /transactions/{id}/split?category=...` removes it |
-| REST | `GET /transactions/{id}/split/candidates?account=...&amount=...` lists backing rows |
+| REST | `GET /transactions/{id}/split/candidates?account=...&amount=...` lists rows that could settle an account line |
+| REST | `POST /merges`, `DELETE /merges/{id}`, `POST /merges/keep`, `GET /merges` (split entries and the rows that settle them) |
+| MCP | `merge_split_entries`, `unmerge`, `keep_split_entries` |
 | MCP | `split_transaction(transaction_id, lines, dry_run)` and `unsplit_transaction(transaction_id, category, dry_run)` |
 
 Both need the `write` scope, and both are recorded in the audit log and
@@ -94,129 +107,113 @@ MCP `get_transaction` lists a split's lines in the shape `split_transaction`
 takes, so an agent can start an edit from it; `search_transactions` rows
 carry `split` (the line count) instead of `category`.
 
-## Back an account line
+## Settle an account line
 
-Your 401(k) feed sends its own row for the contribution. If the split's
-`[401k]` line and that row both counted, the 401(k) account would show the
-money twice. **Backing** the line with the row merges the row into the split,
-the way a confirmed transfer merges its two bank rows: the money counts once,
-and the split now carries the bank's row.
+Your 401(k) feed sends its own row for the contribution. Until it arrives,
+the split's `[401k]` line is a **split entry**: the 401(k) account counts it
+from the paycheck's date, like any transaction you enter. When the feed's
+row arrives it **settles** the entry: the row becomes the record in the
+401(k) register, on the bank's date and for the bank's amount, listing what
+it covers ("covers: Payroll 05-29 600.00"), and the entry leaves that
+register. The money counts once, the paycheck's split, its income and its
+taxes do not change, and net worth stays smooth between the paycheck's date
+and the bank's (Purser counts the money in transit).
 
-- Name the rows in the line's `backing_ids`. Several rows may back one line —
-  some 401(k) feeds send one row per fund — and their amounts must add up to
-  the line's amount on that account (the line's amount with the sign
-  flipped: a `-600.00` line backs with rows totalling `+600.00`).
-- A backing row is a single downloaded or imported row on that account — not
-  a transfer, not a split, not one that pays a scheduled bill or settles a
-  transaction you entered by hand (unmatch it first). The same rule decides
-  which rows the candidates list shows, which rows a suggestion offers and
-  which the sync attaches on its own.
-- On an account with a [starting balance](../../how-to/starting-balance/),
-  a row can back the line only when the starting balance can follow it: the
-  split and the row both dated before the day it starts from, or both on or
-  after it with the split made after the starting balance was set.
-  Otherwise backing would leave the account off the bank's balance by the
-  line's amount, so such a row is not offered or attached, and naming it is
-  refused. To back the line anyway, remove the starting balance, back the
-  line, then set the starting balance again (it then counts the ledger as
-  it is). This mostly concerns an account whose history in Purser starts
-  within days of the split, such as a newly opened 401(k).
-- The candidates endpoint, and the editor's checkboxes, list the eligible
-  rows within 7 days of the split row, nearest amount first; rows already
-  backing the split come first. `split_transaction` lists exact-amount
-  candidates for each unbacked account line in its result.
-- A line can stay unbacked: its leg is then Purser's own, like a transfer
-  you entered by hand, until that account's row arrives (see
-  [When the other account's row arrives](#when-the-other-accounts-row-arrives)).
-- A pending row may back a line (some feeds send contributions as pending
-  rows that never post). If the bank later posts it as a new row, that row
-  takes the pending's place in the split at the next sync, so it still
-  counts once.
-
-## When the other account's row arrives
-
-You often split a paycheck before the 401(k) feed has delivered the
-contribution. When the contribution arrives days later, Purser recognises it
-as the other side of the waiting `[401k]` line and offers to **attach** it:
-the row is merged into the split, exactly as if you had named it in
-`backing_ids`. The split itself is not rewritten (it keeps its id and gains no
-correction), and the 401(k) account counts the money once.
-
-- **A card, one click.** By default every such row is a **split_backing**
-  card in
-  [Needs attention](../../how-to/suggestions/), under **Possible transfers**:
-  the one row of exactly the line's amount within 7 days of the split, two
-  rows that both fit, one row that fits two lines, a row that could also be
-  a transfer, or a day's rows from one sync that together add up to the line
-  exactly (a feed that sends one row per fund). Only splits you or your
-  agent made in the last 30 days are considered; a split a QIF import
-  brought in never is.
-  **Attach to the split** attaches the rows; **Not this one** is remembered.
-  To pick a different row, edit the split and change the line's backing.
-  A row that only partly covers the line never backs it: change the line's
-  amount instead.
-- **On its own, if you turn it on.** **Settings -> General -> Split lines**
-  (`split_backing_auto_attach`, off by default) lets the sync attach a row
-  without asking when it is certain: posted (not pending), the only row of
-  exactly the line's amount within 7 days, fitting no other waiting line,
-  not possibly one side of a transfer, and with no other paycheck from the
-  same payer nearer to it than the split (weekly pay whose earlier line still
-  waits). It is off because a wrong attach leaves every balance right, so
-  nothing would flag it. When it is on, the sync attaches the row before
-  the brokerage balance check runs, so no balance adjustment is posted for
-  it, and for 7 days each sync checks whether the row turned out to be one
-  side of a transfer (its other side arrived later): if so it is detached,
-  exactly as it was, and offered as a card instead (`whats_new`
-  `splits_unattached`); that row is then never attached on its own again.
-- **Brokerage balance check.** While a card offers a row on a brokerage whose
-  cash Purser keeps in step with the broker's balance, that check leaves the
-  row's amount alone until you answer, instead of posting an adjustment it
-  would take back once you attach the row; anything else the check finds is
-  still adjusted.
-- **Seeing what happened.** In the split editor each account line says
-  whether it is **waiting for a row**, **backed by** a row you chose, or
-  **backed automatically** on a date. With automatic attach on, what was
-  attached in the last 7 days is listed under **Done for you** with **Undo**,
-  and MCP `whats_new` reports it as `splits_backed`. A split whose account line still has no row a week
-  after its date shows **no matching row yet** in the register (only for
-  accounts connected to a bank feed: a line on an account with no feed is
-  Purser's own by design).
-- **Undo.** **Undo** (or **Detach** in the editor, or the same split saved
-  with the row taken out of `backing_ids`) brings the row back exactly as it
-  was, pending or posted, and Purser remembers it: that row is never
-  attached to that line again automatically, even after the account's rows
-  are purged and synced again; **Not this one** said of a pending row holds
-  for the posted row the bank replaces it with. Saving a split whose lines are unchanged and
-  whose backing alone differs attaches or detaches those rows without
-  writing a correction, over REST and MCP alike.
-- **Known: a row dated before the split.** On a brokerage whose cash Purser
-  keeps in step with the broker's balance, a contribution dated a day or two
-  before the paycheck it belongs to moves to the paycheck's date when it is
-  attached, so if the broker's balance date falls between the two, one sync
-  posts a balance adjustment and a later one takes it back. The same happens
-  without attaching.
+- **One row for one entry** (every paycheck) is matched by Purser on its
+  own when it is certain: the row is posted, exactly the line's amount,
+  dated from 7 days before to 14 days after the paycheck, no other
+  paycheck's line could take it (for identical paychecks from one payer the
+  oldest waiting line takes the earliest row), it could not be one side of
+  a transfer, and you never said "not this one". It is listed under
+  **Done for you** with **Undo** for 7 days. Anything less certain — two
+  rows that fit, a pending row, a row another payer's line could take, a
+  possible transfer — is a **split_backing** card in
+  [Needs attention](../../how-to/suggestions/), under Possible transfers:
+  **Match to the split entry** settles it, **Not this one** is remembered
+  (also after the account's rows are purged and synced again, and for the
+  posted row that replaces a pending one). A feed that sends one row per
+  fund: a day's rows from one sync that together add up to the line exactly
+  are one card.
+- **One row for several entries** — a regular paycheck and a bonus check
+  paid the same day, and the plan sends one contribution for both — is
+  never guessed: regular contributions repeat the same figure, so amount
+  guessing would pair the wrong checks. Needs attention's **Split entries to
+  merge** lists, per account, the waiting entries and the rows side by side;
+  tick the entries the row covers and the row, **Preview**, then **Merge**
+  (also **Merge…** in the account's register, `POST /merges` with
+  `dry_run`, or MCP `merge_split_entries`). The entries and the rows must
+  add up to exactly the same amount; a rounding difference stays an explicit
+  line on the split. Several rows (one per fund) may settle several entries
+  together; the record shows on the latest row's date.
+- **Naming the rows yourself.** A line's `backing_ids` in a split write
+  settle it with those rows (their amounts must add up to the line's amount
+  with the sign flipped: a `-600.00` line takes rows totalling `+600.00`).
+  A settling row is a single downloaded or imported row on that account —
+  not a transfer, not a split, not one that pays a scheduled bill or
+  settles a transaction you entered by hand (unmatch it first). The
+  candidates endpoint and the editor list the eligible rows near the split,
+  nearest amount first; `split_transaction` lists exact-amount candidates
+  for each waiting line in its result.
+- **Undo.** **Unmerge** on the record (`DELETE /merges/{id}`, MCP
+  `unmerge`) gives the row its category back and the entries wait again,
+  exactly as before. An automatic match you undo is never made again on its
+  own. While a merge stands, its split keeps its lines (unmerge to change
+  or remove them). The record keeps the bank’s text. Purser moves its category
+  posting to split clearing and restores the previous category on Unmerge.
+  Unmerge first to void either row. You can reconcile the destination on any date,
+  including between the paycheck and the bank deposit.
+- **A row that never comes.** Some plans never report the contribution. An
+  entry still waiting after 21 days shows in Needs attention with **Keep**
+  ("the feed won't send this row", `POST /merges/keep`, MCP
+  `keep_split_entries`): it stops waiting and nothing changes in the
+  balances. An account with no feed (an FSA you track yourself) never waits: the
+  entry is simply its transaction.
+- **Pending rows.** A pending row may settle an entry. When the bank posts
+  it, the posted row takes its place; if it posts for another amount, or
+  disappears, the merge is undone, the entry waits again, and Needs
+  attention says so.
+- **Brokerage balance check.** On a brokerage whose cash Purser keeps in
+  step with the broker's balance, waiting entries are held back from that
+  check until their row settles them (or you keep them), so a plan feed
+  that posts a week or more after the paycheck no longer books an
+  adjustment and then takes it back. The checking and savings balance check
+  names waiting entries instead of reporting drift.
+- **Before the account's starting figure.** A paycheck split written after
+  the fact can put an entry on a date before the account's
+  [starting balance](../../how-to/starting-balance/) starts: that money is already in it, so the starting figure
+  gives way at once and the register shows the entry **covered by the
+  starting balance**.
 
 ## Remove a split
 
 **Remove split** in the editor, `DELETE /transactions/{id}/split` or MCP
 `unsplit_transaction` turns the row back into one category — the one you
-give, else the uncategorized placeholder — and brings back every row that
-backed an account line exactly as it was, pending or posted. A bank row that
-comes back with no category [needs review](../../how-to/review-new-transactions/)
-again, as any bank row with no category does. A split that carries backing
-rows cannot be voided directly; remove the split first.
+give, else the uncategorized placeholder. A split whose account line a row
+settles is unmerged first. A row that comes back with no category
+[needs review](../../how-to/review-new-transactions/) again, as any bank row
+with no category does.
 
 ## Split like last time
 
-When a new bank row arrives from a payee whose last split on that account
-you (or your agent) made, Purser puts a **split** card in the
-[suggestions inbox](../../how-to/suggestions/): the same lines, with the
-amount difference on the largest category line, and an account line backed
+When a new bank row arrives from a payee you (or your agent) split on that
+account before, for a similar amount, Purser puts a **split** card in the
+[suggestions inbox](../../how-to/suggestions/). It copies the split whose
+amount is closest to the new row's (the newest on a tie), and only when the
+two amounts are within a quarter of each other: a paycheck that moves a
+little gets the card, a bonus or a reimbursement from the same employer does
+not. The card has the same lines, with the
+amount difference on the largest category line, and an account line settled
 by the one row on that account that exactly matches it, when there is
 exactly one. **Split like this** applies it; **Edit…** opens the editor prefilled and
 saves through the card; reject remembers your answer for that row, or for
-the payee on that account. A payee includes every name a
+the payee on that account. The row itself carries a **Split like last
+time?** tag in its register, which opens the same card in place. A payee includes every name a
 [rename rule](../../how-to/rules/#renaming-consolidates-history-not-just-new-rows) merged into it, so a payroll your bank
 words several ways counts as one payee, for the card and for a rejection. A
 card is never applied on its own, and a split a QIF import brought in never
 starts one.
+
+For a paycheck that comes every month, give its
+[schedule split lines](../../how-to/schedules-and-bills/#split-lines)
+instead: each bank row the schedule settles is then split on its own, and a
+row whose schedule asks gets this same card with the schedule's lines.

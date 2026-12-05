@@ -839,18 +839,18 @@ def test_the_categorize_pass_skips_a_row_another_writer_holds(
     Bills()  # the account, its categories and a person's token
     with _session() as session:
         ledger.ensure_category_path(session, categorize.UNCATEGORIZED_EXPENSE, actor_token_id=None)
-        for _ in range(categorize.MIN_DETERMINISTIC_OCCURRENCES):
-            ledger.create_flat_transaction(
-                session,
-                account_ref=CHECKING,
-                category_ref=BILLS,
-                amount=AMOUNT,
-                date=today(),
-                payee_name="City Power",
-                requested_status=core.Status.POSTED,
-                origin=core.Origin.HUMAN,
-                token=None,
-            )
+        # One posted row of the payee: memory's answer for the next (#1134).
+        ledger.create_flat_transaction(
+            session,
+            account_ref=CHECKING,
+            category_ref=BILLS,
+            amount=AMOUNT,
+            date=today(),
+            payee_name="City Power",
+            requested_status=core.Status.POSTED,
+            origin=core.Origin.HUMAN,
+            token=None,
+        )
         row = ledger.create_flat_transaction(
             session,
             account_ref=CHECKING,
@@ -1071,7 +1071,7 @@ def test_a_proposal_left_on_a_merged_original_is_swept_by_the_next_pass(
     try:
         assert matching._lock_proposals(holder, [proposal])
         with _session() as session:
-            matching._merge_transfer_pair(
+            matching._confirm_transfer_pair(
                 session,
                 outgoing=matching._load_tx(session, outgoing),
                 incoming=matching._load_tx(session, incoming_id),

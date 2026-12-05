@@ -135,6 +135,9 @@ RETURNING o.prior
 
 # The session flag suspend_marks sets: mark_dirty is then a no-op.
 _SUSPENDED = "balances_marks_suspended"
+# The session key defer_marks sets: mark_dirty records its earliest dates
+# here instead, {networth_only: date}, and the block replays them on exit.
+_DEFERRED = "balances_marks_deferred"
 
 
 @contextmanager
@@ -151,6 +154,55 @@ def suspend_marks(session: Session) -> Iterator[None]:
         session.info[_SUSPENDED] = previous
 
 
+# The session flag defer_recompute sets: savepoint commits leave the
+# running cursor for the block's end.
+_RECOMPUTE_DEFERRED = "balances_recompute_deferred"
+
+
+@contextmanager
+def defer_recompute(session: Session) -> Iterator[None]:
+    """Recompute running balances once, at the end of the block, instead of
+    at every savepoint's release inside it (SQLAlchemy runs ``before_commit``
+    for a nested transaction too). A batch writing one savepoint per item
+    (the #1042 conversion) otherwise re-derives every balance from the
+    earliest dirty date once per item: quadratic. The block's end consumes
+    the cursor in the caller's transaction, so a session without the
+    sessionmaker's hook (a migration's) leaves no stale balances either."""
+    previous = session.info.get(_RECOMPUTE_DEFERRED, False)
+    session.info[_RECOMPUTE_DEFERRED] = True
+    try:
+        yield
+    finally:
+        session.info[_RECOMPUTE_DEFERRED] = previous
+    if not previous:
+        session.info.pop("balances_dirty", None)
+        session.flush()
+        recompute_running(session)
+
+
+@contextmanager
+def defer_marks(session: Session) -> Iterator[None]:
+    """Hold every ``mark_dirty`` of the block and make each kind once, at
+    its earliest date, when the block ends normally: for a write of many
+    rows that commits a savepoint per row (``categorize.set_categories``),
+    where every savepoint commit would otherwise recompute the stored
+    running balances from its row's date on. Nothing is lost: whatever
+    dates the block's writes mark, the earliest of each kind is replayed.
+    Not nested (an inner block would drop the outer block's dates, so it
+    is refused); a block that raises replays nothing (its transaction is
+    rolled back)."""
+    if _DEFERRED in session.info:
+        raise RuntimeError("defer_marks is already holding this session's marks")
+    session.info[_DEFERRED] = {}
+    try:
+        yield
+        held: dict[bool, date_type] = session.info.pop(_DEFERRED)
+    finally:
+        session.info.pop(_DEFERRED, None)
+    for networth_only, from_date in held.items():
+        mark_dirty(session, from_date, networth_only=networth_only)
+
+
 def mark_dirty(session: Session, from_date: date_type, *, networth_only: bool = False) -> None:
     """Record that balances at ``from_date`` (and everything after) changed.
 
@@ -158,9 +210,15 @@ def mark_dirty(session: Session, from_date: date_type, *, networth_only: bool = 
     its ``audit.record``. The UPDATE's row lock serializes concurrent
     writers. Non-networth marks also flag the session so the
     ``before_commit`` hook consumes the running cursor at commit. Inside
-    ``suspend_marks`` (a rolled-back dry run) it does nothing.
+    ``suspend_marks`` (a rolled-back dry run) it does nothing; inside
+    ``defer_marks`` it records the date, made once when that block ends.
     """
     if session.info.get(_SUSPENDED):
+        return
+    deferred = session.info.get(_DEFERRED)
+    if deferred is not None:
+        held = deferred.get(networth_only)
+        deferred[networth_only] = from_date if held is None else min(held, from_date)
         return
     if networth_only:
         session.execute(_MARK_NETWORTH, {"d": from_date})
@@ -359,7 +417,7 @@ def change_series(
     carrying its activity in would count it twice), and ``rows`` are
     :func:`change_points`. Both come from the same store, so ``opening`` plus
     every ``delta`` equals the last row's ``balance`` for every account type.
-    A holdings or valuation overlay has no per-transaction grain, so it is not
+    A holdings overlay has no per-transaction grain, so it is not
     applied here: the reported balance over time is
     ``networth.account_balance_series``."""
     rows, truncated = change_points(session, account_id, start=start, end=end, limit=limit)
@@ -433,6 +491,8 @@ def on_before_commit(session: Session) -> None:
     """Sessionmaker-level consumer (decision 38): no-op unless a writer
     marked this session dirty; then flush + recompute inside the committing
     transaction. Kept tiny — the work lives in :func:`recompute_running`."""
+    if session.info.get(_RECOMPUTE_DEFERRED):
+        return
     if not session.info.pop("balances_dirty", False):
         return
     session.flush()

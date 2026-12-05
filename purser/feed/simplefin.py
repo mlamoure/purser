@@ -24,7 +24,12 @@ BRIDGE_MAX_FETCHES_PER_DAY = 24  # Bridge allows <=24 requests/day
 
 
 class SimpleFinError(Exception):
-    pass
+    """A SimpleFIN request failed or was refused; ``status`` is the HTTP
+    status when the server answered."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def decode_setup_token(setup_token: str) -> str:
@@ -40,6 +45,9 @@ def decode_setup_token(setup_token: str) -> str:
 
 def claim_access_url(setup_token: str, *, client: httpx.Client | None = None) -> str:
     """Exchange the one-time setup token for the access URL."""
+    from purser import inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
     claim_url = decode_setup_token(setup_token)
     try:
         with nullcontext(client) if client is not None else httpx.Client(timeout=30) as http:
@@ -83,6 +91,9 @@ def fetch_accounts(
     ``accounts`` narrows the fetch via the protocol's repeatable ``account``
     param (external ids). Advisory: a bridge may ignore it and return every
     account — callers must not rely on the payload being filtered."""
+    from purser import inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
     params: list[tuple[str, str]] = [("version", str(version))]
     if start is not None:
         params.append(("start-date", str(_utc_midnight(start))))
@@ -101,7 +112,9 @@ def fetch_accounts(
         # access URL — report the exception type only, never str(exc).
         raise SimpleFinError(f"accounts fetch failed: {type(exc).__name__}") from exc
     if resp.status_code != 200:
-        raise SimpleFinError(f"accounts fetch failed with HTTP {resp.status_code}")
+        raise SimpleFinError(
+            f"accounts fetch failed with HTTP {resp.status_code}", status=resp.status_code
+        )
     try:
         payload: dict[str, Any] = resp.json()
     except ValueError as exc:

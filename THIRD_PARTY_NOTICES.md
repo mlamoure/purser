@@ -18,7 +18,7 @@ HTML comment.
 
 | Licence | Components |
 | --- | --- |
-| MIT | 113 |
+| MIT | 115 |
 | BSD-3-Clause | 15 |
 | Apache-2.0 | 14 |
 | ISC | 6 |
@@ -163,37 +163,39 @@ because the lockfile marks them as production dependencies.
 | @modelcontextprotocol/client | 2.4.0 | Apache-2.0 | https://github.com/modelcontextprotocol/typescript-sdk |
 | @modelcontextprotocol/core | 2.4.0 | Apache-2.0 | https://github.com/modelcontextprotocol/typescript-sdk |
 | @modelcontextprotocol/ext-apps | 2.0.4 | MIT | https://github.com/modelcontextprotocol/ext-apps |
-| @radix-ui/primitive | 1.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-arrow | 1.1.17 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-collection | 1.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-compose-refs | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-context | 1.3.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-direction | 1.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-dismissable-layer | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-dropdown-menu | 2.2.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-focus-guards | 1.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-focus-scope | 1.3.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-id | 1.1.4 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-menu | 2.2.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-popover | 1.3.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-popper | 1.4.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-portal | 1.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-presence | 1.1.11 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-primitive | 2.2.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-roving-focus | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-slot | 1.5.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-callback-ref | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-controllable-state | 1.3.0 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-effect-event | 0.0.5 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-is-hydrated | 0.1.3 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-layout-effect | 1.1.4 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-rect | 1.1.4 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/react-use-size | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
-| @radix-ui/rect | 1.1.3 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/env-check | 0.0.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/primitive | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-arrow | 1.1.18 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-collection | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-compose-refs | 1.1.6 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-context | 1.3.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-direction | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-dismissable-layer | 1.2.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-dropdown-menu | 2.2.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-focus-guards | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-focus-scope | 1.3.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-id | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-menu | 2.2.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-popover | 1.3.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-popper | 1.4.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-portal | 1.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-presence | 1.1.12 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-primitive | 2.2.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-roving-focus | 1.2.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-slot | 1.5.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-tooltip | 1.4.2 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-callback-ref | 1.1.6 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-controllable-state | 1.3.1 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-effect-event | 0.0.6 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-is-hydrated | 0.1.4 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-layout-effect | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-rect | 1.1.5 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-use-size | 1.1.6 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/react-visually-hidden | 1.2.14 | MIT | https://github.com/radix-ui/primitives |
+| @radix-ui/rect | 1.1.4 | MIT | https://github.com/radix-ui/primitives |
 | @standard-schema/spec | 1.1.0 | MIT | https://github.com/standard-schema/standard-schema |
 | @tanstack/query-core | 5.108.4 | MIT | https://github.com/TanStack/query |
 | @tanstack/react-query | 5.108.4 | MIT | https://github.com/TanStack/query |
-| aria-hidden | 1.2.6 | MIT | https://github.com/theKashey/aria-hidden |
 | class-variance-authority | 0.7.1 | Apache-2.0 | https://github.com/joe-bell/cva |
 | clsx | 2.1.1 | MIT | https://github.com/lukeed/clsx |
 | cookie | 1.1.1 | MIT | https://github.com/jshttp/cookie |
@@ -204,7 +206,7 @@ because the lockfile marks them as production dependencies.
 | get-nonce | 1.0.1 | MIT | https://github.com/theKashey/get-nonce |
 | isexe | 2.0.0 | ISC | https://github.com/isaacs/isexe |
 | jose | 6.2.18 | MIT | https://github.com/panva/jose |
-| lucide-react | 1.82.0 | ISC | https://github.com/lucide-icons/lucide |
+| lucide-react | 1.87.0 | ISC | https://github.com/lucide-icons/lucide |
 | openapi-fetch | 0.17.0 | MIT | https://github.com/openapi-ts/openapi-typescript |
 | openapi-typescript-helpers | 0.1.0 | MIT | https://github.com/openapi-ts/openapi-typescript |
 | path-key | 3.1.1 | MIT | https://github.com/sindresorhus/path-key |
@@ -220,7 +222,7 @@ because the lockfile marks them as production dependencies.
 | set-cookie-parser | 2.7.3 | MIT | https://github.com/nfriedly/set-cookie-parser |
 | shebang-command | 2.0.0 | MIT | https://github.com/kevva/shebang-command |
 | shebang-regex | 3.0.0 | MIT | https://github.com/sindresorhus/shebang-regex |
-| tailwind-merge | 3.7.1 | MIT | https://github.com/dcastil/tailwind-merge |
+| tailwind-merge | 3.7.3 | MIT | https://github.com/dcastil/tailwind-merge |
 | tailwindcss | 4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
 | tslib | 2.9.1 | 0BSD | https://github.com/Microsoft/tslib |
 | use-callback-ref | 1.3.3 | MIT | https://github.com/theKashey/use-callback-ref/ |
@@ -235,12 +237,12 @@ Client-side code emitted into the static docs site (`docs/dist`). The rest of
 
 | Package | Version | Licence | Source |
 | --- | --- | --- | --- |
-| @astrojs/starlight | 0.43.1 | MIT | https://github.com/withastro/starlight |
+| @astrojs/starlight | 0.43.2 | MIT | https://github.com/withastro/starlight |
 | @expressive-code/core | 0.44.4 | MIT | https://github.com/expressive-code/expressive-code |
 | @expressive-code/plugin-frames | 0.44.4 | MIT | https://github.com/expressive-code/expressive-code |
 | @expressive-code/plugin-text-markers | 0.44.4 | MIT | https://github.com/expressive-code/expressive-code |
 | @pagefind/default-ui | 1.6.0 | MIT | https://github.com/Pagefind/pagefind |
-| astro | 7.4.13 | MIT | https://github.com/withastro/astro |
+| astro | 7.4.14 | MIT | https://github.com/withastro/astro |
 | astro-expressive-code | 0.44.4 | MIT | https://github.com/expressive-code/expressive-code |
 | pagefind | 1.6.0 | MIT | https://github.com/Pagefind/pagefind |
 
@@ -282,7 +284,7 @@ These packages publish no licence file in the artifact Purser installs:
 Their licence is the one in the tables above; the full text with its copyright
 lines is in the upstream source repository linked there.
 
-### @astrojs/starlight 0.43.1 (LICENSE)
+### @astrojs/starlight 0.43.2 (LICENSE)
 
 ```text
 MIT License
@@ -684,9 +686,9 @@ CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
 ```
 
-### @radix-ui/primitive 1.2.0 (LICENSE)
+### @radix-ui/env-check 0.0.2 (LICENSE)
 
-Also: @radix-ui/react-arrow 1.1.17 (LICENSE); @radix-ui/react-collection 1.2.0 (LICENSE); @radix-ui/react-compose-refs 1.1.5 (LICENSE); @radix-ui/react-context 1.3.0 (LICENSE); @radix-ui/react-direction 1.2.0 (LICENSE); @radix-ui/react-dismissable-layer 1.2.1 (LICENSE); @radix-ui/react-dropdown-menu 2.2.1 (LICENSE); @radix-ui/react-focus-guards 1.2.0 (LICENSE); @radix-ui/react-focus-scope 1.3.1 (LICENSE); @radix-ui/react-id 1.1.4 (LICENSE); @radix-ui/react-menu 2.2.1 (LICENSE); @radix-ui/react-popover 1.3.1 (LICENSE); @radix-ui/react-popper 1.4.0 (LICENSE); @radix-ui/react-portal 1.2.0 (LICENSE); @radix-ui/react-presence 1.1.11 (LICENSE); @radix-ui/react-primitive 2.2.0 (LICENSE); @radix-ui/react-roving-focus 1.2.1 (LICENSE); @radix-ui/react-slot 1.5.0 (LICENSE); @radix-ui/react-use-callback-ref 1.1.5 (LICENSE); @radix-ui/react-use-controllable-state 1.3.0 (LICENSE); @radix-ui/react-use-effect-event 0.0.5 (LICENSE); @radix-ui/react-use-is-hydrated 0.1.3 (LICENSE); @radix-ui/react-use-layout-effect 1.1.4 (LICENSE); @radix-ui/react-use-rect 1.1.4 (LICENSE); @radix-ui/react-use-size 1.1.5 (LICENSE); @radix-ui/rect 1.1.3 (LICENSE).
+Also: @radix-ui/primitive 1.2.1 (LICENSE); @radix-ui/react-arrow 1.1.18 (LICENSE); @radix-ui/react-collection 1.2.1 (LICENSE); @radix-ui/react-compose-refs 1.1.6 (LICENSE); @radix-ui/react-context 1.3.1 (LICENSE); @radix-ui/react-direction 1.2.1 (LICENSE); @radix-ui/react-dismissable-layer 1.2.2 (LICENSE); @radix-ui/react-dropdown-menu 2.2.2 (LICENSE); @radix-ui/react-focus-guards 1.2.1 (LICENSE); @radix-ui/react-focus-scope 1.3.2 (LICENSE); @radix-ui/react-id 1.1.5 (LICENSE); @radix-ui/react-menu 2.2.2 (LICENSE); @radix-ui/react-popover 1.3.2 (LICENSE); @radix-ui/react-popper 1.4.1 (LICENSE); @radix-ui/react-portal 1.2.1 (LICENSE); @radix-ui/react-presence 1.1.12 (LICENSE); @radix-ui/react-primitive 2.2.1 (LICENSE); @radix-ui/react-roving-focus 1.2.2 (LICENSE); @radix-ui/react-slot 1.5.1 (LICENSE); @radix-ui/react-tooltip 1.4.2 (LICENSE); @radix-ui/react-use-callback-ref 1.1.6 (LICENSE); @radix-ui/react-use-controllable-state 1.3.1 (LICENSE); @radix-ui/react-use-effect-event 0.0.6 (LICENSE); @radix-ui/react-use-is-hydrated 0.1.4 (LICENSE); @radix-ui/react-use-layout-effect 1.1.5 (LICENSE); @radix-ui/react-use-rect 1.1.5 (LICENSE); @radix-ui/react-use-size 1.1.6 (LICENSE); @radix-ui/react-visually-hidden 1.2.14 (LICENSE); @radix-ui/rect 1.1.4 (LICENSE).
 
 ```text
 MIT License
@@ -1144,35 +1146,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### aria-hidden 1.2.6 (LICENSE)
-
-Also: react-remove-scroll 2.7.2 (LICENSE); react-style-singleton 2.2.3 (LICENSE); use-callback-ref 1.3.3 (LICENSE); use-sidecar 1.1.3 (LICENSE).
-
-```text
-MIT License
-
-Copyright (c) 2017 Anton Korzunov
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### astro 7.4.13 (LICENSE)
+### astro 7.4.14 (LICENSE)
 
 ```text
 MIT License
@@ -3252,7 +3226,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### lucide-react 1.82.0 (LICENSE)
+### lucide-react 1.87.0 (LICENSE)
 
 ```text
 ISC License
@@ -5131,6 +5105,34 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### react-remove-scroll 2.7.2 (LICENSE)
+
+Also: react-style-singleton 2.2.3 (LICENSE); use-callback-ref 1.3.3 (LICENSE); use-sidecar 1.1.3 (LICENSE).
+
+```text
+MIT License
+
+Copyright (c) 2017 Anton Korzunov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### react-router 7.18.7 (LICENSE.md)
 
 Also: react-router-dom 7.18.7 (LICENSE.md).
@@ -5686,7 +5688,7 @@ structlog
 Copyright 2013 Hynek Schlawack and the structlog contributors
 ```
 
-### tailwind-merge 3.7.1 (LICENSE.md)
+### tailwind-merge 3.7.3 (LICENSE.md)
 
 ```text
 MIT License

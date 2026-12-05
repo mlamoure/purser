@@ -4,7 +4,8 @@
  * there are, their words and counts and which suggestion kinds each holds;
  * the items come from the reads the Dashboard card always used
  * (/suggestions, /matching/unmatched, /matching/auto-confirmed and
- * /suggestions/attached-automatically, /transactions/review-summary). The only knowledge kept here is which
+ * /suggestions/attached-automatically, /transactions/review-summary, and
+ * /merges for the split entries to merge, #1042). The only knowledge kept here is which
  * component draws which kind of item, as before. */
 
 import { useEffect, useState } from "react";
@@ -24,6 +25,7 @@ import { formatDate } from "../lib/dates";
 import { attentionPath, type AttentionType } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { EstimatedAmount } from "./EstimatedAmount";
+import { Hint } from "./Tooltip";
 import {
   confirmableInBulk,
   matchDifference,
@@ -34,6 +36,8 @@ import {
 import { Badge, Button, buttonVariants, Card, ErrorText } from "./ui";
 import { attentionCardId, linkedCardClass, useScrollToCard } from "./attentionLink";
 import { inventoryQuery } from "../pages/settings/FeedStatus";
+import { type Rule, rulesQuery } from "../pages/settings/Rules";
+import { type SplitEntries } from "./register/Merge";
 
 type Bill = components["schemas"]["UnmatchedOut"];
 type ReviewSummary = components["schemas"]["ReviewSummary"];
@@ -53,7 +57,6 @@ export type Sort = "oldest" | "confidence" | "difference";
  * server adds) still shows its type, title, help and count. */
 const CARD_KINDS: readonly string[] = [
   "match",
-  "price_change",
   "transfer_pair",
   "split",
   "schedule",
@@ -74,6 +77,9 @@ export function bodyOf(type: AttentionType):
   | "reconciliation_adjustments"
   | "agent_proposals"
   | "bank_connections"
+  | "rules_to_closed_accounts"
+  | "split_entries"
+  | "uncategorized_other"
   | "suggestions"
   | "none" {
   switch (type.key) {
@@ -85,6 +91,9 @@ export function bodyOf(type: AttentionType):
     case "reconciliation_adjustments":
     case "agent_proposals":
     case "bank_connections":
+    case "rules_to_closed_accounts":
+    case "split_entries":
+    case "uncategorized_other":
       return type.key;
   }
   return type.kinds.some((k) => CARD_KINDS.includes(k.kind)) ? "suggestions" : "none";
@@ -297,7 +306,7 @@ export function LateBillsList({ bills, focus }: { bills: Bill[]; focus: string |
 }
 
 /** What was done automatically this week: each scheduled payment a
- * schedule's auto-confirm rule settled (#705, decision 142), with its
+ * schedule's amount match settled on its own (#705, decisions 142 and 186), with its
  * difference and Send to review, and each bank row attached to the split
  * line it was the other side of (#627, decision 180), with Undo. */
 export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: string | null }) {
@@ -356,15 +365,11 @@ export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: str
                     {formatDate(r.split_date)}
                   </p>
                 </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={undo.isPending}
-                  title="Detach the row from the split line; it comes back as it was and is never attached to that line again automatically"
-                  onClick={() => undo.mutate(id)}
-                >
-                  Undo
-                </Button>
+                <Hint text="Detach the row from the split line; it comes back as it was and is never attached to that line again automatically">
+                  <Button size="sm" variant="ghost" disabled={undo.isPending} onClick={() => undo.mutate(id)}>
+                    Undo
+                  </Button>
+                </Hint>
               </li>
             );
           }
@@ -470,6 +475,96 @@ export function ReviewAccountLinks({
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Where Other uncategorized transactions' link goes: the Transactions page
+ * searched to those rows (the summary's `q`), on `account` when one is
+ * chosen. */
+export function uncategorizedOtherPath(q: string, account: string): string {
+  return `/transactions?${new URLSearchParams({ q, ...(account ? { account } : {}) })}`;
+}
+
+/** Other uncategorized transactions (#796): how many and from when, a
+ * link to them, and the recommendation's two buttons. One recommendation,
+ * whatever the number. The summary's count covers every account, so with
+ * an account chosen only the link, narrowed to it, is shown. Snooze 30d and
+ * Don't show this again hide the recommendation only (the count stays on
+ * GET /transactions/review-summary); the answer replaces the buttons with
+ * what was done and an Undo, the web's one way to show it again. */
+export function UncategorizedOther({
+  other,
+  account,
+}: {
+  other: ReviewSummary["uncategorized_other"];
+  account: string;
+}) {
+  // What the last button did: the page keeps a section it has shown, and its
+  // body reads review-summary, whose count stays, so the answer is said here.
+  const [done, setDone] = useState<components["schemas"]["DismissOut"] | null>(null);
+  const dismiss = useMutation({
+    mutationFn: async (decision: "snooze" | "never" | "restore") => {
+      const { data, error } = await api.POST("/attention/dismiss", {
+        body: { kind: "uncategorized_other", decision },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data!;
+    },
+    onSuccess: (out) => setDone(out.hidden ? out : null),
+  });
+  return (
+    <div className="space-y-2">
+      <p className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
+        {!account && (
+          <span>
+            <span className="font-medium">{other.count}</span>{" "}
+            {other.count === 1 ? "transaction" : "transactions"}, {formatDate(other.oldest_date)} to{" "}
+            {formatDate(other.newest_date)}
+          </span>
+        )}
+        <Link className="text-primary underline" to={uncategorizedOtherPath(other.q, account)}>
+          Show them
+        </Link>
+      </p>
+      {done ? (
+        <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+          <span>
+            {done.until ? `Snoozed until ${formatDate(done.until)}.` : "Hidden. It won't show here again."}
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={dismiss.isPending}
+            onClick={() => dismiss.mutate("restore")}
+          >
+            Undo
+          </Button>
+        </p>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={dismiss.isPending}
+            onClick={() => dismiss.mutate("snooze")}
+          >
+            Snooze 30d
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={dismiss.isPending}
+            onClick={() => dismiss.mutate("never")}
+          >
+            Don't show this again
+          </Button>
+        </div>
+      )}
+      {dismiss.error && <ErrorText>{dismiss.error.message}</ErrorText>}
+    </div>
   );
 }
 
@@ -740,6 +835,33 @@ export function CompactCard({
   );
 }
 
+/** Split entries to merge (#1042) as small cards: one per destination
+ * account, its two sides counted, and Review, which opens the page on that
+ * account's item (its Merge and Keep are there). */
+export function SplitEntriesCards({ groups }: { groups: SplitEntries[] }) {
+  return (
+    <CompactGrid>
+      {groups.map((g) => (
+        <CompactCard
+          key={g.account_id}
+          name={g.account_name}
+          fact={`${plural(g.entries.length, "split entry", "split entries")} · ${plural(g.rows.length, "bank row", "bank rows")}`}
+          badges={g.entries.some((e) => e.long_waiting) ? <Badge variant="amber">waiting long</Badge> : undefined}
+          action={
+            <Link
+              className={buttonLink}
+              to={attentionPath("split_entries", g.account_id)}
+              aria-label={`Review split entries: ${g.account_name}`}
+            >
+              Review
+            </Link>
+          }
+        />
+      ))}
+    </CompactGrid>
+  );
+}
+
 /** Late bills as small cards, each with its Review expectation link. */
 export function LateBillCards({ bills }: { bills: Bill[] }) {
   return (
@@ -817,74 +939,42 @@ export function SeeAllLink({ type, text }: { type: AttentionType; text: string }
 
 /* ------------------------------------------------- bank connections */
 
-type InventoryLogin = components["schemas"]["InventoryLoginOut"];
-type LoginAction = NonNullable<InventoryLogin["action"]>;
-
-/** What a login asks of the person: its `action`, or `wait` for a Plaid
- * link that has been unavailable long enough for its accounts to go stale
- * (the server's Bank connections type counts it the same way). */
-function loginAction(
-  c: components["schemas"]["InventoryConnectionOut"],
-  login: InventoryLogin,
-): LoginAction | null {
-  if (login.action) return login.action;
-  const unavailable =
-    c.provider === "plaid" &&
-    !!login.issue?.code.startsWith("gen.") &&
-    login.accounts.some((a) => a.connected && a.stale);
-  return unavailable ? "wait" : null;
-}
-
 /** The bank logins that need the person (#688), from the feed inventory:
- * each login whose `action` is set, SimpleFIN and Plaid alike. */
+ * each login whose `action` is set, SimpleFIN and Plaid alike, and a
+ * connection whose service refused Purser's own access (#1098). */
 export function useBankLogins() {
   return useQuery({
     ...inventoryQuery,
     select: (data: components["schemas"]["InventoryConnectionOut"][]) =>
-      data.flatMap((c, i) =>
-        c.logins.flatMap((login, j) => {
-          const action = loginAction(c, login);
+      data.flatMap((c, i) => [
+        ...(c.access_refused
+          ? [
+              {
+                key: `${c.connection_id ?? i}-access`,
+                institution: "SimpleFIN Bridge",
+                message: c.access_refused,
+                action: "simplefin_bridge" as const,
+              },
+            ]
+          : []),
+        ...c.logins.flatMap((login, j) => {
+          const action = login.action;
           return action
             ? [
                 {
                   key: `${c.connection_id ?? i}-${login.conn_id ?? j}`,
                   institution: login.institution ?? "Unknown bank",
-                  message:
-                    action === "check_history" ? historyMessage(login) : (login.issue?.message ?? null),
+                  message: login.issue?.message ?? null,
                   action,
                 },
               ]
             : [];
         }),
-      ),
+      ]),
   });
 }
 
 type BankLogin = NonNullable<ReturnType<typeof useBankLogins>["data"]>[number];
-
-const ACTIONABLE_WAITING = new Set(["cash_mismatch", "reconciled", "unpriced_holdings"]);
-
-/** Why a healthy Plaid link is listed (#688 slice 2): accounts whose
- * investment transactions wait for a cash figure Purser can trust, and share
- * movements that need a look. The same words as the server's. */
-export function historyMessage(login: InventoryLogin): string {
-  // Only a reason a person can act on lists the link (a standing reason is a
-  // note on the account): the server's own test.
-  const waiting = login.accounts.filter(
-    (a) => a.account && a.history_waiting && ACTIONABLE_WAITING.has(a.history_waiting),
-  ).length;
-  const review = login.accounts.reduce(
-    (n, a) => n + Object.values(a.movements_to_review ?? {}).reduce((m, k) => m + k, 0),
-    0,
-  );
-  const parts: string[] = [];
-  if (waiting)
-    parts.push(
-      `${waiting} account(s) wait for a cash figure Purser can trust before their investment transactions are imported`,
-    );
-  if (review) parts.push(`${review} share movement(s) need a look`);
-  return `${parts.join("; ")}.`;
-}
 
 /** What the person does about a login, as a link or in words. */
 function BankLoginAction({ login, compact = false }: { login: BankLogin; compact?: boolean }) {
@@ -899,18 +989,6 @@ function BankLoginAction({ login, compact = false }: { login: BankLogin; compact
       </Link>
     );
   if (login.action === "simplefin_bridge") return <span>Sign in again at SimpleFIN Bridge</span>;
-  if (login.action === "check_history")
-    return (
-      <Link
-        className={compact ? buttonLink : "text-primary underline"}
-        to="/settings/connections"
-        aria-label={`Check in Connections: ${login.institution}`}
-      >
-        Check in Connections
-      </Link>
-    );
-  if (login.action === "wait")
-    return <span>Nothing to do in Purser yet: Plaid or the institution is unavailable</span>;
   return <span>Plaid no longer has this link: link it again in Connections</span>;
 }
 
@@ -923,6 +1001,36 @@ export function BankConnectionsList({ logins }: { logins: BankLogin[] }) {
           <span className="font-medium">{l.institution}</span>
           {l.message && <span className="text-muted-foreground">{l.message}</span>}
           <BankLoginAction login={l} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Active rules whose target account is closed (#1105, decision 201): they
+ * file nothing until the account is reopened or the rule changed. */
+export function useClosedTargetRules() {
+  return useQuery({
+    ...rulesQuery,
+    select: (rules: Rule[]) => rules.filter((r) => r.state === "active" && r.target_closed),
+  });
+}
+
+/** The warning for one such rule, in the server's words (attention.py). */
+export function closedTargetMessage(rule: Rule): string {
+  const target = rule.action.replace(/^-> \[?/, "").replace(/\]$/, "");
+  return `Rule ${rule.predicate} sends rows to ${target}, which is closed: reopen the account or change the rule.`;
+}
+
+export function ClosedTargetRulesList({ rules }: { rules: Rule[] }) {
+  return (
+    <ul className="space-y-2 text-sm">
+      {rules.map((r) => (
+        <li key={r.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span>{closedTargetMessage(r)}</span>
+          <Link className="text-primary underline" to="/settings/categories/rules">
+            Rules
+          </Link>
         </li>
       ))}
     </ul>

@@ -53,9 +53,9 @@ next nightly scan uses the new floor. Clearing it (`null` over REST, `""` in
 `update_account`, **Clear** in the app) takes the account out of the scan, so
 its warnings stop. A credit card is negative when owed, so "warn me past
 4,500.00 owed" is a floor of `-4500.00`; zero warns before an overdraft.
-Floors apply to checking, savings, cash and credit-card accounts. Brokerage,
-property and loan forecasts start from a market value or a stated valuation,
-so a floor there is refused (422).
+Floors apply to checking, savings, cash and credit-card accounts. A brokerage
+forecast starts from a market value, and property and loan balances move by
+stated figures rather than cash flow, so a floor there is refused (422).
 
 ## Horizon semantics
 
@@ -80,9 +80,7 @@ twice. The forecast leaves it out, whether it is overdue or due within the
 five-day match window, and the line is exactly what confirming the match would
 give: the bank's amount, never a leftover difference. Reject the proposal and
 the instance is back on the next forecast; confirm it (in the register, or
-with `match` on the same pair) and it is settled for good. An account valued
-by a stated figure rather than its postings (a loan with a valuation)
-keeps such instances, because no bank row moves that figure.
+with `match` on the same pair) and it is settled for good.
 
 ## Where each amount comes from
 
@@ -127,8 +125,10 @@ pessimistic pass dips below the floor, the headline says which event would
 cause it: "It could dip to -125.00 on 2026-10-26 if Example Card payment
 comes in high." The `forecast.shortfall` event stays on the expected amounts,
 so a wide range never raises an alert on its own. The forecast widget and the
-Bills & forecast page chart shade the band behind the line, and an event's
-tooltip names its basis and range.
+account page's Balance card shade the band behind the forecast. The widget's
+event tooltip names its basis and range; on the page, the card under a hovered
+day says the range of that day's balance ("Could be ... to ...") and, under
+each estimated event, where its amount comes from.
 
 ## What the event list shows
 
@@ -169,6 +169,41 @@ same kind of recorded running balance in the other direction — and has the sam
 projected. Net worth over time is the whole-portfolio counterpart — see design
 section 8.
 
+## Where you see it in the Purser UI
+
+The forecast is drawn on each account's page, in its **Balance** card, as
+the continuation of the balance history: the history is the solid line up
+to a **Today** divider, and the forecast carries on from the same point as
+a dashed line that steps on the days money moves. Today's point is the
+starting balance the account header shows, so the line is continuous; the
+events due today or overdue are the step at Today.
+
+Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
+All) is how far back to look and **Forecast** (Off, 30d, 90d, 1Y) how far
+ahead. Checking, savings, cash and credit-card accounts open at 3M and 30d;
+every other account opens at 1Y with the forecast off, and a closed account
+has no forecast. Both ranges are in the page's address (`?history=6m&forecast=90`),
+so a link can open an account with its forecast on: **View forecast** beside
+each account on the **Bills & income** page opens it at 30 days.
+
+The line above the chart reads in two halves, each led by its period: the
+change over the history window, then what lies ahead, for example
+"Past 3 months +$788.12 (+18.72%) · Next 30 days: lowest $3,540.11 on
+Dec 19, 2026, then $5,940.11 by Jan 4, 2027". When the forecast drops below
+the account's minimum balance, the second half names the day it does and how
+low it goes ("Next 90 days: Below your $2,000.00 minimum from Jan 19, 2027,
+lowest $1,045.68"); with the forecast off, the first half stands alone. The
+change is the history's own, to today's balance: the forecast is not counted.
+Hover or focus it for its figures: the balance on the window's first day,
+today's balance and the change. A credit card or a loan charts what is owed
+on both sides of Today, so its line reads "most owed". On a phone or in a
+narrow window the line keeps only the forecast half, shortened, when the
+forecast is on. Selecting a day opens it in
+the register: a past day as its transactions, a day ahead as that day's
+expected rows. Under the chart,
+**Upcoming and estimate details** lists each upcoming occurrence with how
+its amount is calculated and its certainty.
+
 The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
 section 6 (schedules and forecasting). The tool contract is in the
@@ -177,7 +212,7 @@ section 6 (schedules and forecasting). The tool contract is in the
 
 ## Independent amount and date uncertainty
 
-Forecast events carry the same per-occurrence certainty the **Bills & forecast**
+Forecast events carry the same per-occurrence certainty the **Bills & income**
 page shows for a schedule's occurrences, including rule-only projected events. The Estimate badge explains whether amount,
 date or both remain estimated. Confirmed upcoming events remain scheduled until
 matched; confirmation itself does not post money. A confirmed amount has no

@@ -21,8 +21,8 @@ export const DEFAULT_CLOCK = { ledger_today: "2026-11-17", timezone: "UTC" };
 // GET /attention/summary backs the main navigation's Needs attention count
 // on every page (#750): nothing needs attention unless a test routes its own.
 // GET /categorize/status decides whether the registers and the selection
-// page offer "Ask AI" (#776): AI categorization is off unless a test routes
-// its own.
+// page offer to send rows to the AI for categorization (#776, #1046): AI
+// categorization is off unless a test routes its own.
 beforeEach(() => {
   mockApi({
     "GET /clock": ok(DEFAULT_CLOCK),

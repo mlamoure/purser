@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { apiMock, mockApi, ok } from "../../test/api";
+import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
 import { meQuery } from "../../lib/me";
 import MarketData from "./MarketData";
@@ -231,5 +231,75 @@ describe("Settings, Market data (#390, #678)", () => {
         params: { path: { symbol: "ACME" } },
       }),
     );
+  });
+
+  it("removes the prices fetched for a symbol priced by hand (#1017)", async () => {
+    mockApi({
+      "GET /config": ok(CONFIG),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /prices/symbols/{symbol}": ok({ symbol: "EXTOK", skip_providers: true, aliases: {} }),
+      "DELETE /prices/symbols/{symbol}/provider-closes": ok({
+        symbol: "EXTOK",
+        dropped: 2,
+        first: "2026-10-01",
+        last: "2026-10-02",
+        accounts_reprojected: 1,
+        feed_accounts_revalued: 0,
+        skip_providers: true,
+      }),
+    });
+    const { user } = renderMarketData(["read", "write"]);
+    await user.type(await screen.findByLabelText("Symbol"), "EXTOK");
+    // Offered only for a symbol whose prices are entered by hand.
+    expect(screen.queryByLabelText(/Also remove the prices already fetched/)).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText(/Don.t fetch prices for this symbol/));
+    await user.click(screen.getByLabelText(/Also remove the prices already fetched/));
+    await user.click(screen.getByRole("button", { name: "Save symbol" }));
+    expect(await screen.findByText("Removed 2 fetched prices of EXTOK.")).toBeInTheDocument();
+    expect(apiMock.PUT).toHaveBeenCalledWith("/prices/symbols/{symbol}", {
+      params: { path: { symbol: "EXTOK" } },
+      body: { skip_providers: true, aliases: { tiingo: "", eodhd: "" } },
+    });
+    expect(apiMock.DELETE).toHaveBeenCalledWith("/prices/symbols/{symbol}/provider-closes", {
+      params: { path: { symbol: "EXTOK" } },
+    });
+  });
+
+  it("shows the saved setting when removing the fetched prices fails", async () => {
+    let saved = false;
+    mockApi({
+      "GET /config": ok(CONFIG),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": () =>
+        ok(saved ? [{ symbol: "EXTOK", skip_providers: true, aliases: {} }] : []),
+      "PUT /prices/symbols/{symbol}": () => {
+        saved = true;
+        return ok({ symbol: "EXTOK", skip_providers: true, aliases: {} });
+      },
+      "DELETE /prices/symbols/{symbol}/provider-closes": fail(500, "store failed"),
+    });
+    const { user } = renderMarketData(["read", "write"]);
+    await user.type(await screen.findByLabelText("Symbol"), "EXTOK");
+    await user.click(screen.getByLabelText(/Don.t fetch prices for this symbol/));
+    await user.click(screen.getByLabelText(/Also remove the prices already fetched/));
+    await user.click(screen.getByRole("button", { name: "Save symbol" }));
+    expect(await screen.findByText("store failed")).toBeInTheDocument();
+    expect(await screen.findByRole("row", { name: /EXTOK/ })).toBeInTheDocument();
+  });
+
+  it("saving without the box removes nothing", async () => {
+    mockApi({
+      "GET /config": ok(CONFIG),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /prices/symbols/{symbol}": ok({ symbol: "EXTOK", skip_providers: true, aliases: {} }),
+    });
+    const { user } = renderMarketData(["read", "write"]);
+    await user.type(await screen.findByLabelText("Symbol"), "EXTOK");
+    await user.click(screen.getByLabelText(/Don.t fetch prices for this symbol/));
+    await user.click(screen.getByRole("button", { name: "Save symbol" }));
+    await waitFor(() => expect(apiMock.PUT).toHaveBeenCalled());
+    expect(apiMock.DELETE).not.toHaveBeenCalled();
   });
 });

@@ -2,8 +2,7 @@
 DESIGN §7, decision 171).
 
 ``purge-retired-rows`` (an import batch, or hand-entered rows named by id)
-and ``withdraw-reconciliation`` (a reconciliation's adjustment) both remove a
-set of ledger rows TOGETHER WITH EVERYTHING DERIVED FROM THEM, so the ledger
+removes a set of ledger rows TOGETHER WITH EVERYTHING DERIVED FROM THEM, so the ledger
 ends as if those rows had never been written. This module works out what
 that is (:func:`plan_removal`), what it would do to every account it touches,
 and what it refuses and why; then executes exactly that plan
@@ -56,7 +55,7 @@ does, has a defined outcome, never a silent loss:
 **Always refused:** a row on a closed account, a securities trade's cash or a
 row a position event names (decision 103), Purser's own entries that belong
 to another feature (a starting balance, a brokerage true-up, an asset value
-change, a reconciliation adjustment the caller does not withdraw; any leg on
+change, a reconciliation's adjustment, which is voided instead; any leg on
 an ``equity`` account the caller does not allow and no import booked itself),
 and a schedule's instance. An import's own opening balance or investment
 cash goes with it (issue #923, :func:`_import_entries`).
@@ -111,7 +110,6 @@ from purser.models import (
     Schedule,
     Suggestion,
     Transaction,
-    Valuation,
 )
 
 # Why a row is in the set.
@@ -126,10 +124,6 @@ REVERTED_TRANSFER = "reverted_transfer"
 CONVERSION_REVERSAL = "conversion_reversal"
 
 COUNTABLE = frozenset({core.Status.PENDING.value, core.Status.POSTED.value})
-BASIS_STATUSES = {
-    "posted": frozenset({core.Status.POSTED.value}),
-    "pending_inclusive": COUNTABLE,
-}
 PEOPLE = frozenset({core.Origin.HUMAN.value, core.Origin.AGENT.value})
 _MERGE_EVENTS = ("transfer.confirmed", "transfer.auto_linked")
 _CHUNK = 5000
@@ -222,7 +216,6 @@ class AccountFacts:
     is_virtual: bool
     closed: bool
     mapped: bool
-    reconciled_through: date | None
 
 
 def _accounts(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, AccountFacts]:
@@ -236,7 +229,6 @@ def _accounts(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, A
                 a.is_virtual,
                 a.closed_at is not None,
                 a.connection_id is not None,
-                a.reconciled_through,
             )
     return out
 
@@ -296,15 +288,6 @@ class StartingBalanceEffect:
 
 
 @dataclass
-class ReconciliationEffect:
-    reconciliation_id: uuid.UUID
-    as_of: date
-    basis: str
-    difference_now: Decimal
-    difference_after: Decimal
-
-
-@dataclass
 class AccountEffect:
     """What the removal does to one real account. ``change`` is the change of
     its balance over all dates (ledger sign), the starting balance's reseat
@@ -317,7 +300,6 @@ class AccountEffect:
     restored: Decimal = Decimal("0")
     earliest: date | None = None
     starting_balance: StartingBalanceEffect | None = None
-    reconciliations: list[ReconciliationEffect] = field(default_factory=list)
 
     @property
     def change(self) -> Decimal:
@@ -742,12 +724,10 @@ def plan_removal(
     session: Session,
     seeds: Collection[uuid.UUID],
     *,
-    allowed_reconciliations: Collection[uuid.UUID] = (),
     allowed_equity: Collection[uuid.UUID] = (),
 ) -> RemovalPlan:
     """Work out the removal of ``seeds`` with everything derived from them.
-    Read only. ``allowed_reconciliations`` are reconciliations the caller
-    withdraws (their adjustments may be in the set); ``allowed_equity`` are
+    Read only. ``allowed_equity`` are
     ``equity`` accounts whose legs may be removed (an asset's value change
     posts against ``equity.revaluation``)."""
     rows, kinds, roots, kept, accounts, judged = _closure(session, set(seeds))
@@ -825,13 +805,49 @@ def plan_removal(
             "bank line moved to it); select them too or leave this row: " + sample(lost)
         )
 
-    _guard(session, plan, allowed_reconciliations, allowed_equity)
-    _effects(session, plan, allowed_reconciliations)
+    # A merge (#1042) holding a row of the set: its entries or its record
+    # would outlive the delete half-settled. Unmerge it first (A8).
+    held = _merges_holding(session, ids)
+    if held:
+        plan.blocked.append(
+            f"{len(held)} merge(s) of split entries hold rows of the selection; unmerge them "
+            "first (DELETE /merges/<id>, or the unmerge tool), then run this again: " + sample(held)
+        )
+    _guard(session, plan, allowed_equity)
+    _effects(session, plan)
     plan.suggestions = _derived_suggestions(session, ids)
     rewired = {(r.row.id, "superseded_by") for r in plan.restore if not r.in_place}
     plan.unlinked = [p for p in outside_links(session, ids) if p not in rewired]
     plan.delete_counts = delete_preview(session, sorted(ids))
     return plan
+
+
+def _merges_holding(session: Session, ids: Collection[uuid.UUID]) -> list[uuid.UUID]:
+    """The live merges whose split or record row has a correction chain in
+    ``ids`` (#1042)."""
+    from purser import lineage
+    from purser.models import Merge, MergeEntry, MergeRow
+
+    if not ids:
+        return []
+    roots = set(lineage.correction_roots(session, list(ids)).values())
+    found: set[uuid.UUID] = set()
+    for chunk in _chunks(roots):
+        found |= set(
+            session.execute(
+                select(Merge.id)
+                .join(MergeEntry, MergeEntry.merge_id == Merge.id)
+                .where(Merge.unmerged_at.is_(None), MergeEntry.split_root.in_(chunk))
+            ).scalars()
+        )
+        found |= set(
+            session.execute(
+                select(Merge.id)
+                .join(MergeRow, MergeRow.merge_id == Merge.id)
+                .where(Merge.unmerged_at.is_(None), MergeRow.row_root.in_(chunk))
+            ).scalars()
+        )
+    return sorted(found)
 
 
 def outside_links(session: Session, ids: Collection[uuid.UUID]) -> list[tuple[uuid.UUID, str]]:
@@ -903,7 +919,6 @@ def _import_entries(plan: RemovalPlan) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
 def _guard(
     session: Session,
     plan: RemovalPlan,
-    allowed_reconciliations: Collection[uuid.UUID],
     allowed_equity: Collection[uuid.UUID],
 ) -> None:
     ids = set(plan.rows)
@@ -922,7 +937,15 @@ def _guard(
         i: {
             plan.accounts[a].path
             for a, _ in r.legs
-            if plan.accounts[a].type == "equity" and a not in set(allowed_equity)
+            if plan.accounts[a].type == "equity"
+            and a not in set(allowed_equity)
+            # A split's merge and unmerge (#1042) leave its correction chain
+            # legs on equity.split_clearing that net to zero once the merge
+            # is undone (a live one is refused above).
+            and not (
+                r.split_account_id is not None
+                and plan.accounts[a].path == ledger_service.SPLIT_CLEARING_PATH
+            )
         }
         for i, r in plan.rows.items()
         if i not in own
@@ -944,21 +967,13 @@ def _guard(
             "the trade first (POST /position-events/<id>/reverse), which frees the row: "
             + sample(sorted(set(trade) | named))
         )
-    adjustments = {
-        tx_id: rec_id
-        for chunk in _chunks(ids)
-        for rec_id, tx_id in session.execute(
-            select(AccountReconciliation.id, AccountReconciliation.adjustment_tx_id).where(
-                AccountReconciliation.adjustment_tx_id.in_(chunk)
-            )
-        )
-        if tx_id is not None
-    }
-    foreign = sorted(t for t, r in adjustments.items() if r not in set(allowed_reconciliations))
-    if foreign:
+    adjustments = sorted(_existing(session, AccountReconciliation.adjustment_tx_id, ids))
+    if adjustments:
+        # Decision 215: a reconciliation's entry is undone by voiding it (an
+        # asset's or a loan's value change by reversing it), never purged.
         plan.blocked.append(
-            f"{len(foreign)} selected row(s) are a reconciliation's adjustment; withdraw the "
-            "reconciliation instead (purser admin withdraw-reconciliation): " + sample(foreign)
+            f"{len(adjustments)} selected row(s) are a reconciliation's adjustment; void it "
+            "instead (a property's or a loan's value change: reverse it): " + sample(adjustments)
         )
     system = (
         _existing(session, AccountStartingBalance.transaction_id, ids)
@@ -989,7 +1004,7 @@ def _existing(session: Session, column: Any, ids: Collection[uuid.UUID]) -> set[
 
 
 # --------------------------------------------------------------------------
-# Effects on each account: balance, starting balance, reconciliations
+# Effects on each account: balance and starting balance
 # --------------------------------------------------------------------------
 
 
@@ -1000,7 +1015,7 @@ def _heads(plan: RemovalPlan) -> list[Row]:
     return [r for r in plan.rows.values() if r.id not in reversed_ids]
 
 
-def _effects(session: Session, plan: RemovalPlan, withdrawn: Collection[uuid.UUID]) -> None:
+def _effects(session: Session, plan: RemovalPlan) -> None:
     heads = _heads(plan)
     effects: dict[uuid.UUID, AccountEffect] = {}
 
@@ -1079,47 +1094,6 @@ def _effects(session: Session, plan: RemovalPlan, withdrawn: Collection[uuid.UUI
             date_before=entry.date if entry is not None else None,
             date_after=first - timedelta(days=1),
             horizon=sb.horizon,
-        )
-
-    # Reconciliations whose checked balance this moves.
-    withdrawn_ids = set(withdrawn)
-    recs = session.execute(
-        select(AccountReconciliation)
-        .where(AccountReconciliation.account_id.in_(list(effects)))
-        .order_by(AccountReconciliation.account_id, AccountReconciliation.as_of)
-    ).scalars()
-    from purser import reconciliation
-
-    candidates_ = [r for r in recs if r.id not in withdrawn_ids]
-    checks = reconciliation.check(session, candidates_)
-    for rec in candidates_:
-        e = effects[rec.account_id]
-        statuses = BASIS_STATUSES[rec.basis]
-        delta = Decimal("0")
-        for row in heads:
-            if row.status in statuses and row.date <= rec.as_of:
-                delta -= sum((a for acct, a in row.legs if acct == rec.account_id), Decimal("0"))
-        for r in plan.restore:
-            if r.status in statuses and r.row.date <= rec.as_of:
-                delta += sum((a for acct, a in r.row.legs if acct == rec.account_id), Decimal("0"))
-        sb_effect = e.starting_balance
-        if sb_effect is not None:
-            if sb_effect.date_after <= rec.as_of:
-                delta += sb_effect.amount_after
-            if sb_effect.date_before is not None and sb_effect.date_before <= rec.as_of:
-                delta -= sb_effect.amount_before
-        delta = core.quantize(delta)
-        if delta == 0:
-            continue  # this claim reads exactly as before
-        now = checks[rec.id].difference
-        e.reconciliations.append(
-            ReconciliationEffect(
-                reconciliation_id=rec.id,
-                as_of=rec.as_of,
-                basis=rec.basis,
-                difference_now=now,
-                difference_after=core.quantize(now + delta),
-            )
         )
 
 
@@ -1259,7 +1233,8 @@ def execute_removal(
     for match_id in plan.matches_reject:
         matching.reject_match(session, match_id=match_id, token=None)
     for match_id in plan.matches_release:
-        matching.unmatch(session, match_id=match_id, token=None)
+        # The bank row is deleted with the set: no category to give back.
+        matching.unmatch(session, match_id=match_id, token=None, restore_category=False)
 
     restored: list[dict[str, str]] = []
     for item in plan.restore:
@@ -1346,7 +1321,7 @@ def _mark_from(session: Session, plan: RemovalPlan) -> int:
     """Mark the balance watermark for the removal and drop the stored net
     worth days only the removed rows explained. Every balance from the
     earliest removed date on is recomputed at commit, except days before the
-    earliest date anything remains (a transaction, a valuation, a holdings
+    earliest date anything remains (a transaction or a holdings
     snapshot): nothing is left there to recompute, and the stored net-worth
     days there existed only because of the removed rows, so they are deleted
     rather than re-materialized as zeros (the ledger reads as if the rows had
@@ -1356,7 +1331,6 @@ def _mark_from(session: Session, plan: RemovalPlan) -> int:
         d
         for d in (
             session.execute(select(func.min(Transaction.date))).scalar(),
-            session.execute(select(func.min(Valuation.as_of))).scalar(),
             session.execute(select(func.min(HoldingsSnapshot.as_of))).scalar(),
         )
         if d is not None

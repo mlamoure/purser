@@ -44,9 +44,8 @@ from sqlalchemy.orm import Session
 from purser import audit, events, ledger, locks, reconciliation, voids
 from purser.core import ledger as core
 from purser.feed import drift, envelope
-from purser.feed.providers import plaid as plaid_provider
 from purser.holdings import overlay
-from purser.models import Account, BrokerageTrueUp, Connection, RawFetch, Suggestion
+from purser.models import Account, BrokerageTrueUp, Connection, RawFetch
 
 log = structlog.get_logger()
 
@@ -70,15 +69,17 @@ CASH_MISMATCH = "cash_mismatch"
 # A holding reports fewer vested units than it holds: the reported balance
 # may count the unvested ones (decision 107), so the cash is not known.
 UNVESTED_HOLDINGS = "unvested_holdings"
-# The provider delivered no holdings for the account in this fetch.
-HOLDINGS_MISSING = "holdings_missing"
-# Open split_backing cards name rows of the account (#627, decision 180):
-# attaching them changes the account's cash, so their amount is held back
-# from the adjustment (it would post -X now and +X once a card is accepted).
-# The rest of a difference is adjusted as usual; when nothing is left, the
-# true-up skips with this reason. A rejected card's amount posts at the next
-# sync, an accepted one leaves the account in step.
-SPLIT_CARD_OPEN = "split_card_open"
+# Split entries wait on the account (#1042 A3, decision 185): each counts in
+# the postings now and leaves them when its own feed row settles it, so the
+# broker's cash does not hold it yet; their sum, dated on or before the
+# balance date, is held back from the adjustment (it would post -X now and
+# +X once settled). The rest of a difference is adjusted as usual; when
+# nothing is left, the true-up skips with this reason. An entry a person
+# keeps ("the feed won't send this row") stops waiting, and the next sync
+# corrects it. ``split_card_open`` was decision 180's name for the reason
+# (open split_backing cards); a sync result no longer carries it.
+SPLIT_ENTRIES_WAITING = "split_entries_waiting"
+SPLIT_CARD_OPEN = SPLIT_ENTRIES_WAITING
 # The scales of holdings_snapshots.quantity (NUMERIC(20,6)) and
 # market_value (NUMERIC(20,4)).
 QUANTITY_PLACES = Decimal("0.000001")
@@ -97,10 +98,10 @@ class Outcome:
     # What a ``cash_mismatch`` compared: the provider's reported cash and the
     # balance less the holdings, as decimal strings.
     detail: dict[str, str] | None = None
-    # The amount held back for open split_backing cards, and how many cards
-    # named it (#627): set only when some was held.
-    held_for_split_cards: Decimal | None = None
-    split_cards: int | None = None
+    # The amount held back for waiting split entries, and how many there
+    # are (#1042): set only when some was held.
+    held_for_split_entries: Decimal | None = None
+    split_entries: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"account_id": str(self.account.id), "status": self.status}
@@ -110,9 +111,13 @@ class Outcome:
             out["transaction_id"] = str(self.transaction_id)
         if self.detail:
             out.update(self.detail)
-        if self.held_for_split_cards is not None:
-            out["held_for_split_cards"] = str(self.held_for_split_cards)
-            out["split_cards"] = self.split_cards
+        if self.held_for_split_entries is not None:
+            out["held_for_split_entries"] = str(self.held_for_split_entries)
+            out["split_entries"] = self.split_entries
+            # Decision 180's keys, kept for one release (#1042 A11): the same
+            # amount, now held for waiting entries rather than open cards.
+            out["held_for_split_cards"] = str(self.held_for_split_entries)
+            out["split_cards"] = self.split_entries
         return out
 
 
@@ -241,8 +246,8 @@ def target_cash(
 ) -> "Target | Outcome":
     """The true-up's target cash from one fetch, or the ``Outcome`` naming
     why the fetch cannot give one (every skip below is a true-up skip
-    reason). Shared with the opening cash a Plaid account's history sets
-    (#688 slice 2), so both trust exactly the same figures. The caller has
+    reason). Shared with the starting balance a Plaid account's history sets
+    (decision 194), so both trust exactly the same figures. The caller has
     checked the account itself (open, feed holdings, its currency)."""
     reported = drift._parse_reported(sf_account)
     if reported is None:
@@ -260,8 +265,8 @@ def target_cash(
         return Outcome(account, held)
 
     cash = core.quantize(reported - held)
-    stated_cash = sf_account.get(plaid_provider.REPORTED_CASH)
-    if sf_account.get(plaid_provider.UNVESTED):
+    stated_cash = sf_account.get(envelope.REPORTED_CASH)
+    if sf_account.get(envelope.UNVESTED):
         return Outcome(account, UNVESTED_HOLDINGS)
     if stated_cash is not None:
         # A provider that states the cash (#688): trust the figure only when
@@ -281,120 +286,13 @@ def target_cash(
     )
 
 
-def held_for_split_cards(session: Session, account: Account, as_of: date) -> tuple[Decimal, int]:
-    """What open (or snoozed) split_backing cards hold of ``account``'s cash
-    on ``as_of``, and how many cards hold it.
+def held_for_split_entries(session: Session, account: Account, as_of: date) -> tuple[Decimal, int]:
+    """What waiting split entries hold of ``account``'s cash on ``as_of``
+    (#1042 A3): exactly the sum of the waiting entries' legs dated on or
+    before it, and how many (``merges.held_for_waiting``)."""
+    from purser import merges
 
-    What attaching would take out of the postings is a split LINE's money,
-    once, when a row offered for it is that same money. So it is held per
-    line: for each split line (on this account) some open card offers rows
-    for, and only when the split is dated on or before ``as_of`` (otherwise
-    the line is not in the compared postings and nothing is counted twice),
-    the smaller of the line's leg on the account and the sum of the distinct
-    rows its cards name that count in the postings on ``as_of`` (live, dated
-    on or before it, the pending-inclusive basis). Two exact rows offered for
-    one line hold the line's amount once; a row dated before the split with
-    ``as_of`` between them holds nothing."""
-    from purser import lineage, suggestions
-    from purser.models import Posting, Transaction
-
-    cards = list(
-        session.execute(
-            select(Suggestion).where(
-                Suggestion.kind == suggestions.KIND_SPLIT_BACKING,
-                Suggestion.status == suggestions.STATUS_OPEN,
-                Suggestion.subject_account_id == account.id,
-            )
-        ).scalars()
-    )
-    if not cards:
-        return Decimal(0), 0
-    # card -> (split id as drafted, line amount, the rows it names)
-    drafted: dict[uuid.UUID, tuple[uuid.UUID, str, Decimal, list[uuid.UUID]]] = {}
-    for card in cards:
-        draft = card.draft or {}
-        try:
-            split_id = uuid.UUID(str(draft.get("split_transaction_id")))
-            line_amount = Decimal(str(draft.get("line_amount")))
-        except (ValueError, ArithmeticError):
-            continue
-        ids: list[uuid.UUID] = []
-        for row in draft.get("rows") or []:
-            try:
-                ids.append(uuid.UUID(str(row.get("id"))))
-            except (ValueError, AttributeError):
-                continue
-        drafted[card.id] = (split_id, str(draft.get("line_target")), line_amount, ids)
-    if not drafted:
-        return Decimal(0), 0
-    every_row = {i for _, _, _, ids in drafted.values() for i in ids}
-    every_split = {split_id for split_id, _, _, _ in drafted.values()}
-    current = lineage.current_rows(session, every_row | every_split)
-    # An account with a broker-anchored opening cash (#688 slice 2): the
-    # hold is what the pending attach would change in the balance on as_of
-    # once the opening cash is re-derived. A backing row dated on or before
-    # its day B changes nothing (the opening cash takes it back); a row dated
-    # after B changes the balance by its amount, whatever the line's date.
-    # So only rows dated after B hold, up to the line's amount. A
-    # ledger-anchored opening cash is never re-derived: #627's rule applies.
-    from purser.feed import opening_cash
-
-    absorbed = opening_cash.get(session, account.id)
-    if absorbed is not None and absorbed.anchor != opening_cash.BROKER:
-        absorbed = None
-    # The live split heads dated on or before as_of: only their lines are in
-    # the compared postings.
-    in_postings = set(
-        session.execute(
-            select(Transaction.id).where(
-                Transaction.id.in_({current[i] for i in every_split}),
-                Transaction.split_account_id.is_not(None),
-                Transaction.status.in_([core.Status.POSTED.value, core.Status.PENDING.value]),
-                Transaction.superseded_by.is_(None),
-                # #627: only a line in the compared postings holds; with a
-                # broker-anchored opening cash the line's date does not
-                # matter (above).
-                *([Transaction.date <= as_of] if absorbed is None else []),
-                lineage.chain_head_clause(),
-            )
-        ).scalars()
-    )
-    legs = dict(
-        session.execute(
-            select(Transaction.id, Posting.amount)
-            .join(Posting, Posting.transaction_id == Transaction.id)
-            .where(
-                Transaction.id.in_({current[i] for i in every_row}),
-                Posting.account_id == account.id,
-                Transaction.status.in_([core.Status.POSTED.value, core.Status.PENDING.value]),
-                Transaction.superseded_by.is_(None),
-                Transaction.date <= as_of,
-                *([Transaction.date > absorbed.balance_date] if absorbed is not None else []),
-                lineage.chain_head_clause(),
-                ~voids.voided_clause(),
-            )
-        ).all()
-    )
-    # line (split head, target, amount) -> its cards and the rows they name
-    lines: dict[tuple[uuid.UUID, str, Decimal], tuple[set[uuid.UUID], set[uuid.UUID]]] = {}
-    for card_id, (split_id, target, line_amount, ids) in drafted.items():
-        head = current[split_id]
-        if head not in in_postings:
-            continue
-        key = (head, target, core.quantize(line_amount))
-        card_ids, row_ids = lines.setdefault(key, (set(), set()))
-        card_ids.add(card_id)
-        row_ids.update(current[i] for i in ids if current.get(i) in legs)
-    held = Decimal(0)
-    holding: set[uuid.UUID] = set()
-    for (_, _, line_amount), (card_ids, row_ids) in lines.items():
-        leg = -line_amount  # the line's leg on this account
-        rows = core.quantize(sum((Decimal(legs[r]) for r in row_ids), Decimal(0)))
-        if not leg or not rows or (leg > 0) != (rows > 0):
-            continue
-        held += leg if abs(leg) <= abs(rows) else rows
-        holding |= card_ids
-    return core.quantize(held), len(holding)
+    return merges.held_for_waiting(session, account, as_of)
 
 
 def true_up(
@@ -408,10 +306,6 @@ def true_up(
     """True up one account from one fetch (the caller's savepoint)."""
     if account.closed_at is not None:
         return Outcome(account, "closed")
-    if sf_account.get(plaid_provider.HOLDINGS_MISSING):
-        # The fetch listed the account without its holdings (#688): its
-        # balance, if any, is no reconciled figure.
-        return Outcome(account, HOLDINGS_MISSING)
     if account.holdings_source != "feed":
         return Outcome(account, "manual_holdings")
     if not account.balance_true_up:
@@ -447,16 +341,16 @@ def true_up(
         session, account.id, balance_date, reconciliation.BASIS_PENDING_INCLUSIVE
     )
     difference = core.quantize(cash - postings)
-    # The rows open split_backing cards name count in the postings now and
-    # leave them once attached: hold their amount back, adjust the rest.
-    held_back, cards_holding = held_for_split_cards(session, account, balance_date)
+    # Waiting split entries count in the postings now and leave them once
+    # their row settles them: hold their sum back, adjust the rest.
+    held_back, waiting = held_for_split_entries(session, account, balance_date)
     if held_back:
         difference = core.quantize(difference + held_back)
     held_kw: dict[str, Any] = (
-        {"held_for_split_cards": held_back, "split_cards": cards_holding} if held_back else {}
+        {"held_for_split_entries": held_back, "split_entries": waiting} if held_back else {}
     )
     if abs(difference) < THRESHOLD:
-        return Outcome(account, SPLIT_CARD_OPEN if held_back else IN_STEP, **held_kw)
+        return Outcome(account, SPLIT_ENTRIES_WAITING if held_back else IN_STEP, **held_kw)
 
     tx = ledger.create_flat_transaction(
         session,
@@ -493,8 +387,11 @@ def true_up(
         "raw_fetch_id": str(raw_fetch.id),
     }
     if held_back:
+        facts["held_for_split_entries"] = str(held_back)
+        facts["split_entries"] = waiting
+        # Decision 180's keys, kept for one release (#1042 A11).
         facts["held_for_split_cards"] = str(held_back)
-        facts["split_cards"] = cards_holding
+        facts["split_cards"] = waiting
     suspects = suspect_sign(session, account=account, raw_fetch=raw_fetch, difference=difference)
     if suspects:
         # A hint, never a gate (#638): the adjustment still posts.

@@ -27,7 +27,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
 from purser.mcp import toolmeta
-from tests.conftest import today
+from tests.conftest import MCP_HTTP_TIMEOUT, today
 from tests.test_mcp import LiveServer, live_server  # noqa: F401 (fixture re-export)
 from tests.test_privacy import (  # noqa: F401 (fixture re-export)
     SPLIT_CASH,
@@ -121,6 +121,10 @@ class TestTable:
     def test_no_write_tool_is_published_read_only(self) -> None:
         from purser.mcp._registry import SCOPES
 
+        # Importing the server registers every tool: do it before reading
+        # SCOPES, or the first _hints call grows it mid-loop when this test is
+        # the first in its worker to import the server.
+        _registry()
         for name, scope in SCOPES.items():
             hints = _hints(name)
             assert hints["readOnlyHint"] is (scope == "read"), name
@@ -141,7 +145,9 @@ class TestWire:
             from mcp.client.streamable_http import streamable_http_client
 
             async with (
-                httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+                httpx2.AsyncClient(
+                    headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+                ) as http,
                 streamable_http_client(f"{live_server.url}/mcp", http_client=http) as (r, w),
                 ClientSession(r, w) as session,
             ):
@@ -239,6 +245,17 @@ class TestIdempotent:
                 ],
             },
         )
+        # A split entry on the card, for keep_split_entries and unmerge (#1042).
+        call(
+            "split_transaction",
+            {
+                "transaction_id": seeded["tx_ids"][6],
+                "lines": [
+                    {"category": "expenses.dining", "amount": "-50.00"},
+                    {"category": "[liabilities.card]", "amount": "-43.17"},
+                ],
+            },
+        )
         recount = call(
             "record_position",
             {
@@ -325,22 +342,36 @@ class TestIdempotent:
             vest = next(v for v in page["vests"] if v["status"] == "scheduled")
             return {"vest_id": vest["vest_id"], "status": "forfeited"}
 
-        def reconcile() -> dict[str, Any]:
-            return {
+        # Setup: reconcile_account is not idempotent (a repeat records the
+        # reconciliation and its event again, decision 215), but its adjustment
+        # is what accept_reconciliation_adjustment repeats on.
+        reconciled = call(
+            "reconcile_account",
+            {
                 "account": "assets.checking",
                 "as_of": today().isoformat(),
                 "statement_balance": "4000.00",
-            }
-
-        def adjustment() -> dict[str, Any]:
-            return {"transaction_id": got["reconcile_account"]["adjustment_tx_id"]}
+            },
+        )
 
         steps: list[Step] = [
-            ("reconcile_account", reconcile),
-            ("accept_reconciliation_adjustment", adjustment),
+            (
+                "accept_reconciliation_adjustment",
+                {"transaction_id": reconciled["adjustment_tx_id"]},
+            ),
             ("reverse_value_change", {"transaction_id": seeded["value_change"]}),
             ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
             ("unsplit_transaction", {"transaction_id": seeded["tx_ids"][3]}),
+            # A repeat is refused: the entry is already kept, then the keep
+            # already ended (#1042).
+            ("keep_split_entries", {"entries": [{"transaction_id": seeded["tx_ids"][6]}]}),
+            ("unmerge", lambda: {"merge_id": got["keep_split_entries"]["merge_id"]}),
+            # A repeat answers unchanged (pending) or refused (a corrected
+            # posted row): nothing more is written (#797).
+            (
+                "categorize_transactions",
+                {"transaction_ids": seeded["tx_ids"][1:3], "category": "expenses.groceries"},
+            ),
             # A repeat is refused: the row is already voided (decision 174).
             (
                 "void_transaction",

@@ -92,11 +92,21 @@ the signals that links a transfer to it.
 
 ## Born categorized
 
-Imports are not dumped in as uncategorized. A deterministic payee-to-category
-memory, learned from your accepted history, runs **at import time**: when Purser
-has seen a payee before, the new row arrives already categorized, and no
-correction is ever needed. The optional [AI classifier](../../reference/configuration/)
-handles only the misses. See design section 11 for that pipeline.
+Imports are not dumped in as uncategorized. Payee memory runs **at import
+time**: a new row arrives with the category you last chose for its payee on
+the same account, for money going the same way, so no correction is needed.
+Money in and money out are remembered apart: a store's refund learns from its
+earlier refunds, never from your purchases there. An account with no such row
+yet takes your last choice on another account of the same type, so a new
+credit card learns from your other cards, and a checking row never learns from
+a brokerage account. One row is enough, and when you change a posted row's
+category, the next row follows the change. A category you or the AI set on
+a pending row carries to the posted row when the bank posts the charge for
+the same amount, so memory learns it then; a charge posted for a different
+amount is a new row. Only rows with one category teach it: a split
+row's lines describe the parts of that one row, not the payee. The optional
+[AI classifier](../../reference/configuration/) handles only the misses. See
+design section 11 for that pipeline.
 
 ## Balance adjustments
 

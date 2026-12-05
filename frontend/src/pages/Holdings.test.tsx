@@ -2,6 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { mockApi, ok } from "../test/api";
 import { renderWithProviders } from "../test/render";
+import { focusTip } from "../test/tooltip";
 import Holdings from "./Holdings";
 
 const line = (over: Record<string, unknown>) => ({
@@ -91,7 +92,7 @@ describe("Holdings (#684)", () => {
     expect(acme).not.toHaveTextContent("manual price");
     expect(within(account).getByText(/From SimpleFIN/)).toBeInTheDocument();
     const plan = rows.find((r) => r.textContent?.includes("PLANX"))!;
-    expect(within(plan).getByText("manual price")).toBeInTheDocument();
+    expect(await focusTip(within(plan).getByText("manual price"))).toHaveTextContent("This price was entered by hand");
     expect(within(plan).getByText("stale")).toBeInTheDocument();
     const trust = rows.find((r) => r.textContent?.includes("TRUSTX"))!;
     expect(within(trust).getByText("no price")).toBeInTheDocument();

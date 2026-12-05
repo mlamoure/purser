@@ -6,7 +6,7 @@ projection with annotated events. Recurrence detection lives in
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date as date_type
 from datetime import datetime, timedelta
@@ -72,16 +72,23 @@ def validate_rrule(rrule: str) -> None:
         raise ValueError(f"FREQ must be one of {allowed}; got {freq or 'none'}")
 
 
+def _rule(rrule: str, dtstart: date_type) -> Any:
+    """The parsed rule (an rrule, or an rruleset when it carries EXDATE/RDATE
+    lines), anchored on ``dtstart`` at midnight: every occurrence is a day."""
+    rule_text = rrule if rrule.upper().startswith("RRULE:") else f"RRULE:{rrule}"
+    rule_text = _UNTIL_UTC.sub(r"\1", rule_text)
+    return rrulestr(rule_text, dtstart=datetime(dtstart.year, dtstart.month, dtstart.day))
+
+
 def expand_rrule(
     rrule: str, *, dtstart: date_type, start: date_type, end: date_type
 ) -> list[date_type]:
     """Occurrences of an RFC 5545 RRULE within [start, end], anchored on
     ``dtstart`` — the schedule's persisted anchor (#231): anchor-sensitive
-    rules (no BYMONTHDAY/BYDAY) count from it, never from row creation."""
-    rule_text = rrule if rrule.upper().startswith("RRULE:") else f"RRULE:{rrule}"
-    rule_text = _UNTIL_UTC.sub(r"\1", rule_text)
-    rule = rrulestr(rule_text, dtstart=datetime(dtstart.year, dtstart.month, dtstart.day))
-    occurrences = rule.between(
+    rules (no BYMONTHDAY/BYDAY) count from it, never from row creation.
+    ``UNTIL`` is read at day resolution: an occurrence on its date happens
+    (``rule_until``)."""
+    occurrences = _rule(rrule, dtstart).between(
         datetime(start.year, start.month, start.day) - timedelta(seconds=1),
         datetime(end.year, end.month, end.day) + timedelta(days=1),
         inc=True,
@@ -89,11 +96,74 @@ def expand_rrule(
     return [o.date() for o in occurrences if start <= o.date() <= end]
 
 
+def occurrences_after(rrule: str, *, dtstart: date_type, day: date_type) -> Iterator[date_type]:
+    """The rule's occurrences after ``day``, in order (lazily: a rule with no
+    end never stops). Empty when its UNTIL or COUNT ran out."""
+    for found in _rule(rrule, dtstart).xafter(datetime(day.year, day.month, day.day)):
+        yield found.date()
+
+
+# A one-time schedule (#1117, decision 211): one occurrence, on dtstart. Any
+# rule with COUNT=1 reads as once, whatever its FREQ.
+ONCE_RRULE = "FREQ=DAILY;COUNT=1"
+_PROPERTY_LINE = re.compile(r"^(EXDATE|RDATE|EXRULE|DTSTART)[;:]", re.IGNORECASE)
+
+
+def _rule_lines(rrule: str) -> tuple[list[str], int]:
+    """A rule's lines and the index of its RRULE line (-1: none). Lines split
+    on whitespace, as dateutil splits them; the others are EXDATE/RDATE."""
+    lines = rrule.split()
+    for i, line in enumerate(lines):
+        if not _PROPERTY_LINE.match(line):
+            return lines, i
+    return lines, -1
+
+
+def is_once(rrule: str) -> bool:
+    return _rrule_params(rrule).get("COUNT") == "1"
+
+
+def rule_until(rrule: str) -> date_type | None:
+    """A schedule's end (``ends_on``, #1116): the date of its rule's UNTIL.
+    ``expand_rrule`` reads the time of an ``UNTIL=…T…Z`` as naive, so every
+    occurrence on that date (midnight) happens, and none after it."""
+    until = _rrule_params(rrule).get("UNTIL")
+    if not until or not until[:8].isdigit():
+        return None
+    return date_type(int(until[:4]), int(until[4:6]), int(until[6:8]))
+
+
+def with_until(rrule: str, until: date_type | None) -> str:
+    """The rule ending on ``until`` (inclusive): its UNTIL set or replaced, a
+    COUNT replaced (RFC 5545 allows one of the two); None removes the UNTIL.
+    Every other part, EXDATE and RDATE lines included, stays as written."""
+    lines, at = _rule_lines(rrule)
+    if at < 0:
+        return rrule
+    line = lines[at]
+    prefix = line[:6] if line.upper().startswith("RRULE:") else ""
+    dropped = {"UNTIL", "COUNT"} if until is not None else {"UNTIL"}
+    parts = [
+        part
+        for part in line[len(prefix) :].split(";")
+        if part and part.split("=", 1)[0].strip().upper() not in dropped
+    ]
+    if until is not None:
+        parts.append(f"UNTIL={until:%Y%m%d}")
+    lines[at] = prefix + ";".join(parts)
+    return "\n".join(lines)
+
+
 _FREQ_PER_YEAR: dict[str, int] = {"YEARLY": 1, "MONTHLY": 12, "WEEKLY": 52, "DAILY": 365}
 
 
 def _rrule_params(rrule: str) -> dict[str, str]:
-    body = rrule.split(":", 1)[1] if rrule.upper().startswith("RRULE:") else rrule
+    """The RRULE line's parameters (EXDATE/RDATE lines are not parameters)."""
+    lines, at = _rule_lines(rrule)
+    if at < 0:
+        return {}
+    line = lines[at]
+    body = line.split(":", 1)[1] if line.upper().startswith("RRULE:") else line
     out: dict[str, str] = {}
     for part in body.split(";"):
         if "=" in part:
@@ -113,6 +183,8 @@ def _occurrences_per_year(rrule: str) -> Decimal:
     freq = params.get("FREQ", "").upper()
     if freq not in _FREQ_PER_YEAR:
         raise ValueError(f"unsupported FREQ for monthly normalization: {freq or rrule!r}")
+    if params.get("COUNT") == "1":
+        return Decimal(0)  # a one-time payment repeats nothing (#1117)
     interval = int(params.get("INTERVAL") or "1")
     if interval < 1:
         raise ValueError(f"INTERVAL must be >= 1, got {interval}")
@@ -132,16 +204,22 @@ def monthly_equivalent(rrule: str, amount: Decimal) -> Decimal:
 
 
 def cadence_label(rrule: str) -> str:
-    """Human cadence: 'monthly', 'every 2 weeks', 'every 6 months', 'yearly'."""
+    """Human cadence: 'monthly', 'every 2 weeks', 'every 6 months', 'yearly',
+    'once'; a rule with an end says it ('monthly until 2026-12-31')."""
     params = _rrule_params(rrule)
+    if params.get("COUNT") == "1":
+        return "once"
     freq = params.get("FREQ", "").upper()
     interval = int(params.get("INTERVAL") or "1")
     unit = {"YEARLY": "year", "MONTHLY": "month", "WEEKLY": "week", "DAILY": "day"}.get(freq)
     if unit is None:
         return rrule
     if interval == 1:
-        return {"year": "yearly", "month": "monthly", "week": "weekly", "day": "daily"}[unit]
-    return f"every {interval} {unit}s"
+        label = {"year": "yearly", "month": "monthly", "week": "weekly", "day": "daily"}[unit]
+    else:
+        label = f"every {interval} {unit}s"
+    until = rule_until(rrule)
+    return f"{label} until {until.isoformat()}" if until is not None else label
 
 
 def estimate_amount(basis: EstimateBasis, actuals: list[Decimal], fallback: Decimal) -> Decimal:

@@ -13,8 +13,9 @@ before the first transaction Purser knows. Purser derives it from the balance
 the bank reported in the latest sync. Nobody passes a date, a sign or a
 figure.
 
-A brokerage account has no starting balance: its value is its holdings plus
-its cash.
+A brokerage account's value is its holdings plus its cash; a starting
+balance from the bank is for cash, checking, savings and credit-card
+accounts.
 
 ## When it is set
 
@@ -30,7 +31,8 @@ its cash.
 
 It applies to checking, savings, cash and credit-card accounts, whose balance
 is the sum of their transactions. A brokerage account's balance includes its
-holdings, and a loan or an asset is valued, so they need none.
+holdings, and a loan or an asset is set by
+its first reported or stated balance, so they need none.
 
 ## What Purser posts
 
@@ -92,16 +94,21 @@ them out. Purser learns which from an account's sync history
 starting balance is first derived with pendings included; if the sync history
 later shows that the bank leaves them out, Purser re-derives the entry on that
 basis (reason `basis`). A basis you pin is used straight away. Purser stops
-following the basis as soon as you reconcile the account to a statement.
+following the basis while the account has a reconciliation that stands (one
+whose adjustment you have not voided): your reconcile already absorbed the
+pending difference, and switching would post it a second time. This is the one
+thing a reconciliation changes about a starting balance.
 
 ## It is not a reconciliation
 
-A starting balance records no statement and does not move
-`reconciled_through`. To state "the statement said X on this date", use
+A starting balance records no statement and does not move the account's
+`last_reconciled_on`. To state "the statement said X on this date", use
 [Reconcile an account](../reconcile-an-account/); that stays an explicit
 entry you make. The two work together: reconcile to a statement whenever you
-like, and the starting balance keeps absorbing older history without moving
-the balance your reconciliation recorded.
+like, and the starting balance keeps absorbing older history. Setting, setting
+again or removing a starting balance is never refused because the account was
+reconciled; it moves the balance on every day from its date on, so reconcile
+the next statement afterwards if you want to check it.
 
 Purser refuses a starting balance (HTTP 422, `detail.code`) rather than guess:
 
@@ -112,7 +119,6 @@ Purser refuses a starting balance (HTTP 422, `detail.code`) rather than guess:
 | `no_snapshot`, `account_missing`, `ambiguous_account`, `no_bank_balance` | The latest sync has no usable balance for it. |
 | `currency_unknown`, `currency_mismatch` | The bank's balance is in another currency. |
 | `stale_balance` | The bank's balance is older than the stale-feed threshold: sync the connection first. |
-| `reconciled` | The account is reconciled to a statement and differs from the bank: reconcile a later statement instead. |
 
 ## Take it out
 
@@ -120,12 +126,6 @@ The row is Purser's own, so it cannot be edited or recategorized. To remove
 it, an agent calls `set_starting_balance(account, remove=true)`; over REST it
 is `DELETE /accounts/{id}/starting-balance`. The entry is reversed to zero and
 Purser stops keeping it.
-On an account reconciled to a statement, removing it is refused and changes
-nothing: it would move the balance the reconciliation recorded, and a new
-one could not be set afterwards. To remove it anyway, pass `force=true`
-(`DELETE /accounts/{id}/starting-balance?force=true`, or
-`set_starting_balance(account, remove=true, force=true)`): the answer says
-`reconciliation_affected: true`, and that reconciliation now reads stale.
 
 ## Set it again
 
@@ -135,15 +135,16 @@ balance again in place, from the bank's latest balance and the ledger as it
 is now. It is the one call a refused void asks for when Purser cannot tell
 what the starting balance counted for a row (after a purge and replay, see
 [Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
-It is checked first: on a reconciled account it is refused, changing
-nothing, whenever the figure would move, because that would move the balance
-the reconciliation recorded; when the ledger is the same as before, the
-figure is the same and the call goes through.
+Where a starting balance cannot be set again in place, the refused void asks
+you to remove it instead: the account then reads from its transactions, and
+on a brokerage account whose balance adjustment runs, the next sync puts
+today back on the broker's figure. When the ledger is the same as before, the
+figure is the same and the reset only records the new moment.
 
 ```bash
 curl -s -X POST "$PURSER_URL/accounts/$ACCOUNT_ID/starting-balance" \
   -H "Authorization: Bearer $PURSER_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"dry_run": true}'
+  -H 'Content-Type: application/json' -d '{"reset": true, "dry_run": true}'
 ```
 
 ```json

@@ -6,7 +6,8 @@ variance, which is signal (estimates improve, threshold alerts fire).
 """
 
 from bisect import bisect_left
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import date as date_type
 from datetime import timedelta
@@ -32,14 +33,17 @@ VARIANCE_EVENT_THRESHOLD = Decimal("0.25")
 # proposed for review, never auto-matched.
 AMBIGUITY_MARGIN = 0.10
 
-# A schedule's auto-confirm rule (#705, decision 142) confirms a bank row only
-# when "who" agrees at least this well: the payee term of the score, 1.0 for a
-# shared counterparty account. The amount and the date are the rule's to judge.
+# A schedule's amount match (#705, decisions 142 and 186) makes a bank row
+# certain only when "who" agrees at least this well: the payee term of the
+# score, 1.0 for a shared counterparty account. The amount and the date are
+# the rule's to judge.
 RULE_PAYEE_MIN = 0.8
 
-AUTO_CONFIRM_MODES = ("ask", "within", "any")
+AMOUNT_MATCH_MODES = ("exact", "within", "any")
 # Why a pair was proposed rather than confirmed (matches.review_reason).
-REVIEW_REASONS = ("estimate", "ambiguous", "payee", "difference", "returned")
+# ``recommend``: certain, but the household option says every match waits for
+# approval (decision 186).
+REVIEW_REASONS = ("estimate", "ambiguous", "payee", "difference", "returned", "recommend")
 
 
 class Tier(StrEnum):
@@ -87,7 +91,7 @@ class Scored:
     score: float
     variance: Decimal  # posted - expected: the posted amount wins
     tier: Tier
-    # The parts a schedule's auto-confirm rule and the review card read
+    # The parts a schedule's amount match and the review card read
     # (#705): the payee term (1.0 for a shared counterparty), the days between
     # the two dates, the expected amount the variance is measured against,
     # whether the estimate made the amount or the date uncertain, and whether
@@ -222,10 +226,11 @@ def review_reason(scored: Scored) -> str:
 
 
 @dataclass(frozen=True)
-class AutoConfirm:
-    """A schedule's auto-confirm rule (decision 142). ``within`` needs
-    ``amount`` or ``percent`` (either one passing is enough); ``days`` bounds
-    the date difference for both modes."""
+class AmountMatch:
+    """How far a bank row may differ from a schedule's occurrence for the
+    match to be certain (decisions 142 and 186): ``exact`` the same amount,
+    ``within`` an amount or a percent (either one passing is enough), ``any``
+    any amount; ``days`` bounds the date difference in every mode."""
 
     mode: str
     amount: Decimal | None = None
@@ -233,15 +238,15 @@ class AutoConfirm:
     days: int = 3
 
 
-def within_tolerance(rule: AutoConfirm, expected_amount: Decimal, variance: Decimal) -> bool:
+def within_tolerance(rule: AmountMatch, expected_amount: Decimal, variance: Decimal) -> bool:
     """Whether a difference of ``variance`` against ``expected_amount`` is
-    inside the rule's tolerance: ``any`` takes every amount, ``within`` an
-    absolute difference up to ``amount`` or up to ``percent`` of the scheduled
-    amount."""
+    inside the rule's tolerance: ``exact`` no difference, ``any`` every
+    amount, ``within`` an absolute difference up to ``amount`` or up to
+    ``percent`` of the scheduled amount."""
     if rule.mode == "any":
         return True
-    if rule.mode != "within":
-        return False
+    if rule.mode == "exact":
+        return variance == 0
     difference = abs(variance)
     if rule.amount is not None and difference <= rule.amount:
         return True
@@ -252,20 +257,29 @@ def within_tolerance(rule: AutoConfirm, expected_amount: Decimal, variance: Deci
     )
 
 
-def rule_confirms(rule: AutoConfirm | None, scored: Scored) -> bool:
-    """Whether a schedule's rule settles this viable pair without review: a
-    rule other than ``ask``, one candidate only, the payee agreeing, the date
-    inside the rule's days and the amount inside its tolerance. Account,
-    direction and currency already agree, or the pair would not be viable."""
+def who_and_when(rule: AmountMatch, scored: Scored) -> bool:
+    """The schedule's path to "who and when are certain" (decisions 142,
+    197): a viable pair, one candidate only, the payee agreeing and the
+    dates at most the rule's days apart. Account, direction and currency
+    already agree, or the pair would not be viable. The amount is the
+    option's (``within_tolerance``), judged beside it."""
     return (
-        rule is not None
-        and rule.mode in ("within", "any")
-        and scored.tier is not Tier.NONE
+        scored.tier is not Tier.NONE
         and not scored.ambiguous
         and scored.payee >= RULE_PAYEE_MIN
         and scored.date_gap <= rule.days
-        and within_tolerance(rule, scored.expected_amount, scored.variance)
     )
+
+
+def certain(scored: Scored, option: AmountMatch, rule: AmountMatch | None) -> bool:
+    """Whether a pair is certain (decision 197): not ambiguous, the amount
+    passes the ``option`` (a schedule's amount match; ``exact`` for a hand
+    entry), and who and when are certain by the auto tier or by the
+    schedule's path (``rule``, None for a hand entry or a slot a person took
+    over, #705). Whether a certain pair settles on its own is the household
+    option's (decision 186), not this test's."""
+    who = scored.tier is Tier.AUTO or (rule is not None and who_and_when(rule, scored))
+    return who and within_tolerance(option, scored.expected_amount, scored.variance)
 
 
 def variance_ratio(expected_amount: Decimal, variance: Decimal) -> Decimal | None:
@@ -287,7 +301,17 @@ class TransferCandidate:
     date_gap_days: int
 
 
-TRANSFER_WINDOW_DAYS = 3
+# The household's transfer window (decision 195): how many days apart two
+# bank rows may be and still pair as a transfer the standard way, on their own
+# when certain and otherwise as a recommendation. A setting
+# (``app_settings.transfer_window_days``, 0 to TRANSFER_WINDOW_SETTING_MAX_DAYS);
+# the service layer reads it and passes it in, core stays pure.
+TRANSFER_WINDOW_DEFAULT_DAYS = 5
+TRANSFER_WINDOW_SETTING_MAX_DAYS = 7
+# The recommendation band: past the household window and up to this many days
+# apart a pair is only recommended (a card, the register's candidate), never
+# linked on its own. A transfer_link rule's own wider window reaches farther.
+TRANSFER_RECOMMEND_DAYS = 7
 # The widest window a transfer_link rule may declare for its own account pair
 # (decision 66). Two calendar weeks covers slow ACH and holiday settlement, and
 # it is at most half the shortest month, so a monthly pair's leg can be inside
@@ -296,9 +320,10 @@ TRANSFER_WINDOW_DAYS = 3
 TRANSFER_WINDOW_MAX_DAYS = 14
 
 # The date window for one (outgoing, incoming) pair, or None when that pair
-# may not pair at all. ``detect_transfer_pairs`` defaults to the global
-# TRANSFER_WINDOW_DAYS for every pair.
+# may not pair at all. ``detect_transfer_pairs`` takes one, or a number of
+# days for every pair.
 PairWindow = Callable[[MatchInput, MatchInput], int | None]
+
 
 # Tokens (after normalize_payee) that mark a description as transfer-like.
 # Matched as whole tokens, never substrings — "repayment" must not hit.
@@ -384,7 +409,7 @@ def _may_pair(out: MatchInput, inc: MatchInput) -> bool:
 
 
 def detect_transfer_pairs(
-    transactions: list[MatchInput], *, window: PairWindow | None = None
+    transactions: list[MatchInput], *, window: PairWindow | int
 ) -> list[TransferCandidate]:
     """Opposite-amount pairs within the window -> merge candidates.
 
@@ -397,14 +422,15 @@ def detect_transfer_pairs(
     Never merges — candidates only.
 
     ``window`` gives each pair its own date window, or None to rule the pair
-    out; omitted, every pair gets the global ±TRANSFER_WINDOW_DAYS. The
-    widened pass over the account pairs that transfer_link rules declare
-    (decision 66) passes one, run on the rows the standard window left
-    unpaired; so does every caller that rules a pair out — a pair a human
-    unlinked or rejected — which must happen here, inside the greedy loop,
-    for the same reason as the account checks. The greedy order is the same
-    either way: outgoing rows by date, each taking the earliest-dated
-    incoming row that fits.
+    out; a number is the same window for every pair (the household's
+    transfer window, which the caller reads, decision 195). The widened pass
+    over the account pairs that transfer_link rules declare (decision 66)
+    passes a function, run on the rows the standard window left unpaired; so
+    does every caller that rules a pair out — a pair a human unlinked or
+    rejected — which must happen here, inside the greedy loop, for the same
+    reason as the account checks. The greedy order is the same either way:
+    outgoing rows by date, each taking the earliest-dated incoming row that
+    fits.
 
     Only an incoming row of exactly the opposite amount can fit, so each
     outgoing row looks only at those (incoming rows bucketed by amount, each
@@ -416,40 +442,136 @@ def detect_transfer_pairs(
     amount over years of history (#386 review).
     """
     candidates: list[TransferCandidate] = []
-    outs = [t for t in transactions if t.amount < 0]
+    used: set[UUID] = set()
+    for out, fits in _fits(transactions, window):
+        free = next((fit for fit in fits if fit[1].id not in used), None)
+        if free is None:
+            continue
+        gap, inc = free
+        candidates.append(
+            TransferCandidate(
+                outgoing_id=out.id, incoming_id=inc.id, amount=inc.amount, date_gap_days=gap
+            )
+        )
+        used.add(inc.id)
+    return candidates
+
+
+def _fits(
+    transactions: list[MatchInput], window: PairWindow | int
+) -> Iterator[tuple[MatchInput, list[tuple[int, MatchInput]]]]:
+    """Each outgoing row in date order (stable), with every incoming row
+    that fits it: exactly the opposite amount, allowed by ``_may_pair`` and
+    within the pair's window, as ``(gap, row)`` nearest date first, then the
+    earlier date, then the order given (decision 205)."""
     by_amount: dict[Decimal, list[MatchInput]] = {}
     for inc in sorted((t for t in transactions if t.amount > 0), key=lambda t: t.date):
         by_amount.setdefault(inc.amount, []).append(inc)
     dates_of = {amount: [inc.date for inc in bucket] for amount, bucket in by_amount.items()}
     reach = timedelta(days=TRANSFER_WINDOW_MAX_DAYS)
-    used: set[UUID] = set()
-    for out in sorted(outs, key=lambda t: t.date):
+    for out in sorted((t for t in transactions if t.amount < 0), key=lambda t: t.date):
         bucket = by_amount.get(-out.amount)
         if bucket is None:
             continue
         latest = out.date + reach
+        fits: list[tuple[int, int, MatchInput]] = []
         for index in range(bisect_left(dates_of[-out.amount], out.date - reach), len(bucket)):
             inc = bucket[index]
             if inc.date > latest:
                 break
-            if inc.id in used:
-                continue
             if not _may_pair(out, inc):
                 continue
-            limit = TRANSFER_WINDOW_DAYS if window is None else window(out, inc)
+            limit = window if isinstance(window, int) else window(out, inc)
             if limit is None:
                 continue
-            limit = min(limit, TRANSFER_WINDOW_MAX_DAYS)
             gap = abs((inc.date - out.date).days)
-            if gap <= limit:
-                candidates.append(
-                    TransferCandidate(
-                        outgoing_id=out.id,
-                        incoming_id=inc.id,
-                        amount=inc.amount,
-                        date_gap_days=gap,
-                    )
-                )
-                used.add(inc.id)
-                break
-    return candidates
+            if gap <= min(limit, TRANSFER_WINDOW_MAX_DAYS):
+                fits.append((gap, index, inc))
+        fits.sort(key=lambda fit: (fit[0], fit[1]))
+        yield out, [(gap, inc) for gap, _, inc in fits]
+
+
+def exact_fits(
+    transactions: list[MatchInput], *, window: PairWindow | int
+) -> list[TransferCandidate]:
+    """Every pair that fits (decision 205), where :func:`detect_transfer_pairs`
+    gives each row one partner: a row with two exactly opposite candidates
+    inside the window appears in both pairs. Outgoing rows in date order,
+    each one's candidates nearest date first."""
+    return [
+        TransferCandidate(
+            outgoing_id=out.id, incoming_id=inc.id, amount=inc.amount, date_gap_days=gap
+        )
+        for out, fits in _fits(transactions, window)
+        for gap, inc in fits
+    ]
+
+
+def sole_pairs[K, V](pairs: Sequence[tuple[K, V]]) -> set[tuple[K, V]]:
+    """The pairs whose two ends each appear in no other pair: the only fit
+    both ways. A row with a second candidate is never certain (decisions 196
+    and 205). A function of the set of pairs, not of their order."""
+    lefts = Counter(a for a, _ in pairs)
+    rights = Counter(b for _, b in pairs)
+    return {(a, b) for a, b in pairs if lefts[a] == 1 and rights[b] == 1}
+
+
+def sole_fits(fits: Sequence[TransferCandidate]) -> list[TransferCandidate]:
+    """The fits whose two rows have no other fit, in the order given."""
+    sole = sole_pairs([(f.outgoing_id, f.incoming_id) for f in fits])
+    return [f for f in fits if (f.outgoing_id, f.incoming_id) in sole]
+
+
+@dataclass(frozen=True)
+class EveryFit:
+    """A stage that lists every fit (:func:`exact_fits`): a row with two
+    candidates is in both pairs, so neither is taken for certain (decision
+    205). A plain window is a stage that gives each row one partner."""
+
+    window: PairWindow | int
+
+
+Stage = PairWindow | int | EveryFit
+
+
+def pair_in_stages(
+    transactions: list[MatchInput],
+    *,
+    stages: Sequence[Stage],
+    wait: Collection[UUID] = frozenset(),
+) -> list[TransferCandidate]:
+    """Transfer candidates in stages (decisions 195, 205): each stage pairs
+    only the rows the stages before it left without a partner, so a later,
+    wider stage never changes an earlier stage's pair. The candidate list
+    lists every fit inside the household window, then inside a
+    transfer_link rule's own wider window (``EveryFit``), then gives each
+    row left one partner in the recommendation band.
+
+    In a one-partner stage the rows in ``wait`` (bank-pending rows) pair
+    only after the others, and only into a pair that holds one of them: a
+    pending row never takes a posted row's counterpart (#386). Pairs come
+    back stage by stage.
+    """
+    found: list[TransferCandidate] = []
+    rest = list(transactions)
+    for stage in stages:
+        if isinstance(stage, EveryFit):
+            pairs = exact_fits(rest, window=stage.window)
+            used = {i for p in pairs for i in (p.outgoing_id, p.incoming_id)}
+        else:
+            first = [t for t in rest if t.id not in wait] if wait else rest
+            pairs = detect_transfer_pairs(first, window=stage)
+            used = {i for p in pairs for i in (p.outgoing_id, p.incoming_id)}
+            if wait:
+                left = [t for t in rest if t.id not in used]
+                if any(t.id in wait for t in left):
+                    later = [
+                        p
+                        for p in detect_transfer_pairs(left, window=stage)
+                        if p.outgoing_id in wait or p.incoming_id in wait
+                    ]
+                    pairs += later
+                    used |= {i for p in later for i in (p.outgoing_id, p.incoming_id)}
+        found += pairs
+        rest = [t for t in rest if t.id not in used]
+    return found

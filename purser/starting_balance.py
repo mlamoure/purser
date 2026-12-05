@@ -24,11 +24,19 @@ Purser derives it; nobody passes a date, a sign or a basis:
   before the new earliest one: importing older history never changes a
   balance on or after the horizon.
 
-What it is not: a reconciliation (§3.7). It records no claim and moves no
-marker; a person's "the statement said X on D" stays an explicit write. It is
-refused where it would contradict one (a reconciled account that does not
-already agree with the bank), and it follows the bank's learned basis only
-while no reconciliation exists.
+A feed-holdings brokerage account takes the same entry when its investment
+history first lands from Plaid (decision 194, :func:`land`): set on the
+broker's trusted cash on its balance day, or on Purser's own cash, so the
+balance from that day on does not move; afterwards it is a starting balance
+like any other.
+
+What it is not: a reconciliation (§3.7). It records no reconciliation; a
+person's "the statement said X on D" stays an explicit write. Setting,
+setting again or removing it is never refused because the account was
+reconciled (decision 215). The one thing a reconciliation changes: the entry
+follows the bank's learned basis only while the account has no reconciliation
+that stands (:func:`reseat`), since the person's reconcile already absorbed
+the difference the switch would post.
 
 :func:`reseat` recomputes the entry from the stored facts and replaces it
 through the ledger's correction pair when it differs. It runs after every
@@ -62,6 +70,11 @@ log = structlog.get_logger()
 
 PAYEE = "Starting balance"
 DESCRIPTION = "Balance before the first transaction, from the bank's reported balance"
+# A brokerage account's, set when its history arrived (decision 194): on the
+# broker's trusted cash or on Purser's own.
+BROKERAGE_DESCRIPTION = (
+    "Cash before the first transaction, as the account stood when its history arrived"
+)
 REMOVED_DESCRIPTION = "Starting balance removed"
 
 # Why a starting balance was written, on the audit row and the event.
@@ -95,10 +108,6 @@ class Outcome:
     balance_date: date | None
     transaction_id: uuid.UUID | None
     dry_run: bool = False
-    # A forced removal on a reconciled account: the balance its
-    # reconciliation recorded moved, so that reconciliation now reads stale
-    # (decision 61).
-    reconciliation_affected: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -111,7 +120,6 @@ class Outcome:
             "bank_balance_date": self.balance_date.isoformat() if self.balance_date else None,
             "transaction_id": str(self.transaction_id) if self.transaction_id else None,
             "dry_run": self.dry_run,
-            "reconciliation_affected": self.reconciliation_affected,
         }
 
 
@@ -230,6 +238,7 @@ def _write(
     previous = _q(Decimal(row.amount))
     opening = ledger.opening_balances_account(session)
     currency = account.currency.strip()
+    described = BROKERAGE_DESCRIPTION if account.type == "brokerage" else DESCRIPTION
     tx: Transaction | None
     if row.transaction_id is None:
         if amount == 0:
@@ -242,7 +251,7 @@ def _write(
                 amount=amount,
                 date=on,
                 payee_name=PAYEE,
-                description=DESCRIPTION,
+                description=described,
                 requested_status=core.Status.POSTED,
                 origin=core.Origin.SYSTEM,
                 token=None,
@@ -260,7 +269,7 @@ def _write(
             ],
             date=on,
             payee_name=PAYEE,
-            description=REMOVED_DESCRIPTION if reason == REMOVED else DESCRIPTION,
+            description=REMOVED_DESCRIPTION if reason == REMOVED else described,
             origin=core.Origin.SYSTEM,
             action="account.starting_balance_replace",
             audit_extra={"account_id": str(account.id), "reason": reason},
@@ -376,13 +385,6 @@ def set_from_bank(
     )
     amount = _amount(row, basis, Decimal(0))
     on = _entry_date(row, earliest)
-    if account.reconciled_through is not None and amount != 0:
-        raise _refuse(
-            "reconciled",
-            f"{account.path} is reconciled through {account.reconciled_through} and differs "
-            f"from the bank by {amount}: a starting balance would move the balance that "
-            "reconciliation recorded. Reconcile a later statement instead (reconcile_account)",
-        )
     outcome = Outcome(
         account=account,
         status="set",
@@ -423,10 +425,7 @@ def reset_from_bank(
     """Set an account's starting balance again IN PLACE, from the bank's
     latest balance and the ledger as it is now (decision 174): the one call
     that re-counts what the starting balance stands for, so a void it could
-    not judge (``counted_for_line`` failing closed) can proceed. Checked
-    first and refused before anything changes: on a reconciled account it
-    is refused whenever the new figure differs from the current one, since
-    the change would move the balance that reconciliation recorded. Where
+    not judge (``counted_for_line`` failing closed) can proceed. Where
     the ledger is unchanged (a purge and a replay re-landed the same rows),
     the figure is the same and the reset only records the new moment. An
     account with none is given one (``set_from_bank``)."""
@@ -450,18 +449,6 @@ def reset_from_bank(
     _, earliest = _history(session, account.id)
     reported = _q(snap.balance)
     amount = _q(reported - (posted_before if basis == drift.POSTED_ONLY else pending_before))
-    if account.reconciled_through is not None and amount != current:
-        raise _refuse(
-            "reconciled",
-            # No amounts: a refusal is not scrubbed by a call's withhold.
-            f"{account.path} is reconciled through {account.reconciled_through}: setting its "
-            "starting balance again would change its figure, and with it the balance that "
-            "reconciliation recorded, so nothing was changed. The ledger has "
-            "changed since the starting balance was set (a purge and a replay drops the "
-            "corrections people made, for one): make it agree with that reconciliation again, "
-            "for example by making those corrections again, then set the starting balance "
-            "again in place",
-        )
     horizon = earliest or snap.balance_date or clock.ledger_today()
     outcome = Outcome(
         account=account,
@@ -532,18 +519,10 @@ def remove(
     account_id: uuid.UUID,
     actor_token_id: uuid.UUID | None,
     dry_run: bool = False,
-    force: bool = False,
 ) -> Outcome:
     """Take the starting balance out again: the entry is reversed to zero
     (its chain stays, as for every correction) and Purser stops keeping it.
-    ``status = none`` when the account has none.
-
-    On a reconciled account a nonzero entry is refused unless ``force``:
-    the removal would move the balance the reconciliation recorded and a new
-    starting balance could not be set afterwards. ``force`` removes it
-    anyway, as any backdated change in a reconciled period may (decision
-    61), and reports ``reconciliation_affected``: that reconciliation now
-    reads stale."""
+    ``status = none`` when the account has none."""
     account = _lock(session, account_id)
     if account is None:
         raise ledger.NotFoundError(f"account {account_id} not found")
@@ -552,21 +531,6 @@ def remove(
         return Outcome(account, "none", _q(Decimal(0)), None, None, None, None, None, dry_run)
     if account.closed_at is not None:
         raise ledger.LedgerError(f"{account.path} is closed (read-only); reopen it first")
-    affected = account.reconciled_through is not None and Decimal(row.amount) != 0
-    if affected and not force:
-        # Removing it would move the balance a reconciliation recorded, and
-        # setting it again would then be refused (``set_from_bank``): the
-        # account would be left off the bank on every date.
-        raise _refuse(
-            "reconciled",
-            f"{account.path} is reconciled through {account.reconciled_through}: removing its "
-            "starting balance would move the balance that reconciliation recorded, and a new "
-            "one could not be set afterwards, so nothing was changed. To count the ledger as "
-            f"it is now, set it again in place instead (POST /accounts/{account.id}/"
-            "starting-balance with reset true, or set_starting_balance with reset=true). To "
-            "remove it anyway, leaving that reconciliation stale, pass force (DELETE with "
-            "force=true, or set_starting_balance with remove=true and force=true)",
-        )
     was = _describe(session, account, row)
     outcome = Outcome(
         account=account,
@@ -578,7 +542,6 @@ def remove(
         balance_date=row.balance_date,
         transaction_id=None,
         dry_run=dry_run,
-        reconciliation_affected=affected,
     )
     if dry_run:
         return outcome
@@ -607,6 +570,182 @@ def remove(
     return outcome
 
 
+# ---------------------------------------------------------------------------
+# A feed-holdings brokerage account's history arriving (decision 194)
+# ---------------------------------------------------------------------------
+
+HISTORY_ARRIVED = "history_arrived"
+TRUE_UP_REVERSED = "Balance adjustment taken back: the account's transactions arrived"
+
+
+@dataclass(frozen=True)
+class Landing:
+    """The figure a brokerage account's first rows are set on: its cash on
+    ``balance_date`` (day B) before they land, the broker's trusted figure
+    (``trusted``) or Purser's own."""
+
+    balance_date: date
+    reported: Decimal
+    raw_fetch_id: uuid.UUID
+    trusted: bool
+
+
+def _has_imported_row(session: Session, account_id: uuid.UUID) -> bool:
+    return (
+        session.execute(
+            select(Posting.id)
+            .join(Transaction, Transaction.id == Posting.transaction_id)
+            .where(
+                Posting.account_id == account_id,
+                Transaction.origin == core.Origin.IMPORT.value,
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def landing(
+    session: Session,
+    *,
+    account: Account,
+    sf_account: dict[str, Any],
+    raw_fetch: Any,
+    stale_days: int,
+) -> Landing | None:
+    """Asked before a provider's investment rows are imported: the figure
+    to set the account's starting balance on if this import brings a
+    feed-holdings brokerage account its first cash rows (it holds no
+    imported row and no starting balance; the importer lands it only when
+    at least one row was imported), else None. The figure is the true-up's
+    trusted target cash on its balance day when the account keeps in step
+    with the broker and the fetch gives one; otherwise Purser's own cash,
+    pending included, on the fetch's ledger day."""
+    from purser import reconciliation
+    from purser.feed import trueup
+
+    if (
+        account.holdings_source != "feed"
+        or account.type != "brokerage"
+        or get(session, account.id) is not None
+        or _has_imported_row(session, account.id)
+    ):
+        return None
+    if account.balance_true_up:
+        found = trueup.target_cash(
+            session,
+            account=account,
+            sf_account=sf_account,
+            raw_fetch=raw_fetch,
+            stale_days=stale_days,
+        )
+        if not isinstance(found, trueup.Outcome):
+            return Landing(found.balance_date, _q(found.cash), raw_fetch.id, trusted=True)
+    on = clock.ledger_date(raw_fetch.fetched_at)
+    cash = reconciliation.ledger_balance(
+        session, account.id, on, reconciliation.BASIS_PENDING_INCLUSIVE
+    )
+    return Landing(on, _q(Decimal(cash)), raw_fetch.id, trusted=False)
+
+
+def _reverse_true_ups(session: Session, account: Account) -> list[str]:
+    """Every standing true-up of the account reversed to zero (the
+    correction pair), oldest first: the rows that arrived say what that cash
+    was. Taken without waiting: the import may hold the balance watermark
+    already, so one another writer holds stays standing and counts as a row.
+    One a person recategorized is theirs and stays."""
+    from purser.models import BrokerageTrueUp
+
+    reversal = aliased(Transaction)
+    standing = session.execute(
+        select(Transaction)
+        .join(BrokerageTrueUp, BrokerageTrueUp.transaction_id == Transaction.id)
+        .where(
+            BrokerageTrueUp.account_id == account.id,
+            Transaction.status == core.Status.POSTED.value,
+            ~exists().where(reversal.reverses_id == Transaction.id),
+        )
+        .order_by(Transaction.date, Transaction.created_at, Transaction.id)
+    ).scalars()
+    securities = ledger.securities_account(session)
+    currency = account.currency.strip()
+    reversed_ids: list[str] = []
+    for tx in list(standing):
+        try:
+            ledger.lock_rows(session, [tx], skip_locked=True)
+        except ledger.RowBusy:
+            continue
+        ledger.reverse_and_replace_with_specs(
+            session,
+            tx=tx,
+            token=None,
+            replacement_specs=[
+                core.PostingSpec(account_id=account.id, amount=_q(Decimal(0)), currency=currency),
+                core.PostingSpec(
+                    account_id=securities.id, amount=_q(Decimal(0)), currency=currency
+                ),
+            ],
+            description=TRUE_UP_REVERSED,
+            origin=core.Origin.SYSTEM,
+            action="account.balance_true_up_reverse",
+            audit_extra={"account_id": str(account.id), "reason": HISTORY_ARRIVED},
+        )
+        reversed_ids.append(str(tx.id))
+    return reversed_ids
+
+
+def land(session: Session, *, account: Account, landing: Landing) -> dict[str, Any]:
+    """The account's first rows are imported (in the same transaction, after
+    the import's own passes over them): reverse its standing true-ups and
+    set its starting balance so that its balance on day B is
+    ``landing.reported``. The stored sums are the
+    account's ledger balance through B after the rows and the reversals, the
+    horizon its earliest row (never after B), so from then on it is a
+    starting balance like any other: older rows that arrive later take its
+    place (:func:`reseat`). The caller holds the account's lock."""
+    from purser import reconciliation
+
+    reversed_ids = _reverse_true_ups(session, account)
+    session.flush()
+    through = _q(
+        Decimal(
+            reconciliation.ledger_balance(
+                session, account.id, landing.balance_date, reconciliation.BASIS_PENDING_INCLUSIVE
+            )
+        )
+    )
+    _, earliest = _history(session, account.id)
+    horizon = min(earliest, landing.balance_date) if earliest else landing.balance_date
+    row = AccountStartingBalance(
+        account_id=account.id,
+        transaction_id=None,
+        raw_fetch_id=landing.raw_fetch_id,
+        balance_date=landing.balance_date,
+        reported=landing.reported,
+        posted_before=through,
+        pending_before=through,
+        basis=drift.PENDING_INCLUSIVE,
+        horizon=horizon,
+        amount=_q(Decimal(0)),
+        created_by=None,
+    )
+    session.add(row)
+    session.flush()
+    amount = _amount(row, row.basis, Decimal(0))
+    on = _entry_date(row, earliest)
+    tx = _write(
+        session, account, row, amount=amount, on=on, actor_token_id=None, reason=HISTORY_ARRIVED
+    )
+    return {
+        "account_id": str(account.id),
+        "trusted": landing.trusted,
+        "amount": str(amount),
+        "date": (tx.date if tx is not None else on).isoformat(),
+        "balance_date": landing.balance_date.isoformat(),
+        "true_ups_reversed": len(reversed_ids),
+    }
+
+
 def _on_account(tx: Transaction, account_id: uuid.UUID) -> Decimal:
     return sum((Decimal(p.amount) for p in tx.postings if p.account_id == account_id), Decimal(0))
 
@@ -625,9 +764,16 @@ CANNOT_TELL = (
     "({why}), so voiding it could leave the account off the bank's balance. Set the starting "
     "balance again in place, one call that counts the ledger as it is now (POST "
     "/accounts/{account}/starting-balance with reset true, or set_starting_balance with "
-    "reset=true), then void the transaction. On an account reconciled since, that call is "
-    "refused and changes nothing when it would move the reconciled balance; it says what to "
-    "do then"
+    "reset=true), then void the transaction"
+)
+# A brokerage account's starting balance is set when its history lands and
+# cannot be set again in place (decision 194): the way out is removing it.
+CANNOT_TELL_BROKERAGE = (
+    "Purser cannot tell what this account's starting balance counted for this transaction "
+    "({why}), so voiding it could leave the account's past days off. Remove the starting "
+    "balance (DELETE /accounts/{account}/starting-balance, or set_starting_balance with "
+    "remove=true): the account then reads from its rows, and where its balance adjustment "
+    "runs, the next sync puts today back on the broker's figure. Then void the transaction"
 )
 
 
@@ -727,10 +873,13 @@ def counted_for_line(
     then = next((r for r in rows if r.created_at <= row.created_at), None)
     path = session.get(Account, account_id)
     where = path.id if path is not None else account_id
+    cannot_tell = (
+        CANNOT_TELL_BROKERAGE if path is not None and path.type == "brokerage" else CANNOT_TELL
+    )
     if then is None:
         raise _refuse(
             "cannot_tell",
-            CANNOT_TELL.format(
+            cannot_tell.format(
                 why="its rows were imported again after the starting balance was set",
                 account=where,
             ),
@@ -742,7 +891,7 @@ def counted_for_line(
     if was_pending and _edited_since(session, then, row.created_at):
         raise _refuse(
             "cannot_tell",
-            CANNOT_TELL.format(
+            cannot_tell.format(
                 why="its pending amount was edited after the starting balance was set",
                 account=where,
             ),
@@ -795,15 +944,7 @@ def reseat(session: Session, account_id: uuid.UUID, *, skip_locked: bool = True)
     """Recompute one account's starting balance and replace the entry when it
     differs: older history arrived (rows dated before the horizon), or the
     bank's basis is now known to be the other one. None when the account has
-    none, is closed, or is held by another writer (the next pass has it).
-
-    A brokerage account's opening cash (#688 slice 2, which a brokerage
-    account has in place of a starting balance) follows here too, so every
-    path that reseats after its rows change (a void, a restore, a purge, a
-    replay) keeps it in step."""
-    from purser.feed import opening_cash
-
-    opening_cash.reseat(session, account_id, skip_locked=skip_locked)
+    none, is closed, or is held by another writer (the next pass has it)."""
     if get(session, account_id) is None:
         return None
     account = _lock(session, account_id, skip_locked=skip_locked)
@@ -816,11 +957,17 @@ def reseat(session: Session, account_id: uuid.UUID, *, skip_locked: bool = True)
     ).scalar_one_or_none()
     if row is None:
         return None
+    from purser import reconciliation
+
     basis = row.basis
     reason = OLDER_HISTORY
-    if account.reconciled_through is None and row.posted_before != row.pending_before:
-        # Only while no person has reconciled the account: a reconciliation
-        # is a statement about its balance that a basis switch would move.
+    if row.posted_before != row.pending_before and not reconciliation.last_reconciled(
+        session, [account.id]
+    ):
+        # Only while the account has no reconciliation that stands (decision
+        # 215, its one exception): the person's reconcile already absorbed
+        # the pending difference, so switching the basis would post it again
+        # and put a balanced account off the bank.
         known = _known_basis(session, account)
         if known is not None and known != basis:
             basis, reason = known, BASIS
@@ -900,18 +1047,6 @@ def reseat_all(session: Session, *, connection_id: uuid.UUID | None = None) -> l
                 continue
             if outcome is not None and outcome.status == "set":
                 changed.append(outcome.as_dict())
-        # Brokerage accounts' opening cash (#688 slice 2), the same way.
-        from purser.feed import opening_cash
-
-        for account_id in opening_cash.account_ids(session, connection_id=connection_id):
-            try:
-                with session.begin_nested():
-                    moved = opening_cash.reseat(session, account_id)
-            except Exception:
-                log.exception("opening cash reseat failed", account_id=str(account_id))
-                continue
-            if moved is not None:
-                changed.append(moved)
     except Exception:
         log.exception("starting balance reseat pass failed")
     return changed

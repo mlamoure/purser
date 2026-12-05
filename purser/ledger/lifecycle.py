@@ -74,7 +74,7 @@ def close_account(
     ledger day, the day an import's source says it was closed or a person
     gives (``POST /accounts/{id}/close`` ``as_of``, #857): ``closed_at`` is
     stamped on that day instead of now, so net worth stops counting the
-    account's valuations and holdings from then, and a closing adjustment or
+    account's holdings from then, and a closing adjustment or
     value change is dated that day. It is refused in the future and before
     the account's last live transaction. ``token`` is None only for
     an operator command, which has no signed-in caller.
@@ -168,14 +168,21 @@ def close_account(
     adjustment_tx_id: uuid.UUID | None = None
     from purser import assets as assets_service
 
-    if balance != 0 and account.type in assets_service.ASSET_TYPES:
+    # An asset's or a loan's leftover is a value change against
+    # equity.revaluation, never a category (decisions 116 and 190).
+    if balance != 0 and account.type in assets_service.VALUE_CHANGE_TYPES:
         change = assets_service.record_value_change(
             session,
             account_ref=str(account.id),
             as_of=on or closed_on or clock.ledger_today(),
             amount=-balance,
             token=token,
-            note=note or "Closed: the rest of its change in value",
+            note=note
+            or (
+                "Closed: the rest of its balance"
+                if account.type == "loan"
+                else "Closed: the rest of its change in value"
+            ),
             origin=core.Origin.SYSTEM,
             lock=False,
         )
@@ -241,7 +248,7 @@ def close_account(
         stamp = datetime.combine(closed_on, time(12), tzinfo=clock.ledger_zone())
         account.closed_at = min(stamp, clock.ledger_now()).astimezone(UTC)
     session.flush()
-    # Net-worth inclusion flips at the close date (valuations/holdings are
+    # Net-worth inclusion flips at the close date (holdings are
     # suppressed from it onward); postings were zeroed via the funnel-marked
     # adjustment, so only the networth cursor needs the close date.
     balances.mark_dirty(session, clock.ledger_date(account.closed_at), networth_only=True)
@@ -279,7 +286,7 @@ def reopen_account(session: Session, *, account_id: uuid.UUID, token: ApiToken) 
     reopened_from = clock.ledger_date(account.closed_at)
     account.closed_at = None
     session.flush()
-    # Valuations/holdings re-enter net worth from the old close date onward.
+    # Holdings re-enter net worth from the old close date onward.
     balances.mark_dirty(session, reopened_from, networth_only=True)
     audit.record(
         session,

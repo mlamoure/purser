@@ -3,7 +3,7 @@
 ``list_holdings`` answers in three tiers (guardrail 10): a headline text
 block that is ALWAYS present — an empty answer included — then a compact
 ``structuredContent`` fitted to the response budget (guardrail 6). The
-write tools are write scope, like ``record_valuation`` (decision 73): a
+write tools are write scope, like ``record_value_change``: a
 position has no pending state, so a token without ``write`` gets a tool
 error, never a draft. ``record_sale`` (decision 103) goes through the same
 service path as REST ``POST /positions/{id}/events`` kind ``sell``,
@@ -839,7 +839,6 @@ async def record_buy(
     acquisition: str | None = None,
     acquired_on: str | None = None,
     unallocated: bool = False,
-    force_new_lot: bool = False,
     force_cash: bool = False,
     note: str | None = None,
     dry_run: bool = False,
@@ -868,10 +867,10 @@ async def record_buy(
     count already holds the shares: a purchase no later count absorbs is
     refused (link_not_absorbed: record_position the broker's count first).
     Otherwise the buy opens a lot (lot_ref, plan, acquisition, acquired_on
-    describe it; basis = the price paid with fees). It is refused with
-    possible_duplicate, naming the lots, when a lot acquired that day exists
-    (a captured one no buy links yet: link it; one a purchase or vest already
-    is: do not record it again); force_new_lot=true for a different purchase.
+    describe it; basis = the price paid with fees), beside any other lot of
+    that day: a purchase a captured lot list already shows is linked (lot);
+    unlinked, it is refused (coverage) when a complete capture dated later
+    already counts its shares, and otherwise adds them again.
     unallocated=true keeps the shares outside every lot. A later capture
     that lists the purchase gives its lot the broker's reference and plan.
     On a position that tracks no lots, lot_ref, plan, acquisition and
@@ -926,7 +925,6 @@ async def record_buy(
                 link_lot=lot,
                 lot=spec,
                 unallocated=unallocated,
-                force_new_lot=force_new_lot,
                 force_cash=force_cash,
                 note=note,
                 token=_token_row(session, principal),

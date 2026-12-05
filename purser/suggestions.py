@@ -32,12 +32,13 @@ type and its own apply:
   ``splits.split_transaction`` (``edit_then_accept`` with edited ``lines``);
   reject is remembered. A card whose row stopped being a plain bank row (split,
   linked, voided) is ``withdrawn``.
-- ``split_backing`` (#627, decision 180) — a :class:`SplitBackingDraft`: a
-  bank row (or one day's rows from one fetch) that may be the other side of
-  a split's unbacked ``[Account]`` line. Accept attaches it
-  (``splits.attach_rows``); reject is remembered, and so is a detach. An
-  exact, unique match is attached at import without asking, and its card
-  is written already accepted (source ``automatic``).
+- ``split_backing`` (#627, decision 180; #1042, decision 185) — a
+  :class:`SplitBackingDraft`: a bank row (or one day's rows from one fetch)
+  that may settle a split entry (a split's waiting ``[Account]`` line).
+  Accept merges them (``merges.merge``); reject is remembered, and so is an
+  unmerge. A certain one-to-one match is made at import without asking,
+  and its card is written already accepted (source ``automatic``). The
+  kind keeps decision 180's name (a persisted value, #1042 A11).
 
 Three rules keep the inbox from becoming noise:
 
@@ -72,7 +73,7 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from purser import audit, clock, events
+from purser import appsettings, audit, clock, events
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import rules as rules_service
@@ -98,7 +99,6 @@ KIND_MATCH = "match"
 KIND_TRANSFER_PAIR = "transfer_pair"
 KIND_SPLIT = "split"
 KIND_TRADE_RULE = "trade_rule"
-KIND_PRICE_CHANGE = "price_change"
 KIND_SIGN_CHANGE = "sign_change"
 KIND_SPLIT_BACKING = "split_backing"
 KINDS = (
@@ -108,7 +108,6 @@ KINDS = (
     KIND_TRANSFER_PAIR,
     KIND_SPLIT,
     KIND_TRADE_RULE,
-    KIND_PRICE_CHANGE,
     KIND_SIGN_CHANGE,
     KIND_SPLIT_BACKING,
 )
@@ -121,9 +120,9 @@ TRADE_RULE_DETECTOR = "securities_trade_mark"
 TRADE_RULE_PREFIX_WORDS = 2
 SOURCE_CONFIRM = "confirm"
 SOURCE_DETECTED = "detected"
-# An automatic attach at import, recorded as a split_backing card written
-# already accepted (#627, decision 180): the memory a detach rejects, and
-# the Done for you list's source.
+# An automatic match at import, recorded as a split_backing card written
+# already accepted (#627, #1042): the memory an unmerge rejects, and the
+# Done for you list's source.
 SOURCE_AUTOMATIC = "automatic"
 SPLIT_BACKING_PREFIX = "split_backing:"
 SPLIT_BACKING_DETECTOR = "split_backing"
@@ -187,12 +186,19 @@ class ScheduleDraft(BaseModel):
     memo: str | None = Field(default=None, max_length=200)
     category: str | None = None
     autopost_policy: Literal["auto_post", "wait_for_match", "reminder_only"] = "wait_for_match"
+    # Decision 197: the option a proposal was sent with; none means the kind's
+    # default when the draft is accepted.
+    amount_match: Literal["exact", "within", "any"] | None = None
+    within_amount: Decimal | None = None
+    within_percent: Decimal | None = None
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
         data = self.model_dump()
         data["dtstart"] = self.dtstart.isoformat()
-        data["amount"] = str(self.amount) if self.amount is not None else None
+        for key in ("amount", "within_amount", "within_percent"):
+            value = getattr(self, key)
+            data[key] = str(value) if value is not None else None
         return data
 
 
@@ -390,18 +396,25 @@ class SplitDraft(BaseModel):
     """The typed draft a split card carries (#590, decision 118): the new
     bank row (``transaction_id``, its account, date and amount), the split it
     copies (``template_id``) and the lines to apply — the template's lines,
-    with the amount difference on its largest category line. Only ``lines``
-    is editable (the row is the suggestion's identity)."""
+    with the amount difference on its largest category line. Or, for a row
+    that settled an occurrence of a schedule with lines that were not applied
+    on their own (decision 189), the schedule (``schedule_id``, its name in
+    ``schedule``) instead of a template, its lines with the ``difference``
+    placed as its "When the amount differs" line rule would place it. Only
+    ``lines`` is editable (the row is the suggestion's identity)."""
 
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1] = 1
     transaction_id: uuid.UUID
-    template_id: uuid.UUID
+    template_id: uuid.UUID | None = None
+    schedule_id: uuid.UUID | None = None
+    schedule: str | None = None
     account: str
     date: date_value_type
     amount: Decimal
-    template_amount: Decimal
+    template_amount: Decimal | None = None
+    difference: Decimal | None = None
     payee: str | None = None
     lines: list[SplitDraftLine]
 
@@ -410,11 +423,16 @@ class SplitDraft(BaseModel):
         return {
             "version": self.version,
             "transaction_id": str(self.transaction_id),
-            "template_id": str(self.template_id),
+            "template_id": str(self.template_id) if self.template_id else None,
+            "schedule_id": str(self.schedule_id) if self.schedule_id else None,
+            "schedule": self.schedule,
             "account": self.account,
             "date": self.date.isoformat(),
             "amount": str(self.amount),
-            "template_amount": str(self.template_amount),
+            "template_amount": (
+                str(self.template_amount) if self.template_amount is not None else None
+            ),
+            "difference": str(self.difference) if self.difference is not None else None,
             "payee": self.payee,
             "lines": [
                 {
@@ -468,6 +486,9 @@ class SplitBackingDraft(BaseModel):
     # turned out to be one side of a transfer): never attached on its own
     # again, only by the person.
     taken_back: bool = False
+    # The merge that settled the line (#1042, decision 185): set on an
+    # accepted card, the record its Undo unmerges.
+    merge_id: uuid.UUID | None = None
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
@@ -491,6 +512,7 @@ class SplitBackingDraft(BaseModel):
             ],
             "automatic": self.automatic,
             "taken_back": self.taken_back,
+            **({"merge_id": str(self.merge_id)} if self.merge_id else {}),
         }
 
 
@@ -907,6 +929,17 @@ def _real_leg(tx: Transaction) -> Posting | None:
     return next((p for p in tx.postings if not p.account.is_virtual), None)
 
 
+def _side_leg(tx: Transaction, *, outgoing: bool) -> Posting | None:
+    """The leg ``tx`` shows as one side of a transfer pair: a bank row's one
+    real leg, or, for a transfer waiting for its other side (decision 196),
+    its paying leg as the outgoing side and its receiving leg as the
+    incoming one."""
+    legs = [p for p in tx.postings if not p.account.is_virtual]
+    if len(legs) == 1:
+        return legs[0]
+    return next((p for p in legs if (Decimal(p.amount) < 0) == outgoing), None)
+
+
 def _pair_clause(column_a: Any, column_b: Any, a: uuid.UUID, b: uuid.UUID) -> Any:
     """(column_a, column_b) is {a, b} in either order — the pair is unordered."""
     return or_(and_(column_a == a, column_b == b), and_(column_a == b, column_b == a))
@@ -1268,6 +1301,9 @@ def draft_from_create_args(
     counterparty_account_ref: str | None,
     date_mode: str = "fixed",
     memo: str | None = None,
+    amount_match: str | None = None,
+    within_amount: Decimal | None = None,
+    within_percent: Decimal | None = None,
 ) -> tuple[ScheduleDraft, Account, Account | None]:
     """The ``propose=True`` path of ``create_schedule``: the same validation
     the direct path runs, captured as a draft instead of a row."""
@@ -1293,6 +1329,9 @@ def draft_from_create_args(
             memo=memo,
             category=category.path if category else None,
             autopost_policy=autopost_policy,
+            amount_match=amount_match,
+            within_amount=within_amount,
+            within_percent=within_percent,
         )
     except ValidationError as exc:
         raise SuggestionError(f"invalid schedule draft: {exc.errors()[0]['msg']}") from exc
@@ -1302,131 +1341,6 @@ def draft_from_create_args(
 # --------------------------------------------------------------------------
 # match — the inbox mirror of a match proposal (#246, decision 86)
 # --------------------------------------------------------------------------
-
-
-class PriceChangeDraft(BaseModel):
-    """A fixed-amount schedule whose latest charges posted at a new price
-    (#715, decision 146): accept sets the schedule's amount to ``to_amount``;
-    reject dismisses that price. ``occurrences`` is how many charges agreed.
-    Amounts are the schedule account's leg, as the schedule states them."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1] = 1
-    schedule_id: uuid.UUID
-    account: str
-    label: str
-    from_amount: Decimal
-    to_amount: Decimal
-    occurrences: int
-
-    def stored(self) -> dict[str, Any]:
-        return {
-            "version": self.version,
-            "schedule_id": str(self.schedule_id),
-            "account": self.account,
-            "label": self.label,
-            "from_amount": str(self.from_amount),
-            "to_amount": str(self.to_amount),
-            "occurrences": self.occurrences,
-        }
-
-
-def price_change_prefix(schedule_id: uuid.UUID) -> str:
-    return f"price_change:{schedule_id}:"
-
-
-def price_change_fingerprint(schedule_id: uuid.UUID, amount: Decimal) -> str:
-    """The schedule plus the new price, the price as a blind index: a
-    dismissed price stays dismissed, and another one asks again."""
-    from purser import crypto
-
-    cents = amount.quantize(Decimal("0.01"))
-    return f"{price_change_prefix(schedule_id)}{crypto.blind_index(str(cents))}"
-
-
-def upsert_price_change_suggestion(
-    session: Session,
-    *,
-    schedule: Schedule,
-    from_amount: Decimal,
-    to_amount: Decimal,
-    occurrences: int,
-    actor_token_id: uuid.UUID | None,
-) -> tuple[Suggestion, bool]:
-    """The open card for a schedule's new price: created (True), refreshed,
-    or re-opened; a dismissed (rejected) price stays as it is."""
-    account = session.get(Account, schedule.account_id)
-    assert account is not None
-    other = (
-        session.get(Account, schedule.counterparty_account_id)
-        if schedule.counterparty_account_id
-        else None
-    )
-    label = (
-        (schedule.payee.name if schedule.payee is not None else None)
-        or (other.name if other is not None else None)
-        or schedule.name
-    )
-    draft = PriceChangeDraft(
-        schedule_id=schedule.id,
-        account=account.path,
-        label=label,
-        from_amount=from_amount,
-        to_amount=to_amount,
-        occurrences=occurrences,
-    ).stored()
-    fingerprint = price_change_fingerprint(schedule.id, to_amount)
-    row = session.execute(
-        select(Suggestion).where(Suggestion.fingerprint == fingerprint)
-    ).scalar_one_or_none()
-    if row is None:
-        created = _create(
-            session,
-            kind=KIND_PRICE_CHANGE,
-            draft=draft,
-            source=SOURCE_DETECTED,
-            fingerprint=fingerprint,
-            subject_account_id=schedule.account_id,
-            subject_payee_id=schedule.payee_id,
-            counterparty_account_id=schedule.counterparty_account_id,
-            evidence=None,
-            confidence=None,
-            detector="price_change",
-            detector_version=1,
-            actor_token_id=actor_token_id,
-            event_payload={"account": account.path, "schedule_id": str(schedule.id)},
-        )
-        return created, True
-    if row.status == STATUS_REJECTED:
-        return row, False
-    if row.status == STATUS_OPEN:
-        if row.draft != draft:
-            row.draft = draft
-            row.updated_at = datetime.now(UTC)
-            session.flush()
-        return row, False
-    _reopen(
-        session,
-        row,
-        draft=draft,
-        evidence=None,
-        confidence=None,
-        subject_account_id=schedule.account_id,
-        subject_payee_id=schedule.payee_id,
-        counterparty_account_id=schedule.counterparty_account_id,
-        actor_token_id=actor_token_id,
-    )
-    return row, False
-
-
-def withdraw_price_change(
-    session: Session, row: Suggestion, *, actor_token_id: uuid.UUID | None
-) -> bool:
-    """Withdraw a price-change card that no longer applies: the schedule's
-    amount was updated, its charges went back, or it stopped being a fixed
-    schedule that alerts."""
-    return _withdraw_orphan(session, row, actor_token_id=actor_token_id, reason="no_price_change")
 
 
 # --------------------------------------------------------------------------
@@ -1610,9 +1524,15 @@ def _card_worthy(match: Match, expected: Transaction, posted: Transaction) -> bo
 
     if not _actionable(match, expected, posted):
         return False
-    window = timedelta(days=core_matching.TRANSFER_WINDOW_DAYS)
     held = matching._hold_target(posted, expected) is not None
-    return not (held and posted.date >= clock.ledger_today() - window)
+    return not (held and posted.date >= clock.ledger_today() - held_card_wait())
+
+
+def held_card_wait() -> timedelta:
+    """How long a held bank row's card waits for the other leg: the
+    household's transfer window, inside which the merge settles it on its
+    own (decision 195)."""
+    return timedelta(days=appsettings.transfer_window_days())
 
 
 def _match_card(
@@ -2130,8 +2050,9 @@ def _transfer_pair_card(
     """(draft, evidence, subject account, counterparty account): the money
     left the subject account and arrived in the counterparty one. The
     evidence is the pair itself, in the shape a transfer_link's confirmed
-    pairs take (left, arrived, amount)."""
-    out_leg, in_leg = _real_leg(outgoing), _real_leg(incoming)
+    pairs take (left, arrived, amount). One side may be a transfer waiting
+    for the other (decision 196)."""
+    out_leg, in_leg = _side_leg(outgoing, outgoing=True), _side_leg(incoming, outgoing=False)
     if out_leg is None or in_leg is None:
         return None
     moved = abs(Decimal(amount))
@@ -2147,7 +2068,7 @@ def _transfer_pair_card(
         outgoing_description=outgoing.description,
         incoming_description=incoming.description,
     )
-    evidence = {
+    evidence: dict[str, Any] = {
         "occurrences": [
             {
                 "date": outgoing.date.isoformat(),
@@ -2158,6 +2079,11 @@ def _transfer_pair_card(
             }
         ]
     }
+    if any(
+        len([p for p in tx.postings if not p.account.is_virtual]) > 1 for tx in (outgoing, incoming)
+    ):
+        # One side is a transfer waiting for this bank row (decision 196).
+        evidence["joins_transfer"] = True
     return draft, evidence, out_leg.account_id, in_leg.account_id
 
 
@@ -2291,7 +2217,7 @@ def on_transfer_pair_merged(
     reason: str,
     via_suggestion: uuid.UUID | None = None,
 ) -> None:
-    """``matching._merge_transfer_pair`` merged these two rows (#386). The
+    """``matching._confirm_transfer_pair`` merged these two rows (#386). The
     open card for exactly this pair becomes ``accepted`` — the merged
     transfer is what it produced — only when ``accepted``: a person's (or
     agent's) explicit confirm of the pair, ``confirm_transfer``. Any other
@@ -2356,8 +2282,8 @@ def reject_transfer_pair(
     Write scope, like rejecting the card. The ids may name rows that were
     corrected or posted since: each is followed to the row that carries its
     bank line now (#386 review), and those rows must still pair: both live
-    in the transfer pool, exactly opposite amounts on two accounts, inside
-    the transfer window."""
+    in the transfer pool, exactly opposite amounts on two accounts, at most
+    TRANSFER_WINDOW_MAX_DAYS apart (decision 195)."""
     if not security.can_write(token.scopes):
         raise SuggestionError("rejecting a transfer candidate requires write scope")
     from purser import matching  # function-local: matching imports this module
@@ -2373,7 +2299,7 @@ def reject_transfer_pair(
         raise SuggestionError(
             "these rows are not a transfer candidate: both must be live one-sided bank rows "
             "of exactly opposite amounts on two accounts, at most "
-            f"{core_matching.TRANSFER_WINDOW_DAYS} days apart"
+            f"{core_matching.TRANSFER_WINDOW_MAX_DAYS} days apart"
         )
     pair, outgoing, incoming = live
     fingerprint = transfer_pair_fingerprint(
@@ -2438,6 +2364,9 @@ def _apply_draft(
         source=source,
         dtstart=draft.dtstart,
         counterparty_account_ref=draft.counterparty_account,
+        amount_match=draft.amount_match,
+        within_amount=draft.within_amount,
+        within_percent=draft.within_percent,
     )
     assert isinstance(created, Schedule)  # a commit token never yields a suggestion
     return created
@@ -2707,39 +2636,6 @@ def decide(
             row.status = STATUS_ACCEPTED
             row.result_entity_type = "transaction"
             row.result_entity_id = merged.id
-        else:
-            row.status = STATUS_REJECTED
-            row.reject_scope = "exact"
-    elif row.kind == KIND_PRICE_CHANGE and decision != "snooze":
-        if decision == "edit_then_accept":
-            raise SuggestionError(
-                "a price change has nothing to edit — set the schedule's amount with"
-                " update_schedule instead"
-            )
-        from purser import price_changes  # function-local: it imports this module
-        from purser import schedules as schedules_service
-
-        change = PriceChangeDraft.model_validate(row.draft)
-        schedule = session.get(Schedule, change.schedule_id)
-        current = price_changes.fixed_amount(schedule) if schedule is not None else None
-        if schedule is None or schedule.status == "ended" or current is None:
-            _withdraw_orphan(session, row, actor_token_id=token.id, reason="no_price_change")
-            raise SuggestionWithdrawn(
-                "this schedule no longer has a fixed amount to change; the suggestion is withdrawn"
-            )
-        if decision == "accept":
-            # Decided before the update, so the update's own check does not
-            # withdraw the card being accepted.
-            row.status = STATUS_ACCEPTED
-            row.result_entity_type = "schedule"
-            row.result_entity_id = schedule.id
-            session.flush()
-            if current != change.to_amount:
-                created = schedules_service.update_schedule(
-                    session, schedule_id=schedule.id, token=token, amount=change.to_amount
-                ).schedule
-            else:
-                created = schedule
         else:
             row.status = STATUS_REJECTED
             row.reject_scope = "exact"
@@ -3231,23 +3127,34 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
             else f"{len(rows)} rows of {rows[0].get('date') if rows else '?'}"
             f" ({total.quantize(Decimal('0.01'))} together)"
         )
-        verb = "Attached" if draft.get("automatic") else "Attach"
+        verb = "Matched" if draft.get("automatic") else "Match"
         return (
-            f"{verb} {which} on {names(draft.get('account'))} to the split of"
-            f" {draft.get('split_date')} on {names(draft.get('split_account'))}"
+            f"{verb} {which} on {names(draft.get('account'))} to the split entry of"
+            f" {draft.get('split_date')} from {names(draft.get('split_account'))}"
             f" (its line to {names(draft.get('account'))})"
         )
     if row.kind == KIND_SPLIT:
         row_amount = Decimal(str(draft.get("amount"))).quantize(Decimal("0.01"))
+        how = (
+            f"into its schedule's lines (schedule {draft.get('schedule')})"
+            if draft.get("schedule_id")
+            else "like last time"
+        )
         return (
             f"Split the {row_amount} row of {draft.get('date')} on {names(draft.get('account'))}"
-            f" like last time ({len(draft.get('lines') or [])} lines)"
+            f" {how} ({len(draft.get('lines') or [])} lines)"
         )
     if row.kind == KIND_TRANSFER_PAIR:
         moved = Decimal(str(draft.get("amount"))).quantize(Decimal("0.01"))
+        joins = bool((row.evidence or {}).get("joins_transfer"))
         return (
             f"Link {moved} from {names(draft.get('from_account'))} ({draft.get('outgoing_date')})"
             f" to {names(draft.get('to_account'))} ({draft.get('incoming_date')}) as one transfer"
+            + (
+                "; until it is decided, the recorded transfer and this bank row both count"
+                if joins
+                else ""
+            )
         )
     if row.kind == KIND_MATCH:
         cents = Decimal("0.01")
@@ -3265,14 +3172,6 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
             f"{draft.get('label')}: {posted} on {draft.get('posted_date')} against {scheduled}"
             f" scheduled {draft.get('expected_date')} on {names(draft.get('account'))}"
             f" — {difference}"
-        )
-    if row.kind == KIND_PRICE_CHANGE:
-        cents = Decimal("0.01")
-        was = Decimal(str(draft.get("from_amount"))).quantize(cents)
-        now = Decimal(str(draft.get("to_amount"))).quantize(cents)
-        return (
-            f"{draft.get('label')} on {names(draft.get('account'))}: the price changed from"
-            f" {was} to {now} (the last {draft.get('occurrences')} charges)"
         )
     if row.kind == KIND_SIGN_CHANGE:
         count = int(draft.get("count") or 0)

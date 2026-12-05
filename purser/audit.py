@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import Select, func, select, text
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from purser.logging import get_logger
@@ -99,22 +100,22 @@ _ENTITY_SEGMENTS = {
     "rules": "rule",
     "transactions": "transaction",
     "users": "user",
-    "valuations": "valuation",
     "webhooks": "webhook",
 }
 
 
 def latest_first() -> tuple[Any, Any]:
-    """ORDER BY terms for audit rows, newest first: ``at`` (the writing
-    transaction's start) and then ``seq``, the order rows were written in,
-    so two rows one transaction wrote still have a latest (#824 round 3).
-    Rows from before ``seq`` existed (NULL) sort as the older of a tie."""
-    return AuditLog.at.desc(), AuditLog.seq.desc().nulls_last()
+    """ORDER BY terms for audit rows, newest first: ``seq``, the order rows
+    were written in (#824 round 3, #940). Not ``at``: that is the writing
+    transaction's start, so a request that began before a short import and
+    wrote after it would sort as the older. Rows from before ``seq`` existed
+    (NULL) are all older than those that have one, and sort by ``at``."""
+    return AuditLog.seq.desc().nulls_last(), AuditLog.at.desc()
 
 
 def oldest_first() -> tuple[Any, Any]:
     """``latest_first`` reversed: oldest first, so the last row read wins."""
-    return AuditLog.at.asc(), AuditLog.seq.asc().nulls_first()
+    return AuditLog.seq.asc().nulls_first(), AuditLog.at.asc()
 
 
 def record(
@@ -293,6 +294,8 @@ def record_call(
                 )
                 session.commit()
             return row_id
+        except PoolTimeout:
+            break  # the pool already waited; waiting again only delays the answer (#941)
         except Exception:
             if attempt < 2:
                 time.sleep(0.02 * (attempt + 1))
@@ -324,6 +327,8 @@ def record_receipt(event_id: uuid.UUID | None, state: str = "returned") -> None:
                 )
                 session.commit()
             return
+        except PoolTimeout:
+            break  # as record_call
         except Exception:
             if attempt < 2:
                 time.sleep(0.02 * (attempt + 1))

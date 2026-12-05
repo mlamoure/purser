@@ -2076,6 +2076,8 @@ def test_one_command_brings_the_whole_file(
         "security_map": {PLAN_FUND: ""},
         "account_options": {},
         "price_dates": "all",
+        "replace_closes": False,
+        "skip_providers": [],
     }
     refused = runner.invoke(
         app, ["import-quicken", str(history.path), "--request", str(request_file), "--apply"]
@@ -2362,6 +2364,64 @@ class TestClosingAfterBothHalves:
         assert left["detail"] == closing["detail"]
 
 
+class TestStartingBalance:
+    def test_older_cash_rows_give_way_in_a_starting_balance(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """#888 item 11: a brokerage account whose starting balance stands for
+        everything before its horizon; the file's cash rows, all older, are
+        part of that history, so no balance from the horizon on moves."""
+        from purser import crypto, starting_balance
+        from purser.feed import drift
+        from purser.models import AccountStartingBalance, Connection, RawFetch
+
+        _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        horizon = today() - timedelta(days=30)
+        with db.get_sessionmaker()() as session:
+            account = ledger.account_by_path(session, "assets.brokerage_one")
+            connection = Connection(status="active")
+            session.add(connection)
+            session.flush()
+            fetch = RawFetch(
+                connection_id=connection.id,
+                content_hash=f"rf-888-{uuid.uuid4().hex}",
+                payload_enc=crypto.encrypt("{}"),
+            )
+            session.add(fetch)
+            session.flush()
+            row = AccountStartingBalance(
+                account_id=account.id,
+                transaction_id=None,
+                raw_fetch_id=fetch.id,
+                balance_date=horizon,
+                reported=D("700.00"),
+                posted_before=D(0),
+                pending_before=D(0),
+                basis=drift.PENDING_INCLUSIVE,
+                horizon=horizon,
+                amount=D(0),
+            )
+            session.add(row)
+            session.flush()
+            starting_balance._write(
+                session,
+                account,
+                row,
+                amount=D("700.00"),
+                on=horizon - timedelta(days=1),
+                actor_token_id=None,
+                reason=starting_balance.SET,
+            )
+            session.commit()
+        assert _cash("assets.brokerage_one", today()) == D("700.00")
+        request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
+        resp = _post(admin_client, IMPORT, history.path, request)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["cash_rows_recorded"] > 0
+        assert _cash("assets.brokerage_one", today()) == D("700.00")
+        assert _cash("assets.brokerage_one", horizon) == D("700.00")
+
+
 class TestTheHandover:
     """#896: the handover takes out the file's cash and leaves the rows
     Purser held; the suggested cash cutoff is the first of those rows.
@@ -2441,6 +2501,119 @@ class TestTheHandover:
             _plan_of(both["investments"], "Brokerage One")["default_cash_cutoff"]
             == hand_day.isoformat()
         )
+
+    def test_a_cash_cutoff_after_the_feed_started_is_reported_and_the_cash_from_it_holds(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """#925: a feed row five days into the feed, the cash cutoff thirty
+        days after the feed's first day. Not refused: the preview names the
+        file's rows it books beside the feed's, and from the cutoff on the
+        account holds what it held before."""
+        from tests.test_qif import _seed_feed_flat
+
+        _account, first_feed = _fed_account(history)
+        _seed_feed_flat(
+            account_path="assets.brokerage_one",
+            when=first_feed + timedelta(days=5),
+            tag=f"c925-{uuid.uuid4().hex}",
+            amount="5000.00",
+        )
+        cash_cutoff = first_feed + timedelta(days=30)
+        before = {day: _cash("assets.brokerage_one", day) for day in (cash_cutoff, today())}
+        request = {
+            "account_map": {"Brokerage One": "assets.brokerage_one"},
+            "account_options": {
+                "Brokerage One": {
+                    "cutoff": first_feed.isoformat(),
+                    "cash_cutoff": cash_cutoff.isoformat(),
+                }
+            },
+        }
+        plan = _plan_of(_post(admin_client, PREVIEW, history.path, request).json(), "Brokerage One")
+        assert plan["refusal"] is None
+        assert plan["default_cash_cutoff"] == (first_feed + timedelta(days=5)).isoformat()
+        (requested,) = [c for c in plan["cutoff_check"]["choices"] if c["requested"]]
+        # The file's sell on the second month's tenth, inside the feed's days.
+        in_window = [(d, a) for d, a, _w in history.brokerage_cash if first_feed <= d < cash_cutoff]
+        assert in_window == [(date(history.year + 1, 2, 10), D("437.35"))]
+        assert requested["overlap"] == {"rows": 1, "total": "437.35"}
+
+        resp = _post(admin_client, IMPORT, history.path, request)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["handovers_recorded"] == 1
+        # From the cutoff on: what the account held before the import.
+        assert {day: _cash("assets.brokerage_one", day) for day in before} == before
+        # Between the feed's first row and the cutoff the account holds the
+        # file's cash and the feed's rows side by side, as the preview said.
+        eve = cash_cutoff - timedelta(days=1)
+        assert _cash("assets.brokerage_one", eve) == history.cash_on(
+            history.brokerage_cash, eve, OWN
+        ) + D("5000.00")
+        # The rows of those days and where they count: the feed's deposit as
+        # its own income, the file's sell as the day's securities trades,
+        # outside income and spending.
+        with db.get_sessionmaker()() as session:
+            booked = sorted(
+                (tx.date, path)
+                for tx, path in session.execute(
+                    select(Transaction, Account.path)
+                    .join(Posting, Posting.transaction_id == Transaction.id)
+                    .join(Account, Account.id == Posting.account_id)
+                    .where(
+                        Account.is_virtual,
+                        Transaction.status == "posted",
+                        Transaction.date >= first_feed,
+                        Transaction.date < cash_cutoff,
+                        Transaction.id.in_(
+                            select(Posting.transaction_id)
+                            .join(Account, Account.id == Posting.account_id)
+                            .where(Account.path == "assets.brokerage_one")
+                        ),
+                    )
+                )
+            )
+        assert booked == [
+            (first_feed + timedelta(days=5), "income.feed_seed"),
+            (date(history.year + 1, 2, 10), "equity.securities"),
+        ]
+
+    def test_a_corrected_handover_row_is_read_at_its_corrected_amount(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """#925: a person corrects the handover row; the same request again
+        reads the row's corrected amount, not the original's."""
+        account_id, first_feed = _fed_account(history)
+        request = {
+            "account_map": {"Brokerage One": "assets.brokerage_one"},
+            "account_options": {
+                "Brokerage One": {
+                    "cutoff": first_feed.isoformat(),
+                    "cash_cutoff": first_feed.isoformat(),
+                }
+            },
+        }
+        resp = _post(admin_client, IMPORT, history.path, request)
+        assert resp.status_code == 200, resp.text
+        ((day, amount),) = _handover_rows("assets.brokerage_one")
+        before = _cash("assets.brokerage_one", first_feed)
+        with db.get_sessionmaker()() as session:
+            (row_id,) = session.execute(
+                select(Transaction.id).where(
+                    Transaction.content_hash.in_(
+                        quicken_investments._handover_hashes(uuid.UUID(account_id), day)
+                    )
+                )
+            ).scalars()
+        patched = admin_client.patch(
+            f"/transactions/{row_id}", json={"amount": str(amount + D("100.00"))}
+        )
+        assert patched.status_code == 200, patched.text
+        assert _cash("assets.brokerage_one", first_feed) == before + D("100.00")
+        plan = _plan_of(_post(admin_client, PREVIEW, history.path, request).json(), "Brokerage One")
+        assert D(plan["cash"]["handover"]) == D("-100.00")
+        again = _post(admin_client, IMPORT, history.path, request).json()
+        assert again["handovers_recorded"] == 1
+        assert _cash("assets.brokerage_one", first_feed) == before
 
     def test_the_one_request_preview_counts_the_register_halfs_transfers(
         self, admin_client: TestClient, history: History
@@ -2745,7 +2918,7 @@ class TestOverrideWindowAndConditionsOnInvestmentCash:
         assert preview.status_code == 200, preview.text
         body = preview.json()
         sent = {o["index"]: o for o in body["investments"]["category_overrides"]}[1]
-        assert (sent["paired"], sent["most_days_apart"], sent["within_days"]) == (1, 1, 3)
+        assert (sent["paired"], sent["most_days_apart"], sent["within_days"]) == (1, 1, 5)
         assert (sent["unpaired"], sent["unpaired_dates"]) == (1, [date(y, 3, 1).isoformat()])
 
         resp = _post(admin_client, "/import/quicken", path, request)
@@ -2909,3 +3082,238 @@ class TestWhatTheImportChangesBeyondTheFile:
         assert D(row["difference_without_left_out"]) == D(row["purser_net_worth"]) - D(
             row["file_net_worth_without_left_out"]
         )
+
+
+# A wallet whose file ticker a listed security also uses (#1017), priced by
+# hand in the file: its last close is old, and a provider knows the ticker.
+TOKEN = "EXAMPLE TOKEN"
+TOKEN_SYMBOL = "EXTOK"
+FAKE_PRICE_KEY = "test-key-not-real-0123456789abcdef"
+
+
+class HandPriced:
+    """One wallet account that bought 1000 units of a token two years ago,
+    with a close entered by hand in the file on three days."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        y = _year()
+        self.bought = date(y, 1, 10)
+        self.closes = {
+            date(y, 1, 10): D("0.40"),
+            date(y, 6, 30): D("0.45"),
+            date(y + 1, 3, 31): D("0.50"),
+        }
+        file = store.InvestmentStore(tmp_path / "data")
+        wallet = file.add_account("Wallet", "BROKERAGENORMAL")
+        token = file.add_security(TOKEN, TOKEN_SYMBOL)
+        file.add_action(wallet, token, self.bought, store.BUY, units="1000", amount="-400")
+        for day, close in self.closes.items():
+            file.add_quote(token, day, str(close))
+        self.path = file.close()
+        self.request: dict[str, Any] = {"account_map": {"Wallet": "assets.wallet"}}
+
+
+@pytest.fixture
+def hand_priced(admin_client: TestClient, tmp_path: Path) -> HandPriced:
+    _brokerage(admin_client, "Wallet", "assets.wallet")
+    return HandPriced(tmp_path)
+
+
+def _token_security(body: dict[str, Any]) -> dict[str, Any]:
+    return next(s for s in body["securities"] if s["security"] == TOKEN)
+
+
+def _stored_closes(symbol: str, source: str) -> dict[date, Decimal]:
+    with db.get_sessionmaker()() as session:
+        return {
+            p.price_date: D(p.close)
+            for p in session.execute(
+                select(SecurityPrice).where(
+                    SecurityPrice.symbol == symbol, SecurityPrice.source == source
+                )
+            ).scalars()
+        }
+
+
+class TestHandEnteredClosesAreKept:
+    """#926: a close a person entered by hand is left alone unless the
+    request asks to replace it, and the answer says how many were kept."""
+
+    def test_a_hand_entered_close_is_kept_unless_the_request_replaces_it(
+        self, admin_client: TestClient, hand_priced: HandPriced
+    ) -> None:
+        day = date(hand_priced.bought.year, 6, 30)
+        resp = admin_client.post(
+            "/prices", json={"symbol": TOKEN_SYMBOL, "date": day.isoformat(), "close": "0.47"}
+        )
+        assert resp.status_code == 200, resp.text
+        preview = _post(admin_client, PREVIEW, hand_priced.path, hand_priced.request).json()
+        assert _token_security(preview)["closes"] == {
+            "to_record": 2,
+            "to_replace": 0,
+            "to_keep": 1,
+            "already": 0,
+        }
+        result = _post(admin_client, IMPORT, hand_priced.path, hand_priced.request).json()
+        assert (result["closes_recorded"], result["closes_replaced"]) == (2, 0)
+        assert result["closes_kept"] == 1
+        assert _stored_closes(TOKEN_SYMBOL, "manual")[day] == D("0.47")
+        # Valued from the kept close on its date (the read path net worth uses).
+        assert _holdings(admin_client, "assets.wallet", day) == D("470.0000")
+
+        request = {**hand_priced.request, "replace_closes": True}
+        preview = _post(admin_client, PREVIEW, hand_priced.path, request).json()
+        assert _token_security(preview)["closes"] == {
+            "to_record": 0,
+            "to_replace": 1,
+            "to_keep": 0,
+            "already": 2,
+        }
+        again = _post(admin_client, IMPORT, hand_priced.path, request).json()
+        assert (again["closes_recorded"], again["closes_replaced"], again["closes_kept"]) == (
+            0,
+            1,
+            0,
+        )
+        assert _stored_closes(TOKEN_SYMBOL, "manual")[day] == D("0.45")
+        assert _holdings(admin_client, "assets.wallet", day) == D("450.0000")
+
+
+def _price_provider(admin_client: TestClient) -> None:
+    resp = admin_client.put(
+        "/config", json={"price_provider": "tiingo", "price_api_key": FAKE_PRICE_KEY}
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def _listed_provider(asked: list[str]) -> Any:
+    """A provider that knows every ticker and answers 0.10 for every day."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path.split("/")[3].upper())
+        start = date.fromisoformat(request.url.params["startDate"])
+        end = date.fromisoformat(request.url.params["endDate"])
+        days = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+        body = ",".join(f'{{"date": "{d.isoformat()}T00:00:00.000Z", "close": 0.1}}' for d in days)
+        return httpx.Response(200, text=f"[{body}]")
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+class TestPricedByHandFromTheImport:
+    """#1017: the request can mark a symbol priced by hand before the first
+    fetch, so a listed security that shares its ticker never prices it."""
+
+    def test_without_it_a_fetch_prices_the_token_as_the_listed_security(
+        self, admin_client: TestClient, hand_priced: HandPriced
+    ) -> None:
+        _price_provider(admin_client)
+        result = _post(admin_client, IMPORT, hand_priced.path, hand_priced.request).json()
+        assert result["skip_providers_set"] == []
+        asked: list[str] = []
+        prices.run_fetch(today=today(), client=_listed_provider(asked))
+        networth.consume_watermark()
+        assert TOKEN_SYMBOL in asked
+        assert _holdings(admin_client, "assets.wallet", today()) == D("100.0000")
+
+    def test_a_symbol_the_request_marks_is_never_asked(
+        self, admin_client: TestClient, hand_priced: HandPriced
+    ) -> None:
+        _price_provider(admin_client)
+        request = {**hand_priced.request, "skip_providers": [TOKEN_SYMBOL.lower()]}
+        preview = _post(admin_client, PREVIEW, hand_priced.path, request).json()
+        assert _token_security(preview)["skip_providers"] is True
+        assert _symbol_settings(admin_client) == {}  # a preview writes nothing
+        result = _post(admin_client, IMPORT, hand_priced.path, request).json()
+        assert result["skip_providers_set"] == [TOKEN_SYMBOL]
+        assert _symbol_settings(admin_client) == {TOKEN_SYMBOL: True}
+        asked: list[str] = []
+        prices.run_fetch(today=today(), client=_listed_provider(asked))
+        networth.consume_watermark()
+        assert TOKEN_SYMBOL not in asked
+        assert _stored_closes(TOKEN_SYMBOL, "tiingo") == {}
+        assert _holdings(admin_client, "assets.wallet", today()) == D("500.0000")
+        # Already marked: the preview says so, and the import sets nothing.
+        preview = _post(admin_client, PREVIEW, hand_priced.path, hand_priced.request).json()
+        assert _token_security(preview)["skip_providers"] is True
+        again = _post(admin_client, IMPORT, hand_priced.path, request).json()
+        assert again["skip_providers_set"] == []
+
+    def test_a_symbol_no_security_of_the_request_is_recorded_under_is_refused(
+        self, admin_client: TestClient, hand_priced: HandPriced
+    ) -> None:
+        request = {**hand_priced.request, "skip_providers": ["OTHER"]}
+        before = _counts()
+        for url in (PREVIEW, IMPORT):
+            resp = _post(admin_client, url, hand_priced.path, request)
+            assert resp.status_code == 422, resp.text
+            assert "OTHER" in resp.json()["detail"]
+        assert _counts() == before
+        assert _symbol_settings(admin_client) == {}
+
+
+def _symbol_settings(client: TestClient) -> dict[str, bool]:
+    resp = client.get("/prices/symbols")
+    assert resp.status_code == 200, resp.text
+    return {row["symbol"]: row["skip_providers"] for row in resp.json()}
+
+
+def test_the_register_request_carries_both_options(
+    admin_client: TestClient, hand_priced: HandPriced
+) -> None:
+    """The investment half inside the register import's request takes
+    ``replace_closes`` and ``skip_providers`` as the investment import does."""
+    day = date(hand_priced.bought.year, 6, 30)
+    resp = admin_client.post(
+        "/prices", json={"symbol": TOKEN_SYMBOL, "date": day.isoformat(), "close": "0.47"}
+    )
+    assert resp.status_code == 200, resp.text
+    request: dict[str, Any] = {
+        "account_map": {"Wallet": "assets.wallet"},
+        "investments": {"skip_providers": [TOKEN_SYMBOL]},
+    }
+    preview = _post(admin_client, "/import/quicken/preview", hand_priced.path, request)
+    assert preview.status_code == 200, preview.text
+    security = _token_security(preview.json()["investments"])
+    assert security["skip_providers"] is True and security["closes"]["to_keep"] == 1
+    resp = _post(admin_client, "/import/quicken", hand_priced.path, request)
+    assert resp.status_code == 200, resp.text
+    half = resp.json()["investments"]
+    assert half["skip_providers_set"] == [TOKEN_SYMBOL] and half["closes_kept"] == 1
+    assert _stored_closes(TOKEN_SYMBOL, "manual")[day] == D("0.47")
+    request["investments"]["replace_closes"] = True
+    resp = _post(admin_client, "/import/quicken", hand_priced.path, request)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["investments"]["closes_replaced"] == 1
+    assert _stored_closes(TOKEN_SYMBOL, "manual")[day] == D("0.45")
+
+
+def test_the_command_line_shows_the_kept_prices_and_the_symbols_priced_by_hand(
+    admin_client: TestClient, hand_priced: HandPriced, tmp_path: Path
+) -> None:
+    from typer.testing import CliRunner
+
+    from purser.cli import app
+
+    day = date(hand_priced.bought.year, 6, 30)
+    resp = admin_client.post(
+        "/prices", json={"symbol": TOKEN_SYMBOL, "date": day.isoformat(), "close": "0.47"}
+    )
+    assert resp.status_code == 200, resp.text
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps(
+            {
+                "account_map": {"Wallet": "assets.wallet"},
+                "investments": {"skip_providers": [TOKEN_SYMBOL]},
+            }
+        )
+    )
+    command = ["import-quicken", str(hand_priced.path), "--request", str(request_file)]
+    for flags in ([], ["--apply"]):
+        shown = CliRunner().invoke(app, [*command, *flags])
+        assert shown.exit_code == 0, shown.output
+        assert f"{TOKEN_SYMBOL}: 1 prices recorded by hand differ from the file's" in shown.output
+        assert f"{TOKEN_SYMBOL}: priced by hand, never asked of a price provider" in shown.output
+    assert _symbol_settings(admin_client) == {TOKEN_SYMBOL: True}

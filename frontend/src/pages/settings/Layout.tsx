@@ -41,7 +41,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     path: "connections",
     label: "Connections",
-    description: "Your banks through SimpleFIN, how often Purser checks them, and older history.",
+    description: "Your banks by provider, how often Purser checks them, and older history.",
     group: "finances",
     adminOnly: false,
   },
@@ -87,7 +87,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     path: "general",
     label: "General",
-    description: "Time zone, automatic transfer linking, and when a changed bill price alerts you.",
+    description: "Time zone, automatic transfer linking, when a changed bill price alerts you, and what Needs attention counts.",
     group: "admin",
     adminOnly: true,
   },
@@ -109,14 +109,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     path: "audit",
     label: "Audit log",
     description: "Every change, the person or agent who made it, and when.",
-    group: "admin",
-    adminOnly: true,
-  },
-  // Options most households never change (#750); more will join it.
-  {
-    path: "advanced",
-    label: "Advanced",
-    description: "Options most households never change.",
     group: "admin",
     adminOnly: true,
   },

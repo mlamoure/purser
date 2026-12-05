@@ -285,19 +285,6 @@ describe("A linked Plaid Item", () => {
     expect(await within(item).findByRole("link", { name: "Open Plaid" })).toHaveAttribute("href", LINK_URL);
   });
 
-  it("rotates the access token", async () => {
-    mockApi({
-      "GET /plaid": ok(configured({ items: [ITEM] })),
-      "POST /plaid/connections/{connection_id}/rotate-token": ok(ITEM),
-    });
-    const { user } = renderWithProviders(<PlaidCard />);
-    await user.click(await screen.findByRole("button", { name: "Rotate access token" }));
-    expect(apiMock.POST).toHaveBeenCalledWith("/plaid/connections/{connection_id}/rotate-token", {
-      params: { path: { connection_id: ITEM.connection_id } },
-    });
-    expect(await screen.findByText("A new access token is in place.")).toBeInTheDocument();
-  });
-
   it("removes it from Plaid only after the confirmation that explains billing", async () => {
     let removed = false;
     mockApi({

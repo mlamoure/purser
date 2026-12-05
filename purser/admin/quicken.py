@@ -14,7 +14,6 @@ key already, so it asks for no token, and its audit rows carry no actor.
 """
 
 import json
-from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,7 @@ import typer
 from pydantic import ValidationError
 from sqlalchemy.exc import DataError
 
-from purser import networth, quicken_import, quicken_investments, quicken_reader
+from purser import networth, quicken_import, quicken_investments
 from purser.core import quicken_mac
 from purser.ledger import LedgerError
 
@@ -48,90 +47,6 @@ def _load_request(path: Path | None) -> Any:
             for error in exc.errors(include_url=False, include_input=False)
         )
         raise _fail(f"{path} is not a valid request: {problems}") from None
-
-
-def starting_request(preview: dict[str, Any]) -> dict[str, Any]:
-    """A request for every file account with register history: mapped to the
-    Purser account its suggested path or its name already finds (#852), else
-    created at the suggested type and path. Investment accounts are left out,
-    as the import leaves their activity out; an account the given request
-    already maps keeps its target. An account closed in the file whose
-    uncleared rows would land expected gets its own rule posting them
-    (#850): nobody will clear them now, and expected rows keep it open.
-
-    A match the preview flags for ``review`` (#895: one of the two closed,
-    the other open) is not written: the account is set to be created at its
-    suggested path, as when nothing matched, or left out (null) when that
-    path is the matched account's own. Each such account gets a note in
-    ``review`` saying what was written and how to map it instead."""
-    account_map: dict[str, Any] = {}
-    account_options: dict[str, Any] = {}
-    review: list[str] = []
-    for account in preview["accounts"]:
-        if account["closed"] and account["counts"]["uncleared"] and account["last_date"]:
-            last = date.fromisoformat(account["last_date"])
-            if account["closed_on"]:
-                last = max(last, date.fromisoformat(account["closed_on"]))
-            account_options[account["name"]] = {
-                "uncleared": {"before": (last + timedelta(days=1)).isoformat(), "action": "post"}
-            }
-        if account["skipped"]:
-            account_map[account["name"]] = None
-        elif account["mapped"] is not None:
-            account_map[account["name"]] = account["mapped"]["path"]
-        elif account["will_create"] is not None:
-            account_map[account["name"]] = {"create": account["will_create"]}
-        elif account["investment"] or account["transactions"] == 0:
-            continue
-        elif (existing := account.get("existing_account")) is not None and not existing.get(
-            "review"
-        ):
-            account_map[account["name"]] = existing["path"]
-        elif existing is not None:
-            creatable = existing["match"] == "name" and account["suggested_type"] is not None
-            if creatable:
-                account_map[account["name"]] = {
-                    "create": {
-                        "name": account["name"],
-                        "type": account["suggested_type"],
-                        "path": account["suggested_path"],
-                    }
-                }
-            else:
-                account_map[account["name"]] = None
-            written = (
-                f"set to be created at {account['suggested_path']}"
-                if creatable
-                else "left out (null)"
-            )
-            review.append(
-                f"{account['name']}: {existing['review']}. Written {written}; map it to "
-                f'"{existing["path"]}" instead if they are one account.'
-            )
-        elif account["suggested_type"] is None:
-            # A Quicken type Purser does not know: the person decides. Left
-            # out until they do, so the request is valid as written.
-            account_map[account["name"]] = None
-        else:
-            account_map[account["name"]] = {
-                "create": {
-                    "name": account["name"],
-                    "type": account["suggested_type"],
-                    "path": account["suggested_path"],
-                }
-            }
-    request: dict[str, Any] = {
-        "account_map": account_map,
-        "category_map": {},
-        "category_overrides": [],
-        "balance_only_categories": [],
-        "account_options": account_options,
-        "uncleared_older_than": None,
-        "close_closed": False,
-    }
-    if review:
-        request["review"] = review
-    return request
 
 
 def _money(text: str) -> str:
@@ -321,9 +236,15 @@ def run_import(
     apply: bool,
     as_json: bool,
 ) -> None:
-    from purser.admin.quicken_investments import add_to_starting_request, print_half
-    from purser.api.quicken import TOO_LARGE, is_too_large, service_request
-    from purser.api.quicken_investment_models import investment_half
+    from purser.admin.quicken_investments import print_half, security_placeholders
+    from purser.api.quicken import (
+        TOO_LARGE,
+        is_too_large,
+        preview_file,
+        service_request,
+        without_investments,
+    )
+    from purser.api.quicken_investment_models import InvestmentOptions, investment_half
     from purser.db import get_sessionmaker
 
     if apply and request_file is None:
@@ -333,15 +254,33 @@ def run_import(
             code=2,
         )
     body = _load_request(request_file)
+    asked_half = write_request is not None and body.investments is None
+    if asked_half:
+        # The starting request names the investment accounts too.
+        body = body.model_copy(update={"investments": InvestmentOptions()})
     try:
-        source = quicken_reader.read_register(path)
+        source = quicken_mac.read(path)
     except quicken_mac.QuickenFileError as exc:
         raise _fail(str(exc)) from None
+    body = without_investments(body, source)
     options = service_request(body)
     with get_sessionmaker()() as session:
         try:
             if not apply:
-                result = quicken_import.preview(session, source, **options)
+                try:
+                    result = preview_file(
+                        session, path, body, standalone=False, operator=True, source=source
+                    )
+                except quicken_mac.QuickenFileError:
+                    if not asked_half:
+                        raise
+                    # Investment tables the reader refuses (another Quicken
+                    # version): the starting request leaves those accounts
+                    # out, as it always has (#1106 review).
+                    body = body.model_copy(update={"investments": None})
+                    result = preview_file(
+                        session, path, body, standalone=False, operator=True, source=source
+                    )
             else:
                 result = quicken_import.commit(
                     session,
@@ -356,20 +295,20 @@ def run_import(
                     ),
                     token=None,
                 )
-            # The investment half of the same request, in the same transaction.
-            result["investments"] = investment_half(
-                session,
-                path,
-                body,
-                token=None,
-                apply=apply,
-                standalone=False,
-                operator=True,
-                register_source=source,
-            )
-            quicken_investments.merge_override_report(result, result["investments"])
-            quicken_investments.merge_balance_only(result, result["investments"])
-            if apply:
+                # The investment half of the same request, in the same transaction.
+                result["investments"] = investment_half(
+                    session,
+                    path,
+                    body,
+                    token=None,
+                    apply=True,
+                    standalone=False,
+                    operator=True,
+                    register_source=source,
+                )
+                quicken_investments.merge_override_report(result, result["investments"])
+                quicken_investments.merge_balance_only(result, result["investments"])
+                quicken_investments.merge_new_transactions(result, result["investments"])
                 session.commit()
         except LedgerError as exc:
             session.rollback()
@@ -385,13 +324,9 @@ def run_import(
         networth.consume_watermark()
 
     if not apply and write_request is not None:
-        starting = starting_request(result)
-        try:
-            add_to_starting_request(starting, path)  # the investment accounts, if any
-        except (DataError, ArithmeticError) as exc:
-            if not is_too_large(exc):
-                raise
-            raise _fail(TOO_LARGE) from None
+        # The preview's suggested_request, as the API returns it, with an
+        # empty symbol to fill in for each security the file gives none.
+        starting = security_placeholders(result["suggested_request"], result["investments"])
         write_request.write_text(
             json.dumps(starting, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -437,7 +372,7 @@ def run_import(
     if unpaired["count"]:
         typer.echo(
             f"  {unpaired['count']} one-leg transfer row(s) the file links to an account were "
-            "left unpaired (no opposite row there within 3 days):"
+            "left unpaired (no opposite row there within the transfer window):"
         )
         for row in unpaired["rows"]:
             found = (
@@ -449,6 +384,17 @@ def run_import(
             typer.echo(
                 f"    {row['file_account']} {row['date']} {_money(row['amount'])} -> "
                 f"{row['names_account']}{found}"
+            )
+    paired = result.get("transfers_paired") or {"count": 0, "rows": []}
+    if paired["count"]:
+        typer.echo(
+            f"  {paired['count']} categorized row(s) became transfers, paired with a one-leg row "
+            "the file links to their account (unlink-transfer gives one back):"
+        )
+        for row in paired["rows"]:
+            typer.echo(
+                f"    {row['names_account']} {row['date']} {_money(row['amount'])} was "
+                f"{', '.join(row['categories'])}"
             )
     _print_reconciliation(result["reconciliation"])
     for closed in result["closed"]:

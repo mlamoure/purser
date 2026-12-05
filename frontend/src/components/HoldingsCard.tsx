@@ -9,6 +9,7 @@ import { plotCoordinate } from "../lib/plot";
 import { cn } from "../lib/utils";
 import { fmtQuantity } from "../pages/Positions";
 import { QueryState } from "./QueryState";
+import { Hint } from "./Tooltip";
 import { Badge, Button, Card, CardTitle, Table, Td, Th } from "./ui";
 
 type Summary = components["schemas"]["HoldingsSummaryOut"];
@@ -244,17 +245,21 @@ function AllocationBar({ data }: { data: Summary }) {
   const opacity = (i: number) => Math.max(0.25, 1 - i * 0.25);
   return (
     <div className="mb-4">
+      {/* A segment's Hint is for the pointer: the bar is hidden from a screen
+          reader, and the table lists every weight. */}
       <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted" aria-hidden="true">
         {lines.map((l, i) => (
-          <div
-            key={`${l.symbol}-${l.position_id ?? ""}`}
-            className="h-full border-r-2 border-card bg-primary last:border-r-0"
-            style={{ width: `${plotCoordinate(l.weight_pct)}%`, opacity: opacity(i) }}
-            title={`${l.symbol} ${pctText(l.weight_pct)}`}
-          />
+          <Hint key={`${l.symbol}-${l.position_id ?? ""}`} announced text={`${l.symbol} ${pctText(l.weight_pct)}`}>
+            <div
+              className="h-full border-r-2 border-card bg-primary last:border-r-0"
+              style={{ width: `${plotCoordinate(l.weight_pct)}%`, opacity: opacity(i) }}
+            />
+          </Hint>
         ))}
         {cash && (
-          <div className="h-full bg-muted-foreground/40" style={{ width: `${plotCoordinate(cash)}%` }} title={`Cash ${pctText(cash)}`} />
+          <Hint announced text={`Cash ${pctText(cash)}`}>
+            <div className="h-full bg-muted-foreground/40" style={{ width: `${plotCoordinate(cash)}%` }} />
+          </Hint>
         )}
       </div>
       <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">

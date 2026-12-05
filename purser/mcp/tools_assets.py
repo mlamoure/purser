@@ -1,6 +1,7 @@
 """Hand-valued asset tools (#566, decision 113): a ``property`` account is a
 ledger, and a change in its value is an entry against ``equity.revaluation``.
-Its value on a date is set with ``reconcile_account``. Registered on import.
+Its value on a date is set with ``reconcile_account``. A loan's balance moves
+the same way (decision 190). Registered on import.
 """
 
 import uuid
@@ -47,8 +48,9 @@ async def record_value_change(
     kind: str = "revaluation",
 ) -> dict[str, Any]:
     """Record a change in a hand-valued asset's value (a house, a car: an
-    account of type property; write scope). amount is a signed decimal
-    string: "25000.00" when it gained value, "-4000.00" when it lost value.
+    account of type property) or in a loan's balance (write scope). amount
+    is a signed decimal string in ledger sign: "25000.00" when an asset
+    gained value or a loan's balance owed fell, "-4000.00" the other way.
     as_of is YYYY-MM-DD, today or earlier; a backdated change moves every
     balance after it, like any transaction. Purser posts one entry against
     the system account equity.revaluation, so net worth moves and spending
@@ -58,7 +60,7 @@ async def record_value_change(
     To set the value on a date ("worth X"), use reconcile_account with the
     value as statement_balance; it posts the difference the same way. A wrong
     change is undone with reverse_value_change. The answer's balance is the
-    asset's value now. kind="capital" records money put in instead of a
+    asset's value now. On an asset only, kind="capital" records money put in instead of a
     change in market value: the purchase price before the user's records, or
     an improvement paid in cash (never a gain). An improvement paid from a
     tracked account is a transfer to the asset (update_transaction with
@@ -91,8 +93,8 @@ async def record_value_change(
 async def reverse_value_change(transaction_id: str) -> dict[str, Any]:
     """Undo a change in a hand-valued asset's value (write scope): one made
     with record_value_change or posted by reconcile_account on a property
-    account. transaction_id is the change's id (search_transactions on the
-    account shows it).
+    account or a loan (how such a reconcile is undone). transaction_id is
+    the change's id (search_transactions on the account shows it).
     Purser corrects it through a reversal pair, so the history keeps both;
     amount in the answer is what was taken back and balance the asset's value
     now. Record the right figure afterwards if there is one."""

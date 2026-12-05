@@ -26,18 +26,19 @@ import { APPEARANCES, useAppearance } from "../lib/theme";
 import { cn } from "../lib/utils";
 import { groupAccounts, useAccounts, useCollapsedGroups } from "./AccountsTable";
 import { Segmented } from "./Segmented";
+import { Hint } from "./Tooltip";
 import SourceFooter from "./SourceFooter";
 
 /** The sections (#818), in the sidebar's order. URLs are the ones links
  * already point at; only the labels are new (Dashboard is Overview, Scheduled
- * transactions is Bills & forecast, Holdings is Investments). */
+ * transactions is Bills & income, Holdings is Investments). */
 export const SECTION_LINKS: { to: string; label: string; icon: LucideIcon }[] = [
   { to: "/", label: "Overview", icon: House },
   // Its link carries what needs attention (#750): the summary's `counted`.
   { to: ATTENTION_PAGE, label: "Needs attention", icon: Bell },
   { to: "/transactions", label: "Transactions", icon: List },
   { to: "/spending", label: "Spending", icon: ChartPie },
-  { to: "/schedules", label: "Bills & forecast", icon: Calendar },
+  { to: "/schedules", label: "Bills & income", icon: Calendar },
   { to: "/budgets", label: "Budgets", icon: Target },
   { to: "/holdings", label: "Investments", icon: TrendingUp },
 ];
@@ -235,9 +236,11 @@ function SessionBlock() {
   return (
     <div className="flex flex-col gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
       {email && (
-        <p className="truncate" title={email}>
-          {email}
-        </p>
+        // Cut off when long: the Hint shows it whole (Tab reaches it); a
+        // screen reader already reads the whole text.
+        <Hint focusable announced text={email} side="right">
+          <p className="truncate rounded-sm">{email}</p>
+        </Hint>
       )}
       <div className="flex items-center justify-between gap-2">
         <Segmented label="Appearance" options={APPEARANCES} value={appearance} onChange={setAppearance} />

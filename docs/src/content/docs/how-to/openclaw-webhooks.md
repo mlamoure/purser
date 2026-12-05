@@ -124,9 +124,14 @@ The
 ## Retries
 
 Purser retries a delivery OpenClaw did not accept (an answer other than 2xx,
-or none) after 1, 4, 16 and 64 minutes, then gives up. Every attempt carries
-the same `Idempotency-Key`, so when OpenClaw admitted a turn but its answer
-was lost, the retry replays that turn instead of starting a second one.
+or none) after 1, 4, 16 and 64 minutes, then gives up. A delivery still not
+accepted 24 hours after it was queued is given up too, so a gateway that was
+away for longer gets only the last day's events (each one an agent turn)
+when it returns, and the webhook's row under **Settings -> Agents & API ->
+Events** says since when its receiver has not accepted a delivery. Every
+attempt carries the same `Idempotency-Key`, so when OpenClaw admitted a turn
+but its answer was lost, the retry replays that turn instead of starting a
+second one.
 OpenClaw keeps that memory for 5 minutes and forgets it when the gateway
 restarts: a retry after that, of a turn that was in fact admitted, starts a
 second turn. That needs a lost answer and a slow retry together; Purser waits

@@ -45,7 +45,7 @@ Preview is read-only and equals the commit for the same request.
 
 from collections import defaultdict
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
@@ -54,7 +54,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import clock, qif_import, starting_balance, transfers
+from purser import clock, import_mapping, qif_import, starting_balance, transfers
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser.core import import_overrides as core_overrides
@@ -62,78 +62,24 @@ from purser.core import ledger as core
 from purser.core import qif as core_qif
 from purser.core import quicken_mac
 from purser.db import id_in, text_in
-from purser.ledger import LedgerError, NotFoundError
-from purser.models import Account, ApiToken, AuditLog, Posting, Transaction
-from purser.qif_import import NewAccount, QifAccountOptions, UnclearedRule, UnclearedRules
+from purser.import_mapping import (
+    FileAccount,
+    OldUncleared,
+    Target,
+    Targets,
+    check_new_paths,
+    settle_found,
+    split_targets,
+    suggested_path,
+    uncleared_rules,
+)
+from purser.ledger import LedgerError
+from purser.models import Account, ApiToken, Posting, Transaction
+from purser.qif_import import QifAccountOptions, UnclearedRule, UnclearedRules
 
 FORMAT = "quicken"
 
-# Types whose balance is money owed: a new account for one is suggested
-# under ``liabilities``, any other under ``assets``.
-_LIABILITY_TYPES = frozenset({"credit_card", "loan"})
-
 ZERO = Decimal(0)
-
-
-@dataclass(frozen=True)
-class CreateAccount:
-    """An ``account_map`` entry that creates the Purser account at commit.
-    Every field is optional: the name defaults to the file account's, the type
-    to the one suggested for its Quicken type, the path to ``suggested_path``."""
-
-    name: str | None = None
-    type: str | None = None
-    path: str | None = None
-
-
-# A file account maps to an existing account (id or path), to one the commit
-# creates, or to None: do not import it.
-Target = str | CreateAccount | None
-
-
-# ``OldUncleared.before`` for "before the account's own cutoff".
-CUTOFF = "cutoff"
-# ``OldUncleared.action`` for "no rule here": the account's uncleared rows land
-# expected whatever the request-wide rule says.
-EXPECTED = "expected"
-
-
-@dataclass(frozen=True)
-class OldUncleared:
-    """A rule for rows the file marks uncleared (#810, #850): ``post`` them or
-    ``leave_out`` when they are dated before ``before`` (a date, or
-    ``"cutoff"``: the account's own cutoff, every row of an account that has
-    none) or more than ``days`` before today. ``expected`` is no rule: the
-    rows land ``expected`` like every uncleared row (see
-    :class:`purser.qif_import.UnclearedRule`), which an account's own entry
-    uses to keep the request-wide rule off it. A date makes the request the
-    same request whenever it runs; ``days`` moves with the ledger day."""
-
-    days: int | None
-    action: str
-    before: date_type | str | None = None
-
-    def rule(self, cutoff: date_type | None, where: str) -> UnclearedRule | None:
-        if self.action == EXPECTED:
-            return None
-        if self.action not in qif_import.UNCLEARED_ACTIONS:
-            raise LedgerError(
-                f"{where}.action is {self.action!r}: choose "
-                f"{', '.join(qif_import.UNCLEARED_ACTIONS)} or {EXPECTED}"
-            )
-        if (self.days is None) == (self.before is None):
-            raise LedgerError(f"{where} needs one of days or before")
-        if self.days is not None:
-            if self.days < 0:
-                raise LedgerError(f"{where}.days cannot be negative")
-            return UnclearedRule(
-                before=clock.ledger_today() - timedelta(days=self.days), action=self.action
-            )
-        if self.before == CUTOFF:
-            return UnclearedRule(before=cutoff or date_type.max, action=self.action)
-        if not isinstance(self.before, date_type):
-            raise LedgerError(f"{where}.before is a date or {CUTOFF!r}")
-        return UnclearedRule(before=self.before, action=self.action)
 
 
 def _rules(
@@ -142,27 +88,11 @@ def _rules(
     old_uncleared: OldUncleared | None,
     by_account: dict[str, OldUncleared] | None,
 ) -> UnclearedRules | None:
-    """The request's uncleared rules, resolved per file account: an account's
-    own entry, else the request-wide rule. ``cutoff`` and ``days`` are read
-    here, so the planner only ever sees dates."""
-    by_account = by_account or {}
-    for name in by_account:
-        if source.account(name) is None:
-            raise LedgerError(
-                f"account_options[{name!r}].uncleared: the file has no account named {name!r}"
-            )
-    if old_uncleared is None and not by_account:
-        return None
-    resolved: dict[str, UnclearedRule | None] = {}
-    for account in source.accounts:
-        cutoff = qif_import._options_for(options, account.name).cutoff
-        if account.name in by_account:
-            resolved[account.name] = by_account[account.name].rule(
-                cutoff, f"account_options[{account.name!r}].uncleared"
-            )
-        elif old_uncleared is not None:
-            resolved[account.name] = old_uncleared.rule(cutoff, "uncleared_older_than")
-    return UnclearedRules(default=None, by_account=resolved)
+    """The request's uncleared rules, resolved per file account (shared with
+    QIF and CSV, decision 204)."""
+    return uncleared_rules(
+        [account.name for account in source.accounts], options, old_uncleared, by_account
+    )
 
 
 # What the reader met that the person should know before trusting the import,
@@ -234,199 +164,26 @@ def _money(value: Decimal) -> str:
     return str(core.quantize(value))
 
 
-def suggested_path(name: str, account_type: str | None) -> str | None:
-    """Where a new account for a file account would go: its name as a label
-    under ``liabilities`` or ``assets``. None when the type is not known or
-    the name has nothing a path label can be made from; the caller then
-    names a path."""
-    if account_type is None:
-        return None
-    try:
-        label = core.path_label(name)
-    except ValueError:
-        return None
-    root = "liabilities" if account_type in _LIABILITY_TYPES else "assets"
-    return f"{root}.{label}"
-
-
-@dataclass
-class _Mapping:
-    existing: dict[str, str]  # file account -> account ref
-    new: dict[str, NewAccount]  # file account -> account to create
-    skip: frozenset[str]  # file accounts mapped to None
-    # file account -> path of the account a ``create`` entry found, because an
-    # earlier run of this import created it (#859)
-    found: dict[str, str] = field(default_factory=dict)
-
-
-def _split_mapping(source: quicken_mac.QuickenFile, account_map: dict[str, Target]) -> _Mapping:
+def _split_mapping(source: quicken_mac.QuickenFile, account_map: dict[str, Target]) -> Targets:
     qif_import.check_request_accounts(account_map)
     qif_import.check_file_accounts(len(source.accounts))
-    existing: dict[str, str] = {}
-    new: dict[str, NewAccount] = {}
-    skip: set[str] = set()
-    for name, target in account_map.items():
-        file_account = source.account(name)
-        if file_account is None:
+    for name in account_map:
+        if source.account(name) is None:
             raise LedgerError(f"the file has no account named {name!r}")
-        if target is None:
-            skip.add(name)
-        elif isinstance(target, CreateAccount):
-            account_type = target.type or file_account.suggested_type
-            if account_type is None:
-                raise LedgerError(
-                    f"cannot create {name!r} without a type: its Quicken type "
-                    f"{file_account.quicken_type!r} is not one Purser knows. Give the account "
-                    f"to create a type ({', '.join(sorted(ledger_service.REAL_TYPES))}), map it "
-                    "to an existing account, or leave it out"
-                )
-            if account_type not in ledger_service.REAL_TYPES:
-                raise LedgerError(
-                    f"cannot create {name!r} as {account_type!r}: choose one of "
-                    f"{', '.join(sorted(ledger_service.REAL_TYPES))}"
-                )
-            path = target.path or suggested_path(target.name or name, account_type)
-            if path is None:
-                raise LedgerError(
-                    f"no account path can be made from the name {name!r}; "
-                    "give the account to create a path"
-                )
-            new[name] = NewAccount(
-                name=target.name or name,
-                type=account_type,
-                path=path,
-                currency=file_account.currency,
-            )
-        else:
-            existing[name] = target
-    return _Mapping(existing=existing, new=new, skip=frozenset(skip))
+    return split_targets(account_map, _file_accounts(source))
 
 
-def _created_earlier(session: Session) -> dict[str, set[str] | None]:
-    """The accounts earlier Quicken imports created: path -> the file
-    accounts each was created for (None when the run predates that record,
-    which then kept the paths only). Read from the imports' audit rows."""
-    out: dict[str, set[str] | None] = {}
-    rows = session.execute(
-        select(AuditLog.before_after).where(
-            AuditLog.action == f"{FORMAT}.import", AuditLog.kind == "change"
+def _file_accounts(source: quicken_mac.QuickenFile) -> dict[str, FileAccount]:
+    return {
+        account.name: FileAccount(
+            name=account.name,
+            suggested_type=account.suggested_type,
+            file_type=account.quicken_type,
+            currency=account.currency,
+            closed=account.closed,
         )
-    ).scalars()
-    for before_after in rows:
-        after = (before_after or {}).get("after") or {}
-        created_for = after.get("accounts_created_for")
-        if isinstance(created_for, dict):
-            for name, path in created_for.items():
-                known = out.setdefault(str(path), set())
-                if known is not None:
-                    known.add(str(name))
-            continue
-        for path in after.get("accounts_created") or []:
-            out[str(path)] = None
-    return out
-
-
-def _check_new_paths(session: Session, new: dict[str, NewAccount]) -> dict[str, Account]:
-    """Refuse, before anything is written, two created accounts at one path
-    or a path an account already has, unless an earlier run of this import
-    created that account for the same file account (#859): then the entry
-    finds it, and the result is those accounts by file account, for the
-    caller to map instead of creating."""
-    seen: dict[str, str] = {}
-    found: dict[str, Account] = {}
-    earlier: dict[str, set[str] | None] | None = None
-    for name, account in new.items():
-        assert account.path is not None
-        if account.path in seen:
-            raise LedgerError(
-                f"{name!r} and {seen[account.path]!r} would both be created at {account.path}"
-            )
-        seen[account.path] = name
-        try:
-            there = ledger_service.account_by_path(session, account.path)
-        except NotFoundError:
-            continue
-        if earlier is None:
-            earlier = _created_earlier(session)
-        created_for = earlier.get(account.path, set())
-        if (
-            account.path in earlier
-            and (created_for is None or name in created_for)
-            and not there.is_virtual
-            and there.type == account.type
-        ):
-            found[name] = there
-            continue
-        raise LedgerError(
-            f"cannot create {name!r} at {account.path}: an account is already there. "
-            "Map the file account to it, or give another path"
-        )
-    return found
-
-
-def _settle_found(mapping: "_Mapping", found: dict[str, Account]) -> None:
-    """Map each file account whose account an earlier run created to it."""
-    for name, account in found.items():
-        del mapping.new[name]
-        mapping.existing[name] = str(account.id)
-        mapping.found[name] = account.path
-
-
-def _existing_accounts(
-    session: Session, source: quicken_mac.QuickenFile
-) -> dict[str, dict[str, Any]]:
-    """Per file account, the Purser account its suggested path or its name
-    already finds (#852): ``{id, path, match, closed, review}``, ``match``
-    being ``path`` or ``name``. A name shared by several accounts finds none.
-
-    The path is made from the name, so either match says only that the two
-    are called alike. ``review`` (#895) is a sentence when that is not
-    enough to call them one account: one is closed and the other is open
-    (a card closed years ago in the file and today's card in Purser carry
-    the same name more often than not). Such a match is a suggestion to
-    confirm; ``--write-request`` does not map it."""
-    real = list(session.execute(select(Account).where(Account.is_virtual.is_(False))).scalars())
-    by_path = {account.path: account for account in real}
-    by_name: dict[str, list[Account]] = defaultdict(list)
-    for account in real:
-        by_name[account.name.strip().casefold()].append(account)
-    out: dict[str, dict[str, Any]] = {}
-    for file_account in source.accounts:
-        path = suggested_path(file_account.name, file_account.suggested_type)
-        match = "path"
-        hit = by_path.get(path) if path else None
-        if hit is None:
-            named = by_name.get(file_account.name.strip().casefold(), [])
-            hit, match = (named[0], "name") if len(named) == 1 else (None, match)
-        if hit is not None:
-            out[file_account.name] = {
-                "id": str(hit.id),
-                "path": hit.path,
-                "match": match,
-                "closed": hit.closed_at is not None,
-                "review": _match_review(file_account, hit, match),
-            }
-    return out
-
-
-def _match_review(file_account: quicken_mac.QuickenAccount, hit: Account, match: str) -> str | None:
-    """Why a match by path or name needs a person's confirmation (#895), or
-    None. Only the open and closed states are compared: they are facts both
-    sides record, and a closed account and an open one are two accounts
-    unless the person says otherwise."""
-    how = "its suggested path" if match == "path" else "its name"
-    feed = " and has a bank feed" if hit.connection_id is not None else ""
-    if file_account.closed and hit.closed_at is None:
-        return (
-            f"closed in the file, but {hit.path}, found by {how} alone, is open{feed}: "
-            "confirm they are one account before mapping it"
-        )
-    if not file_account.closed and hit.closed_at is not None:
-        return (
-            f"open in the file, but {hit.path}, found by {how} alone, is closed: "
-            "confirm they are one account before mapping it"
-        )
-    return None
+        for account in source.accounts
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -437,105 +194,6 @@ def _match_review(file_account: quicken_mac.QuickenAccount, hit: Account, match:
 def _history(rows: list[core_qif.QifTransaction]) -> list[core_qif.QifTransaction]:
     """A file account's register history: no reminders, no investment rows."""
     return [t for t in rows if not t.scheduled and not t.investment]
-
-
-def _category_details(
-    parsed: core_qif.QifFile,
-    source: quicken_mac.QuickenFile,
-    options: dict[str, QifAccountOptions],
-    category_map: dict[str, str],
-    session: Session,
-    balance_only: frozenset[str] = frozenset(),
-) -> list[dict[str, Any]]:
-    """Per file category: its lines, their total, and the category path each
-    resolves to under the request. An unmapped category takes the root of the
-    row it is on (``income`` for money in, ``expenses`` for money out), as
-    every manual import does, so one that is used both ways resolves to two
-    paths; ``suggested_path`` is the single path its Quicken kind implies,
-    ready to put in ``category_map``.
-
-    This is the file's own categorization under ``category_map``, over every
-    line of the file. What a request's ``category_overrides`` move away from a
-    category is in the shared preview's ``category_summary`` (decision 166),
-    which counts the lines this run writes.
-
-    A category the request names in ``balance_only_categories`` (#983)
-    resolves to the balance-adjustments category, ``balance_only`` true.
-    ``error`` also carries the refusal of a ``category_map`` target the
-    commit refuses before it starts (#984): a path under ``equity``, an
-    account, a new path outside ``income`` and ``expenses``; such an entry
-    is listed even when no line uses it."""
-    # category -> path -> [lines, total]
-    usage: dict[str, dict[str, list[Any]]] = defaultdict(dict)
-    errors: dict[str, str] = qif_import.category_map_errors(session, category_map)
-    resolved_map = qif_import.balance_map(category_map, balance_only)
-
-    def note(category: str | None, raw: Decimal, invert: bool) -> None:
-        if category is None:
-            return
-        amount = -raw if invert else raw
-        try:
-            path = qif_import.category_path(category, amount, resolved_map)
-        except LedgerError as exc:
-            errors.setdefault(category, str(exc))
-            path = ""
-        slot = usage[category].setdefault(path, [0, ZERO])
-        slot[0] += 1
-        slot[1] += amount
-
-    for name, rows in parsed.transactions.items():
-        invert = qif_import._options_for(options, name).invert
-        for t in _history(rows):
-            if t.splits:
-                for line in t.splits:
-                    if line.transfer_account is None:
-                        note(line.category, line.amount, invert)
-            elif t.transfer_account is None:
-                note(t.category, t.amount, invert)
-
-    paths = {path for by_path in usage.values() for path in by_path if path}
-    existing = (
-        set(session.execute(select(Account.path).where(Account.path.in_(paths))).scalars())
-        if paths
-        else set()
-    )
-    out: list[dict[str, Any]] = []
-    for category in errors:
-        usage.setdefault(category, {})
-    for category in sorted(usage):
-        by_path = usage[category]
-        kind = source.category_kinds.get(category)
-        suggestion: str | None = None
-        if kind is not None:
-            try:
-                labels = [core.path_label(part) for part in category.split(":")]
-            except ValueError:
-                labels = []
-            if labels:
-                suggestion = ".".join(["income" if kind == "income" else "expenses", *labels])
-        out.append(
-            {
-                "name": category,
-                "kind": kind,
-                "entries": sum(slot[0] for slot in by_path.values()),
-                "total": _money(sum((slot[1] for slot in by_path.values()), ZERO)),
-                "mapped": category in category_map,
-                "balance_only": category in balance_only,
-                "resolves_to": [
-                    {
-                        "path": path,
-                        "entries": slot[0],
-                        "total": _money(slot[1]),
-                        "exists": path in existing,
-                    }
-                    for path, slot in sorted(by_path.items())
-                    if path
-                ],
-                "suggested_path": suggestion,
-                "error": errors.get(category),
-            }
-        )
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1035,7 +693,7 @@ def planned_rows(
     options = account_options or {}
     rule = _rules(source, options, old_uncleared, uncleared_by_account)
     mapping = _split_mapping(source, account_map)
-    _settle_found(mapping, _check_new_paths(session, mapping.new))
+    settle_found(mapping, check_new_paths(session, mapping.new, FORMAT))
     parsed = quicken_mac.to_qif_file(source)
     skip = mapping.skip | qif_import._unmapped_investment(
         parsed, {**mapping.existing, **dict.fromkeys(mapping.new, "")}
@@ -1189,8 +847,11 @@ def _overlaps(
     holds rows and would come out different is listed. The common cause is
     an earlier import of the same history in another shape, which content
     hashes cannot recognise: a CSV export writes a split as one row per
-    line, and the file's split row is new to the ledger beside them. Read
-    before the commit; the commit's result repeats what its preview said."""
+    line, and the file's split row is new to the ledger beside them. Each
+    entry's ``cutoff`` is the first row the ledger holds in those months: a
+    cutoff there imports only what is older and leaves the months to what is
+    held. Read before the commit; the commit's result repeats what its
+    preview said."""
     groups: dict[Any, tuple[Account, list[str]]] = {}
     for name, account in accounts.items():
         if account is not None and name in parsed.transactions:
@@ -1229,9 +890,11 @@ def _overlaps(
         if through is not None:
             stmt = stmt.where(Transaction.date < through)
         held: dict[str, list[Decimal]] = defaultdict(list)
+        first_held: dict[str, date_type] = {}
         for when, amount in session.execute(stmt):
             if _month(when) in added:
                 held[_month(when)].append(Decimal(amount))
+                first_held[_month(when)] = min(when, first_held.get(_month(when), when))
         months: list[dict[str, Any]] = []
         for month in sorted(added):
             if not held.get(month):
@@ -1254,6 +917,7 @@ def _overlaps(
                     "rows": sum(m["rows"] for m in months),
                     "held_rows": sum(m["held_rows"] for m in months),
                     "months": months,
+                    "cutoff": min(first_held[m["month"]] for m in months).isoformat(),
                 }
             )
     return out
@@ -1342,7 +1006,7 @@ def preview(
     source: quicken_mac.QuickenFile,
     *,
     account_map: dict[str, Target] | None = None,
-    category_map: dict[str, str] | None = None,
+    category_map: dict[str, str | None] | None = None,
     category_overrides: Sequence[core_overrides.Override] | None = None,
     account_options: dict[str, QifAccountOptions] | None = None,
     old_uncleared: OldUncleared | None = None,
@@ -1358,7 +1022,7 @@ def preview(
     balance_names = qif_import.check_balance_only(balance_only_categories, category_map)
     rule = _rules(source, options, old_uncleared, uncleared_by_account)
     mapping = _split_mapping(source, account_map or {})
-    _settle_found(mapping, _check_new_paths(session, mapping.new))
+    settle_found(mapping, check_new_paths(session, mapping.new, FORMAT))
     parsed = quicken_mac.to_qif_file(source)
 
     base = qif_import.preview(
@@ -1377,7 +1041,7 @@ def preview(
     )
 
     with_rows = {entry["name"]: entry for entry in base["accounts"]}
-    existing_accounts = _existing_accounts(session, source)
+    existing_accounts = import_mapping.existing_accounts(session, _file_accounts(source).values())
     resolved: dict[str, Account | None] = dict.fromkeys(mapping.new)
     for name, ref in mapping.existing.items():
         resolved[name] = ledger_service.resolve_account(session, ref)
@@ -1438,6 +1102,7 @@ def preview(
             }
         )
 
+    import_mapping.settle_closed_matches(accounts_out)
     effects = _effects(
         session,
         parsed,
@@ -1454,8 +1119,8 @@ def preview(
         "file": {"model_version": source.model_version, **source.stats},
         "warnings": [*file_warnings(source), *_overlap_warnings(overlaps)],
         "overlaps": overlaps,
-        "category_details": _category_details(
-            parsed, source, options, category_map, session, balance_names
+        "category_details": import_mapping.category_details(
+            session, parsed, options, category_map, balance_names
         ),
         "reconciliation": _reconciliation(
             session,
@@ -1477,7 +1142,7 @@ def preview(
 # ---------------------------------------------------------------------------
 
 
-def _unmapped(parsed: core_qif.QifFile, mapping: _Mapping) -> list[str]:
+def _unmapped(parsed: core_qif.QifFile, mapping: Targets) -> list[str]:
     """File accounts with rows the request says nothing about. An investment
     account may be left out (DESIGN §7.2, decision 84); any other must be
     mapped, created or skipped."""
@@ -1494,7 +1159,7 @@ def commit(
     source: quicken_mac.QuickenFile,
     *,
     account_map: dict[str, Target],
-    category_map: dict[str, str] | None = None,
+    category_map: dict[str, str | None] | None = None,
     category_overrides: Sequence[core_overrides.Override] | None = None,
     account_options: dict[str, QifAccountOptions] | None = None,
     old_uncleared: OldUncleared | None = None,
@@ -1523,7 +1188,7 @@ def commit(
     rule = _rules(source, options, old_uncleared, uncleared_by_account)
     mapping = _split_mapping(source, account_map)
     parsed = quicken_mac.to_qif_file(source)
-    _settle_found(mapping, _check_new_paths(session, mapping.new))
+    settle_found(mapping, check_new_paths(session, mapping.new, FORMAT))
     for ref in mapping.existing.values():
         ledger_service.resolve_account(session, ref)  # an unknown target: refused by name
     missing = _unmapped(parsed, mapping)

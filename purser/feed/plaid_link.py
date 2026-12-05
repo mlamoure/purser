@@ -1,4 +1,4 @@
-"""Plaid keys, linking, repair, removal and token rotation (#688 slice 1b,
+"""Plaid keys, linking, repair and removal (#688 slice 1b,
 DESIGN §7.7).
 
 **Keys.** A person brings their own Plaid team's client id and secret and
@@ -42,17 +42,17 @@ accounts (they keep their history and stop syncing, as closing an account
 unmaps it, §3.4) and keeps the connection as ``disabled`` with its
 ``plaid_items`` row, so Purser's count of the Items it created stays true.
 
-The agent never starts any of this: every route here needs an
-administrator's own browser sign-in (DESIGN §9).
+The agent never links, repairs or removes: every link route needs an
+administrator's own browser sign-in, while the keys take admin scope, a
+sign-in or a token (DESIGN §9, decision 206).
 """
 
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -61,7 +61,7 @@ from purser.feed import plaid
 from purser.feed.providers import plaid as plaid_provider
 from purser.feed.providers.plaid import _dict
 from purser.logging import get_logger
-from purser.models import Account, Connection, PlaidItem, PlaidLinkSession
+from purser.models import Connection, PlaidItem, PlaidLinkSession
 
 log = get_logger(__name__)
 
@@ -75,16 +75,6 @@ PRODUCTS = ["investments"]
 # Consented at the first link so later slices never need a new Item
 # (amendment 3); Plaid bills a consented product only from its first use.
 ADDITIONAL_PRODUCTS = ["transactions", "liabilities"]
-# How long after linking (or mapping an account) every sync asks for the
-# whole 24-month window of investment transactions (#688 slice 2).
-HISTORY_PULL_DAYS = 7
-# The longest wait between attempts while the answer is not whole.
-HISTORY_RETRY_MAX_DAYS = 7
-# After this many answers in a row that were not whole or could not be
-# imported, the link's history is a Needs attention item (#1013): a lasting
-# failure is backed off to about one attempt a week and the link otherwise
-# reads healthy, so a person has to be told.
-HISTORY_FAILURES_ATTENTION = 3
 # Transactions' history depth is fixed when it is first initialised, and
 # asking later for more has no effect (spike, item 7): ask for the most.
 TRANSACTIONS_DAYS_REQUESTED = 730
@@ -93,9 +83,6 @@ URL_LIFETIME_SECONDS = 30 * 60
 EXPIRY_GRACE = timedelta(minutes=10)
 # A public token can be exchanged for 30 minutes after it is issued.
 PUBLIC_TOKEN_LIFETIME = timedelta(minutes=30)
-# The admin page polls every few seconds; Plaid is asked at most this often
-# per session from one process.
-MIN_POLL_SECONDS = 3.0
 
 WAITING = "waiting"
 LINKED = "linked"
@@ -107,8 +94,6 @@ FAILED = "failed"
 STATES = (WAITING, LINKED, REPAIRED, EXITED, EXPIRED, DUPLICATE, FAILED)
 NEW = "new"
 REPAIR = "repair"
-
-_last_polled: dict[uuid.UUID, float] = {}
 
 
 class PlaidLinkError(Exception):
@@ -363,21 +348,6 @@ def start_link(
             raise PlaidLinkError(
                 "confirm first: a link started can use one of your Plaid Items for good"
             )
-        # One new link at a time: the transaction-scoped lock makes a second
-        # request (a double click, a second tab) wait for the first one's
-        # commit and then see its session, before it asks Plaid for
-        # anything. The unique partial index backs it up.
-        session.execute(text("SELECT pg_advisory_xact_lock(hashtext('purser.plaid.new_link'))"))
-        open_new = session.scalar(
-            select(func.count())
-            .select_from(PlaidLinkSession)
-            .where(PlaidLinkSession.purpose == NEW, PlaidLinkSession.state == WAITING)
-        )
-        if open_new:
-            raise PlaidLinkError(
-                "a new Plaid link is already waiting; finish it or let it expire first",
-                conflict=True,
-            )
         body.update(
             products=PRODUCTS,
             additional_consented_products=ADDITIONAL_PRODUCTS,
@@ -418,6 +388,8 @@ def start_link(
     )
     session.add(link_session)
     try:
+        # One new link at a time: the unique partial index refuses a second
+        # waiting one (a double click, a second tab).
         with session.begin_nested():
             session.flush()
     except IntegrityError:
@@ -550,7 +522,6 @@ def advance(
     link_session_id: uuid.UUID,
     *,
     client: httpx.Client | None = None,
-    force: bool = False,
 ) -> PlaidLinkSession:
     """Ask Plaid how a waiting session stands and act on it. Locked, so the
     admin page and the scheduler never exchange one session twice."""
@@ -561,9 +532,6 @@ def advance(
         raise PlaidLinkError("no such Plaid link session")
     if link_session.state != WAITING:
         return link_session
-    if not force and time.monotonic() - _last_polled.get(link_session.id, 0.0) < MIN_POLL_SECONDS:
-        return link_session
-    _last_polled[link_session.id] = time.monotonic()
     found_keys = keys()
     if found_keys is None or found_keys.environment != link_session.environment:
         _end(session, link_session, FAILED, outcome="keys_changed")
@@ -710,18 +678,9 @@ def _not_stored(
     """Plaid exchanged the public token but Purser could not store the link.
     It never exchanges again (a second exchange could orphan the Item); it
     says which Item an operator removes in the Plaid Dashboard, in the log
-    (never the token) and on the session the admin page shows.
-
-    The rollback released the row's lock while it still read ``waiting``, so
-    another poll (the minute job, another administrator) may have taken it in
-    that gap, exchanged and stored the link: re-locked, a session that no
-    longer waits is left as that poll ended it, with no log line."""
-    link_session = session.execute(
-        select(PlaidLinkSession).where(PlaidLinkSession.id == link_session_id).with_for_update()
-    ).scalar_one()
-    if link_session.state != WAITING:
-        session.commit()
-        return link_session
+    (never the token) and on the session the admin page shows."""
+    link_session = session.get(PlaidLinkSession, link_session_id)
+    assert link_session is not None
     log.error(
         "plaid link exchanged but not stored",
         item_id=item_id,
@@ -843,7 +802,7 @@ def advance_open(*, client: httpx.Client | None = None) -> None:
         )
         for link_session_id in ids:
             try:
-                advance(session, link_session_id, client=client, force=True)
+                advance(session, link_session_id, client=client)
                 session.commit()
             except Exception:
                 session.rollback()
@@ -851,7 +810,7 @@ def advance_open(*, client: httpx.Client | None = None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Removal and token rotation
+# Removal
 # ---------------------------------------------------------------------------
 
 
@@ -875,7 +834,7 @@ def remove_item(
     keep the connection (``disabled``) and its ``plaid_items`` row (removed),
     so Purser's count stays true. An Item Plaid no longer has
     (``ITEM_NOT_FOUND``) is removed in Purser too."""
-    from purser.holdings import service as holdings_service
+    from purser.feed import service
 
     if not confirm:
         raise PlaidLinkError(
@@ -899,109 +858,25 @@ def remove_item(
             if exc.error_code != "ITEM_NOT_FOUND":
                 raise PlaidLinkError(f"Plaid did not remove the link: {exc}") from None
             plaid_answer = "already_gone"
-    unmapped = []
-    for account in session.execute(
-        select(Account).where(Account.connection_id == connection.id).order_by(Account.id)
-    ).scalars():
-        holdings_service.end_period_unmapped(session, account, actor_token_id=actor_token_id)
-        before = {"external_id": account.external_id, "connection_id": str(connection.id)}
-        account.external_id = None
-        account.connection_id = None
-        audit.record(
-            session,
-            actor_token_id=actor_token_id,
-            action="account.unmap",
-            entity_type="account",
-            entity_id=account.id,
-            before=before,
-            after={"external_id": None, "connection_id": None, "reason": "plaid_link_removed"},
-        )
-        unmapped.append(account.path)
-    connection.credential_enc = None
-    connection.status = "disabled"
-    item.removed_at = datetime.now(UTC)
-    session.flush()
-    audit.record(
+    unmapped = service.remove_connection(
         session,
+        connection,
         actor_token_id=actor_token_id,
-        action="connection.remove",
-        entity_type="connection",
-        entity_id=connection.id,
-        after={
+        reason="plaid_link_removed",
+        facts={
             "provider": plaid_provider.NAME,
             "institution": item.institution_name,
             "plaid": plaid_answer,
-            "unmapped_accounts": unmapped,
         },
     )
+    item.removed_at = datetime.now(UTC)
     return {"connection_id": connection.id, "plaid": plaid_answer, "unmapped_accounts": unmapped}
-
-
-def rotate_token(
-    session: Session,
-    *,
-    connection_id: uuid.UUID,
-    actor_token_id: uuid.UUID | None,
-    client: httpx.Client | None = None,
-) -> None:
-    """``/item/access_token/invalidate``: Plaid issues a new access token and
-    the old one stops working at once (after a suspected database leak)."""
-    connection, item = _plaid_connection(session, connection_id)
-    if item.removed_at is not None or connection.credential_enc is None:
-        raise PlaidLinkError("that Plaid link was removed")
-    found_keys = _require_keys()
-    try:
-        answer = plaid.call(
-            found_keys,
-            "/item/access_token/invalidate",
-            {"access_token": plaid_provider.PROVIDER.credential(connection)},
-            client=client,
-        )
-    except plaid.PlaidError as exc:
-        raise PlaidLinkError(f"Plaid did not rotate the token: {exc}") from None
-    new_token = answer.get("new_access_token")
-    item_id, institution = item.item_id, item.institution_name
-    if not isinstance(new_token, str) or not new_token:
-        log.error(
-            "plaid token rotation answered without a token",
-            item_id=item_id,
-            institution=institution,
-            what_to_do="the old token may no longer work: sync the link; if it fails, remove "
-            "this Item in the Plaid Dashboard and link the institution again",
-        )
-        raise PlaidLinkError("Plaid's answer carried no new access token")
-    # The old token is dead from here: store the new one and commit at once.
-    try:
-        connection.credential_enc = crypto.encrypt(new_token)
-        session.flush()
-        audit.record(
-            session,
-            actor_token_id=actor_token_id,
-            action="connection.rotate_token",
-            entity_type="connection",
-            entity_id=connection.id,
-            after={"provider": plaid_provider.NAME, "institution": institution},
-        )
-        session.commit()
-    except Exception:
-        session.rollback()
-        log.error(
-            "plaid token rotated but not stored",
-            item_id=item_id,
-            institution=institution,
-            what_to_do="Purser's stored token no longer works and Repair needs it: remove this "
-            "Item in the Plaid Dashboard, then link the institution again",
-        )
-        raise PlaidLinkError(
-            f"Plaid rotated the token but Purser could not store it: remove Item {item_id} "
-            "in the Plaid Dashboard and link the institution again"
-        ) from None
 
 
 def record_item_facts(session: Session, connection: Connection, bundle: dict[str, Any]) -> None:
     """Keep what a sync learned about the Item on its row: the accounts Plaid
-    listed (for the duplicate check and for a later sync that gets no list),
-    what Plaid bills and the consent expiry (read by the Plaid card)."""
+    listed (for the duplicate check), what Plaid bills and the consent expiry
+    (read by the Plaid card)."""
     item = session.get(PlaidItem, connection.id)
     listed = plaid_provider.known_accounts(bundle)
     if item is not None and listed is not None:
@@ -1017,74 +892,3 @@ def record_item_facts(session: Session, connection: Connection, bundle: dict[str
     item.consent_expires_at = plaid_provider._instant(facts.get("consent_expiration_time"))
     if facts.get("institution_name") and not item.institution_name:
         item.institution_name = str(facts["institution_name"])
-    history = plaid_provider.history_info(bundle)
-    fetched = plaid_provider._instant(bundle.get("fetched_at"))
-    if history is not None and history.get("status") == plaid_provider.LISTED:
-        # A whole answer to the investment-transactions call: later syncs ask
-        # for the overlap behind it once the full-window period ends.
-        if fetched is not None:
-            item.transactions_through = fetched
-        item.history_partial_count = 0
-        item.history_retry_after = None
-    elif history is not None and history.get("status") in (
-        plaid_provider.PARTIAL,
-        plaid_provider.FAILED,
-    ):
-        # Not whole (more rows than one sync reads, a rate limit part way, a
-        # refusal): the next attempt waits, doubling from an hour to a week,
-        # so a window that never completes is not pulled on every sync.
-        back_off_history(item, fetched)
-
-
-def back_off_history(item: PlaidItem, fetched: datetime | None) -> None:
-    """Count an investment-transactions answer that was not whole, or that
-    Purser could not import (``service._sync_plaid``), and make the next
-    attempt wait: an hour, doubling, at most ``HISTORY_RETRY_MAX_DAYS``."""
-    item.history_partial_count = (item.history_partial_count or 0) + 1
-    if fetched is not None:
-        item.history_retry_after = fetched + min(
-            timedelta(hours=2 ** (item.history_partial_count - 1)),
-            timedelta(days=HISTORY_RETRY_MAX_DAYS),
-        )
-
-
-def history_pending(item: PlaidItem | None, history: dict[str, Any] | None) -> bool:
-    """Whether a Plaid link's investment history may still be arriving (#688
-    slice 2): its latest answer was not whole (PRODUCT_NOT_READY, a paging
-    that stopped early, a refusal), an answer since the last whole one was
-    not whole or could not be imported (the back-off is counting, #1013), or
-    Purser is still in the period it asks for the whole window. Never the
-    opposite claim: no answer from Plaid says a history is complete without
-    a webhook."""
-    if item is None:
-        return False
-    if history is not None and history.get("status") != plaid_provider.LISTED:
-        return True
-    if (item.history_partial_count or 0) > 0:
-        return True
-    return datetime.now(UTC) < item.history_pull_until
-
-
-def extend_history_pull(session: Session, connection_id: uuid.UUID) -> None:
-    """An account of a Plaid link was mapped: the next seven days' syncs ask
-    for the whole 24-month window again, so the account's history reaches it
-    even when the link's full-window period is over (#688 slice 2)."""
-    item = session.get(PlaidItem, connection_id)
-    if item is None:
-        return
-    until = datetime.now(UTC) + timedelta(days=HISTORY_PULL_DAYS)
-    if item.history_pull_until < until:
-        item.history_pull_until = until
-        session.flush()
-
-
-def ask_whole_window_once(session: Session, connection_id: uuid.UUID) -> None:
-    """The next sync asks for the whole 24-month window once (#688 slice 2):
-    an account's history just landed, and the next answer is the first since
-    then. Purser forgets its last whole answer, which is what makes the next
-    window whole; the answer sets it again."""
-    item = session.get(PlaidItem, connection_id)
-    if item is not None:
-        item.transactions_through = None
-        item.history_retry_after = None
-        session.flush()

@@ -10,15 +10,15 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, events, voids
+from purser import audit, balances, events, hand_entries, voids
 from purser.admin import security
 from purser.core import ledger as core
 from purser.ledger.accounts import (
     ASSET_ENTRY_PATHS,
-    OPENING_CASH_REFUSAL,
     OPENING_PATH,
     SECURITIES_PATH,
     _assert_accounts_open,
+    has_clearing_leg,
     held_by_trade,
     is_system_account,
     lock_transaction,
@@ -114,6 +114,12 @@ def update_transaction(
         # absorb it while its replacement stays live. Backstopped by
         # transactions_reverses_id_uniq.
         refuse_corrected(session, tx)
+    if tx.split_account_id is None and has_clearing_leg(tx.postings):
+        # A merge's record row keeps the bank's amount, date and text, and
+        # its category is the merge (#1042 A8): unmerge to change it.
+        from purser import merges
+
+        merges.refuse(session, tx, "changing it")
 
     if securities_trade:
         if tx.status == core.Status.EXPECTED.value:
@@ -237,6 +243,14 @@ def update_transaction(
     schedules_service.touch_instance(
         session, tx, pin=not (date is None and amount is None and category_ref is None)
     )
+    after = _tx_audit_shape(tx, _specs_of(tx))
+    # A person can confirm what a rule or payee memory already picked:
+    # identical postings alone cannot distinguish that from a label edit.
+    if tx.status == core.Status.PENDING and category_ref and not securities_trade:
+        from purser.categorize import UNCATEGORIZED_PATHS
+
+        if new_category.path not in UNCATEGORIZED_PATHS:
+            after["source"] = hand_entries.SOURCE_PERSON
     audit.record(
         session,
         actor_token_id=token.id,
@@ -244,7 +258,7 @@ def update_transaction(
         entity_type="transaction",
         entity_id=tx.id,
         before=before,
-        after=_tx_audit_shape(tx, _specs_of(tx)),
+        after=after,
     )
     return tx
 
@@ -321,9 +335,6 @@ def _flat_legs(tx: Transaction, *, marked_editable: bool = False) -> tuple[Posti
             "(reconcile_account) to correct its balance"
         )
     if is_system_account(virtual[0].account) and virtual[0].account.path == OPENING_PATH:
-        if real[0].account is not None and real[0].account.type == "brokerage":
-            # A brokerage account's opening cash (#688 slice 2).
-            raise LedgerError(OPENING_CASH_REFUSAL)
         # An account's starting balance (decision 123) is derived from the
         # bank's balance and kept in step by Purser, so it is not edited.
         raise LedgerError(

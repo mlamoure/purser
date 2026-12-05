@@ -188,11 +188,12 @@ lot the broker's list already holds:
 - **The buy came first.** Record it as usual: it opens a lot. A later
   capture that lists it gives that lot the broker's reference and plan (see
   [Load a broker's lot list](#load-a-brokers-lot-list)).
-- **Duplicates are refused.** A buy that would open a lot while the position
-  holds a lot acquired that day (a captured one no buy links yet, or one a
-  purchase or vest already is) is `409 possible_duplicate`, naming the lots.
-  Link the captured lot, do not record an existing purchase again, or pass
-  `"force_new_lot": true` for a genuinely different purchase of the same day.
+- **Several purchases of one day are several lots.** A buy that does not
+  link opens its own lot, whatever lots that day already holds. Link a
+  purchase your broker's lot list already shows (`link_lot`): unlinked, it
+  is refused (`422 coverage`) when a complete capture dated later already
+  counts its shares, and otherwise its shares are added again. A purchase
+  recorded twice by mistake is undone by reversing one of them.
 - **Starting lot tracking.** The first lot a buy opens starts lot tracking on
   the position: its earlier shares sit outside every lot and later sales
   name lots. REST says so with `lot_tracking_started`; `record_buy` refuses
@@ -228,14 +229,23 @@ capture.
 Purser applies these changes:
 
 - new grants and new vests
+- more granted units: the dividend units a broker adds to an award each
+  quarter raise its size (the preview shows the size it replaces as `before`)
 - a re-estimated scheduled quantity
 - more cancelled units
 - a new reported vested count
 
 These are conflicts, never applied:
 
-- a changed grant size
+- fewer granted units (Purser expects a grant only to grow; if Purser's figure
+  was wrong, correct it with `PATCH /awards/{id}`)
 - fewer cancelled units
+- an award whose vested, scheduled and cancelled units would come to more than
+  were granted (`schedule_exceeds_grant`). The message gives the units. The
+  likeliest cause is a broker's vested count that has not caught up with a
+  vest you recorded after it: the broker's next statement with the updated
+  count, or a larger grant, then applies; or, if the recorded vest was wrong,
+  reverse it
 - a scheduled future vest that a complete capture no longer lists. Purser
   never forfeits it by itself; forfeit it explicitly with
   `PATCH /award-vests/{id}` (MCP `update_award_vest`).
@@ -279,9 +289,12 @@ curl -X POST https://purser.example.com/awards/<award-id>/vests \
   - acquired on the vest date
   - holding the net shares, or fewer if some were sold before the capture
   - with the fair market value as its basis
-- **Duplicates are refused.** Purser refuses the vest as a
-  `possible_duplicate` when an unlinked lot acquired that day exists and
-  neither `lot` nor `force_new_lot` was given. A vest is never counted twice.
+- **Several vests of one day are several lots.** A vest that does not link
+  opens its own lot beside any other lot of that day, such as another
+  award's vest or a plan purchase. Link a vest your broker's lot list
+  already shows (`lot`): unlinked, it is refused (`coverage`) when a
+  complete capture dated later already counts its shares, and otherwise its
+  shares are added again. Reversing the vest event undoes it.
 - **Retries are safe.** The same vest again with the same figures is a no-op
   (`already_recorded`). Different figures are a `409 vest_conflict`.
 

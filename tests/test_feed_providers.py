@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from purser import crypto
@@ -65,7 +66,8 @@ def test_simplefin_satisfies_the_protocol() -> None:
         providers.get("quicken")  # a manual import, never a feed
 
 
-def test_the_importer_takes_identity_from_the_provider() -> None:
+def test_the_importer_takes_identity_from_the_provider(migrated_engine: Engine) -> None:
+    # Identities are keyed hashes, whose key lives in the database (#1097).
     account = {
         "id": "EX-1",
         "transactions": [
@@ -140,10 +142,11 @@ def test_no_code_outside_envelope_decrypts_a_fetch() -> None:
     assert offenders == []
 
 
-def test_the_mirror_identity_comes_from_the_provider() -> None:
+def test_the_mirror_identity_comes_from_the_provider(migrated_engine: Engine) -> None:
     """The sign-change guard's mirror identity is the provider's recipe with
     the raw amount negated (#638, #688); a row with no mirror (a provider
-    that identifies rows by id) is left out of what a payload lists."""
+    that identifies rows by id) is left out of what a payload lists. The
+    identities are keyed hashes, whose key lives in the database (#1097)."""
     account = {
         "id": "EX-1",
         "transactions": [{"posted": 1780000000, "amount": "-5.00", "description": "EXAMPLE"}],

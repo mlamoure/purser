@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -15,63 +15,12 @@ from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.spending import BalanceAdjustmentsOut
-from purser.db import get_session
+from purser.db import DbSession
 from purser.feed.snapshot import BankSnapshot, account_snapshot
 from purser.models import Account, ApiToken
 
-DbSession = Annotated[Session, Depends(get_session)]
-
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 categories_router = APIRouter(prefix="/categories", tags=["categories"])
-
-
-class ReconciliationOut(BaseModel):
-    """A recorded reconciliation (issue #268), re-checked against the ledger
-    when it is read — so a backdated import, edit or replay that moved the
-    balance on ``as_of`` shows up here as a nonzero ``difference`` instead of
-    leaving the reconciled-through marker silently wrong.
-
-    ``statement_balance`` is the figure as the statement shows it (positive =
-    money held; for a credit card, the amount owed). Every other amount is in
-    ledger sign (a card is negative when owed)."""
-
-    id: uuid.UUID
-    as_of: date
-    basis: Literal["posted", "pending_inclusive"]
-    component: Literal["balance", "cash"]
-    statement_balance: Decimal
-    target_balance: Decimal  # the statement figure in ledger sign
-    adjustment: Decimal  # what Purser posted to reach the target; 0 = it already matched
-    adjustment_tx_id: uuid.UUID | None
-    # Its acceptance (decision 141): until then, while the adjustment still
-    # books to expenses.reconciliation_adjustments, it needs review.
-    adjustment_accepted_at: datetime | None = None
-    adjustment_accepted_by: uuid.UUID | None = None
-    created_at: datetime
-    # Live check, computed on read:
-    ledger_balance: Decimal  # the balance on as_of in this basis NOW
-    difference: Decimal  # ledger_balance - target_balance; 0 = still reconciled
-    in_balance: bool
-
-    @classmethod
-    def from_check(cls, c: reconciliation.Check) -> "ReconciliationOut":
-        row = c.reconciliation
-        return cls(
-            id=row.id,
-            as_of=row.as_of,
-            basis=row.basis,
-            component=c.component,
-            statement_balance=c.statement_balance,
-            target_balance=row.target_balance,
-            adjustment=row.adjustment,
-            adjustment_tx_id=row.adjustment_tx_id,
-            adjustment_accepted_at=row.adjustment_accepted_at,
-            adjustment_accepted_by=row.adjustment_accepted_by,
-            created_at=row.created_at,
-            ledger_balance=c.ledger_balance,
-            difference=c.difference,
-            in_balance=c.in_balance,
-        )
 
 
 DriftBasis = Literal["pending_inclusive", "posted_only"]
@@ -155,20 +104,23 @@ class AccountOut(BaseModel):
         "Always false on other accounts.",
     )
     balance: Decimal | None = None
-    # Valuation overlay (DESIGN §8, decision 42): open loan accounts
-    # report their latest valuation as `balance` (method "valuation",
-    # `balance_as_of` = the valuation date); everything else reports the
-    # postings sum (method "postings"). `postings_balance` carries the
-    # postings sum alongside a valuation so flows that operate on postings
-    # (the close panel's balancing adjustment) keep seeing it.
+    # Holdings overlay (DESIGN §8, decision 50): open brokerage accounts
+    # report their postings plus their latest holdings market value
+    # (method "postings+holdings", `balance_as_of` = the snapshot date);
+    # everything else, loans included (decision 190), reports the postings
+    # sum (method "postings"). `postings_balance` carries the postings sum
+    # alongside the overlay so flows that operate on postings (the close
+    # panel's balancing adjustment) keep seeing it.
     balance_method: str | None = None
     balance_as_of: date | None = None
     postings_balance: Decimal | None = None
-    # Reconciliation (issue #268): the latest reconciled date, and that
-    # reconciliation re-checked against the ledger now. Never one without the
-    # other — a marker shown without its check could be silently stale.
-    reconciled_through: date | None = None
-    reconciliation: ReconciliationOut | None = None
+    last_reconciled_on: date | None = Field(
+        default=None,
+        description="The newest date the account was reconciled to, among the "
+        "reconciliations that still stand (one whose adjustment was voided, or whose value "
+        "change was reversed, no longer counts). Information only (decision 215); null when "
+        "the account was never reconciled.",
+    )
     # Hand-valued assets (#567): what the asset is, and — with balances — its
     # equity (value plus the open loans it secures, ledger sign) and those
     # loans. On a loan, the asset that secures it.
@@ -176,6 +128,11 @@ class AccountOut(BaseModel):
     equity: Decimal | None = None
     secured_loan_ids: list[uuid.UUID] = []
     secured_by_id: uuid.UUID | None = None
+    # With include_proposed_feed_start (the bank-account mapping form): the
+    # feed start Purser proposes when a bank account is mapped onto this
+    # account, the day after its newest posted row (decision 207); None when
+    # its own feed start is already later or it has no posted row.
+    proposed_feed_start: date | None = None
     created_at: datetime
 
     @classmethod
@@ -188,10 +145,11 @@ class AccountOut(BaseModel):
         balance_method: str | None = None,
         balance_as_of: date | None = None,
         postings_balance: Decimal | None = None,
-        reconciliation: ReconciliationOut | None = None,
+        last_reconciled_on: date | None = None,
         asset: AssetOut | None = None,
         equity: Decimal | None = None,
         secured_loan_ids: list[uuid.UUID] | None = None,
+        proposed_feed_start: date | None = None,
     ) -> "AccountOut":
         return cls(
             id=a.id,
@@ -218,12 +176,12 @@ class AccountOut(BaseModel):
             balance_method=balance_method,
             balance_as_of=balance_as_of,
             postings_balance=postings_balance,
-            reconciled_through=a.reconciled_through,
-            reconciliation=reconciliation,
+            last_reconciled_on=last_reconciled_on,
             asset=asset,
             equity=equity,
             secured_loan_ids=secured_loan_ids or [],
             secured_by_id=a.secured_by_id,
+            proposed_feed_start=proposed_feed_start,
             created_at=a.created_at,
         )
 
@@ -442,11 +400,12 @@ def _handle(exc: ledger.LedgerError) -> HTTPException:
 def _reconciliation_fields(
     session: Session, accounts: list[Account]
 ) -> dict[uuid.UUID, dict[str, object]]:
-    """`reconciliation` kwargs for reconciled accounts: the latest one, re-checked
-    against the ledger (one batched query for any number of accounts)."""
+    """`last_reconciled_on` kwargs for reconciled accounts (one query for any
+    number of accounts)."""
+    real = [a.id for a in accounts if not a.is_virtual]
     return {
-        account_id: {"reconciliation": ReconciliationOut.from_check(c)}
-        for account_id, c in reconciliation.latest_checks(session, accounts).items()
+        account_id: {"last_reconciled_on": on}
+        for account_id, on in reconciliation.last_reconciled(session, real).items()
     }
 
 
@@ -454,7 +413,6 @@ def _balance_fields(
     session: Session, accounts: list[Account], *, all_accounts: bool = False
 ) -> dict[uuid.UUID, dict[str, object]]:
     """Per-account `from_model` balance kwargs: postings sum everywhere,
-    replaced by the latest valuation for open loans (decision 42),
     plus the latest holdings market value for open brokerage (decision 50).
     `balance_as_of`/`postings_balance` ride along only when an overlay
     actually produced the answer."""
@@ -516,7 +474,7 @@ def _asset_fields(
 
 
 def _account_out(session: Session, account: Account, token: ApiToken) -> AccountOut:
-    """One real account with its balance fields and reconciliation check."""
+    """One real account with its balance fields and last reconciled date."""
     fields = _balance_fields(session, [account])
     reconciled = _reconciliation_fields(session, [account])
     asset = _asset_fields(session, [account], fields)
@@ -537,6 +495,7 @@ def list_accounts(
     include_virtual: Annotated[bool, Query()] = False,
     include_hidden: Annotated[bool, Query()] = False,
     include_closed: Annotated[bool, Query()] = False,
+    include_proposed_feed_start: Annotated[bool, Query()] = False,
 ) -> list[AccountOut]:
     # Hidden/closed filtering applies ONLY to this default listing (DESIGN
     # §3.4): every other surface — net worth, sync, single-account GET — still
@@ -553,6 +512,12 @@ def list_accounts(
     fields = _balance_fields(session, accounts, all_accounts=True) if include_balances else {}
     reconciled = _reconciliation_fields(session, accounts)
     asset = _asset_fields(session, accounts, fields if include_balances else None)
+    if include_proposed_feed_start:
+        from purser.feed import service as feed_service
+
+        proposed = feed_service.proposed_feed_starts(session, accounts)
+    else:
+        proposed = {}
     return [
         AccountOut.from_model(
             a,
@@ -560,6 +525,7 @@ def list_accounts(
             **fields.get(a.id, {}),  # type: ignore[arg-type]
             **reconciled.get(a.id, {}),  # type: ignore[arg-type]
             **asset.get(a.id, {}),  # type: ignore[arg-type]
+            proposed_feed_start=proposed.get(a.id),
         )
         for a in accounts
     ]
@@ -628,14 +594,14 @@ def statement_cycle(
 
 class BalanceAsOf(BaseModel):
     """Point-in-time balance from the stored running-balance table
-    (decision 37: chain-head pending+posted register semantics), or the
-    latest valuation for open loan accounts (decision 42)."""
+    (decision 37: chain-head pending+posted register semantics), plus the
+    latest holdings market value for open brokerage (decision 50)."""
 
     account_id: uuid.UUID
     path: str
     as_of: date
     balance: Decimal
-    method: str  # "postings" | "valuation" | "postings+holdings"
+    method: str  # "postings" | "postings+holdings"
     currency: str
     bank_snapshot: BankSnapshot
 
@@ -647,10 +613,9 @@ def balance_as_of(
     session: DbSession,
     as_of: Annotated[date | None, Query(description="defaults to the ledger day")] = None,
 ) -> BalanceAsOf:
-    """Balance at end of ``as_of``. Open loan accounts answer with
-    their latest valuation at or before that date (decision 42); open
-    brokerage accounts add their latest holdings market value on top of the
-    postings basis (decision 50); everything else answers from the stored
+    """Balance at end of ``as_of``. Open brokerage accounts add their latest
+    holdings market value on top of the postings basis (decision 50);
+    everything else, loans included (decision 190), answers from the stored
     running balances (decision 37), never recomputed. 0 before first
     activity; closed accounts answer for their whole history. ``bank_snapshot``
     is the latest archived bank report, not a historical snapshot at ``as_of``;
@@ -694,7 +659,7 @@ class BalanceSeries(BaseModel):
     start: date
     end: date
     currency: str
-    # Always "postings": a holdings or valuation overlay has no per-change
+    # Always "postings": a holdings overlay has no per-change
     # grain. The reported balance over time is /balance/history.
     method: str
     opening: Decimal
@@ -726,9 +691,9 @@ def balance_series(
 
     This is the postings history for every account type (``method`` is
     always ``postings``): a brokerage account's points and opening are its
-    cash, a loan's its postings. A holdings market value or a valuation has
-    no per-transaction grain; for the balance the account reports day by
-    day (holdings added, valuations used), read ``/balance/history``.
+    cash. A holdings market value has no per-transaction grain; for the
+    balance the account reports day by day (holdings added), read
+    ``/balance/history``.
 
     REST is not token-budgeted, so this is the full per-change series.
     ``truncated`` is set rather than silently dropping the tail past 5000
@@ -798,7 +763,7 @@ class BalanceHistoryOut(BaseModel):
     range: str | None
     start: date
     end: date
-    method: str  # "postings" | "valuation" | "postings+holdings"
+    method: str  # "postings" | "postings+holdings"
     interval_days: int
     points: list[HistoryPoint]
     current: Decimal
@@ -827,7 +792,7 @@ def balance_history(
     max_points: Annotated[int, Query(ge=2, le=1000)] = networth.CHART_MAX_POINTS,
 ) -> BalanceHistoryOut:
     """Balance history for a chart: the account's reported end-of-day
-    balance (holdings added for brokerage, valuations for loans) on dates
+    balance (holdings added for brokerage) on dates
     sampled across the window — daily for a year at the default cap,
     weekly for five. ``start`` clamps forward to the account's first
     activity. ``change``, ``change_pct`` and the extremes are computed
@@ -1094,8 +1059,8 @@ class ReconcileRequest(BaseModel):
     )
     dry_run: bool = Field(
         default=False,
-        description="Return exactly what the call would do — the same computation, "
-        "conflicts included — without writing anything.",
+        description="Return exactly what the call would do — the same computation — without "
+        "writing anything.",
     )
     note: str | None = Field(
         default=None,
@@ -1109,7 +1074,7 @@ class ReconcileResult(BaseModel):
     """What the reconcile did (or, with ``dry_run``, would do). Amounts are in
     ledger sign except ``statement_balance``, which echoes the input."""
 
-    reconciliation_id: uuid.UUID | None  # null on a dry run of a new reconciliation
+    reconciliation_id: uuid.UUID | None  # null on a dry run
     account_id: uuid.UUID
     as_of: date
     basis: Literal["posted", "pending_inclusive"]
@@ -1120,21 +1085,18 @@ class ReconcileResult(BaseModel):
     adjustment: Decimal  # target_balance - ledger_balance; 0 = already in balance
     adjustment_tx_id: uuid.UUID | None  # null when nothing was (or would be) posted
     category: str | None  # where the adjustment posts; null when it is 0
-    reconciled_through: date | None
-    created: bool  # this call recorded a new reconciliation
+    balance_today: Decimal = Field(
+        description="The account's balance today in the chosen `basis` (posted by default, so "
+        "it can differ from the pending-inclusive balance the account shows), with the "
+        "adjustment: an earlier date reconciled after a later one moves today too. Ledger sign."
+    )
+    last_reconciled_on: date = Field(
+        description="The account's last reconciled date once this commits (information only)."
+    )
     dry_run: bool
 
 
-_RECONCILE_CONFLICT = {
-    "description": "The request contradicts a recorded reconciliation. `detail.code` is "
-    "`reconciliation_moved` (this exact reconciliation is recorded, but the ledger balance "
-    "on that date has changed since — `detail.difference` = ledger minus target), "
-    "`reconciliation_conflict` (a different balance or basis is recorded for that date), or "
-    "`reconciliation_out_of_order` (the date is before the account's latest reconciliation)."
-}
-
-
-@router.post("/{account_id}/reconcile", responses={409: _RECONCILE_CONFLICT})
+@router.post("/{account_id}/reconcile")
 def reconcile_account(
     account_id: uuid.UUID, body: ReconcileRequest, token: WriteToken, session: DbSession
 ) -> ReconcileResult:
@@ -1143,24 +1105,25 @@ def reconcile_account(
     with ``component="cash"``. Never pass total brokerage value as cash.
     Holdings, awards and prices are unchanged; readbacks identify the component.
 
-    A hand-valued asset (type ``property``) reconciles to its value on
-    ``as_of``: the difference posts against the system account
-    ``equity.revaluation`` as a change in value (decision 113).
+    A hand-valued asset (type ``property``) or a loan reconciles to its value
+    or balance on ``as_of``: the difference posts against the system account
+    ``equity.revaluation`` as a change in value (decisions 113 and 190).
 
     Purser compares the statement figure with its own balance on ``as_of`` in
     the chosen ``basis`` and posts ONE adjustment for the difference, dated
-    ``as_of``, to the system category ``expenses.reconciliation_adjustments``.
-    The adjustment needs review until it is recategorized, split or accepted
-    (``POST /transactions/{id}/accept-adjustment``), so a person sees it. When the ledger
-    already matches, nothing is posted and the clean reconcile is still
-    recorded. Either way ``reconciled_through`` advances and an
-    ``account.reconciled`` event is emitted.
+    ``as_of``, to the system category ``expenses.reconciliation_adjustments``
+    (decision 215). The adjustment needs review until it is recategorized,
+    split or accepted (``POST /transactions/{id}/accept-adjustment``), so a
+    person sees it. When the register already matches, nothing is posted and
+    the reconcile is still recorded. Either way an ``account.reconciled``
+    event is emitted.
 
-    Safe to retry: the same date, balance and basis returns ``created: false``
-    while the ledger still matches, and 409 ``reconciliation_moved`` with the
-    difference once a backdated change has moved it. ``GET /accounts/{id}``
-    and ``GET /accounts/{id}/reconciliations`` re-check recorded
-    reconciliations the same way on every read."""
+    Any date, any number of times: the same date again posts whatever
+    difference remains, so a retry of the same figure posts nothing. An
+    entry dated ``as_of`` moves every later day, so reconcile oldest first;
+    ``balance_today`` shows the effect. To undo one, void its adjustment (a
+    property's or a loan's value change: reverse it). Refused (422) only for
+    bad input, a future date or a closed account."""
     try:
         outcome = reconciliation.reconcile(
             session,
@@ -1173,8 +1136,6 @@ def reconcile_account(
             token=token,
             note=body.note,
         )
-    except reconciliation.ReconciliationConflict as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, detail=exc.detail) from exc
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     if not outcome.dry_run:
@@ -1191,30 +1152,10 @@ def reconcile_account(
         adjustment=outcome.adjustment,
         adjustment_tx_id=outcome.adjustment_tx_id,
         category=outcome.category_path,
-        reconciled_through=outcome.reconciled_through,
-        created=outcome.created,
+        balance_today=outcome.balance_today,
+        last_reconciled_on=outcome.last_reconciled_on,
         dry_run=outcome.dry_run,
     )
-
-
-@router.get("/{account_id}/reconciliations", dependencies=[disclose(NOTHING)])
-def list_reconciliations(
-    account_id: uuid.UUID,
-    token: ReadToken,
-    session: DbSession,
-    limit: Annotated[int, Query(ge=1, le=200)] = 20,
-) -> list[ReconciliationOut]:
-    """An account's reconciliations, newest first, each re-checked against the
-    ledger now: ``in_balance`` is false (and ``difference`` nonzero) when a
-    later write changed the balance on that date."""
-    try:
-        account = ledger.get_account(session, account_id)
-    except ledger.LedgerError as exc:
-        raise _handle(exc) from exc
-    return [
-        ReconciliationOut.from_check(c)
-        for c in reconciliation.history(session, account.id, limit=limit)
-    ]
 
 
 class StartingBalanceRequest(BaseModel):
@@ -1226,8 +1167,7 @@ class StartingBalanceRequest(BaseModel):
     reset: bool = Field(
         default=False,
         description="Set an existing starting balance again in place, counting the ledger as "
-        "it is now (what a void Purser could not judge asks for). Refused, changing nothing, on "
-        "a reconciled account when the figure would move.",
+        "it is now (what a void Purser could not judge asks for).",
     )
 
 
@@ -1247,9 +1187,6 @@ class StartingBalanceResult(BaseModel):
     bank_balance_date: date | None
     transaction_id: uuid.UUID | None
     dry_run: bool
-    # A forced removal on a reconciled account (``force=true``): the balance
-    # that reconciliation recorded moved, so it now reads stale.
-    reconciliation_affected: bool = False
 
     @classmethod
     def from_outcome(cls, outcome: starting_balance.Outcome) -> "StartingBalanceResult":
@@ -1263,7 +1200,6 @@ class StartingBalanceResult(BaseModel):
             bank_balance_date=outcome.balance_date,
             transaction_id=outcome.transaction_id,
             dry_run=outcome.dry_run,
-            reconciliation_affected=outcome.reconciliation_affected,
         )
 
 
@@ -1272,8 +1208,7 @@ _STARTING_BALANCE_REFUSED = {
     "`account_type` (not a checking, savings, cash or credit-card account), `not_connected`, "
     "`connection_disabled`, `account_closed`, `no_snapshot`, `account_missing`, "
     "`ambiguous_account`, `no_bank_balance`, `currency_unknown`, `currency_mismatch`, "
-    "`stale_balance` (sync the connection first) or `reconciled` (the account is reconciled "
-    "to a statement and differs from the bank; reconcile a later statement instead)."
+    "`stale_balance` (sync the connection first)."
 }
 
 
@@ -1298,17 +1233,14 @@ def set_starting_balance(
     Purser then keeps the entry in step: when older history arrives (an
     import, a backfill), it gives way by exactly those rows, so no balance on
     or after the account's first feed transaction changes. It is not a
-    reconciliation: no claim is recorded and ``reconciled_through`` does not
-    move.
+    reconciliation: none is recorded.
 
     Safe to repeat: an account that has one is answered with it (``status:
     unchanged``). Mapping a new account in the UI does this by default.
 
     ``reset: true`` sets an existing one again in place, from the bank's
     latest balance and the ledger as it is now (decision 174): the remedy a
-    void names when it cannot tell what the starting balance counted. It is
-    checked first and refused (422 ``reconciled``) before anything changes
-    on a reconciled account when the figure would move."""
+    void names when it cannot tell what the starting balance counted."""
     try:
         call = starting_balance.reset_from_bank if body.reset else starting_balance.set_from_bank
         outcome = call(
@@ -1329,22 +1261,15 @@ def remove_starting_balance(
     token: WriteToken,
     session: DbSession,
     dry_run: Annotated[bool, Query()] = False,
-    force: Annotated[bool, Query()] = False,
 ) -> StartingBalanceResult:
     """Take an account's starting balance out again: the entry is reversed to
-    zero and Purser stops keeping it. ``status: none`` when there was none.
-    Refused (422 ``reconciled``), changing nothing, on a reconciled account:
-    removing it would move the reconciled balance and a new one could not be
-    set; ``POST`` with ``reset: true`` sets it again in place instead.
-    ``force=true`` removes it anyway (decision 61) and answers
-    ``reconciliation_affected: true``: that reconciliation now reads stale."""
+    zero and Purser stops keeping it. ``status: none`` when there was none."""
     try:
         outcome = starting_balance.remove(
             session,
             account_id=account_id,
             actor_token_id=token.id,
             dry_run=dry_run,
-            force=force,
         )
     except starting_balance.StartingBalanceError as exc:
         raise _starting_balance_refusal(exc) from exc
@@ -1440,134 +1365,3 @@ def category_rollup(
         end=end,
         balance_adjustments=result["balance_adjustments"],
     )
-
-
-# ---------------------------------------------------------------------------
-# Share movements held for review (#688 slice 2, decision 183)
-# ---------------------------------------------------------------------------
-
-
-class ShareMovementBriefOut(BaseModel):
-    """A share movement a provider stated (Plaid's investment transactions)."""
-
-    id: uuid.UUID
-    kind: str
-    occurred_on: date
-    posted_on: date
-    symbol: str
-    quantity: Decimal
-    amount: Decimal | None = Field(
-        default=None, description="The provider's cash amount, ledger sign, as stated."
-    )
-    provider_type: str | None = None
-    provider_subtype: str | None = None
-
-
-class ShareMovementResolutionOut(BaseModel):
-    action: str
-    cancels_id: uuid.UUID | None = None
-
-
-class ShareMovementReviewOut(ShareMovementBriefOut):
-    """A movement held for a person: `review` says why (`unresolved_cancel`,
-    `type_missing`, `type_unknown`, `no_security`, `amount_sign`); `actions`
-    what it may be resolved as; `candidates`, for a cancellation, the
-    movements it may name."""
-
-    review: str
-    actions: list[str]
-    candidates: list[ShareMovementBriefOut] = []
-    # Resolved already (listed with `include_resolved`): the current
-    # resolution, which a person may change (`change: true`).
-    resolution: ShareMovementResolutionOut | None = None
-
-
-class ShareMovementReviewList(BaseModel):
-    items: list[ShareMovementReviewOut]
-
-
-class ShareMovementResolveRequest(BaseModel):
-    action: Literal["cancels", "cash_only", "acknowledged"]
-    cancels_id: uuid.UUID | None = Field(
-        default=None, description="With `cancels`: the movement the cancellation takes back."
-    )
-    note: str | None = Field(default=None, max_length=500)
-    change: bool = Field(
-        default=False,
-        description="The movement is resolved already: this resolution supersedes the current "
-        "one. Nothing in the ledger moves.",
-    )
-
-
-class ShareMovementResolveOut(BaseModel):
-    movement_id: uuid.UUID
-    action: str
-    cancels_id: uuid.UUID | None = None
-    supersedes_id: uuid.UUID | None = None
-    cash_rows_imported: int = 0
-
-
-@router.get(
-    "/{account_id}/share-movements/review",
-    dependencies=[disclose(Emits(amount=("items[].amount", "items[].candidates[].amount")))],
-)
-def share_movements_to_review(
-    account_id: uuid.UUID,
-    token: ReadToken,
-    session: DbSession,
-    include_resolved: Annotated[bool, Query()] = False,
-) -> ShareMovementReviewList:
-    """The share movements of a brokerage account linked through Plaid that a
-    person should look at (#688 slice 2): an unresolved cancellation (Plaid
-    named no movement it cancels, or none that agrees), an adjustment with no
-    type or no security, a trade whose cash sign disagrees with its type.
-    Each says what it may be resolved as; a cancellation lists the movements
-    it may name."""
-    from purser.feed import movements
-
-    account = ledger.get_account(session, account_id)
-    return ShareMovementReviewList(
-        items=[
-            ShareMovementReviewOut(**item)
-            for item in movements.to_review(session, account.id, include_resolved=include_resolved)
-        ]
-    )
-
-
-@router.post("/{account_id}/share-movements/{movement_id}/resolve")
-def resolve_share_movement(
-    account_id: uuid.UUID,
-    movement_id: uuid.UUID,
-    body: ShareMovementResolveRequest,
-    token: WriteToken,
-    session: DbSession,
-    background_tasks: BackgroundTasks,
-) -> ShareMovementResolveOut:
-    """Resolve a share movement held for review (write scope, audited
-    `share_movement.resolve`). An unresolved cancellation either names the
-    movement it cancels (`cancels` with `cancels_id`: neither counts, and its
-    cash row imports as the opposite-sign row) or is accepted as cash only
-    (`cash_only`: its cash row imports as stated, no movement is cancelled).
-    Any other movement held for review is `acknowledged`. A resolution is a
-    new record, never an edit of the movement; `change: true` records one
-    that supersedes the current resolution (a person changed their mind),
-    which moves nothing in the ledger."""
-    from purser.feed import movements
-
-    ledger.get_account(session, account_id)
-    try:
-        out = movements.resolve(
-            session,
-            account_id=account_id,
-            movement_id=movement_id,
-            action=body.action,
-            cancels_id=body.cancels_id,
-            note=body.note,
-            actor_token_id=token.id,
-            change=body.change,
-        )
-    except movements.ResolutionError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    session.commit()
-    background_tasks.add_task(networth.consume_watermark)
-    return ShareMovementResolveOut(**out)

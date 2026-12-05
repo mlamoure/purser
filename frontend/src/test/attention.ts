@@ -16,6 +16,12 @@ export const emptyReview: Schemas["ReviewSummary"] = {
   pending: 0,
   agent_pending: 0,
   oldest_date: null,
+  uncategorized_other: {
+    count: 0,
+    oldest_date: null,
+    newest_date: null,
+    q: "category:uncategorized -is:needs-review status:pending,posted",
+  },
   accounts: [],
 };
 
@@ -133,7 +139,6 @@ export function bankLoginsInventory(): Schemas["InventoryConnectionOut"][] {
     issue: message ? { code: "con.auth", message } : null,
     action,
     other_accounts: 0,
-    history_pending: false,
     accounts: [],
   });
   return [
@@ -163,39 +168,6 @@ export function bankLoginsInventory(): Schemas["InventoryConnectionOut"][] {
       last_sync_at: null,
       stale_days: 4,
       logins: [login("Example Investments", "link_again", "Plaid removed this link")],
-    },
-    {
-      // Unavailable long enough for its account to go stale: wait.
-      connection_id: "88888888-8888-4888-8888-888888888888",
-      provider: "plaid",
-      status: "active",
-      last_sync_at: null,
-      stale_days: 4,
-      logins: [
-        {
-          ...login("Example Securities", null, null),
-          issue: { code: "gen.unavailable", message: "The institution is unavailable through Plaid" },
-          accounts: [
-            {
-              name: "Example Securities IRA",
-              external_id: null,
-              account: "assets.securities_ira",
-              connected: true,
-              closed: false,
-              balance_date: "2026-05-01",
-              days_since_balance: 30,
-              stale: true,
-              holdings: 0,
-              transactions: 0,
-              unvested: false,
-              holdings_missing: true,
-              reconciliation_affected: false,
-              ambiguous: false,
-              ignored: false,
-            },
-          ],
-        },
-      ],
     },
   ];
 }

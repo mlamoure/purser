@@ -5,10 +5,13 @@ import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery, usePathNames } from "../../lib/names";
+import { splitCard, splitSummary, type SplitCardData } from "../../lib/splits";
 import { acrossAccountsRow } from "../../lib/transfers";
 import { cn } from "../../lib/utils";
 import { Badge, Card, Table, Td, Th } from "../../components/ui";
 import { QueryState } from "../../components/QueryState";
+import { SplitCardBody } from "../../components/SplitCard";
+import { DetailCard } from "../../components/Tooltip";
 import { shortDay } from "./format";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
@@ -36,10 +39,18 @@ export function RecentTransactions() {
     },
   });
 
-  const category = (t: TransactionOut, transfer: string | null) => {
-    if (transfer) return transfer;
-    if (t.split_lines) return `Split (${t.split_lines})`;
-    return t.category_path ? names(t.category_path) : null;
+  // A split reads as its main line and the count of the others, every line
+  // for screen readers (#1080), and on hover or focus the split card (#1114).
+  const category = (
+    t: TransactionOut,
+    transfer: string | null,
+  ): { text: string; lines?: string; card?: SplitCardData | null } | null => {
+    if (transfer) return { text: transfer };
+    if (t.split_lines) {
+      const summary = splitSummary(t, names);
+      return { text: summary.label, lines: summary.lines, card: splitCard(t, names) };
+    }
+    return t.category_path ? { text: names(t.category_path) } : null;
   };
 
   return (
@@ -91,7 +102,19 @@ export function RecentTransactions() {
                     </Td>
                     <Td>
                       <span className="flex flex-wrap items-center gap-1.5">
-                        {cat && <span>{cat}</span>}
+                        {cat &&
+                          (cat.card ? (
+                            // Not a control here: the card has no "click to" line,
+                            // and a dotted underline says the text has more.
+                            <DetailCard focusable card={<SplitCardBody card={cat.card} />}>
+                              <span className="cursor-default border-b border-dotted border-muted-foreground">
+                                {cat.text}
+                                <span className="sr-only">. Split: {cat.lines}</span>
+                              </span>
+                            </DetailCard>
+                          ) : (
+                            <span>{cat.text}</span>
+                          ))}
                         {t.needs_review && <Badge variant="amber">Needs review</Badge>}
                         {!cat && !t.needs_review && "—"}
                       </span>

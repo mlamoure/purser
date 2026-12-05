@@ -48,7 +48,8 @@ export function RegisterTable({
   // What the AI answered about rows asked here (#776), by the id of the row
   // that carries the answer now: a posted row's answer shows on its replacement.
   const [aiResults, setAiResults] = useState<Record<string, AskResult>>({});
-  // "Ask AI" is offered only when a provider is configured.
+  // Sending rows to the AI for categorization is offered only when a
+  // provider is configured (#776, #1046).
   const aiStatus = useQuery(categorizeStatusQuery);
   const candidates = useQuery({
     queryKey: ["transfer-candidates"],

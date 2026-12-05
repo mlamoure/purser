@@ -35,7 +35,6 @@ export const txRow = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   money_put_in: false,
   starting_balance: false,
   opening_balance: false,
-  opening_cash: false,
   created_at: "2026-11-16T12:00:00Z",
   ...over,
 });
@@ -53,6 +52,7 @@ export const connectionOut = (over: Partial<Schemas["HealthOut"]> = {}): Schemas
   backfill_complete: true,
   backfill_cursor: null,
   protocol_version: 2,
+  supports_refetch: true,
   ...over,
 });
 

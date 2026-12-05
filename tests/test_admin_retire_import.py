@@ -1,6 +1,6 @@
-"""Retiring an import with everything derived from it, withdrawing a
-reconciliation and removing hand-entered rows (issues #846, #847, decision
-171).
+"""Retiring an import with everything derived from it and removing
+hand-entered rows (issues #846, #847, decision 171). A reconciliation's
+adjustment is never purged: it is voided (decision 215).
 
 The situation: a person imported history from a text export, corrected
 much of it (recategorized rows, converted payments to transfers, merged
@@ -33,14 +33,13 @@ from purser import (
     splits,
     starting_balance,
 )
-from purser.admin import reconciliation_withdraw, retired_rows
+from purser.admin import retired_rows
 from purser.admin.feed_repair import RepairRefused
 from purser.core import ledger as core
 from purser.db import get_sessionmaker
 from purser.feed import drift
 from purser.models import (
     Account,
-    AccountReconciliation,
     AccountStartingBalance,
     ApiToken,
     AuditLog,
@@ -481,8 +480,14 @@ class TestMergedTransfers:
 # --------------------------------------------------------------------------
 
 
-class TestSplitBacking:
-    def test_the_backing_row_comes_back_on_its_account(self, world: uuid.UUID) -> None:
+class TestSplitEntries:
+    def test_a_merge_is_undone_before_the_rows_go(self, world: uuid.UUID) -> None:
+        """A split whose line a merge settles (#1042) holds the merge's
+        record on another account: the purge refuses until the merge is
+        undone, then removes the split's row and leaves the record a plain
+        bank row on its account."""
+        from purser import merges
+
         batch, (row,) = _batch([(CHECKING, "-300.00", 8)])
         with get_sessionmaker()() as session:
             backer = _feed_row(session, SAVINGS, "200.00", days_ago=8).id
@@ -502,12 +507,22 @@ class TestSplitBacking:
             session.commit()
         savings_before, checking_before = _balance(SAVINGS), _balance(CHECKING)
         plan = _plan([batch])
-        assert plan.counts()["rows_restored"] == 1
-        assert "--include-corrections" in (plan.refusal(unlink=True) or "")
-        assert "--unlink" in (plan.refusal(unlink=False, include_corrections=True) or "")
+        assert "merge(s) of split entries" in (
+            plan.refusal(unlink=True, include_corrections=True) or ""
+        )
+        with get_sessionmaker()() as session:
+            from sqlalchemy import select
+
+            from purser.models import Merge
+
+            merge_id = session.execute(select(Merge.id)).scalar_one()
+            merges.unmerge(session, merge_id=merge_id, token=_token(session, world))
+            session.commit()
         summary = _purge([batch], unlink=True, include_corrections=True)
-        assert summary["rows_restored"] == 1
+        assert summary["rows_restored"] == 0
         assert not _exists(row)
+        # The record is a plain bank row on savings again; the split's line
+        # left with the split.
         assert _balance(SAVINGS) == savings_before
         assert _balance(CHECKING) == checking_before + Decimal("300.00")
         _ledger_is_sound()
@@ -581,17 +596,12 @@ class TestHandEnteredRows:
         plan = _plan([], CHECKING, [feed_id, adjustment, uuid.uuid4()])
         refusal = plan.refusal(unlink=True) or ""
         assert "bank-feed row" in refusal and "purge-feed-rows" in refusal
-        assert "withdraw-reconciliation" in refusal
+        assert "reconciliation's adjustment; void it" in refusal
         assert "not found" in refusal
         assert "does not post to" in (_plan([], CARD, [row]).refusal(unlink=True) or "")
         with pytest.raises(RepairRefused):
             _purge([], CHECKING, rows=[feed_id])
         assert _exists(feed_id)
-
-
-# --------------------------------------------------------------------------
-# #847: withdrawing a reconciliation
-# --------------------------------------------------------------------------
 
 
 # --------------------------------------------------------------------------
@@ -708,7 +718,7 @@ class TestAbsorbedTransfers:
             outgoing = session.get(Transaction, hand_id)
             incoming = session.get(Transaction, bank_id)
             assert outgoing is not None and incoming is not None
-            merged = matching._merge_transfer_pair(
+            merged = matching._confirm_transfer_pair(
                 session, outgoing=outgoing, incoming=incoming, token=None
             ).id
             session.commit()
@@ -878,159 +888,6 @@ class TestRowListsAreSampled:
         assert "showing" not in result.output
         [named] = [line for line in result.output.splitlines() if line.startswith("Rows: ")]
         assert all(str(r) in named for r in rows)
-
-
-def _reconcile(token_id: uuid.UUID, path: str, days_ago: int, statement: str) -> uuid.UUID | None:
-    with get_sessionmaker()() as session:
-        outcome = reconciliation.reconcile(
-            session,
-            account_id=ledger.account_by_path(session, path).id,
-            as_of=today() - timedelta(days=days_ago),
-            statement_balance=Decimal(statement),
-            token=_token(session, token_id),
-        )
-        session.commit()
-        return outcome.adjustment_tx_id
-
-
-def _withdraw(
-    days_ago: int,
-    *,
-    later: reconciliation_withdraw.Later = "refuse",
-    include_reviewed: bool = False,
-    path: str = CARD,
-) -> dict[str, Any]:
-    with get_sessionmaker()() as session:
-        account = reconciliation_withdraw.resolve_account(session, path)
-        summary = reconciliation_withdraw.execute_withdraw(
-            session,
-            account,
-            today() - timedelta(days=days_ago),
-            later=later,
-            include_reviewed=include_reviewed,
-            unlink=False,
-            actor_token_id=None,
-        )
-        session.commit()
-        return summary
-
-
-def _marker(path: str) -> date | None:
-    with get_sessionmaker()() as session:
-        return ledger.account_by_path(session, path).reconciled_through
-
-
-class TestWithdrawReconciliation:
-    def test_the_issue_example(self, world: uuid.UUID) -> None:
-        """A card reconciled to 0 on day -30 with an adjustment of -4,000 and
-        an agent's opening row: withdrawing the claim and removing the row
-        take both plugs out."""
-        _f, _rows = _batch([(CARD, "-50.00", 10)])
-        adjustment = _reconcile(world, CARD, 30, "4000.00")  # owed 4,000
-        assert adjustment is not None
-        assert _balance(CARD) == Decimal("-4050.00")
-        result = _cli("withdraw-reconciliation", CARD)
-        assert result.exit_code == 0 and "Reconciliations, newest first" in result.output
-        result = _cli("withdraw-reconciliation", CARD, "--as-of", str(today() - timedelta(30)))
-        assert result.exit_code == 0, result.output
-        assert "adjustment -4000.00" in result.output
-        assert f"{CARD}: 1 row(s); balance changes by 4000.00" in result.output
-        assert _balance(CARD) == Decimal("-4050.00")  # a dry run
-        summary = _withdraw(30)
-        assert summary["reconciliations_withdrawn"] == 1
-        assert summary["reconciled_through"] is None
-        assert not _exists(adjustment)
-        assert _balance(CARD) == Decimal("-50.00") and _marker(CARD) is None
-        with get_sessionmaker()() as session:
-            assert session.execute(select(AccountReconciliation)).first() is None
-            row = session.execute(
-                select(AuditLog).where(AuditLog.action == "account.reconciliation_withdraw")
-            ).scalar_one()
-            assert row.before_after["before"]["withdrawn"][0]["adjustment"] == "-4000.0000"
-            event = session.execute(
-                select(Event).where(Event.type == "account.reconciliation_withdrawn")
-            ).scalar_one()
-            assert event.payload["adjustment_tx_id"] == str(adjustment)
-        _ledger_is_sound()
-
-    def test_later_reconciliations_refuse_include_or_keep(self, world: uuid.UUID) -> None:
-        _batch([(CARD, "-50.00", 40)])
-        _reconcile(world, CARD, 30, "100.00")  # adjustment -50
-        _batch([(CARD, "-20.00", 15)])
-        _reconcile(world, CARD, 10, "200.00")  # adjustment -80
-        with get_sessionmaker()() as session:
-            account = reconciliation_withdraw.resolve_account(session, CARD)
-            plan = reconciliation_withdraw.plan_withdraw(session, account, today() - timedelta(30))
-            assert "--include-later" in (plan.refusal(include_reviewed=False, unlink=False) or "")
-            kept = reconciliation_withdraw.plan_withdraw(
-                session, account, today() - timedelta(30), later="keep"
-            )
-            (effect,) = kept.removal.effects.values()
-            (predicted,) = effect.reconciliations
-            assert predicted.difference_now == 0
-            assert predicted.difference_after == Decimal("50.00")
-        result = _cli("withdraw-reconciliation", CARD, "--as-of", str(today() - timedelta(30)))
-        assert result.exit_code == 1 and "--include-later" in result.output
-
-        summary = _withdraw(30, later="keep")
-        assert summary["kept_later"] == [str(today() - timedelta(10))]
-        assert _marker(CARD) == today() - timedelta(10)
-        with get_sessionmaker()() as session:
-            (check,) = reconciliation.history(session, ledger.account_by_path(session, CARD).id)
-            assert check.difference == predicted.difference_after  # the dry run was exact
-        summary = _withdraw(10)
-        assert _marker(CARD) is None
-        assert _balance(CARD) == Decimal("-70.00")
-        _ledger_is_sound()
-
-    def test_include_later_withdraws_newest_first(self, world: uuid.UUID) -> None:
-        _batch([(CARD, "-50.00", 40)])
-        first = _reconcile(world, CARD, 30, "100.00")
-        second = _reconcile(world, CARD, 10, "300.00")
-        summary = _withdraw(30, later="include")
-        assert [w["as_of"] for w in summary["withdrawn"]] == [
-            str(today() - timedelta(10)),
-            str(today() - timedelta(30)),
-        ]
-        assert not _exists(first) and not _exists(second)  # type: ignore[arg-type]
-        assert _balance(CARD) == Decimal("-50.00") and _marker(CARD) is None
-
-    def test_an_accepted_or_explained_adjustment_needs_include_reviewed(
-        self, world: uuid.UUID
-    ) -> None:
-        _batch([(CARD, "-50.00", 40)])
-        accepted = _reconcile(world, CARD, 30, "100.00")
-        assert accepted is not None
-        with get_sessionmaker()() as session:
-            reconciliation.accept_adjustment(
-                session, tx_id=accepted, token=_token(session, world), note="checked"
-            )
-            session.commit()
-        with pytest.raises(RepairRefused, match="accepted"):
-            _withdraw(30)
-        _withdraw(30, include_reviewed=True)
-        assert not _exists(accepted)
-
-        explained = _reconcile(world, CARD, 20, "120.00")
-        assert explained is not None
-        with get_sessionmaker()() as session:
-            ledger.update_transaction(
-                session, tx_id=explained, token=_token(session, world), category_ref=FUEL
-            )
-            session.commit()
-        with pytest.raises(RepairRefused, match="explained"):
-            _withdraw(20)
-        summary = _withdraw(20, include_reviewed=True)
-        assert summary["transactions_deleted"] == 3  # the adjustment and its correction
-        assert _balance(CARD) == Decimal("-50.00")
-        _ledger_is_sound()
-
-    def test_a_clean_reconcile_has_no_adjustment(self, world: uuid.UUID) -> None:
-        _batch([(CARD, "-50.00", 40)])
-        assert _reconcile(world, CARD, 30, "50.00") is None
-        summary = _withdraw(30)
-        assert summary["transactions_deleted"] == 0 and summary["reconciliations_withdrawn"] == 1
-        assert _marker(CARD) is None
 
 
 # --------------------------------------------------------------------------

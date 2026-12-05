@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
+import { hoverTip } from "../../test/tooltip";
 import { connectionOut, routeOverview } from "../../test/overview";
 import { meQuery } from "../../lib/me";
 import { SyncStatus } from "./SyncStatus";
@@ -23,6 +24,9 @@ describe("SyncStatus", () => {
     renderWithProviders(<SyncStatus />);
     const link = await screen.findByRole("link", { name: "Bank feed synced 2 hours ago" });
     expect(link).toHaveAttribute("href", "/settings/connections");
+    // The exact time is a Hint (#1114).
+    expect(link).not.toHaveAttribute("title");
+    expect((await hoverTip(link)).textContent).toMatch(/\d{4}/);
   });
 
   it("shows nothing without a connection", async () => {

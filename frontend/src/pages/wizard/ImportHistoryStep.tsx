@@ -1,18 +1,18 @@
 import { Button, Card, CardTitle } from "../../components/ui";
-import { ImportPanel } from "../import/ImportPanel";
+import { ImportFlow } from "../import/ImportFlow";
 
-/** Step 5 (optional): the shared QIF/CSV import panel, also mounted on the
- * Import page. `onDone` fires after an import's "Done" or on skip. */
+/** Step 5 (optional): the Import page's flow, the same component (decision
+ * 204), for a Quicken mover's first hour. `onDone` fires after an import's
+ * "Done" or on skip. */
 export function ImportHistoryStep({ onDone }: { onDone: () => void }) {
   return (
     <Card>
-      <CardTitle>Import bank history (optional)</CardTitle>
+      <CardTitle>Import history (optional)</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
-        Paste or upload a QIF or CSV export to bring years of history in. Re-importing is always
-        safe (idempotent), transfers between accounts link instead of duplicating, and a
-        per-account cutoff hands the recent window to your SimpleFIN feed.
+        Bring history in from a Quicken for Mac data file, a QIF file or a bank's CSV export. You can do this later
+        from the Import page.
       </p>
-      <ImportPanel onDone={onDone} />
+      <ImportFlow onDone={onDone} />
       <div className="mt-4">
         <Button variant="ghost" onClick={() => onDone()}>
           Skip for now

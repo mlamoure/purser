@@ -75,6 +75,36 @@ describe("NetWorthCard", () => {
     expect(await screen.findByText(/this year/)).toBeInTheDocument();
   });
 
+  it("keeps the chart dimmed while a new range loads, then draws it once (#1152)", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    routeOverview({
+      over: {
+        "GET /networth/series": async (init) => {
+          if (init.params?.query?.start === "2026-01-01") {
+            await held;
+            return ok([point("2026-01-01", "5.00"), point("2026-11-17", "20.00")]);
+          }
+          return ok([point("2025-11-17", "10.00"), point("2026-11-17", "20.00")]);
+        },
+      },
+    });
+    renderWithProviders(<NetWorthCard />);
+    await screen.findByTestId("networth-change");
+    const before = screen.getByRole("img");
+    await userEvent.click(screen.getByRole("button", { name: "YTD" }));
+    await waitFor(() => expect(seriesCalls().at(-1)).toEqual({ start: "2026-01-01", end: "2026-11-17" }));
+    // The year's chart stays, dimmed, and still says what it shows.
+    expect(screen.getByRole("img")).toBe(before);
+    expect(before).toHaveClass("opacity-50");
+    expect(screen.getByTestId("networth-change")).toHaveTextContent("in the past year");
+
+    release();
+    expect(await screen.findByText(/this year/)).toBeInTheDocument();
+    expect(screen.getByRole("img")).not.toBe(before);
+    expect(screen.getByRole("img")).not.toHaveClass("opacity-50");
+  });
+
   it("starts All at the oldest transaction", async () => {
     const recent = [txRow({ id: "new", date: "2026-11-16" }), txRow({ id: "mid", date: "2024-02-01" }), txRow({ id: "old", date: "2022-06-09" })];
     routeOverview({ recent, series: [point("2022-06-09", "0.00"), point("2026-11-17", "20.00")] });

@@ -350,7 +350,7 @@ curl https://purser.example.com/healthz
 ```
 
 Expected: `"status": "ok"` and `"database": "ok"`, with the build that answers
-(`version`, `commit`, `built_at`, `schema_revision`). Then sign in to the web UI over
+(`version`, `commit`, `built_at`, `schema_revision`) and `"inert": false`. Then sign in to the web UI over
 HTTPS and open **Settings -> General**. **How Purser is reached** checks the
 setup from the request your browser just made through the proxy:
 

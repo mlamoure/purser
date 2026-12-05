@@ -1,7 +1,12 @@
-import { render, screen } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { render as rtlRender, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { TooltipProvider } from "../../components/Tooltip";
 import { statusLine } from "../../test/fixtures";
+import { hoverTip } from "../../test/tooltip";
 import { BudgetChart } from "./BudgetChart";
+
+const render = (ui: ReactElement) => rtlRender(ui, { wrapper: TooltipProvider });
 
 const NAMES: Record<string, string> = {
   "expenses.food.groceries": "Groceries",
@@ -62,24 +67,28 @@ describe("BudgetChart", () => {
     expect(screen.getByText("Income")).toBeInTheDocument();
   });
 
-  it("paints an over line in the destructive token and marks where the budget ends", () => {
+  it("paints an over line in the destructive token and marks where the budget ends", async () => {
     render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [groceries, dining] }]} />);
     expect(part("expenses.food.dining", "actual")).toHaveAttribute("fill", "var(--color-destructive)");
     expect(part("expenses.food.groceries", "actual")).toHaveAttribute("fill", "var(--color-primary)");
     expect(bar("expenses.food.dining")).toHaveAttribute("data-state", "over");
-    expect(bar("expenses.food.dining").querySelector("title")).toHaveTextContent(
-      "Dining out: $260.00 spent of $200.00, $320.00 expected by today, over",
-    );
+    // A bar's row shows its amounts as a Hint on hover (#1114), visual only:
+    // the svg is one image to a screen reader, and the table lists them.
+    const tip = await hoverTip(bar("expenses.food.dining"));
+    expect(tip).toHaveTextContent("Dining out: $260.00 spent of $200.00, $320.00 expected by today, over");
+    expect(tip).toHaveClass("bg-foreground");
+    expect(tip).toHaveAttribute("aria-hidden", "true");
+    expect(bar("expenses.food.dining").querySelector("title")).toBeNull();
     expect(bar("expenses.food.dining")).toHaveTextContent("$260 of $200");
   });
 
-  it("shows bills still to come as a lighter segment, amber when they would take the line over", () => {
+  it("shows bills still to come as a lighter segment, amber when they would take the line over", async () => {
     render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [groceries, utilities] }]} />);
     const scheduled = part("expenses.utilities", "scheduled")!;
     expect(scheduled).toHaveAttribute("fill", "var(--color-warning)");
     expect(Number(scheduled.getAttribute("x"))).toBeCloseTo(Number(part("expenses.utilities", "actual")!.getAttribute("width")));
     expect(part("expenses.food.groceries", "scheduled")).toBeNull();
-    expect(bar("expenses.utilities").querySelector("title")).toHaveTextContent("$150.00 scheduled to come");
+    expect(await hoverTip(bar("expenses.utilities"))).toHaveTextContent("$150.00 scheduled to come");
     expect(screen.getByText("Scheduled to come")).toBeInTheDocument();
   });
 
@@ -91,10 +100,10 @@ describe("BudgetChart", () => {
     expect(part("expenses.travel", "pace")).toBeNull();
   });
 
-  it("never paints income received above plan as over budget", () => {
+  it("never paints income received above plan as over budget", async () => {
     render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Income", lines: [salary] }]} />);
     expect(part("income.salary", "actual")).toHaveAttribute("fill", "var(--color-primary)");
-    expect(bar("income.salary").querySelector("title")).toHaveTextContent("Salary: $5,200.00 received of $5,000.00");
+    expect(await hoverTip(bar("income.salary"))).toHaveTextContent("Salary: $5,200.00 received of $5,000.00");
     expect(screen.queryByText("Income")).not.toBeInTheDocument();
   });
 

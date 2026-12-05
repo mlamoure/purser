@@ -1,8 +1,8 @@
 """Set-based net worth equals the per-day, per-account engine it replaced
 (#610).
 
-`networth.net_worth_on` reads every posting sum, valuation and snapshot set a
-range of days needs in three statements and walks the days in order. The
+`networth.net_worth_on` reads every posting sum and snapshot set a range of
+days needs in two statements and walks the days in order. The
 engine before it ran one postings query per account per day (`net_worth_at`
 called once per day by every re-materialization), which made a CSV import
 issue ~10k balance queries. This module keeps that engine as the REFERENCE —
@@ -10,8 +10,8 @@ copied verbatim below, deliberately not shared with the product — and proves
 on random ledgers that the new path answers exactly the same, breakdown and
 Decimal representation included: postings (pending, posted, voided, date-
 edited corrections), brokerage holdings (feed rows, zero-valued feed rows
-valued from a stored close or unpriced), loan valuations (two on one
-date: the later recorded wins) and closed accounts (nothing from the close
+valued from a stored close or unpriced), loans (ledgers since decision
+190) and closed accounts (nothing from the close
 date on, untouched before it). The stored materialization
 (`consume_watermark` in chunks, `materialize_range`) and the live series
 readers are checked against the same reference.
@@ -40,7 +40,6 @@ from purser.models import (
     SecurityPrice,
     Transaction,
     User,
-    Valuation,
 )
 from tests.conftest import reset_db
 
@@ -62,16 +61,6 @@ def _ref_postings_balance(session: Session, account_id: uuid.UUID, as_of: date) 
     return Decimal(total)
 
 
-def _ref_latest_valuation(session: Session, account_id: uuid.UUID, as_of: date) -> Decimal | None:
-    row = session.execute(
-        select(Valuation.value)
-        .where(Valuation.account_id == account_id, Valuation.as_of <= as_of)
-        .order_by(*networth.VALUATION_NEWEST_FIRST)
-        .limit(1)
-    ).scalar_one_or_none()
-    return Decimal(row) if row is not None else None
-
-
 def _ref_net_worth_at(session: Session, as_of: date) -> dict[str, Any]:
     accounts = session.execute(
         select(Account).where(Account.is_virtual.is_(False)).order_by(Account.path)
@@ -86,24 +75,14 @@ def _ref_net_worth_at(session: Session, as_of: date) -> dict[str, Any]:
         closed_cutoff = account.closed_at is not None and as_of >= clock.ledger_date(
             account.closed_at
         )
-        if account.type in networth.VALUATION_TYPES and not closed_cutoff:
-            valuation = _ref_latest_valuation(session, account.id, as_of)
-            if valuation is not None:
-                value = valuation
-                method_parts.append("valuation")
-            else:
-                value = _ref_postings_balance(session, account.id, as_of)
-                if value != 0:
-                    method_parts.append("postings")
-        else:
-            value = _ref_postings_balance(session, account.id, as_of)
-            if value != 0:
-                method_parts.append("postings")
-            if account.type == "brokerage" and not closed_cutoff:
-                market = market_overlay.get(account.id)
-                if market is not None:
-                    value += market[0]
-                    method_parts.append("holdings")
+        value = _ref_postings_balance(session, account.id, as_of)
+        if value != 0:
+            method_parts.append("postings")
+        if account.type == "brokerage" and not closed_cutoff:
+            market = market_overlay.get(account.id)
+            if market is not None:
+                value += market[0]
+                method_parts.append("holdings")
         if value == 0 and not method_parts:
             continue
         breakdown.append(
@@ -287,18 +266,6 @@ def _build_ledger(session: Session, data: st.DataObject, today: date) -> list[Ac
                             ),
                         )
                     )
-        if account.type == "loan":
-            for days in data.draw(st.lists(_days_ago, max_size=4), label="valuation_days"):
-                # Two on one date happen: the later recorded wins (#565).
-                session.add(
-                    Valuation(
-                        account_id=account.id,
-                        as_of=today - timedelta(days=days),
-                        value=-data.draw(_values),
-                        source="api",
-                    )
-                )
-                session.flush()
         if data.draw(st.booleans(), label="closed"):
             account.closed_at = _closed_at(
                 today - timedelta(days=data.draw(st.integers(0, WINDOW_DAYS + 5)))
@@ -385,7 +352,7 @@ def test_rematerializing_years_costs_statements_per_chunk_not_per_day(
     """The #610 regression guard: re-materializing three years for several
     accounts of every kind is a handful of statements per 92-day chunk. The
     per-day engine issued one postings query per account per day (here about
-    1,100 days times 6 accounts) on top of the valuation and holdings reads."""
+    1,100 days times 6 accounts) on top of the holdings reads."""
     from sqlalchemy import event
     from sqlalchemy.engine import Engine as EngineClass
 
@@ -432,16 +399,6 @@ def test_rematerializing_years_costs_statements_per_chunk_not_per_day(
                             market_value=Decimal("500.00") + months,
                         )
                     )
-            if account.type == "loan":
-                for months in range(0, 36, 1):
-                    session.add(
-                        Valuation(
-                            account_id=account.id,
-                            as_of=first + timedelta(days=30 * months),
-                            value=Decimal("-90000.00") + months,
-                            source="api",
-                        )
-                    )
         session.execute(text("UPDATE balance_watermark SET networth_dirty_from = :d"), {"d": first})
         session.commit()
 
@@ -457,9 +414,9 @@ def test_rematerializing_years_costs_statements_per_chunk_not_per_day(
         event.remove(EngineClass, "before_cursor_execute", count)
     chunks = -(-days // networth.MATERIALIZE_CHUNK_DAYS)
     assert days == (today - first).days + 1
-    # Per chunk: the accounts, the posting sums, the valuations, the snapshot
-    # sets and one upsert; plus the claim.
-    assert statements[0] <= 6 * chunks + 4, statements[0]
+    # Per chunk: the accounts, the posting sums, the snapshot sets and one
+    # upsert; plus the claim.
+    assert statements[0] <= 5 * chunks + 4, statements[0]
 
     with get_sessionmaker()() as session:
         stored = {

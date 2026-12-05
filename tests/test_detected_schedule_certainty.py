@@ -87,7 +87,7 @@ def test_a_fixed_amount_and_date_are_known_and_settle_on_their_own(
     assert client.get("/suggestions", params={"kind": "match"}).json() == []
 
 
-def test_an_estimated_amount_still_asks(
+def test_an_estimated_amount_settles_a_changed_amount(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
     schedule = _accepted_detected(
@@ -97,16 +97,19 @@ def test_an_estimated_amount_still_asks(
     assert instance["certainty"]["amount"]["state"] == "estimated"
     assert instance["certainty"]["date"]["state"] == "confirmed"
 
+    # A cent off the estimate: an estimated schedule starts at ``any``
+    # (decision 197), so its own path settles it; the auto tier never
+    # settles an estimate.
     _imported(
         client,
         migrated_engine,
         "assets.checking",
-        "-212.50",
+        "-212.51",
         date.fromisoformat(instance["date"]),
         payee=PAYEE,
     )
     stats = _run(client)
-    assert (stats["auto_matched"], stats["proposed"]) == (0, 1), stats
+    assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (0, 1, 0), stats
 
 
 def test_an_estimated_date_still_asks(
@@ -119,7 +122,7 @@ def test_an_estimated_date_still_asks(
         client,
         migrated_engine,
         "assets.checking",
-        "-212.50",
+        "-212.51",  # not exact: the amount match would settle an exact one (#1047)
         date.fromisoformat(instance["date"]),
         payee=PAYEE,
     )

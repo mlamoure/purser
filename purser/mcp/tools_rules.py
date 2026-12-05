@@ -34,7 +34,7 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
     may post and still link; and payee_scope when it links only pairs where
     a leg carries that payee or an alias of it. applied counts the times a
     rule fired: once per row a categorize or rename rule shaped (a run over
-    history counts once), once per link (merge or absorb) a transfer_link
+    history counts once), once per link (confirm or absorb) a transfer_link
     rule made. Previews and the projected link count at activation never
     count, and an unlink does not take a count back."""
 
@@ -112,8 +112,8 @@ async def preview_rule(
     the number of historical pairs activating that rule would link, which is
     the count its activation asks the user to confirm. A transfer_link takes
     no text predicate; amount_exact, effective_from (YYYY-MM-DD) and
-    window_days (0 to 14, default 3: how many days apart the two legs may
-    post) narrow or widen it."""
+    window_days (0 to 14; default the household's transfer window, 5 unless
+    changed: how many days apart the two legs may post) narrow or widen it."""
 
     def op(session: Session) -> dict[str, Any]:
         from datetime import date as date_type
@@ -205,7 +205,8 @@ async def propose_rule(
     selects nothing. note and priority fit every type.
     For categorize, `category` may be a category path OR one of the user's
     own account paths, which makes the rule declare a transfer.
-    window_days, 0 to 14 (default 3), is how many days apart a transfer_link
+    window_days, 0 to 14 (default the household's transfer window), is how
+    many days apart a transfer_link
     pair's two legs may post and still link. Keep it as narrow as the bank's
     actual delay: a wider window reaches more history.
     securities_trade=true (categorize, in place of category) marks matching

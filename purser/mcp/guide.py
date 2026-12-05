@@ -66,10 +66,14 @@ CONVENTIONS = """\
   update_occurrence_certainty changes only the dimensions supplied for that one
   occurrence: state, source, as_of, note, optional value. History cannot confirm
   an obligation; a statement confirms only what it establishes. Confirmation
-  never posts cash or confirms future cycles. Estimated or ambiguous matches
-  wait for review, unless the schedule's auto_confirm rule (update_schedule:
-  within an amount or percent, or any amount; set it only when the user asks)
-  covers an estimated one. Unmatch preserves evidence; reset returns to the
+  never posts cash or confirms future cycles. A certain match settles on its
+  own unless the household chose Recommend in Settings (then every match waits
+  as a card). A match waits for review when it is ambiguous, or when the
+  amount is one the schedule's amount_match does not cover
+  (update_schedule: exact, within an amount or percent, any; set it only when
+  the user asks): a fixed bill at a new price (review_reason price_changed),
+  an estimate outside within, or a transaction entered by hand at another
+  amount (always exact). Unmatch preserves evidence; reset returns to the
   rule while retaining the original and history.
 - A brokerage account takes its holdings from the feed or, once an admin
   sets its holdings_source to manual, from positions entered in Purser:
@@ -94,8 +98,9 @@ CONVENTIONS = """\
   is corrected only that way. record_buy(account, symbol, quantity, price,
   trade_date) records a purchase, with funded_from='cash' when its cost left
   the account's cash; on a position whose lots were captured, pass lot (the
-  captured lot's id or reference) so the purchase links that lot instead of
-  opening a second one (a possible_duplicate refusal names the lots).
+  captured lot's id or reference) so the purchase links that lot: unlinked,
+  it is refused when a later complete capture already counts its shares,
+  and otherwise opens a second lot and adds them again.
   record_split(account, symbol, ratio,
   effective_date) records a stock split ('2:1' forward, '1:10' reverse):
   every share becomes that many, each lot keeping its basis and term;
@@ -131,10 +136,12 @@ CONVENTIONS = """\
   categorization), Purser's own pass sends it uncategorized rows that no
   rule or earlier choice covers: at most a daily limit of rows, newest
   first, each row once per model. recategorize_with_ai(transaction_ids)
-  asks that model about rows the person chooses, categorized or not, and
-  the limit does not apply; dry_run=true shows its answers and writes
-  nothing. Use it when the person wants the model's answer. When you know
-  the category, update_transaction sets it directly.
+  asks that model about rows the person chooses, categorized or not; each
+  row sent counts toward the same daily limit, and dry_run=true shows its
+  answers, changes nothing and still counts. Use it when the person wants
+  the model's answer. When you know the category, update_transaction sets
+  it directly, and categorize_transactions sets it on up to 500 rows in
+  one call.
 - forecast_balance carries `coverage`: schedules_active == 0 means the line
   is flat by construction, not a quiet month.
 - A purser:// URI a tool hands out (daily_uri, series_uri, status_uri,
@@ -162,14 +169,18 @@ CONVENTIONS = """\
   rejecting it means nothing ever links that pair automatically.
 - Splits (Quicken style): split_transaction spreads one bank row over
   category lines and [account] lines that add up to the row's amount (a
-  paycheck: gross, taxes, [401k]); an [account] line's backing_ids merge
-  that account's own bank rows in so nothing counts twice. A split is never
-  a transfer; unsplit_transaction restores everything. A kind='split'
-  suggestion offers the payee's last split for a new row; never automatic.
-  When an unbacked [account] line's row arrives, a kind='split_backing'
-  suggestion asks (a sync attaches a certain row by itself only when the
-  household turned that on; whats_new splits_backed). The same lines with
-  changed backing_ids attach or detach with no correction pair.
+  paycheck: gross, taxes, [401k]). An [account] line is a split entry: it
+  counts on that account at once, until the account's own bank row settles
+  it; then the row is the record there, on the bank's date. One exact row
+  for one entry is matched by Purser itself when certain (whats_new
+  splits_backed), else a kind='split_backing' suggestion asks. One row for
+  SEVERAL entries (a paycheck and a bonus check paid the same day) is never
+  guessed: needs_attention lists both sides (split_entries) and
+  merge_split_entries(entries, row_ids, dry_run=true first) merges them
+  when the person agrees; unmerge undoes any merge. keep_split_entries only
+  when the person says the account's feed will never send the row. A split
+  is never a transfer; a kind='split' suggestion offers the payee's last
+  split for a new row, never automatically.
 - Budgets are tracking targets on existing categories (never envelopes:
   nothing is assigned or moved). Build one with the user from
   suggest_budget (facts per category from complete months, and Purser's

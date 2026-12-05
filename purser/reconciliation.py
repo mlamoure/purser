@@ -1,44 +1,47 @@
-"""Audited account reconciliation (issue #268, DESIGN §3.7, decision 61).
+"""Account reconciliation: one entry to the bank's figure (issue #268, DESIGN
+§3.7, decisions 61 and 215).
 
 An owner states "the statement balance of account A on date D was X". Purser
-compares X with its own balance of A on D, posts ONE adjustment for the
-difference (none when they already agree), records the claim, and advances
-``accounts.reconciled_through``.
+compares X with its own balance of A on D, posts ONE entry dated D for the
+difference (none when they already agree), and records the reconciliation.
+That is all a reconciliation is (decision 215):
 
-What makes the marker trustworthy:
-
-- **Recorded either way.** A clean reconcile (difference 0) is the common case
-  and is recorded like any other: adjustment 0, no adjustment transaction.
+- **Any date, any number of times, in any order.** The same date again posts
+  whatever difference remains, so a repeat of the same figure posts nothing.
+  An entry dated D moves every later day, so reconciling an earlier date after
+  a later one moves the later one by the difference: reconcile oldest first.
+- **Nothing is re-checked or refused afterwards.** A later backdated change is
+  the register's, not the reconciliation's. To take a reconciliation back the
+  person voids its entry (a property's or a loan's value change is reversed
+  instead); reconciling again posts the remaining difference.
+- **Recorded either way.** A clean reconcile (difference 0) is recorded too:
+  adjustment 0, no transaction. "Last reconciled" (:func:`last_reconciled`) is
+  the newest date among the records that still stand; it is information only.
 - **Two bases.** Banks report a posted-only or a pending-inclusive balance
-  (§7.3), so every claim names the one it was compared on.
+  (§7.3), so every record names the one it was compared on.
 - **Statement convention in, ledger sign inside.** Callers pass the figure the
   statement shows (positive = money held, or for a liability the amount owed);
   Purser converts it. Every amount it returns, except the echoed
   ``statement_balance``, is in ledger sign.
-- **Staleness is computed, never hidden.** A claim keeps its target, and every
-  read that shows the marker recomputes the ledger balance on that date in that
-  basis, so a backdated import, edit or replay that moved it is reported with
-  the difference. A retry of the same claim is idempotent only while it still
-  holds; once the ledger has moved it is a conflict carrying the difference.
 - **Dry run is the commit path.** :func:`reconcile` computes the outcome first
   and writes only when ``dry_run`` is false.
 - **Serialized per account.** The account row is locked before anything is
-  read; UNIQUE (account_id, as_of) is the backstop.
+  read, so two reconciles of one account never read the same register.
 """
 
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from typing import Literal
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from purser import audit, clock, events, ledger, locks
 from purser.admin import security
-from purser.assets import ASSET_TYPES
+from purser.assets import VALUE_CHANGE_TYPES
 from purser.core import ledger as core
 from purser.feed.drift import ELIGIBLE_TYPES as _DRIFT_TYPES
 from purser.ledger.errors import refuse_out_of_range
@@ -50,11 +53,12 @@ BASES = (BASIS_POSTED, BASIS_PENDING_INCLUSIVE)
 
 # Ordinary postings-balance accounts. Manual brokerage requires explicit
 # cash-only intent: its overall balance also includes holdings (§8).
-# Hand-valued assets (property) reconcile too (decision 113): "worth X on D",
-# with the difference posted against equity.revaluation instead of the
-# adjustments category. Loan accounts use valuations instead.
+# Hand-valued assets (property) and loans reconcile too (decisions 113 and
+# 190): "worth X on D", "owed X on D", with the difference posted against
+# equity.revaluation instead of the adjustments category.
 ELIGIBLE_TYPES = _DRIFT_TYPES
 ASSET_PAYEE = "Asset value"
+LOAN_PAYEE = "Loan balance"
 
 # A liability's statement shows the amount OWED as a positive number, while
 # its ledger balance is negative when owed (§7.3 — SimpleFIN uses the ledger's
@@ -76,11 +80,11 @@ _MAX_ABS = Decimal("1e16")  # NUMERIC(20,4)
 
 # The ledger balance of an account at the end of a date, in both bases, for a
 # batch of (account, date) points in ONE statement — the single computation
-# behind the reconcile itself, its dry run, the retry check and every
-# staleness read. Live sums over chain heads (no row reverses them), which is
-# the stored running balance's own definition (§3.5) restricted by status; live
-# rather than stored because the store is recomputed only at commit, and the
-# reconcile reads its own uncommitted adjustment back.
+# behind the reconcile and its dry run (and the importer's, the true-up's and
+# the starting balance's reads). Live sums over chain heads (no row reverses
+# them), which is the stored running balance's own definition (§3.5)
+# restricted by status; live rather than stored because the store is
+# recomputed only at commit.
 _BALANCES = text(
     """
 WITH req AS (
@@ -107,33 +111,6 @@ GROUP BY q.account_id, q.as_of
 )
 
 
-class ReconciliationConflict(ledger.LedgerError):
-    """The request contradicts a recorded reconciliation (409 at the API).
-
-    ``detail`` is the structured body REST returns as-is; ``str()`` states the
-    same facts for MCP, whose errors are text."""
-
-    def __init__(self, message: str, *, code: str, **facts: Any) -> None:
-        super().__init__(message)
-        self.code = code
-        self.detail: dict[str, Any] = {"code": code, "message": message, **facts}
-
-
-@dataclass(frozen=True)
-class Check:
-    """A recorded reconciliation, re-checked against the ledger now."""
-
-    reconciliation: AccountReconciliation
-    component: Literal["balance", "cash"]
-    statement_balance: Decimal
-    ledger_balance: Decimal  # on as_of, in the recorded basis, now
-    difference: Decimal  # ledger_balance - target; 0 = it still holds
-
-    @property
-    def in_balance(self) -> bool:
-        return self.difference == 0
-
-
 @dataclass(frozen=True)
 class Outcome:
     """What a reconcile did — or, on a dry run, would do."""
@@ -147,10 +124,10 @@ class Outcome:
     ledger_balance: Decimal  # ledger balance on as_of in basis, before the adjustment
     adjustment: Decimal  # target - ledger_balance; 0 = already in balance
     category_path: str | None  # where the adjustment posts; None when 0
-    reconciled_through: date | None  # the account's marker once this commits
-    reconciliation_id: uuid.UUID | None  # None until recorded
+    balance_today: Decimal  # ledger balance today in basis, with the adjustment
+    last_reconciled_on: date  # the account's "last reconciled" once this commits
+    reconciliation_id: uuid.UUID | None  # None on a dry run
     adjustment_tx_id: uuid.UUID | None
-    created: bool  # this call recorded a new reconciliation
     dry_run: bool
 
 
@@ -199,62 +176,49 @@ def ledger_balance(session: Session, account_id: uuid.UUID, as_of: date, basis: 
     return ledger_balances(session, [(account_id, as_of)])[(account_id, as_of)][basis]
 
 
-def check(session: Session, rows: Sequence[AccountReconciliation]) -> dict[uuid.UUID, Check]:
-    """Re-check recorded reconciliations against the ledger, keyed by row id."""
-    if not rows:
-        return {}
-    account_types = {
-        account_id: type_
-        for account_id, type_ in session.execute(
-            select(Account.id, Account.type).where(Account.id.in_({r.account_id for r in rows}))
-        )
-    }
-    sums = ledger_balances(session, [(r.account_id, r.as_of) for r in rows])
-    out: dict[uuid.UUID, Check] = {}
-    for row in rows:
-        target = _q(Decimal(row.target_balance))
-        now = sums[(row.account_id, row.as_of)][row.basis]
-        out[row.id] = Check(
-            reconciliation=row,
-            component="cash" if account_types[row.account_id] == "brokerage" else "balance",
-            statement_balance=to_statement_sign(account_types[row.account_id], target),
-            ledger_balance=now,
-            difference=_q(now - target),
-        )
-    return out
+# Whether a record still stands: it posted nothing, or its adjustment's
+# correction chain still moves the account. A void (decision 174) and an
+# asset's or loan's reversed value change both end the chain in a zero row, so
+# the chain nets to nothing; a restore puts the amount back, a recategorize
+# keeps it. The chain is walked forward along ``reverses_id`` (the original,
+# then each reversal and replacement), and its postings on the account summed.
+_LAST_RECONCILED = text(
+    """
+WITH RECURSIVE chain AS (
+    SELECT r.id AS rec, r.account_id, r.adjustment_tx_id AS tx
+    FROM account_reconciliations r
+    WHERE r.account_id = ANY(CAST(:accounts AS uuid[])) AND r.adjustment_tx_id IS NOT NULL
+    UNION ALL
+    SELECT c.rec, c.account_id, t.id
+    FROM chain c JOIN transactions t ON t.reverses_id = c.tx
+), net AS (
+    SELECT c.rec, COALESCE(SUM(p.amount), 0) AS amount
+    FROM chain c
+    LEFT JOIN postings p ON p.transaction_id = c.tx AND p.account_id = c.account_id
+    GROUP BY c.rec
+)
+SELECT r.account_id, MAX(r.as_of)
+FROM account_reconciliations r
+LEFT JOIN net n ON n.rec = r.id
+WHERE r.account_id = ANY(CAST(:accounts AS uuid[]))
+  AND (r.adjustment_tx_id IS NULL OR n.amount <> 0)
+GROUP BY r.account_id
+"""
+)
 
 
-def latest_checks(session: Session, accounts: Iterable[Account]) -> dict[uuid.UUID, Check]:
-    """Each reconciled account's latest reconciliation, re-checked — keyed by
-    account id. The marker is consulted only to skip never-reconciled
-    accounts; the row itself comes from the table."""
-    ids = [a.id for a in accounts if not a.is_virtual and a.reconciled_through is not None]
+def last_reconciled(session: Session, account_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, date]:
+    """``{account: last reconciled date}`` for the accounts that have one
+    (decision 215): the newest date among the account's reconciliations that
+    still stand. A reconciliation whose adjustment was voided (or, on a
+    property or a loan, whose value change was reversed) no longer stands, so
+    undoing a mistaken one moves the date back; one that posted nothing
+    always stands. Information only: nothing is refused or re-checked by it."""
+    ids = list(dict.fromkeys(account_ids))
     if not ids:
         return {}
-    latest = list(
-        session.execute(
-            select(AccountReconciliation)
-            .where(AccountReconciliation.account_id.in_(ids))
-            .order_by(AccountReconciliation.account_id, AccountReconciliation.as_of.desc())
-            .distinct(AccountReconciliation.account_id)
-        ).scalars()
-    )
-    checks = check(session, latest)
-    return {row.account_id: checks[row.id] for row in latest}
-
-
-def history(session: Session, account_id: uuid.UUID, *, limit: int = 20) -> list[Check]:
-    """An account's reconciliations, newest first, each re-checked."""
-    rows = list(
-        session.execute(
-            select(AccountReconciliation)
-            .where(AccountReconciliation.account_id == account_id)
-            .order_by(AccountReconciliation.as_of.desc())
-            .limit(limit)
-        ).scalars()
-    )
-    checks = check(session, rows)
-    return [checks[row.id] for row in rows]
+    rows = session.execute(_LAST_RECONCILED, {"accounts": [str(i) for i in ids]})
+    return {account_id: as_of for account_id, as_of in rows}
 
 
 def _validated_amount(value: Decimal) -> Decimal:
@@ -269,8 +233,8 @@ def _validated_amount(value: Decimal) -> Decimal:
 
 
 def _lock_account(session: Session, account_id: uuid.UUID, component: str) -> Account:
-    """Serialize every reconcile of one account on its row lock. Read fresh:
-    a waiter must see the marker the previous holder committed.
+    """Serialize every reconcile of one account on its row lock: a waiter
+    reads the register only after the previous holder's entry committed.
 
     FOR NO KEY UPDATE, not FOR UPDATE: two reconciles still exclude each
     other, but an import inserting postings on the account (whose FK check
@@ -292,21 +256,19 @@ def _lock_account(session: Session, account_id: uuid.UUID, component: str) -> Ac
             raise ledger.LedgerError("brokerage cash reconciliation requires manual holdings")
     elif component != "balance":
         raise ledger.LedgerError("component='cash' is only for manual brokerage accounts")
-    elif account.type not in ELIGIBLE_TYPES | ASSET_TYPES:
+    elif account.type not in ELIGIBLE_TYPES | VALUE_CHANGE_TYPES:
         raise ledger.LedgerError(
             f"{account.path} is a {account.type} account; reconciliation compares a "
-            f"postings balance ({', '.join(sorted(ELIGIBLE_TYPES | ASSET_TYPES))}). Record a "
-            "valuation for loan accounts instead (MCP record_valuation, "
-            "or POST /accounts/{id}/valuations)."
+            f"postings balance ({', '.join(sorted(ELIGIBLE_TYPES | VALUE_CHANGE_TYPES))})."
         )
     return account
 
 
 def adjustment_path(account_type: str) -> str:
-    """Where a reconciliation's difference posts: an asset's against
-    equity.revaluation (a change in its value), anything else's to the
-    reconciliation-adjustments category (a plug)."""
-    return ledger.REVALUATION_PATH if account_type in ASSET_TYPES else CATEGORY_PATH
+    """Where a reconciliation's difference posts: an asset's or a loan's
+    against equity.revaluation (a change in its value or balance), anything
+    else's to the reconciliation-adjustments category (a plug)."""
+    return ledger.REVALUATION_PATH if account_type in VALUE_CHANGE_TYPES else CATEGORY_PATH
 
 
 def reconcile(
@@ -323,16 +285,17 @@ def reconcile(
     note: str | None = None,
 ) -> Outcome:
     """Reconcile ``account_id`` to ``statement_balance`` (statement convention)
-    at the end of ``as_of`` in ``basis``. For a hand-valued asset the figure
-    is its value on ``as_of`` and the difference is a change in value
-    (decision 113). ``note`` (where the figure came from) goes on the
-    adjustment row.
+    at the end of ``as_of`` in ``basis`` (decision 215): post one entry dated
+    ``as_of`` for the difference between the figure and the register on that
+    day, and record it. Any date, any number of times, in any order: the same
+    date again posts whatever difference remains, so a repeat of the same
+    figure posts nothing. For a hand-valued asset or a loan the figure is its
+    value or balance on ``as_of`` and the entry is a change in value
+    (decisions 113 and 190). ``note`` (where the figure came from) goes on the
+    entry beside the figure.
 
-    Raises :class:`ReconciliationConflict` when the request contradicts a
-    recorded reconciliation — a different claim for the same date, a date
-    before the latest reconciled one, or a repeat of a claim the ledger no
-    longer agrees with — and :class:`ledger.LedgerError` for invalid input.
-    A dry run raises exactly what the commit would.
+    Raises :class:`ledger.LedgerError` only for bad input, a future date or a
+    closed account. A dry run raises exactly what the commit would.
     """
     if not security.can_write(token.scopes):
         raise ledger.LedgerError("reconciling an account requires write scope")
@@ -347,119 +310,47 @@ def reconcile(
         )
 
     account = _lock_account(session, account_id, component)
-    target = to_ledger_sign(account.type, statement_balance)
-    statement = to_statement_sign(account.type, target)
-
-    existing = session.execute(
-        select(AccountReconciliation).where(
-            AccountReconciliation.account_id == account.id,
-            AccountReconciliation.as_of == as_of,
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        return _repeat(session, account, existing, basis=basis, target=target, dry_run=dry_run)
-
     if account.closed_at is not None:
         raise ledger.LedgerError(f"{account.path} is closed (read-only); reopen it to reconcile")
-    marker = account.reconciled_through
-    if marker is not None and as_of < marker:
-        raise ReconciliationConflict(
-            f"{account.path} is reconciled through {marker}; a reconciliation for "
-            f"{as_of} would move the marker backward. Reconcile {marker} or later.",
-            code="reconciliation_out_of_order",
-            account_id=str(account.id),
-            as_of=as_of.isoformat(),
-            reconciled_through=marker.isoformat(),
-        )
-
-    observed = ledger_balance(session, account.id, as_of, basis)
+    target = to_ledger_sign(account.type, statement_balance)
+    balances = ledger_balances(session, [(account.id, as_of), (account.id, today)])
+    observed = balances[(account.id, as_of)][basis]
     adjustment = _q(target - observed)
+    previous = last_reconciled(session, [account.id]).get(account.id)
     outcome = Outcome(
         account_id=account.id,
         component=component,
         as_of=as_of,
         basis=basis,
-        statement_balance=statement,
+        statement_balance=to_statement_sign(account.type, target),
         target_balance=target,
         ledger_balance=observed,
         adjustment=adjustment,
         category_path=adjustment_path(account.type) if adjustment != 0 else None,
-        reconciled_through=as_of,
+        # The entry is dated on or before today, so it moves today's balance
+        # by exactly its amount.
+        balance_today=_q(balances[(account.id, today)][basis] + adjustment),
+        last_reconciled_on=max(previous, as_of) if previous else as_of,
         reconciliation_id=None,
         adjustment_tx_id=None,
-        created=False,
         dry_run=dry_run,
     )
     if dry_run:
         return outcome
-    return _record(session, account, outcome, token=token, note=note)
+    return _record(session, account, outcome, previous=previous, token=token, note=note)
 
 
-def _repeat(
-    session: Session,
-    account: Account,
-    existing: AccountReconciliation,
-    *,
-    basis: str,
-    target: Decimal,
-    dry_run: bool,
-) -> Outcome:
-    """A request for a date that is already reconciled: the same claim is
-    idempotent while it still holds; anything else is a conflict that says
-    exactly what is recorded and how far the ledger is from it."""
-    recorded_target = _q(Decimal(existing.target_balance))
-    recorded_statement = to_statement_sign(account.type, recorded_target)
-    claim = (
-        f"{account.path} is reconciled on {existing.as_of} to a statement balance of "
-        f"{recorded_statement} ({existing.basis} basis)"
-    )
-    if existing.basis != basis or recorded_target != target:
-        raise ReconciliationConflict(
-            f"{claim}; one reconciliation per date, so reconcile a later date instead",
-            code="reconciliation_conflict",
-            reconciliation_id=str(existing.id),
-            account_id=str(account.id),
-            as_of=existing.as_of.isoformat(),
-            basis=existing.basis,
-            statement_balance=str(recorded_statement),
-            target_balance=str(recorded_target),
-            requested_basis=basis,
-            requested_target_balance=str(target),
-        )
-    now = ledger_balance(session, account.id, existing.as_of, existing.basis)
-    difference = _q(now - recorded_target)
-    if difference != 0:
-        raise ReconciliationConflict(
-            f"{claim}, but the ledger has moved since: its balance on that date is now "
-            f"{now} against the target {recorded_target} (ledger sign), a difference of "
-            f"{difference}. Find the backdated change, or reconcile a later date.",
-            code="reconciliation_moved",
-            reconciliation_id=str(existing.id),
-            account_id=str(account.id),
-            as_of=existing.as_of.isoformat(),
-            basis=existing.basis,
-            statement_balance=str(recorded_statement),
-            target_balance=str(recorded_target),
-            ledger_balance=str(now),
-            difference=str(difference),
-        )
-    adjustment = _q(Decimal(existing.adjustment))
-    return Outcome(
-        account_id=account.id,
-        component="cash" if account.type == "brokerage" else "balance",
-        as_of=existing.as_of,
-        basis=existing.basis,
-        statement_balance=to_statement_sign(account.type, recorded_target),
-        target_balance=recorded_target,
-        ledger_balance=_q(recorded_target - adjustment),
-        adjustment=adjustment,
-        category_path=adjustment_path(account.type) if adjustment != 0 else None,
-        reconciled_through=account.reconciled_through,
-        reconciliation_id=existing.id,
-        adjustment_tx_id=existing.adjustment_tx_id,
-        created=False,
-        dry_run=dry_run,
-    )
+def _figure(value: Decimal) -> str:
+    """A figure for an entry's words: two decimal places unless it has more."""
+    cents = value.quantize(Decimal("0.01"))
+    return str(cents if cents == value else value)
+
+
+def description(outcome: Outcome, note: str | None) -> str:
+    """The entry's words (decision 215): the bank's figure in the account's
+    statement sign and the date, with the person's note beside them."""
+    text_ = f"Reconciled to {_figure(outcome.statement_balance)} on {outcome.as_of}"
+    return f"{text_} ({note})" if note else text_
 
 
 def _category(session: Session, *, actor_token_id: uuid.UUID) -> Account:
@@ -486,26 +377,26 @@ def _record(
     account: Account,
     outcome: Outcome,
     *,
+    previous: date | None,
     token: ApiToken,
     note: str | None = None,
 ) -> Outcome:
     adjustment_tx_id: uuid.UUID | None = None
     note = note.strip() if note and note.strip() else None
-    if outcome.adjustment != 0 and account.type in ASSET_TYPES:
-        # A change in the asset's value (decision 113): Purser's own entry
-        # against equity.revaluation. It never needs review (decision 141).
+    words = description(outcome, note)
+    if outcome.adjustment != 0 and account.type in VALUE_CHANGE_TYPES:
+        # A change in the asset's value or the loan's balance (decisions 113
+        # and 190): Purser's own entry against equity.revaluation. It never
+        # needs review (decision 141).
+        loan = account.type == "loan"
         tx = ledger.create_flat_transaction(
             session,
             account_ref=str(account.id),
             category_ref=str(ledger.revaluation_account(session).id),
             amount=outcome.adjustment,
             date=outcome.as_of,
-            payee_name=ASSET_PAYEE,
-            description=note
-            or (
-                f"Value on {outcome.as_of} set to {outcome.target_balance} "
-                f"(was {outcome.ledger_balance})"
-            ),
+            payee_name=LOAN_PAYEE if loan else ASSET_PAYEE,
+            description=words,
             requested_status=core.Status.POSTED,
             origin=core.Origin.SYSTEM,
             token=token,
@@ -527,12 +418,7 @@ def _record(
             amount=outcome.adjustment,
             date=outcome.as_of,
             payee_name=PAYEE,
-            description=(
-                f"Reconciliation adjustment: {outcome.basis} {outcome.component} "
-                f"on {outcome.as_of} "
-                f"was {outcome.ledger_balance}, statement target {outcome.target_balance}"
-                + (f" ({note})" if note else "")
-            ),
+            description=words,
             requested_status=core.Status.POSTED,
             origin=core.Origin.SYSTEM,
             token=token,
@@ -554,8 +440,6 @@ def _record(
         created_by=token.id,
     )
     session.add(row)
-    previous = account.reconciled_through
-    account.reconciled_through = outcome.as_of
     session.flush()
 
     facts = {
@@ -577,8 +461,8 @@ def _record(
         action="account.reconcile",
         entity_type="account",
         entity_id=account.id,
-        before={"reconciled_through": previous.isoformat() if previous else None},
-        after={"reconciled_through": outcome.as_of.isoformat(), **facts},
+        before={"last_reconciled_on": previous.isoformat() if previous else None},
+        after={**facts, "last_reconciled_on": outcome.last_reconciled_on.isoformat()},
     )
     events.emit(
         session,
@@ -587,9 +471,7 @@ def _record(
         entity_id=account.id,
         payload={"path": account.path, "currency": account.currency.strip(), **facts},
     )
-    return replace(
-        outcome, created=True, reconciliation_id=row.id, adjustment_tx_id=adjustment_tx_id
-    )
+    return replace(outcome, reconciliation_id=row.id, adjustment_tx_id=adjustment_tx_id)
 
 
 ACCEPT_NOTE_MAX = 200
@@ -638,7 +520,7 @@ def accept_adjustment(
     account = session.get(Account, row.account_id) if row is not None else None
     if row is None or row.adjustment_tx_id is None or account is None:
         raise ledger.LedgerError(f"transaction {tx_id} is not a reconciliation adjustment")
-    if account.type in ASSET_TYPES:
+    if account.type in VALUE_CHANGE_TYPES:
         raise ledger.LedgerError(
             f"transaction {tx_id} is a change in {account.path}'s value, which needs no review"
         )

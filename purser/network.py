@@ -348,7 +348,7 @@ def public_url_is_local(public_url: str) -> bool:
 
 # The published docs site; PURSER_DOCS_URL points at another copy.
 DOCS_SITE = "https://mlamoure.github.io/purser"
-GUIDE_SECTION = "/tutorials/ai-setup/#use-purser-from-another-machine-on-the-home-network"
+GUIDE_SECTION = "/how-to/docker-compose/#reach-purser-from-other-machines"
 
 
 PROXY_GUIDE = "/how-to/reverse-proxy/"
@@ -358,7 +358,8 @@ RESET_PAGE = "/reset-password"
 
 
 def guide_url(docs_url: str | None) -> str:
-    """The setup guide's home-network section, on the configured docs site."""
+    """The how-to section on reaching Purser from other machines, on the
+    configured docs site."""
     return f"{(docs_url or DOCS_SITE).rstrip('/')}{GUIDE_SECTION}"
 
 

@@ -54,6 +54,22 @@ const mainNav = () => screen.getByRole("navigation", { name: "Main" });
 const settingsNav = () => screen.getByRole("navigation", { name: "Settings" });
 
 describe("App shell", () => {
+  it("says on every page when the copy was started inert (#813)", async () => {
+    // The session read carries it (/selection reads nothing else).
+    signedIn(ADMIN, { "GET /auth/me": ok({ ...session(ADMIN), inert: true }) });
+    renderWithProviders(<App />, { route: "/selection" });
+    expect(
+      await screen.findByText("This copy is inert: no bank syncs and no outbound calls"),
+    ).toHaveAttribute("role", "status");
+  });
+
+  it("shows no inert line on a live instance", async () => {
+    signedIn(ADMIN);
+    renderWithProviders(<App />, { route: "/selection" });
+    await screen.findByRole("navigation", { name: "Main" });
+    expect(screen.queryByText(/This copy is inert/)).not.toBeInTheDocument();
+  });
+
   it("routes to the first-run wizard while setup is needed", async () => {
     mockApi({ "GET /auth/setup/status": ok({ setup_needed: true }) });
     renderWithProviders(<App />);
@@ -192,7 +208,7 @@ describe("Primary navigation (#542, #818)", () => {
       "Needs attention",
       "Transactions",
       "Spending",
-      "Bills & forecast",
+      "Bills & income",
       "Budgets",
       "Investments",
       "All accounts",
@@ -221,7 +237,7 @@ describe("Primary navigation (#542, #818)", () => {
     await waitFor(() => expect(document.title).toBe("Accounts · Purser"));
   });
 
-  it("opens the Budgets page from the sidebar, after Bills & forecast (#706)", async () => {
+  it("opens the Budgets page from the sidebar, after Bills & income (#706)", async () => {
     signedIn(MEMBER, { "GET /budgets": ok([]), "GET /categories": ok([]) });
     const { user } = renderWithProviders(<App />, { route: "/selection" });
 
@@ -284,7 +300,7 @@ describe("Primary navigation (#542, #818)", () => {
     ["/", "Overview"],
     ["/transactions", "Transactions"],
     ["/spending", "Spending"],
-    ["/schedules", "Bills & forecast"],
+    ["/schedules", "Bills & income"],
     ["/holdings", "Investments"],
     ["/needs-attention", "Needs attention"],
     ["/accounts", "Accounts"],
@@ -366,7 +382,6 @@ describe("Settings area (#542)", () => {
       "Users",
       "Security",
       "Audit log",
-      "Advanced",
     ]);
     // Grouped (#827): each group is a list named after it.
     const groupNames = within(settingsNav())
@@ -571,7 +586,8 @@ describe("Settings, Agents & API tabs (#771)", () => {
 
     await user.click(within(tabsNav()).getByRole("link", { name: "Events" }));
     expect(await screen.findByRole("heading", { name: "Event subscriptions" })).toBeInTheDocument();
-    expect(screen.getByText("Polling is on.")).toBeInTheDocument();
+    // One introduction above both cards (#1052).
+    expect(screen.getByText(/needs nothing\s+set up and is not listed here/)).toBeInTheDocument();
     // The admin's own webhooks share the tab (#1014).
     expect(await screen.findByRole("heading", { name: "Webhooks" })).toBeInTheDocument();
 
@@ -641,6 +657,7 @@ describe("Moved routes (#542)", () => {
     ["/config/prices", "/settings/market-data"],
     ["/settings/prices", "/settings/market-data"],
     ["/config/settings", "/settings/general"],
+    ["/settings/advanced", "/settings/general"],
     ["/connections", "/settings/connections"],
     ["/tokens", "/settings/agents"],
     ["/users", "/settings/users"],

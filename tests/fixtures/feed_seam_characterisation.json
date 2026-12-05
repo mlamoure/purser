@@ -3,7 +3,7 @@
   [
    "assets.seam_brokerage",
    "fetch:f2_v2",
-   "tx#23"
+   "tx#25"
   ]
  ],
  "events": [
@@ -19,7 +19,7 @@
     "postings_before": "750.0000",
     "raw_fetch_id": "fetch:f2_v2",
     "reported": "5600.0000",
-    "transaction_id": "tx#23"
+    "transaction_id": "tx#25"
    },
    "type": "account.balance_adjusted"
   },
@@ -107,7 +107,7 @@
     ],
     "raw_fetch_id": "fetch:f4_v2",
     "skipped": 1,
-    "suggestion_id": "uuid#67"
+    "suggestion_id": "uuid#69"
    },
    "type": "feed.sign_changed"
   },
@@ -155,6 +155,34 @@
     "reported": "117.75"
    },
    "type": "balance.drift"
+  },
+  {
+   "entity": "account:liabilities.seam_loan",
+   "payload": {
+    "account_id": "account:liabilities.seam_loan",
+    "amount": "-150000.0000",
+    "as_of": "2026-06-10",
+    "currency": "USD",
+    "kind": "revaluation",
+    "path": "liabilities.seam_loan",
+    "reference": null,
+    "transaction_id": "tx#17"
+   },
+   "type": "asset.value_changed"
+  },
+  {
+   "entity": "account:liabilities.seam_loan",
+   "payload": {
+    "account_id": "account:liabilities.seam_loan",
+    "amount": "500.0000",
+    "as_of": "2026-06-15",
+    "currency": "USD",
+    "kind": "revaluation",
+    "path": "liabilities.seam_loan",
+    "reference": null,
+    "transaction_id": "tx#24"
+   },
+   "type": "asset.value_changed"
   },
   {
    "entity": "connection",
@@ -238,23 +266,23 @@
    "entity": "tx#17",
    "payload": {
     "date": "2026-06-10",
-    "description": "SEAM FUEL 0042"
+    "description": "Balance the lender reported"
    },
    "type": "transaction.posted"
   },
   {
    "entity": "tx#18",
    "payload": {
-    "date": "2026-06-11",
-    "description": "SEAM INTEREST"
+    "date": "2026-06-10",
+    "description": "SEAM FUEL 0042"
    },
    "type": "transaction.posted"
   },
   {
    "entity": "tx#19",
    "payload": {
-    "date": "2026-06-12",
-    "description": "SEAM BROKER DEPOSIT"
+    "date": "2026-06-11",
+    "description": "SEAM INTEREST"
    },
    "type": "transaction.posted"
   },
@@ -270,12 +298,20 @@
    "entity": "tx#20",
    "payload": {
     "date": "2026-06-12",
-    "description": "SEAM CAFE"
+    "description": "SEAM BROKER DEPOSIT"
    },
    "type": "transaction.posted"
   },
   {
    "entity": "tx#21",
+   "payload": {
+    "date": "2026-06-12",
+    "description": "SEAM CAFE"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#22",
    "payload": {
     "date": "2026-06-14",
     "description": "SEAM DELI"
@@ -283,7 +319,15 @@
    "type": "transaction.posted"
   },
   {
-   "entity": "tx#23",
+   "entity": "tx#24",
+   "payload": {
+    "date": "2026-06-15",
+    "description": "Balance the lender reported"
+   },
+   "type": "transaction.posted"
+  },
+  {
+   "entity": "tx#25",
    "payload": {
     "date": "2026-06-15",
     "description": "Invested cash: the broker's balance less its holdings"
@@ -291,7 +335,7 @@
    "type": "transaction.posted"
   },
   {
-   "entity": "tx#24",
+   "entity": "tx#26",
    "payload": {
     "date": "2026-06-20",
     "description": "SEAM BANK FEE"
@@ -299,7 +343,7 @@
    "type": "transaction.posted"
   },
   {
-   "entity": "tx#25",
+   "entity": "tx#27",
    "payload": {
     "date": "2026-06-21",
     "description": "SEAM NEWSSTAND"
@@ -363,7 +407,7 @@
    "type": "transaction.posted"
   },
   {
-   "entity": "uuid#67",
+   "entity": "uuid#69",
    "payload": {
     "account": "liabilities.seam_card",
     "confidence": null,
@@ -901,7 +945,7 @@
    "reverses": null,
    "source_fetch": "fetch:f1_v1",
    "status": "void",
-   "superseded_by": "tx#17"
+   "superseded_by": "tx#18"
   },
   {
    "content_hash": null,
@@ -930,10 +974,36 @@
    "superseded_by": null
   },
   {
+   "content_hash": null,
+   "date": "2026-06-10",
+   "description": "Balance the lender reported",
+   "label": "tx#17",
+   "origin": "import",
+   "payee": "Loan balance change",
+   "postings": [
+    [
+     "equity.revaluation",
+     "150000.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_loan",
+     "-150000.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": null,
+   "status": "posted",
+   "superseded_by": null
+  },
+  {
    "content_hash": "identity:22b7bea7f345effc2682dcee183700b3070f2aca08d66a42047779834eb579b8",
    "date": "2026-06-10",
    "description": "SEAM FUEL 0042",
-   "label": "tx#17",
+   "label": "tx#18",
    "origin": "import",
    "payee": "SEAM FUEL 0042",
    "postings": [
@@ -959,7 +1029,7 @@
    "content_hash": "identity:646ae9abd5ff4161ff236bf0cb7cd533d6b0bfa79ea6c50962b52c8e11f82e0f",
    "date": "2026-06-11",
    "description": "SEAM INTEREST",
-   "label": "tx#18",
+   "label": "tx#19",
    "origin": "import",
    "payee": "SEAM INTEREST",
    "postings": [
@@ -985,7 +1055,7 @@
    "content_hash": "identity:e954be4619611ffaa7cb0c5f1adfeeeb669f9668df6af48726130c6dbc016015",
    "date": "2026-06-12",
    "description": "SEAM BROKER DEPOSIT",
-   "label": "tx#19",
+   "label": "tx#20",
    "origin": "import",
    "payee": "SEAM BROKER DEPOSIT",
    "postings": [
@@ -1011,7 +1081,7 @@
    "content_hash": "identity:324d85ed5128383aa646e7bd843538b81c224b7fe7404d6838a4cbe4f93ad92d",
    "date": "2026-06-12",
    "description": "SEAM CAFE",
-   "label": "tx#20",
+   "label": "tx#21",
    "origin": "import",
    "payee": "SEAM CAFE",
    "postings": [
@@ -1037,7 +1107,7 @@
    "content_hash": "identity:89e1d769b537fecaebd99158758f468fa30c634c39a083d6550cc2c61505aed1",
    "date": "2026-06-14",
    "description": "SEAM DELI",
-   "label": "tx#21",
+   "label": "tx#22",
    "origin": "import",
    "payee": "SEAM DELI",
    "postings": [
@@ -1063,7 +1133,7 @@
    "content_hash": null,
    "date": "2026-06-14",
    "description": "SEAM DELI",
-   "label": "tx#22",
+   "label": "tx#23",
    "origin": "import",
    "payee": "SEAM DELI",
    "postings": [
@@ -1083,13 +1153,39 @@
    "reverses": null,
    "source_fetch": "fetch:f2_v2",
    "status": "void",
-   "superseded_by": "tx#21"
+   "superseded_by": "tx#22"
+  },
+  {
+   "content_hash": null,
+   "date": "2026-06-15",
+   "description": "Balance the lender reported",
+   "label": "tx#24",
+   "origin": "import",
+   "payee": "Loan balance change",
+   "postings": [
+    [
+     "equity.revaluation",
+     "-500.0000",
+     "USD",
+     null
+    ],
+    [
+     "liabilities.seam_loan",
+     "500.0000",
+     "USD",
+     null
+    ]
+   ],
+   "reverses": null,
+   "source_fetch": null,
+   "status": "posted",
+   "superseded_by": null
   },
   {
    "content_hash": null,
    "date": "2026-06-15",
    "description": "Invested cash: the broker's balance less its holdings",
-   "label": "tx#23",
+   "label": "tx#25",
    "origin": "system",
    "payee": "Balance adjustment",
    "postings": [
@@ -1115,7 +1211,7 @@
    "content_hash": "identity:98399b5bb2fee3ae798c22384cd60885bed41d55908cd427f903a0d17c2e1f30",
    "date": "2026-06-20",
    "description": "SEAM BANK FEE",
-   "label": "tx#24",
+   "label": "tx#26",
    "origin": "import",
    "payee": "SEAM BANK FEE",
    "postings": [
@@ -1141,7 +1237,7 @@
    "content_hash": "identity:546f443c3d86d01b38e1dd9620bcc22e285d5197cb26d93f232bdcc055bd9543",
    "date": "2026-06-21",
    "description": "SEAM NEWSSTAND",
-   "label": "tx#25",
+   "label": "tx#27",
    "origin": "import",
    "payee": "SEAM NEWSSTAND",
    "postings": [
@@ -1636,7 +1732,7 @@
      "account_id": "account:assets.seam_brokerage",
      "amount": "-150.0000",
      "status": "adjusted",
-     "transaction_id": "tx#23"
+     "transaction_id": "tx#25"
     }
    ]
   },
@@ -1752,33 +1848,5 @@
     }
    ]
   }
- },
- "valuations": [
-  [
-   "liabilities.seam_loan",
-   "2026-06-10",
-   "-150000.0000",
-   "api"
-  ],
-  [
-   "liabilities.seam_loan",
-   "2026-06-15",
-   "-149500.0000",
-   "api"
-  ]
- ],
- "valuations_after_replay": [
-  [
-   "liabilities.seam_loan",
-   "2026-06-10",
-   "-150000.0000",
-   "api"
-  ],
-  [
-   "liabilities.seam_loan",
-   "2026-06-15",
-   "-149500.0000",
-   "api"
-  ]
- ]
+ }
 }

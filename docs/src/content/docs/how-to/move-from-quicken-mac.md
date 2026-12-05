@@ -1,6 +1,6 @@
 ---
 title: Move from Quicken for Mac
-description: Import a whole Quicken for Mac file, closed accounts and investment accounts included, straight from its data file, and check the result against Quicken with a reconciliation report.
+description: Import everything in Quicken for Mac, closed and investment accounts included, by reading its data file directly, and check the result against Quicken with a reconciliation report.
 ---
 
 Quicken for Mac keeps a whole file in one database: every account, open or
@@ -51,42 +51,62 @@ locked or has a `data-journal` beside it, and when it finds a `data-wal` it
 reads a private copy that includes it and says so in a warning.
 
 Purser treats the file as data and never as instructions: it reads only the
-tables and columns it knows (for the registers and for the investment
-accounts alike) and runs nothing stored in the file. A file that defines a
-view, or in which one of those tables is something else (a virtual table, a
-computed column), is refused as one that "is not a Quicken for Mac data file
-Purser can read", and so is one that holds a value larger than 16 MiB or
-whose tables take longer to read than a minute plus a second per MiB of
-its size. That first time bound is on the reading of the tables alone and is
-fixed: no setting changes it.
-The file is also read in a separate process with its own limits on memory,
-CPU, file size and time (a limit on what a read can cost the server, not a
-sandbox), so a file that needs more than the server allows is refused with
-code `too_large` and a message naming the setting to raise
-([`PURSER_QUICKEN_READER_MAX_MEMORY_BYTES`](../../reference/configuration/),
-`PURSER_QUICKEN_READER_MAX_SECONDS`). The process's time limit is a second
-bound, on the whole process (its start, the reading and its answer): a minute
-plus two seconds per MiB of the file, and never more than
-`PURSER_QUICKEN_READER_MAX_SECONDS` (15 minutes by default). At worst, a
-Quicken file needs about 30 times its
-size in memory while it is read, and the server holds a copy of the result
-about as large: by that bound the default reads a file of about 130 MiB, and the Helm
-chart's setting a file of about 14 MiB. The bound was measured on synthetic
-files that are all rows; a file Quicken wrote is mostly space that holds no
-rows, and needs far less: one real file of 58.8 MiB was read in 1.3 seconds
-with the reading process using 75 MiB at its peak. Those sizes are for reading the file
-(the preview). Importing it needs more memory in the server than reading it:
-with the Helm chart's 1 GiB API pod, the import of a dense 14 MiB file runs
-out of memory, so to import a file that large raise the pod's memory limit
-(`api.resources.limits.memory`) well above 1 GiB. A row dated before 1900 or after
-2100 is counted as unreadable and not imported.
+tables and columns it knows (for the registers and for the investment accounts
+alike) and runs nothing stored in the file. A file that defines a view, or in
+which one of those tables is something else (a virtual table, a computed
+column), is refused as one that "is not a Quicken for Mac data file Purser can
+read", and so is one that holds a value larger than 16 MiB, a name longer than
+1,024 characters (a payee, an account or its currency, a security or its
+symbol, a category or its whole path), more than 20,000 categories or a
+category nested more than 32 levels deep, or whose tables take longer to read
+than a minute plus a second per MiB of its size. A row dated before 1900 or
+after 2100 is counted as unreadable and not imported.
+
+### What reading the file costs
+
+Purser reads the file in its own process, and the memory it needs follows the
+file's rows, not its size: about 1.4 KiB per register line, held for as long
+as the preview or the import runs. Most of a file Quicken writes is free space
+and attachments: one real file of 58.8 MiB holding 27,577 transactions was
+read in 1.3 seconds using less than 75 MiB, and its whole import peaked at
+about 670 MiB in the container. The worst case is a file that is all rows, at
+about 19 times its size: a synthetic 28 MiB file of 400,000 rows took about
+520 MiB and 7 seconds to read. Importing needs more memory than reading, so
+for a history of hundreds of thousands of rows give the container well over 1
+GiB (on Kubernetes, the chart's `api.resources.limits.memory`). If the
+container runs out of memory while reading or importing, the server stops and
+restarts and nothing is imported. A file whose rows need more than the fixed
+256 MiB Purser allows SQLite itself (about 250 MiB of rows) is refused with
+code `too_large`.
 
 If the file has a password, remove it in Quicken first (a password encrypts
 the file) and set it again afterwards.
 
 ## 2. Preview
 
-There are two ways in. Both run the same import.
+There are three ways in. All run the same import.
+
+**In the web app**, open **Import** and drop the `data` file there (the
+first-run wizard's import step is the same page). It previews the file, starts
+from the preview's `suggested_request`, and asks you only what that request
+cannot settle: a match to confirm, a Quicken type Purser does not know, a feed
+account whose cutoff leaves money out, a category whose name cannot become
+one, an investment security without a ticker. Review shows what the commit
+will do, from a preview of the whole request, and the result checks every
+account against Quicken's year-end balances. The file is uploaded for each
+preview and for the commit, and nothing is kept on the server between them:
+twice before the first step (the file as it is, then the suggested request,
+whose preview says what it still needs, such as a symbol for a fund without a
+ticker), once more for Review only when you changed something, and once for
+the commit. For a token without the admin scope (a member's, or an agent's
+read and write token), the suggestion leaves the investment accounts out with
+a `review` note and keeps the investment part, and the page says to ask an
+admin for them; such a token may still map one to an existing brokerage
+account whose holdings Purser tracks, and that account's holdings and cash are
+imported. The preview's and the result's
+`new_transactions` count every transaction the import adds, the investment
+accounts' cash rows included. The rest of this page explains each choice the
+page offers; the page and the API are one import.
 
 **On the machine where Purser runs**, with the file copied there:
 
@@ -108,17 +128,30 @@ and the command reads both and says so in a warning.
 Without `--apply` this is a dry run: it prints every account with what would
 be imported and the file's balance at each year end, changes nothing, and
 `--write-request` writes a starting request you can edit. In it, each account
-is mapped to the Purser account its suggested path or its name already finds,
-and set to be created otherwise. A name says only that two accounts are
-called alike: when one of them is closed and the other open (a card closed
-years ago in Quicken and today's card in Purser often share a name), the
-request does not map them. It sets the Quicken account to be created at its
-suggested path (or leaves it out, `null`, when that path is the Purser
-account's own) and says so in a `review` list at the top of the file and in
-the command's output; map it to the Purser account yourself if they are one
-account, and delete the note. An account closed in Quicken whose uncleared
-rows would land expected gets a rule posting them (see
-[Old rows that never cleared](#old-rows-that-never-cleared)). See the
+is mapped to the Purser account its suggested path or its name already finds
+(with the cutoff the preview suggests when a feed covers that account, see
+[Cutoffs](#cutoffs)), and set to be created otherwise. A name says only that two accounts are
+called alike: when the Quicken account is closed and the Purser one open (a
+card closed years ago in Quicken and today's card in Purser often share a
+name), the request does not map them. It sets the Quicken account to be
+created at its suggested path (or leaves it out, `null`, when that path is the
+Purser account's own) and says so in a `review` list in the file (after the
+register accounts' settings) and in the command's output; map it to the
+Purser account yourself if they are one account, and delete the note. When
+the Purser account is closed, it takes no new rows: the request maps to it
+only when the import would write nothing there (a re-import of rows it
+already holds); otherwise it leaves the account out of `account_map` with a
+note, for you to reopen it, create another account or leave this one out. The
+same notes name a Quicken account no path can be made from and a category
+whose name cannot become one: the commit refuses the request until you decide
+each. An account closed in Quicken whose uncleared
+rows would land expected gets a rule posting them, and so do rows of any
+account older than 90 days (`uncleared_older_than`, a date you can change; see
+[Old rows that never cleared](#old-rows-that-never-cleared)); `close_closed`
+is on, so accounts Quicken closed are closed once they hold nothing; and a
+Quicken category whose last name part is the name of exactly one of your
+categories goes there ("Auto:Fuel" to your "Fuel"). This is the preview's
+`suggested_request`, the same request the Import page starts from. See the
 [CLI reference](../../reference/cli/#purser-import-quicken). An account whose
 Quicken type Purser does not know is left out (`null`) for you to decide:
 replace it with a `create` entry that names a type, or map it.
@@ -136,10 +169,11 @@ UID 999 inside the container, so it cannot read a file you copy in that only
 its owner may read. If your copy of `data` is such a file, make it readable
 first: `chmod a+r Example.quicken/data`.
 
-**With the [Helm chart](../kubernetes-helm/)**, the API pod's `/tmp` is 64 MiB
-by default. Raise `tmpSizeLimit` above the file's size first and wait for the
-pods to restart with it; then copy the file in, run the dry run in the pod and
-copy the request out:
+**With the [Helm chart](../kubernetes-helm/)**, the API pod's `/tmp` is 512 MiB
+by default, and the API accepts an upload of up to half of it. For a larger
+file, raise `tmpSizeLimit` to more than twice the file's size first and wait
+for the pods to restart with it; then copy the file in, run the dry run in the
+pod and copy the request out:
 
 ```bash
 helm upgrade purser charts/purser --reuse-values --set tmpSizeLimit=2Gi
@@ -192,7 +226,16 @@ The preview lists, per Quicken account:
 
 And per Quicken category (`category_details`): how many lines use it, their
 total, its Quicken `kind` and the category path it resolves to, with
-`exists: false` on a path the commit would create.
+`exists: false` on a path the commit would create, and `existing_category`,
+the one category of yours with the same name as its last part, when its own
+path does not exist yet.
+
+`suggested_request` is the request to start from: the one you sent, with
+what it does not say filled in, as `--write-request` writes it, less your
+`category_overrides` (they name payees, which a preview never echoes: send
+them with it). Send
+`"investments": {}` in the first preview's request to have it name the
+investment accounts too.
 
 Read `warnings` before going on. Each has a `code`, a `count` and a sentence
 saying what to do:
@@ -256,11 +299,14 @@ suggested type (`suggested_type` is null): `{"create": {}}` is refused for it
 until you add a `type`. An account that holds investment transactions counts
 as an investment account whatever its type is called.
 
-An unmapped category is created under its Quicken name, beneath `income` for
-a row that brings money in and `expenses` for one that takes it out, as every
-file import does. A category used both ways (a refund in a spending category)
-therefore resolves to two paths; `suggested_path` is the single path its
-Quicken kind implies, which you can put in `category_map`.
+An unmapped category is created under its Quicken name, beneath `income` or
+`expenses` as its Quicken kind says (a category without one goes by its total:
+`income` when its rows bring money in overall). All its rows land there, so a
+refund in a spending category nets against the spending; `suggested_path` is
+that path, which you can put in `category_map` or change. A `category_map`
+entry of `null` means "No category": each line goes to `expenses.uncategorized`
+or `income.uncategorized`, by its sign, without payee memory, and the
+placeholders are never listed among the categories the import creates.
 
 A Quicken file often carries catch-all categories. `category_overrides`
 sends the rows, or the split lines, of a payee to another category before
@@ -641,8 +687,9 @@ one-sided rows on the register side.
   an override decides an investment account's cash rows as it decides a
   register row (see [Overrides and investment cash](#overrides-and-investment-cash));
 - `investments.security_map`, `investments.account_options` (a holdings
-  `cutoff`, and a `cash_cutoff` other than the request's) and
-  `investments.price_dates` are described below;
+  `cutoff`, and a `cash_cutoff` other than the request's),
+  `investments.price_dates`, `investments.replace_closes` and
+  `investments.skip_providers` are described below;
 - `close_closed` closes an emptied investment account too, after both halves
   have written, once its cash is zero.
 
@@ -653,7 +700,9 @@ handover and its `closing` are what the commit does.
 `purser import-quicken --write-request` writes such a request: every
 investment account with history set to be created as a brokerage account (or
 mapped to the one at its suggested path) and every security without a usable
-ticker listed with an empty symbol to fill in. See the
+ticker listed with an empty symbol to fill in. The preview's
+`suggested_request` is the same request, without the empty symbols: the
+preview's `needs_symbol` lists those. See the
 [CLI reference](../../reference/cli/#purser-import-quicken).
 
 The investment half also has routes of its own,
@@ -661,7 +710,8 @@ The investment half also has routes of its own,
 `POST /import/quicken/investments`, for running it again later (after
 correcting a symbol, say) without the registers. Their request is the block
 above on its own: `account_map`, `security_map`, `category_map`,
-`category_overrides`, `account_options`, `price_dates`, `close_closed`.
+`category_overrides`, `account_options`, `price_dates`, `replace_closes`,
+`skip_providers`, `close_closed`.
 
 ### What comes across
 
@@ -771,6 +821,14 @@ instead. With an empty map the preview lists what the file has:
 - `price_dates` is `all` (every price the file has for a day an account held
   the security) or `month_end` (each month's last price, plus the price in
   effect on every day a share count changed);
+- `replace_closes: true` replaces a price you already recorded for the same
+  symbol and day when the file's differs. Without it your price stays, and
+  the preview counts it under the security's `closes.to_keep`;
+- `skip_providers` lists symbols whose prices you enter by hand (a token, a
+  plan's own fund, a private holding): Purser never asks a price provider for
+  them, so a listed security that happens to use the same ticker never
+  prices your holding. The preview marks each such security
+  `skip_providers`; see [Prices](#prices);
 - `close_closed` closes each mapped account that Quicken marks closed, on
   Quicken's closing date (or the date of its last row or share change, when
   that is later), when it has no cash left in Purser.
@@ -852,7 +910,11 @@ starting balance stay as they are, so from the cutoff on the account's cash
 is exactly what it was before the import. The plan shows the amount as
 `cash.handover`; in one request it counts the register half's transfers. Run
 the import again after a separate register import has brought its
-transfers, and the handover follows.
+transfers, and the handover follows. If you correct or void the "Cash before
+the feed" row yourself, the next run of the same request records the
+difference again. The preview shows that amount as `cash.handover` before
+anything is written, so you can decide: if your correction is the figure you
+want, do not commit that request again.
 
 An account whose holdings are entered in Purser gets no handover. When it
 already holds cash rows of its own after the file's cash ends, the plan says
@@ -890,6 +952,20 @@ The file's prices are stored as prices you recorded. For a symbol your
 days the file has no price for; on a day both have one, the file's is used.
 A security no provider knows keeps the file's prices and, from then on,
 whatever you record for it.
+
+A provider knows a security by its ticker only. When the file's ticker for a
+holding priced by hand (a token, a plan's own fund) is also a listed
+security's, the next price fetch stores that security's prices and values
+your holding from them. Before the import, put the symbol in the request's
+`skip_providers` so no provider is ever asked for it. After the fact, turn
+on "Don't fetch prices for this symbol" for it in Settings, Market data, and
+tick "Also remove the prices already fetched for it" (or call
+`DELETE /prices/symbols/{symbol}/provider-closes`): the prices you recorded
+stay, and the holding is valued from them again.
+
+A price you recorded by hand for a day the file also has a price for is kept
+unless the request sets `replace_closes`; the result counts kept prices in
+`closes_kept` and replaced ones in `closes_replaced`.
 
 Prices in a Quicken file are as traded. When a split was entered in Quicken,
 Purser records it as a split, so an older price is read in the shares of its
@@ -992,8 +1068,11 @@ both hold. This depends on how the CSV was imported:
   catch the overlap: `overlaps` lists, per account, each month in which the
   import adds rows to an account that already holds rows there and the month
   would then not match the file, with the rows added, the rows held and the
-  difference; the `overlapping_import` warning gives the totals. Remove that
-  import of those months first, or set a cutoff after them.
+  difference; the `overlapping_import` warning gives the totals. Each entry's
+  `cutoff` is the first row the account holds in those months: set it as the
+  account's cutoff (the Import page's "Import only what is older than" does)
+  to take only the file's older rows, or remove that import of those months
+  first.
 - A transfer whose two sides carry different dates was two transfers in the
   CSV import, one per date, because CSV names only the other account. The
   data file adds nothing on top of them, and does not merge them; remove the

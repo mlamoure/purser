@@ -30,6 +30,7 @@ stopping before the first write.
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -40,8 +41,8 @@ from purser import crypto
 from purser import ledger as ledger_service
 from purser.core import ledger as core
 from purser.feed import drift, envelope
+from purser.feed.envelope import MASK, STATED_TYPE
 from purser.feed.inventory import redact_name
-from purser.feed.providers.plaid import MASK, STATED_TYPE
 from purser.models import Account, Connection
 
 LIABILITY_TYPES = frozenset({"credit_card", "loan"})
@@ -349,6 +350,15 @@ class Step:
     # The feed the existing account takes now, which this line replaces
     # (replace_feed, admin only; #648 M1).
     replaces: dict[str, Any] | None = None
+    # Import only rows dated on or after this day (decision 207).
+    feed_start: date | None = None
+
+
+def _feed_start(value: Any) -> date:
+    """A line's feed_start: a date, or its ISO text (the MCP tool's JSON)."""
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value))
 
 
 def current_feed(session: Session, account: Account) -> dict[str, Any] | None:
@@ -392,6 +402,8 @@ def _resolve(
     (``may_replace``; decision 134): replacing a feed moves the account's own
     bank account back to waiting and brings another bank's rows into it, and
     nothing undoes that through the API."""
+    from purser.feed import service
+
     by_ref = {p.ref: p for p in plan(session)}
     problems: list[str] = []
     steps: list[Step] = []
@@ -412,6 +424,7 @@ def _resolve(
             "account",
             "starting_balance",
             "replace_feed",
+            "feed_start",
         }
         if unknown:
             problems.append(f"{where}: unknown field(s) {sorted(unknown)}")
@@ -438,6 +451,13 @@ def _resolve(
         if action not in ("map", "ignore"):
             problems.append(f"{where}: action must be map or ignore")
             continue
+        given_start: date | None = None
+        if item.get("feed_start") is not None:
+            try:
+                given_start = _feed_start(item["feed_start"])
+            except ValueError:
+                problems.append(f"{where}: feed_start must be a date (YYYY-MM-DD)")
+                continue
         if action == "ignore":
             extra = set(item) - {"ref", "action"}
             if extra:
@@ -482,6 +502,8 @@ def _resolve(
                 continue
             targets.add(existing.id)
             wanted = bool(item.get("starting_balance", False))
+            # Left out, the line takes the proposal: the day after the
+            # account's last row, unless it already has a feed start.
             steps.append(
                 Step(
                     proposal=proposal,
@@ -489,6 +511,7 @@ def _resolve(
                     account=existing,
                     starting_balance=wanted and existing.type in drift.ELIGIBLE_TYPES,
                     replaces=feed,
+                    feed_start=given_start or service.proposed_feed_start(session, existing),
                 )
             )
             continue
@@ -536,6 +559,7 @@ def _resolve(
                 type=type_,
                 path=path,
                 starting_balance=starting,
+                feed_start=given_start,
             )
         )
     if problems:
@@ -564,6 +588,8 @@ def _line(step: Step, account: Account | None = None, started: str | None = None
     )
     if step.replaces is not None:
         out["replaces"] = step.replaces
+    if step.feed_start is not None:
+        out["feed_start"] = step.feed_start.isoformat()
     return out
 
 
@@ -617,6 +643,7 @@ def apply(
                 }
             ),
             starting_balance=step.starting_balance,
+            feed_start=step.feed_start,
             actor_token_id=actor_token_id,
         )
         marker = starting_balance.get(session, account.id) if step.starting_balance else None

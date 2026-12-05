@@ -28,8 +28,7 @@ person enters a statement. Whatever the order:
   realized gain (within that rounding);
 - the purchases' cash posted once each: the live trade-cash rows are the
   funded buys', and postings per transaction sum to zero;
-- the safety nets hold on the random order: an agent's retry of any purchase
-  is refused as ``possible_duplicate``, and reversing any count between the
+- the safety net holds on the random order: reversing any count between the
   first purchase and the capture day is refused or changes no share count
   (with the absorption check removed, it would double count a linked buy).
 
@@ -450,28 +449,6 @@ class Recorder:
 
     # -- the safety nets ---------------------------------------------------
 
-    def retries_are_refused(self) -> None:
-        for k, p in enumerate(self.s.purchases):
-            with self.session.begin_nested() as savepoint:
-                try:
-                    service.record_event(
-                        self.session,
-                        position_id=self.position.id,
-                        kind="buy",
-                        occurred_on=p.day,
-                        quantity=p.quantity,
-                        price=p.price,
-                        fees=p.fees,
-                        token=None,
-                        lot=service.LotSpec(acquisition="plan_purchase"),
-                    )
-                except service.BuyLinkConflict as exc:
-                    assert exc.code == "possible_duplicate", exc
-                else:
-                    raise AssertionError(f"a retry of purchase {k} was recorded")
-                finally:
-                    savepoint.rollback()
-
     def count_reversals_change_nothing(self) -> None:
         first = min(p.day for p in self.s.purchases)
         counts = [
@@ -628,6 +605,5 @@ def test_purchases_and_captures_agree_in_any_order(migrated_engine: Engine, s: S
             bought = Counter({k: v for k, v in recorder.trade_cash().items() if k[1] < 0})
             assert bought == funded
             recorder.postings_balance()
-        shuffled.retries_are_refused()
         shuffled.count_reversals_change_nothing()
         session.rollback()

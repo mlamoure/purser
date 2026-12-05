@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from tests import plaid_fake
-from tests.conftest import now, today
+from tests.conftest import MCP_HTTP_TIMEOUT, PinnedClock, now, today
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
     live_server,
@@ -126,16 +126,33 @@ def _forms(amount: str) -> list[str]:
     return [amount, "\u2212" + amount.lstrip("-"), amount.lstrip("-")]
 
 
+# An ISO timestamp, whose seconds and fraction can spell any canary amount
+# (``…:41.170000+00:00`` holds ``41.17``; #1122).
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+
+
 def _amount_at(text: str, amount: str) -> int:
     """Where ``text`` states ``amount`` as a number of its own (signed or
     not, any trailing zeros: ``-3.3100``), or -1. Never inside a longer
     number: a timestamp's ``13.317000`` seconds is not ``3.31``, which a
-    plain substring test reported as a leak whenever the clock lined up."""
+    plain substring test reported as a leak whenever the clock lined up.
+    Never inside a timestamp at all: those are blanked first, keeping every
+    other position where it was (#1122)."""
+    text = _TIMESTAMP.sub(lambda m: "#" * len(m.group()), text)
     for form in _forms(amount):
         m = re.search(r"(?<![\d.])" + re.escape(form) + r"0*(?!\d)", text)
         if m:
             return m.start()
     return -1
+
+
+def test_an_amount_is_never_found_inside_a_timestamp() -> None:
+    """A timestamp whose seconds spell a canary amount is no leak (#1122); the
+    amount stated on its own beside one still is."""
+    stamped = '{"at": "2026-12-05T10:20:41.170000+00:00"}'
+    assert _amount_at(stamped, "41.17") < 0
+    assert _amount_at('{"at": "2026-12-05 10:20:41.17Z", "amount": "41.17"}', "41.17") > 0
+    assert _amount_at("41.1700", "41.17") == 0
 
 
 def _call_all(
@@ -149,7 +166,9 @@ def _call_all(
 
         out = []
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -441,10 +460,12 @@ def split_backing_seed(
     c = admin_client
     monkeypatch.setattr(feed_service, "FIRST_SYNC_DAYS", simplefin.BRIDGE_PAGE_DAYS - 1)
     stamp = int(now().timestamp())
+    # The bonus shares the undone pay's day: their rows never fall in a month
+    # alone, where a month's figure would be one canary amount (#1040).
     pays = [
         _row("sb-p1", 6, "2600.00", BACKING_PAYEES[0]),
         _row("sb-p3", 5, "2450.00", BACKING_PAYEES[0]),
-        _row("sb-p2", 1, "1900.00", BACKING_PAYEES[1]),
+        _row("sb-p2", 5, "1900.00", BACKING_PAYEES[1]),
     ]
     for row, text_ in zip(
         pays, (BACKING_TEXTS[0], BACKING_TEXTS[0], BACKING_TEXTS[1]), strict=True
@@ -507,7 +528,6 @@ def split_backing_seed(
 
     kept = split(BACKING_PAYEES[0], "3211.17", BACKING_KEPT)
     split(BACKING_PAYEES[0], "2747.64", BACKING_UNDONE, last=True)
-    assert c.put("/config", json={"split_backing_auto_attach": True}).status_code == 200
     contributions = [
         _row("sb-c1", 6, BACKING_KEPT, BACKING_PAYEES[2]),
         _row("sb-c3", 5, BACKING_UNDONE, BACKING_PAYEES[2]),
@@ -522,9 +542,10 @@ def split_backing_seed(
         card for card in cards if Decimal(card["draft"]["line_amount"]) == -Decimal(BACKING_UNDONE)
     )
     assert c.post(f"/suggestions/{undone['id']}/undo").status_code == 200
-    assert c.put("/config", json={"split_backing_auto_attach": False}).status_code == 200
     split(BACKING_PAYEES[1], "2333.21", BACKING_CARD)
-    bonus = _row("sb-c2", 1, BACKING_CARD, BACKING_PAYEES[2])
+    # Pending: never matched on its own (#1042 A2), so its card stays open.
+    # It shares the undone pay's day, so no month holds one canary row alone (#1040).
+    bonus = _row("sb-c2", 5, BACKING_CARD, BACKING_PAYEES[2], pending=True)
     bonus["description"] = BACKING_TEXTS[2]
     # The broker's cash: both kept contributions, the open card's row, the
     # undone row (back on its own), less a fee no row shows.
@@ -555,9 +576,10 @@ def split_backing_seed(
                 select(Event).where(Event.type == "account.balance_adjusted")
             ).scalars()
         ]
-    assert [Decimal(p["held_for_split_cards"]) for p in adjusted] == [Decimal(BACKING_CARD)], (
-        adjusted
-    )
+    # Held: the open card's entry and the undone one, both waiting (#1042 A3).
+    assert [Decimal(p["held_for_split_entries"]) for p in adjusted] == [
+        Decimal(BACKING_CARD) + Decimal(BACKING_UNDONE)
+    ], adjusted
     return {"kept": kept, "card": open_card["id"]}
 
 
@@ -1031,7 +1053,7 @@ def assert_quoted_amount_withheld(history: dict[str, Any]) -> None:
     """A history called with ``withhold=amount``: its free text kept, the
     amount it quoted withheld, and ``amount`` named."""
     [change] = history["changes"]
-    assert "42.17" not in json.dumps(history), history
+    assert _amount_at(json.dumps(history), "42.17") < 0, history
     assert "[withheld]" in change["detail"], change
     assert ("refund of" in change["detail"]) or ("charged" in change["detail"]), change
     assert "amount" in history["withheld"], history
@@ -1111,16 +1133,19 @@ class TestCanary:
         history_row: str,
         plaid_history: dict[str, Any],
         live_server: LiveServer,
+        admin_client: TestClient,
+        migrated_engine: Any,
     ) -> None:
         from purser.mcp._registry import EMITS
 
         # The Plaid investment history (#688 slice 2) is in the ledger for
-        # every call, and its own rows, states and opening cash are read too.
+        # every call, and its own rows, states and starting balances are read too.
         calls = (
             _read_calls(seeded)
             + _plaid_read_calls(plaid_history)
             + _write_calls(seeded)
             + [("get_transaction_history", {"transaction_id": history_row})]
+            + _merge_calls(admin_client, migrated_engine)
         )
         emitting = {name for name, emits in EMITS.items() if emits.fields()}
         # read_series needs URIs another call hands out: TestSeries covers it.
@@ -1131,7 +1156,7 @@ class TestCanary:
         assert not failed, "\n".join(f"{tool}: {text}" for tool, text in failed)
         _assert_clean(
             answers,
-            extra_texts=(*PLAID_TEXTS, PLAID_NOTE, *PLAID_IDS),
+            extra_texts=(*PLAID_TEXTS, *PLAID_IDS),
             extra_amounts=tuple(PLAID_AMOUNTS),
         )
         _assert_plaid_reached(answers, plaid_history)
@@ -1215,8 +1240,9 @@ class TestCanary:
     def test_trade_refusals_withhold_like_their_answers(
         self, seeded: dict[str, Any], live_server: LiveServer
     ) -> None:
-        """record_buy's refusals (#639) are scrubbed like its answers: a
-        possible_duplicate naming the captured lot, and a cash_already_recorded
+        """record_buy's refusals (#639) are scrubbed like its answers: an
+        unlinked buy of the captured lot (more shares in lots than the position
+        holds, decision 191), and a cash_already_recorded
         naming the broker's row of the purchase's cash. That refusal named
         the row's description, which no value scrub can know (it leaked from
         record_sale's and record_split's refusals too): the tools leave it
@@ -1234,7 +1260,7 @@ class TestCanary:
                 ]
             ),
         )
-        assert beside["error"] and "possible_duplicate" in beside["text"][0]
+        assert beside["error"] and "lots never hold more" in beside["text"][0]
         assert copied["error"] and "cash_already_recorded" in copied["text"][0]
         assert sold["error"] and "cash_already_recorded" in sold["text"][0]
         _assert_clean([beside, copied, sold])
@@ -1255,7 +1281,7 @@ class TestCanary:
         for answer in answers:
             assert not answer["error"], answer["text"]
             assert_quoted_amount_withheld(answer["structured"])
-            assert "42.17" not in _dump(answer)
+            assert _amount_at(_dump(answer), "42.17") < 0
         full = _call_all(
             live_server.url,
             seeded["token"],
@@ -1563,37 +1589,6 @@ class TestErrors:
         assert "317.43" in plain["text"][0]
         assert "317.43" not in private["text"][0]
 
-    def test_the_starting_balance_reset_refusal_names_no_amount(
-        self, seeded: dict[str, Any], live_server: LiveServer
-    ) -> None:
-        """A refusal of a tool that takes no withhold is not scrubbed at all,
-        so the reset refusal on a reconciled account (#637) says the figure
-        would change without either figure."""
-        from purser import starting_balance
-        from purser.core import ledger as core
-        from purser.db import get_sessionmaker
-        from tests.test_starting_balance import _fed, _row
-
-        with get_sessionmaker()() as s:
-            account, category = _fed(
-                s, bank_balance="1500.00", rows=[(5, Decimal("100.00"), core.Status.POSTED)]
-            )
-            starting_balance.set_from_bank(s, account_id=account.id, actor_token_id=None)
-            account.reconciled_through = today()
-            _row(s, account, category, Decimal("-7.77"), today(), core.Status.POSTED)
-            path = account.path
-            s.commit()
-        [answer] = _call_all(
-            live_server.url,
-            seeded["token"],
-            [("set_starting_balance", {"account": path, "reset": True})],
-        )
-        assert answer["error"], answer
-        text = "\n".join(answer["text"])
-        assert "would change its figure" in text, text
-        for figure in ("1400", "1,400", "1407", "1,407", "1392", "1,392", "7.77"):
-            assert figure not in text, text
-
 
 class TestPresent:
     def test_present_links_the_rows_for_a_signed_in_user(
@@ -1690,6 +1685,46 @@ class TestAudit:
         ).json()["items"]
         assert all(e["privacy"]["identifiable"] for e in identifiable)
         assert any(e["action"] == "mcp.search_transactions" for e in identifiable)
+
+    def test_a_spending_summary_row_names_what_its_groups_shared(
+        self, seeded: dict[str, Any], live_server: LiveServer, admin_client: TestClient
+    ) -> None:
+        """#939: grouped by payee (classic or against a baseline), each row's
+        ``key`` is a payee's name; the call row says merchant names were
+        shared and how many, or references only when the call withheld
+        payees. Category and month groups share no payee."""
+        period = today().strftime("%Y-%m")
+        baseline = {"period": period, "baseline": "avg_3mo"}
+        cases: list[tuple[dict[str, Any], str, str]] = [
+            ({"group_by": "payee"}, "names", "payees"),
+            ({"group_by": "payee", "withhold": ["payee"]}, "references", "payees"),
+            ({"group_by": "payee", **baseline}, "names", "payees"),
+            ({"group_by": "payee", **baseline, "withhold": ["payee"]}, "references", "payees"),
+            ({"group_by": "category"}, "none", "categories"),
+            ({"group_by": "month"}, "none", "months"),
+        ]
+        for args, shared, unit in cases:
+            (answer,) = _call_all(live_server.url, seeded["token"], [("spending_summary", args)])
+            assert not answer["error"], answer
+            groups = answer["structured"]["rows"]
+            assert groups, args
+            rows = admin_client.get("/audit", params={"limit": 20}).json()["items"]
+            row = next(r for r in rows if (r.get("detail") or {}).get("tool") == "spending_summary")
+            summary = row["detail"]["sharing"]
+            assert (summary["record_count"], summary["count_unit"]) == (len(groups), unit), args
+            types = set(summary["data_types"])
+            if shared == "names":
+                assert any(g["key"] in PAYEES for g in groups), groups
+                assert "payee" in row["identifiable"], args
+                assert "Merchant names" in types, args
+            elif shared == "references":
+                assert not any(g["key"] in PAYEES for g in groups), groups
+                assert "payee" not in row["identifiable"], args
+                assert row["privacy_requested"] == ["payee"], args
+                assert "Merchant references" in types and "Merchant names" not in types, args
+            else:
+                assert "payee" not in row["identifiable"], args
+                assert not {"Merchant names", "Merchant references"} & types, args
 
 
 class TestScrubberUnits:
@@ -1872,7 +1907,7 @@ def test_attention_latest_amount_respects_mcp_disclosure(
         seeded["token"],
         [("list_suggestions", {"withhold": ["amount"]}), ("list_suggestions", {})],
     )
-    assert "73.19" not in _dump(hidden)
+    assert _amount_at(_dump(hidden), "73.19") < 0
     assert "73.19" in _dump(included)
 
 
@@ -1937,11 +1972,10 @@ def test_plaid_investment_history_reaches_agents_without_ids_amounts_or_text(
     seeded: dict[str, Any], live_server: LiveServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Plaid link's investment history (#688 slice 2) reaches an agent only
-    as reasons and counts: feed_status's history_pending, history_waiting
-    and movements to review, and Needs attention's check_history item. No
-    Plaid row id, security id, Item id or account id, no row description and
-    no amount (the waiting account's reported cash, a row's amount), whatever
-    the call withholds."""
+    as reasons and counts (feed_status's problems, Needs attention's bank
+    connections). No Plaid row id, security id, Item id or account id, no row
+    description and no amount (an account's reported cash, a row's amount),
+    whatever the call withholds."""
     from datetime import timedelta
 
     import purser.db
@@ -2021,12 +2055,9 @@ def test_plaid_investment_history_reaches_agents_without_ids_amounts_or_text(
     assert not any(a["error"] for a in answers), answers
     status = answers[0]["structured"]
     login = next(lg for lg in status["logins"] if lg["provider"] == "plaid")
-    assert login["action"] == "check_history" and login["history_pending"] is True
+    assert login.get("action") is None  # healthy: the history landed at once
     problems = sorted(p for a in status["attention"] for p in a["problems"])
-    assert "history_waiting cash_mismatch" in problems and "unresolved_cancel 1" in problems
-    group = answers[1]["structured"]["groups"][0]
-    item = next(i for i in group["items"] if i["code"] == "history.attention")
-    assert item["action"] == "check_history" and item["id"].startswith("bl_")
+    assert any(p.startswith("cash_mismatch") for p in problems), problems
     text = "\n".join(_dump(a) for a in answers)
     for secret in (
         "itx-secret",
@@ -2036,11 +2067,10 @@ def test_plaid_investment_history_reaches_agents_without_ids_amounts_or_text(
         "acct-401k",
         connection_id,
         "CANARY",
-        "29.37",
-        "777.31",
-        "12345.67",
     ):
         assert secret not in text, secret
+    for amount in ("29.37", "777.31", "12345.67"):
+        assert _amount_at(text, amount) < 0, amount
 
 
 # A Plaid link's investment history (#688 slice 2), for both canaries'
@@ -2079,7 +2109,6 @@ PLAID_TEXTS = [
     "CANARY-PLAID-UNVESTED",
     "CANARY-PLAID-UNREADABLE",
 ]
-PLAID_NOTE = "CANARY-PLAID-RESOLUTION-NOTE the broker reversed it"
 PLAID_IDS = ["itx-canary-", "sec-canary-", PLAID_ITEM, "acct-canary-", "8M2Q"]
 # Securities with no ticker and no name (#1013): a holding of one and a
 # movement naming another (not in any catalog) take ``UNKNOWN`` and a tag as
@@ -2104,7 +2133,7 @@ PLAID_ROWS: list[tuple[str, str, str, str | None, str, str | None, str, str]] = 
     ("itx-canary-cancel-1", "acct-ira", "cancel", None, "-97.61", "1", "sec-aaax", PLAID_TEXTS[4]),
     ("itx-canary-cancel-2", "acct-ira", "cancel", None, "-64.19", "1", "sec-aaax", PLAID_TEXTS[4]),
     ("itx-canary-cad", "acct-ira", "cash", "dividend", "-9.83", None, "", PLAID_TEXTS[5]),
-    # A name longer than Purser reads: the row is skipped alone, a note.
+    # A long name: imported as stated (#688, decision 192).
     ("itx-canary-long", "acct-ira", "cash", "dividend", "-3.97", None, "",
      PLAID_TEXTS[9] + "-" + "X" * 1000),
     ("itx-canary-ldiv", "acct-canary-ledger", "cash", "dividend", "-18.37", None, "",
@@ -2191,13 +2220,13 @@ def _plaid_history_rows() -> list[dict[str, Any]]:
 def plaid_history(
     seeded: dict[str, Any], admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[dict[str, Any]]:
-    """The Plaid investment history above, synced through tests/plaid_fake.py
-    and resolved by a person over REST; undone after the test (connections
-    outlive reset_db). Yields the ids a canary needs."""
+    """The Plaid investment history above, synced through tests/plaid_fake.py;
+    undone after the test (connections outlive reset_db). Yields the ids a
+    canary needs."""
     import purser.db
-    from purser import appsettings
+    from purser import appsettings, starting_balance
     from purser.feed import movements, plaid_link, service
-    from purser.models import BrokerageOpeningCash, ShareMovement, Transaction
+    from purser.models import ShareMovement, Transaction
 
     plaid = plaid_fake.FakePlaid().standard(item_id=PLAID_ITEM)
     plaid.answer("/investments/holdings/get", _plaid_history_holdings())
@@ -2245,42 +2274,11 @@ def plaid_history(
         paths = {key: account.path for key, account in accounts.items()}
     try:
         history = result["investment_history"]
-        assert {o["anchor"] for o in history["opening_cash"]} == {"broker", "ledger"}, history
-        assert {w["reason"] for w in history["waiting"]} == {
-            "cash_mismatch",
-            "unvested_holdings",
-        }, history
+        assert history["status"] == "listed", history
         ira = ids["acct-ira"]
-        held = admin_client.get(f"/accounts/{ira}/share-movements/review").json()["items"]
-        assert sorted(i["review"] for i in held) == [
-            "type_missing",
-            "type_missing",
-            "type_missing",
-            "unresolved_cancel",
-            "unresolved_cancel",
-        ], held
-        cancel = next(
-            i for i in held if i["review"] == "unresolved_cancel" and i["amount"] == "97.6100"
-        )
-        first, second = (c for c in cancel["candidates"] if c["amount"] == "-97.6100")
-        resolved = admin_client.post(
-            f"/accounts/{ira}/share-movements/{cancel['id']}/resolve",
-            json={"action": "cancels", "cancels_id": first["id"], "note": PLAID_NOTE},
-        )
-        assert resolved.status_code == 200, resolved.text
-        changed = admin_client.post(
-            f"/accounts/{ira}/share-movements/{cancel['id']}/resolve",
-            json={
-                "action": "cancels",
-                "cancels_id": second["id"],
-                "note": PLAID_NOTE,
-                "change": True,
-            },
-        )
-        assert changed.status_code == 200 and changed.json()["supersedes_id"], changed.text
         with purser.db.get_sessionmaker()() as session:
             opening = {
-                key: str(session.get(BrokerageOpeningCash, ids[key]).transaction_id)  # type: ignore[union-attr]
+                key: str(starting_balance.get(session, ids[key]).transaction_id)  # type: ignore[union-attr]
                 for key in ("acct-ira", "acct-canary-ledger")
             }
             buy = (
@@ -2296,16 +2294,6 @@ def plaid_history(
             marked_buy = movements.cash_row_id(session, buy)
             assert marked_buy is not None
             assert session.get(Transaction, marked_buy) is not None
-            reviewed = (
-                session.execute(
-                    select(ShareMovement).where(
-                        ShareMovement.account_id == ira, ShareMovement.review.is_not(None)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert len(reviewed) == 5
         yield {
             "connection": str(connection_id),
             "accounts": {key: str(value) for key, value in ids.items()},
@@ -2337,10 +2325,9 @@ def _plaid_read_calls(plaid_history: dict[str, Any]) -> list[tuple[str, dict[str
 
 def _assert_plaid_reached(answers: list[dict[str, Any]], plaid_history: dict[str, Any]) -> None:
     """The withheld walk saw the Plaid history, so the leak check above
-    proved something: the waiting reasons, the held movements and the other
-    currency on feed_status, check_history in Needs attention, both opening
-    cash entries (labelled, their amounts gone) and the marked buy. No answer
-    names a mask or a Plaid id (#961)."""
+    proved something: the true-up's reasons on feed_status, both starting
+    balances (their amounts gone) and the marked buy. No answer names a mask
+    or a Plaid id (#961)."""
     paths = plaid_history["paths"]
     status = next(a["structured"] for a in answers if a["tool"] == "feed_status")
     problems = {
@@ -2348,23 +2335,8 @@ def _assert_plaid_reached(answers: list[dict[str, Any]], plaid_history: dict[str
         for a in status["attention"]
         if a.get("account") in paths.values()
     }
-    assert "history_waiting cash_mismatch" in problems[paths["acct-401k"]], problems
-    assert "history_waiting unvested_holdings" in problems[paths["acct-canary-unvested"]]
-    ira = problems[paths["acct-ira"]]
-    assert {
-        "unresolved_cancel 1",
-        "type_missing 3",
-        "cash_other_currency 1",
-        "rows_unreadable 1",
-    } <= set(ira), ira
-    attention = next(
-        a["structured"]
-        for a in answers
-        if a["tool"] == "needs_attention"
-        and a["structured"].get("groups")
-        and a["structured"]["groups"][0]["key"] == "bank_connections"
-    )
-    assert any(i.get("action") == "check_history" for i in attention["groups"][0]["items"])
+    assert any(p.startswith("cash_mismatch") for p in problems[paths["acct-401k"]]), problems
+    assert "unvested_holdings" in problems[paths["acct-canary-unvested"]], problems
     details = [
         a["structured"]
         for a in answers
@@ -2449,6 +2421,54 @@ SB_TEXTS = ["CANARY-SB-CONTRIB", "CANARY-SB-FUND-ONE", "CANARY-SB-FUND-TWO"]
 SB_AMOUNTS = ["611.17", "433.21"]
 
 
+def _merge_calls(c: TestClient, engine: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Split entries on the card and the card's bank rows for the merge
+    tools (#1042): one entry and row a dry-run merge and a dry-run keep
+    name, and one merge a dry-run unmerge names, with its record read."""
+    entries, rows = [], []
+    for amount, line in (("-25.00", "-15.00"), ("-26.00", "-16.00")):
+        r = c.post(
+            "/transactions",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.dining",
+                "amount": amount,
+                "date": today().isoformat(),
+                "status": "posted",
+            },
+        )
+        assert r.status_code in (200, 201), r.text
+        r = c.put(
+            f"/transactions/{r.json()['id']}/split",
+            json={
+                "lines": [
+                    {"category": "expenses.dining", "amount": "-10.00"},
+                    {"category": "[liabilities.card]", "amount": line},
+                ]
+            },
+        )
+        assert r.status_code == 200, r.text
+        entries.append(str(r.json()["transaction_id"]))
+        rows.append(
+            _sb_row(engine, "liabilities.card", line[1:], today(), "Merge Bank", "MERGE ROW")
+        )
+    made = c.post(
+        "/merges", json={"entries": [{"transaction_id": entries[1]}], "row_ids": [rows[1]]}
+    )
+    assert made.status_code == 200, made.text
+    merge_id = made.json()["merge_id"]
+    (record,) = made.json()["rows"]
+    return [
+        (
+            "merge_split_entries",
+            {"entries": [{"transaction_id": entries[0]}], "row_ids": [rows[0]], "dry_run": True},
+        ),
+        ("keep_split_entries", {"entries": [{"transaction_id": entries[0]}], "dry_run": True}),
+        ("unmerge", {"merge_id": merge_id, "dry_run": True}),
+        ("get_transaction", {"transaction_id": record["transaction_id"]}),
+    ]
+
+
 def _sb_row(engine: Any, path: str, amount: str, on: date, payee: str, text: str) -> str:
     from sqlalchemy import text as sql
 
@@ -2509,9 +2529,21 @@ class TestBudgetThresholdCanary:
         assert "amount" in private["structured"]["withheld"]
 
 
+@pytest.fixture(params=[1, 3, 5, 7, 15, 28])
+def month_day(request: Any, pinned_clock: PinnedClock, admin_client: TestClient) -> None:
+    """The ledger day moved back to the latest ``request.param`` of a month
+    (#1040): the seed's rows, days old, fall in the last complete month at a
+    month's start. The broker's true-up reads the fetch's real date, so its
+    staleness allowance covers the move."""
+    while today().day != request.param:
+        pinned_clock.advance(-timedelta(days=1))
+    assert admin_client.put("/config", json={"feed_stale_days": 90}).status_code == 200
+
+
 class TestSplitBackingCanary:
     def test_an_attach_a_detach_and_a_held_true_up_leave_nothing_behind(
         self,
+        month_day: None,
         seeded: dict[str, Any],
         split_backing_seed: dict[str, str],
         live_server: LiveServer,
@@ -2601,7 +2633,6 @@ class TestSplitBackingCanary:
             )
             assert r.status_code == 200, r.text
             heads.append(r.json()["transaction_id"])
-        assert c.put("/config", json={"split_backing_auto_attach": True}).status_code == 200
         with purser.db.get_sessionmaker()() as session:
             assert split_backing.attach_arrivals(session) == 1
             split_backing.sync_cards(session)

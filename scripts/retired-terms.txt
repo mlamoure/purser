@@ -56,6 +56,10 @@ Privacy with agents
 # Settings, Prices — renamed Settings, Market data (#678)
 settings(,| ->| →) prices
 
+# Settings, Advanced — its one card, the Needs attention window, moved to
+# Settings, General and the section was removed (#1066)
+settings(,| ->| →) advanced
+
 # "Tracked by hand" for an account whose holdings are entered in Purser, and
 # "priced by hand only" for a symbol the providers skip — renamed in #689:
 # holdings come "from SimpleFIN" or are "entered in Purser", and only a
@@ -175,7 +179,7 @@ dashboard for you to accept or reject
 \b(the|this) admin (interface|pages?)\b
 
 # Page names of the redesign (#818, #825): Dashboard is Overview, the
-# Scheduled transactions page is Bills & forecast, the Holdings page is
+# Scheduled transactions page is Bills & income (#1144), the Holdings page is
 # Investments and the Search page is Transactions. The concepts keep their
 # names (a scheduled transaction, an account's holdings, search_transactions)
 # and Grafana's dashboards are not retired.
@@ -224,3 +228,113 @@ tagged (\*\*|["“'])?entered by hand
 from your entry
 chosen when pending
 by your agent
+
+# Split backing's household setting and its attach wording — retired by the
+# merge model (#1042, decision 185): a split entry settles as an ordinary
+# match, automatically when certain; the card's button reads "Match to the
+# split entry".
+split_backing_auto_attach
+SPLIT_BACKING_AUTO_ATTACH
+attach to the split
+automatic attach
+
+# The web app's "Ask AI" (a register row) and "Ask AI to categorize" (the
+# selection page) renamed in #1046: a row with no category offers "Send to AI
+# for categorization", a row that has one "Recategorize with AI" in its More
+# actions menu, and the selection page "Send to AI for categorization".
+\bask ai\b
+
+# The Quicken reader's child process and its two settings, removed in #1029:
+# the file is read in the server's own process.
+PURSER_QUICKEN_READER_MAX_MEMORY_BYTES
+PURSER_QUICKEN_READER_MAX_SECONDS
+
+# The per-kind matching switches — replaced by one household option (#1047,
+# decision 186): "When a bank row arrives for something Purser already
+# recorded" (auto_match). A schedule's auto-confirm rule is its amount match
+# (amount_match exact | within | any, within_amount, within_percent,
+# match_days); its "ask" is "exact".
+transfer_auto_link
+TRANSFER_AUTO_LINK
+auto-link strong pairs
+auto_confirm_(amount|percent|days|offer)
+auto_confirm\b
+auto-confirm rule
+amount_match="?ask
+
+# Loan valuations — retired: a loan is a ledger (#815, decision 190). Its
+# balance is its register; record_value_change and reconcile_account move it,
+# and a balance-only lender feed posts "Balance the lender reported" rows.
+record_valuation
+valuation\.recorded
+/valuations\b
+balance_method[^a-z]*valuation
+"valuation"
+
+# The same-day lot refusal for buys and vests and its override — retired by
+# #911 (decision 191): an unlinked buy or vest opens its own lot.
+force_new_lot
+
+# Plaid's connector trims (#688, decision 192): no token rotation, no
+# history_pending flag, no accounts listed without holdings, no skipped
+# unreadable rows.
+rotate-plaid-tokens
+rotate-token
+Rotate access token
+history_pending
+holdings_missing
+rows_unreadable
+
+# Plaid cancellations as stated (#688, decision 193): nothing is held for
+# review or resolved.
+share-movements/review
+movements_to_review
+unresolved_cancel
+cancels_unresolved
+share_movement\.resolve
+
+# One starting balance when a Plaid history lands (#688, decision 194): no
+# opening cash and no rows waiting; review-flag leftovers of decision 193.
+opening_cash
+Opening cash
+history_waiting
+check_history
+history\.attention
+cash_other_currency
+cash_held
+movements_resolved
+type_missing
+type_unknown
+no_security
+amount_sign
+# One amount option decides whether a bill matches on its own (decision 197):
+# "If the amount changes" and its settings are gone. Not price_changed or
+# recurring.price_changed, which stay.
+on_price_change
+price_change_default
+price_change_min_amount
+price_change_min_percent
+price_change_confirm_after
+PURSER_PRICE_CHANGE_
+kind='price_change'
+If the amount changes
+purser merges convert
+transaction.split_backing_posted
+
+# The forecast moved to each account's page (#1144): the scheduled
+# transactions page holds no chart and is named Bills & income. Grafana's
+# "Upcoming bills & forecast" dashboard keeps its name.
+(^|[^g]) bills (&|&amp;|and) forecast
+(^|[^a-z ])bills (&|&amp;|and) forecast
+
+# A reconciliation as a re-checked claim — retired by decision 215: a
+# reconciliation is one transaction to the bank's figure, undone by voiding
+# it. The host command that withdrew one, its event, the marker and the
+# refusal and staleness fields are gone.
+withdraw-reconciliation
+reconciliation_withdrawn
+reconciled_through
+reconciliation_moved
+reconciliation_conflict
+reconciliation_out_of_order
+reconciliation_affected

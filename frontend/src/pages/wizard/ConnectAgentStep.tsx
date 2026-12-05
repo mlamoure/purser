@@ -45,7 +45,8 @@ export function ConnectAgentStep({ onExit }: { onExit: () => void }) {
             </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            You can mint or revoke tokens any time from the Tokens page.
+            You can mint or revoke tokens any time from Settings, under Agents &amp; API, on the
+            Tokens tab.
           </p>
           <ErrorText>{error}</ErrorText>
         </form>

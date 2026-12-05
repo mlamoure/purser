@@ -1,3 +1,3 @@
 """Purser — the privately hosted finance back-end for your personal AI agent."""
 
-__version__ = "2026.12.0"
+__version__ = "2026.12.1"

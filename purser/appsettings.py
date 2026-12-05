@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from purser import audit, crypto
 from purser.config import Settings, get_settings
+from purser.core import matching as core_matching
 from purser.models import AppSetting
 
 SYNC_SCHEDULE_KEY = "sync_schedule"
@@ -60,9 +61,6 @@ PLAID_ENVIRONMENT = "plaid_environment"
 PLAID_KEYS = (PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENVIRONMENT)
 # Keys that overlay Settings attributes 1:1 (names must match config.Settings).
 OVERLAY_KEYS = (
-    "transfer_auto_link",
-    # Automatic attach of a split line's other side (#627, decision 180).
-    "split_backing_auto_attach",
     "ai_provider",
     "ai_model",
     "ai_base_url",
@@ -92,11 +90,6 @@ OVERLAY_KEYS = (
     "price_fallback_provider",
     "price_stale_days",
     "feed_stale_days",
-    # Price changes on fixed-amount schedules (#715, decision 146).
-    "price_change_min_amount",
-    "price_change_min_percent",
-    "price_change_confirm_after",
-    "price_change_default",
     # The household time zone (#471, decision 105): the ledger day follows it.
     "timezone",
     # Allowed MCP event webhook origins (#721, decision 150).
@@ -108,9 +101,33 @@ OVERLAY_KEYS = (
 # with no PURSER_* environment default. Absent means "never".
 ASK_BEFORE_KEY = "ask_before"
 ASK_BEFORE_VALUES = ("never", "when_supported", "always")
+# "When a bank row arrives for something Purser already recorded" (#1047,
+# decision 186): the one household option for every automatic settle path —
+# transfers, scheduled bills, hand entries, split entries. ``when_certain``
+# (absent: the default) matches on its own when the match is certain;
+# ``recommend`` leaves every match for the person to approve. A standalone
+# key like "Ask me before": no PURSER_* default.
+AUTO_MATCH_KEY = "auto_match"
+# The household's transfer window (#798, decision 195): how many days apart two
+# bank rows of exactly opposite amounts may be and still pair as a transfer
+# (on their own when certain, otherwise a card), 0 to 7; absent = 5. Past it,
+# up to 7 days, a pair is only recommended. Standalone like auto_match: no
+# PURSER_* default.
+TRANSFER_WINDOW_KEY = "transfer_window_days"
+# Retired keys (#1042): no longer read. Migration 0089 removed their rows;
+# PUT /config refuses them by name.
+RETIRED_KEYS = frozenset({"split_backing_auto_attach"})
+# Other uncategorized transactions (#796): the person snoozed the
+# recommendation until a day (an ISO date) or chose not to see it again
+# ("always"). Standalone like "Ask me before": no PURSER_* default, no field
+# in Settings; absent means shown. Written by attention.dismiss.
+UNCATEGORIZED_OTHER_HIDDEN_KEY = "uncategorized_other_hidden"
 ALL_KEYS = (
     SYNC_SCHEDULE_KEY,
     ASK_BEFORE_KEY,
+    AUTO_MATCH_KEY,
+    TRANSFER_WINDOW_KEY,
+    UNCATEGORIZED_OTHER_HIDDEN_KEY,
     PRICE_API_KEY,
     PRICE_FALLBACK_API_KEY,
     *PRICE_KEY_BINDINGS.values(),
@@ -258,6 +275,32 @@ def ask_before() -> Literal["never", "when_supported", "always"]:
     if raw == "always":
         return "always"
     return "never"
+
+
+def auto_match() -> Literal["recommend", "when_certain"]:
+    """The household's matching option (#1047): ``when_certain`` unless a
+    person chose ``recommend`` in Settings."""
+    return "recommend" if overrides().get(AUTO_MATCH_KEY) == "recommend" else "when_certain"
+
+
+def matches_on_its_own() -> bool:
+    """Whether a certain match may settle without the person's approval:
+    the one test every automatic settle path reads (decision 186)."""
+    return auto_match() == "when_certain"
+
+
+def transfer_window_days() -> int:
+    """The household's transfer window in days (decision 195): the stored
+    choice, or the default 5. A value the API could not have stored reads as
+    the default rather than failing every pass."""
+    raw = overrides().get(TRANSFER_WINDOW_KEY)
+    if (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and 0 <= raw <= core_matching.TRANSFER_WINDOW_SETTING_MAX_DAYS
+    ):
+        return raw
+    return core_matching.TRANSFER_WINDOW_DEFAULT_DAYS
 
 
 def _masked(key: str, value: Any) -> Any:

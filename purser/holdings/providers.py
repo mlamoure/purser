@@ -152,6 +152,9 @@ class TiingoProvider:
         return symbol.replace(".", "-").lower()
 
     def closes(self, symbol: str, start: date, end: date, *, ticker: str | None = None) -> Closes:
+        from purser import inert
+
+        inert.refuse()  # a copy started inert calls out to no one (decision 200)
         name = (ticker or self.ticker(symbol)).lower()
         url = f"{self.base_url}/{quote(name, safe='-.')}/prices"
         params = {"startDate": start.isoformat(), "endDate": end.isoformat()}
@@ -211,6 +214,9 @@ class EodhdProvider:
         return f"{base}.{suffix}"
 
     def closes(self, symbol: str, start: date, end: date, *, ticker: str | None = None) -> Closes:
+        from purser import inert
+
+        inert.refuse()  # a copy started inert calls out to no one (decision 200)
         name = (ticker or self.ticker(symbol)).upper()
         url = f"{self.base_url}/{quote(name, safe='-.')}"
         params = {"from": start.isoformat(), "to": end.isoformat(), "fmt": "json", "order": "a"}

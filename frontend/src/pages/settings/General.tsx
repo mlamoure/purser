@@ -4,8 +4,8 @@ import { configQuery } from "../../lib/config";
 import { QueryState } from "../../components/QueryState";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { Saved, selectClass, useSaveConfig, type ConfigOut } from "./saveConfig";
-import { PRICE_CHANGE_LABELS } from "../../lib/labels";
 import Reachability from "./Reachability";
+import AttentionWindowCard from "./AttentionWindow";
 
 /** IANA zones the browser knows, for the time zone suggestions. UTC first:
  * some engines leave it out of supportedValuesOf. */
@@ -75,87 +75,71 @@ function TimeZoneCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
-function TransfersCard({ initial }: { initial: ConfigOut }) {
-  const [autoLink, setAutoLink] = useState(initial.values.transfer_auto_link);
+type AutoMatch = ConfigOut["values"]["auto_match"];
+
+function MatchingCard({ initial }: { initial: ConfigOut }) {
+  const [mode, setMode] = useState<AutoMatch>(initial.values.auto_match);
+  const [windowDays, setWindowDays] = useState(initial.values.transfer_window_days);
   const [error, setError] = useState<string | null>(null);
   const save = useSaveConfig(setError);
-  const autoLinkId = useId();
+  const modeId = useId();
+  const windowId = useId();
 
   return (
     <Card>
-      <CardTitle>Transfers</CardTitle>
+      <CardTitle>When a bank row arrives for something Purser already recorded</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
-        Deterministic auto-linking: exact opposite amounts within the date window whose text
-        names the transfer (keyword or counterparty account name) merge automatically — evented,
-        badged in the register, one click to unlink. Amount-only pairs always stay confirm-first.
+        The other side of a transfer, a scheduled bill, a transaction you entered by hand, a split
+        entry. A match is certain when nothing else reads the row another way: for a transfer, the
+        exact opposite amount with a transfer word or a rule; for a scheduled bill, the payee, the
+        date and an amount the schedule&apos;s &quot;Amount may differ&quot; allows (the exact
+        amount for a fixed bill unless you change it, any amount for an estimate); for a
+        transaction you entered by hand, the payee, the date and the exact amount. A different
+        amount waits as a card that says the amount changed. Every match made on its own is listed
+        under Done for you or in the register, with Undo. A bank row for a transfer you recorded
+        yourself is added to it when it is the only row of that amount within the transfer window;
+        under Recommend it waits for your approval too.
+      </p>
+      <p className="mb-4 text-sm text-muted-foreground">
+        Two bank rows of exactly opposite amounts on two of your accounts are paired as a transfer
+        when they are at most this many days apart (5 by default): linked on their own when
+        certain, otherwise recommended. Rows up to 7 days apart are recommended, not linked on
+        their own, unless a transfer rule you made covers them. In the register you can link any
+        two rows yourself, whatever their dates.
       </p>
       <div className="flex flex-wrap items-end gap-2">
         <div className="space-y-1">
-          <Label htmlFor={autoLinkId}>Auto-link strong pairs</Label>
+          <Label htmlFor={modeId}>Matching</Label>
           <select
-            id={autoLinkId}
+            id={modeId}
             className={selectClass}
-            value={autoLink ? "on" : "off"}
-            onChange={(e) => setAutoLink(e.target.value === "on")}
+            value={mode}
+            onChange={(e) => setMode(e.target.value as AutoMatch)}
           >
-            <option value="on">On (recommended)</option>
-            <option value="off">Off — everything stays a candidate</option>
+            <option value="when_certain">Match on its own when certain</option>
+            <option value="recommend">Recommend (needs approval)</option>
+          </select>
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={windowId}>Transfer window</Label>
+          <select
+            id={windowId}
+            className={selectClass}
+            value={windowDays}
+            onChange={(e) => setWindowDays(Number(e.target.value))}
+          >
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((n) => (
+              <option key={n} value={n}>
+                {n === 0 ? "same day" : n === 1 ? "up to 1 day apart" : `up to ${n} days apart`}
+              </option>
+            ))}
           </select>
         </div>
         <Button
           disabled={save.isPending}
           onClick={() => {
             setError(null);
-            save.mutate({ transfer_auto_link: autoLink });
-          }}
-        >
-          Save
-        </Button>
-      </div>
-      <Saved visible={save.isSuccess} />
-      <ErrorText>{error}</ErrorText>
-    </Card>
-  );
-}
-
-/** Whether a bank row that is certainly the other side of a split's account
- * line is attached on its own (#627, decision 180). Off by default: a wrong
- * attach leaves every balance right, so nothing would flag it; every case is
- * then a card in Needs attention, one click to attach. */
-function SplitLinesCard({ initial }: { initial: ConfigOut }) {
-  const [auto, setAuto] = useState(initial.values.split_backing_auto_attach);
-  const [error, setError] = useState<string | null>(null);
-  const save = useSaveConfig(setError);
-  const autoId = useId();
-
-  return (
-    <Card>
-      <CardTitle>Split lines</CardTitle>
-      <p className="mb-4 text-sm text-muted-foreground">
-        When the bank row for a split&apos;s account line arrives (a 401(k) contribution days after
-        the paycheck you split), Purser can ask you to attach it, or attach it on its own when it
-        is certain: one posted row of exactly the line&apos;s amount near the split, fitting no
-        other line, no transfer and no nearer paycheck. A wrong attach leaves every balance right,
-        so nothing would flag it; Done for you lists each one with Undo.
-      </p>
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="space-y-1">
-          <Label htmlFor={autoId}>When a split line&apos;s row arrives</Label>
-          <select
-            id={autoId}
-            className={selectClass}
-            value={auto ? "on" : "off"}
-            onChange={(e) => setAuto(e.target.value === "on")}
-          >
-            <option value="off">Ask me to attach (recommended)</option>
-            <option value="on">Attach on its own when certain</option>
-          </select>
-        </div>
-        <Button
-          disabled={save.isPending}
-          onClick={() => {
-            setError(null);
-            save.mutate({ split_backing_auto_attach: auto });
+            save.mutate({ auto_match: mode, transfer_window_days: windowDays });
           }}
         >
           Save
@@ -206,96 +190,6 @@ function LinksCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
-/** Price changes on fixed-amount bills (#715, decision 146): what counts as a
- * new price, how many charges must agree, and what new schedules do. */
-function PriceChangesCard({ initial }: { initial: ConfigOut }) {
-  const v = initial.values;
-  const [minAmount, setMinAmount] = useState(v.price_change_min_amount);
-  const [minPercent, setMinPercent] = useState(v.price_change_min_percent);
-  const [confirmAfter, setConfirmAfter] = useState(v.price_change_confirm_after);
-  const [mode, setMode] = useState(v.price_change_default);
-  const [error, setError] = useState<string | null>(null);
-  const save = useSaveConfig(setError);
-  const id = useId();
-
-  return (
-    <Card>
-      <CardTitle>Price changes</CardTitle>
-      <p className="mb-4 text-sm text-muted-foreground">
-        When a fixed bill posts at a new amount. A change counts when it reaches either the
-        amount or the percent of the bill.
-      </p>
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="space-y-1">
-          <Label htmlFor={`${id}-amount`}>Smallest change</Label>
-          <Input
-            id={`${id}-amount`}
-            className="w-24"
-            inputMode="decimal"
-            value={minAmount}
-            onChange={(e) => setMinAmount(e.target.value)}
-          />
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor={`${id}-percent`}>or percent</Label>
-          <Input
-            id={`${id}-percent`}
-            className="w-20"
-            inputMode="decimal"
-            value={minPercent}
-            onChange={(e) => setMinPercent(e.target.value)}
-          />
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor={`${id}-repeat`}>Charges at the new price before alerting</Label>
-          <select
-            id={`${id}-repeat`}
-            className={selectClass}
-            value={confirmAfter}
-            onChange={(e) => setConfirmAfter(Number(e.target.value))}
-          >
-            {[1, 2, 3, 4, 5, 6].map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor={`${id}-mode`}>New schedules</Label>
-          <select
-            id={`${id}-mode`}
-            className={selectClass}
-            value={mode}
-            onChange={(e) => setMode(e.target.value as typeof mode)}
-          >
-            {Object.entries(PRICE_CHANGE_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <Button
-          disabled={save.isPending || !minAmount.trim() || !minPercent.trim()}
-          onClick={() => {
-            setError(null);
-            save.mutate({
-              price_change_min_amount: minAmount.trim(),
-              price_change_min_percent: minPercent.trim(),
-              price_change_confirm_after: confirmAfter,
-              price_change_default: mode,
-            });
-          }}
-        >
-          Save
-        </Button>
-      </div>
-      <Saved visible={save.isSuccess} />
-      <ErrorText>{error}</ErrorText>
-    </Card>
-  );
-}
 
 /** Settings -> General (#542): how Purser is reached (first: it decides who
  * can open Purser at all, #771), then how the household's ledger behaves and
@@ -309,9 +203,8 @@ export default function General() {
       {config.data ? (
         <>
           <TimeZoneCard initial={config.data} />
-          <TransfersCard initial={config.data} />
-          <SplitLinesCard initial={config.data} />
-          <PriceChangesCard initial={config.data} />
+          <MatchingCard initial={config.data} />
+          <AttentionWindowCard initial={config.data} />
           <LinksCard initial={config.data} />
         </>
       ) : (

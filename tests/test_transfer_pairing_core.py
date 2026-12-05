@@ -14,10 +14,11 @@ Pure functions, no database.
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from purser.core import matching as core_matching
@@ -25,36 +26,37 @@ from purser.core.matching import MatchInput, PairWindow, TransferCandidate
 
 
 def _reference_pairs(
-    transactions: list[MatchInput], *, window: PairWindow | None = None
+    transactions: list[MatchInput], *, window: PairWindow | int
 ) -> list[TransferCandidate]:
-    """``detect_transfer_pairs`` as it was before the amount buckets."""
+    """``detect_transfer_pairs`` as a full scan: outgoing rows by date, each
+    taking the free fitting incoming row nearest in date, then the earlier
+    date, then the order given (decision 205; it took the earliest date
+    before)."""
     candidates: list[TransferCandidate] = []
     outs = [t for t in transactions if t.amount < 0]
-    ins = [t for t in transactions if t.amount > 0]
+    ins = sorted((t for t in transactions if t.amount > 0), key=lambda t: t.date)
     used: set[UUID] = set()
     for out in sorted(outs, key=lambda t: t.date):
-        for inc in sorted(ins, key=lambda t: t.date):
-            if inc.id in used:
-                continue
-            if not core_matching._may_pair(out, inc):
+        fits = []
+        for position, inc in enumerate(ins):
+            if inc.id in used or not core_matching._may_pair(out, inc):
                 continue
             if inc.amount != -out.amount:
                 continue
-            limit = core_matching.TRANSFER_WINDOW_DAYS if window is None else window(out, inc)
+            limit = window if isinstance(window, int) else window(out, inc)
             if limit is None:
                 continue
             gap = abs((inc.date - out.date).days)
-            if gap <= limit:
-                candidates.append(
-                    TransferCandidate(
-                        outgoing_id=out.id,
-                        incoming_id=inc.id,
-                        amount=inc.amount,
-                        date_gap_days=gap,
-                    )
+            if gap <= min(limit, core_matching.TRANSFER_WINDOW_MAX_DAYS):
+                fits.append((gap, position, inc))
+        if fits:
+            gap, _, inc = min(fits, key=lambda f: (f[0], f[1]))
+            candidates.append(
+                TransferCandidate(
+                    outgoing_id=out.id, incoming_id=inc.id, amount=inc.amount, date_gap_days=gap
                 )
-                used.add(inc.id)
-                break
+            )
+            used.add(inc.id)
     return candidates
 
 
@@ -97,7 +99,7 @@ class TestBucketedPairing:
     def test_it_pairs_exactly_as_the_full_scan_did(
         self, rows: list[MatchInput], widened: bool
     ) -> None:
-        window = _uneven_window if widened else None
+        window: PairWindow | int = _uneven_window if widened else 3
 
         assert core_matching.detect_transfer_pairs(rows, window=window) == _reference_pairs(
             rows, window=window
@@ -123,7 +125,7 @@ class TestBucketedPairing:
 
         monkeypatch.setattr(core_matching, "_may_pair", counting)
 
-        pairs = core_matching.detect_transfer_pairs(rows)
+        pairs = core_matching.detect_transfer_pairs(rows, window=3)
 
         assert len(pairs) == 300
         assert calls <= 2 * 300
@@ -163,7 +165,7 @@ class TestTheBucketsDateWindow:
     def test_it_pairs_exactly_as_the_full_scan_did(
         self, rows: list[MatchInput], widened: bool
     ) -> None:
-        window = _widest_window if widened else None
+        window: PairWindow | int = _widest_window if widened else 5
 
         assert core_matching.detect_transfer_pairs(rows, window=window) == _reference_pairs(
             rows, window=window
@@ -196,7 +198,7 @@ class TestTheBucketsDateWindow:
 
         monkeypatch.setattr(core_matching, "_may_pair", counting)
 
-        assert core_matching.detect_transfer_pairs(rows) == []
+        assert core_matching.detect_transfer_pairs(rows, window=7) == []
         assert calls <= 2 * 120
 
     def test_a_window_wider_than_the_widest_is_clamped(self) -> None:
@@ -212,3 +214,204 @@ class TestTheBucketsDateWindow:
         )
 
         assert core_matching.detect_transfer_pairs([out, far], window=lambda o, i: 365) == []
+
+
+# --------------------------------------------------------------------------
+# The household window and the recommendation band (#798, decision 195)
+# --------------------------------------------------------------------------
+
+
+def _declared(out: MatchInput, inc: MatchInput) -> int | None:
+    """A rule's declared reach: 10 days on some pairs, none on the rest."""
+    return 10 if (out.date.toordinal() + 7 * inc.date.toordinal()) % 5 == 1 else None
+
+
+@st.composite
+def _waiting(draw: st.DrawFn, rows: list[MatchInput]) -> frozenset[UUID]:
+    """Some rows still pending."""
+    return frozenset(r.id for r in rows if draw(st.booleans()))
+
+
+QUIET = settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+
+
+class TestTheStages:
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7), data=st.data())
+    def test_a_row_is_in_at_most_one_pair(
+        self, rows: list[MatchInput], days: int, data: st.DataObject
+    ) -> None:
+        wait = data.draw(_waiting(rows))
+        pairs = core_matching.pair_in_stages(
+            rows, stages=[days, _declared, core_matching.TRANSFER_RECOMMEND_DAYS], wait=wait
+        )
+        ids = [i for p in pairs for i in (p.outgoing_id, p.incoming_id)]
+        assert len(ids) == len(set(ids))
+
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7), data=st.data())
+    def test_a_later_stage_never_changes_what_an_earlier_one_decides(
+        self, rows: list[MatchInput], days: int, data: st.DataObject
+    ) -> None:
+        """The household window's pairs are the same with or without the
+        later stages; every later pair is farther apart than the window and
+        within its own stage's reach."""
+        wait = data.draw(_waiting(rows))
+        window = core_matching.pair_in_stages(rows, stages=[days], wait=wait)
+        declared = core_matching.pair_in_stages(rows, stages=[days, _declared], wait=wait)
+        full = core_matching.pair_in_stages(
+            rows, stages=[days, _declared, core_matching.TRANSFER_RECOMMEND_DAYS], wait=wait
+        )
+        assert declared[: len(window)] == window
+        assert full[: len(declared)] == declared
+        by_id = {r.id: r for r in rows}
+        for pair in declared[len(window) :]:
+            limit = _declared(by_id[pair.outgoing_id], by_id[pair.incoming_id])
+            assert limit is not None and days < pair.date_gap_days <= limit
+        for pair in full[len(declared) :]:
+            assert days < pair.date_gap_days <= core_matching.TRANSFER_RECOMMEND_DAYS
+
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7), data=st.data())
+    def test_a_pending_row_never_takes_a_posted_rows_counterpart_in_a_stage(
+        self, rows: list[MatchInput], days: int, data: st.DataObject
+    ) -> None:
+        """Within each stage the posted rows pair first (#386): the window's
+        posted pairs are those of the posted rows alone."""
+        wait = data.draw(_waiting(rows))
+        posted = [r for r in rows if r.id not in wait]
+        window = core_matching.pair_in_stages(rows, stages=[days], wait=wait)
+        assert [
+            p for p in window if p.outgoing_id not in wait and p.incoming_id not in wait
+        ] == core_matching.detect_transfer_pairs(posted, window=days)
+
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7), seed=st.randoms())
+    def test_the_pairs_are_the_same_for_the_same_pool(
+        self, rows: list[MatchInput], days: int, seed: Any
+    ) -> None:
+        """Determinism: the pool is read in one order, (date, created_at,
+        id), so the same rows give the same pairs however they were listed.
+        Rows that arrive across passes can still pair differently, as they
+        did before the window was a setting (a pass links what it sees)."""
+
+        def canonical(xs: list[MatchInput]) -> list[MatchInput]:
+            return sorted(xs, key=lambda r: (r.date, r.id))
+
+        shuffled = list(rows)
+        seed.shuffle(shuffled)
+        stages = [days, _declared, core_matching.TRANSFER_RECOMMEND_DAYS]
+        assert core_matching.pair_in_stages(
+            canonical(shuffled), stages=stages
+        ) == core_matching.pair_in_stages(canonical(rows), stages=stages)
+
+    def test_a_pending_partner_inside_the_window_wins_over_a_posted_one_in_the_band(
+        self,
+    ) -> None:
+        """The review's case: the checking row's partner one day away is
+        still pending, another six days away has posted. The window's pending
+        pair is the candidate; the band offers nothing."""
+        out = MatchInput(uuid.uuid4(), DAY0, Decimal("-90"), "", ACCOUNTS[0])
+        pending = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=1), Decimal("90"), "", ACCOUNTS[1])
+        posted = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=6), Decimal("90"), "", ACCOUNTS[1])
+        (pair,) = core_matching.pair_in_stages(
+            [out, pending, posted],
+            stages=[5, core_matching.TRANSFER_RECOMMEND_DAYS],
+            wait={pending.id},
+        )
+        assert (pair.incoming_id, pair.date_gap_days) == (pending.id, 1)
+
+    def test_a_declared_pair_comes_before_the_band(self) -> None:
+        """The review's S2 case: a rule declares checking <-> card for 10
+        days; savings (undeclared) is 6 days away, the card 9. The declared
+        stage takes the card row first, the pair "when certain" links."""
+        out = MatchInput(uuid.uuid4(), DAY0, Decimal("-44"), "", ACCOUNTS[0])
+        savings = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=6), Decimal("44"), "", ACCOUNTS[2])
+        card = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=9), Decimal("44"), "", ACCOUNTS[1])
+
+        def declared(o: MatchInput, i: MatchInput) -> int | None:
+            return 10 if {o.account_id, i.account_id} == {ACCOUNTS[0], ACCOUNTS[1]} else None
+
+        (pair,) = core_matching.pair_in_stages(
+            [out, savings, card], stages=[5, declared, core_matching.TRANSFER_RECOMMEND_DAYS]
+        )
+        assert pair.incoming_id == card.id
+
+    def test_the_issues_case(self) -> None:
+        """Four days apart: in the default window (5), outside the old 3."""
+        out = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=4), Decimal("-120"), "", ACCOUNTS[0])
+        inc = MatchInput(uuid.uuid4(), DAY0, Decimal("120"), "", ACCOUNTS[1])
+        default = core_matching.TRANSFER_WINDOW_DEFAULT_DAYS
+        assert core_matching.pair_in_stages([inc, out], stages=[default])[0].date_gap_days == 4
+        assert core_matching.pair_in_stages([inc, out], stages=[3]) == []
+
+
+# --------------------------------------------------------------------------
+# Two candidates (decision 205): every fit is listed, only a sole fit is certain
+# --------------------------------------------------------------------------
+
+
+class TestTwoCandidates:
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7), seed=st.randoms())
+    def test_the_certain_pairs_do_not_depend_on_the_order_rows_arrive(
+        self, rows: list[MatchInput], days: int, seed: Any
+    ) -> None:
+        """No canonical sort here: rows listed in any order (creation order
+        on a same-day tie included) give the same fits and the same certain
+        pairs."""
+        shuffled = list(rows)
+        seed.shuffle(shuffled)
+
+        def outcome(xs: list[MatchInput]) -> tuple[set[Any], set[Any]]:
+            fits = core_matching.exact_fits(xs, window=days)
+            return (
+                {(f.outgoing_id, f.incoming_id) for f in fits},
+                {(f.outgoing_id, f.incoming_id) for f in core_matching.sole_fits(fits)},
+            )
+
+        assert outcome(shuffled) == outcome(rows)
+
+    @QUIET
+    @given(rows=_rows(), days=st.integers(min_value=0, max_value=7))
+    def test_a_certain_pair_is_the_only_fit_of_both_rows(
+        self, rows: list[MatchInput], days: int
+    ) -> None:
+        fits = core_matching.exact_fits(rows, window=days)
+        for pair in core_matching.sole_fits(fits):
+            others = [
+                f
+                for f in fits
+                if f != pair
+                and {f.outgoing_id, f.incoming_id} & {pair.outgoing_id, pair.incoming_id}
+            ]
+            assert others == []
+        # Every fit is within the window, exactly opposite, on two accounts.
+        by_id = {r.id: r for r in rows}
+        for fit in fits:
+            out, inc = by_id[fit.outgoing_id], by_id[fit.incoming_id]
+            assert inc.amount == -out.amount and fit.date_gap_days <= days
+            assert core_matching._may_pair(out, inc)
+
+    def test_a_same_day_tie_is_two_candidates_not_a_link(self) -> None:
+        out = MatchInput(uuid.uuid4(), DAY0, Decimal("-50"), "", ACCOUNTS[0])
+        first = MatchInput(uuid.uuid4(), DAY0, Decimal("50"), "", ACCOUNTS[1])
+        second = MatchInput(uuid.uuid4(), DAY0, Decimal("50"), "", ACCOUNTS[2])
+        for rows in ([out, first, second], [out, second, first]):
+            fits = core_matching.exact_fits(rows, window=5)
+            assert {f.incoming_id for f in fits} == {first.id, second.id}
+            assert core_matching.sole_fits(fits) == []
+
+    def test_the_nearest_date_is_offered_first(self) -> None:
+        out = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=4), Decimal("-80"), "", ACCOUNTS[0])
+        earlier = MatchInput(uuid.uuid4(), DAY0, Decimal("80"), "", ACCOUNTS[1])
+        nearer = MatchInput(uuid.uuid4(), DAY0 + timedelta(days=6), Decimal("80"), "", ACCOUNTS[2])
+        fits = core_matching.exact_fits([out, earlier, nearer], window=5)
+        assert [f.incoming_id for f in fits] == [nearer.id, earlier.id]
+        (pair,) = core_matching.detect_transfer_pairs([out, earlier, nearer], window=5)
+        assert pair.incoming_id == nearer.id
+
+    def test_sole_pairs_is_a_function_of_the_set(self) -> None:
+        pairs = [("a", 1), ("a", 2), ("b", 3), ("c", 3), ("d", 4)]
+        assert core_matching.sole_pairs(pairs) == {("d", 4)}
+        assert core_matching.sole_pairs(list(reversed(pairs))) == {("d", 4)}

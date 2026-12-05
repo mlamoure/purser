@@ -130,17 +130,19 @@ def test_brokerage_points_include_holdings_market_value(
     assert body["low"]["date"] == body["start"]
 
 
-def test_loan_points_are_valuations(seeded: dict[str, str], client: TestClient) -> None:
+def test_loan_points_are_its_register(seeded: dict[str, str], client: TestClient) -> None:
+    """Decision 190: a loan's history is its register, the lender's figures
+    included as the rows that set it."""
     mortgage = seeded["liabilities.mortgage"]
-    for days, value in ((60, "-300000.00"), (30, "-299000.00")):
+    for days, owed in ((60, "300000.00"), (30, "299000.00")):
         resp = client.post(
-            f"/accounts/{mortgage}/valuations",
-            json={"as_of": (today() - timedelta(days=days)).isoformat(), "value": value},
+            f"/accounts/{mortgage}/reconcile",
+            json={"as_of": (today() - timedelta(days=days)).isoformat(), "statement_balance": owed},
         )
-        assert resp.status_code == 201, resp.text
+        assert resp.status_code in (200, 201), resp.text
 
     body = _history(client, mortgage, range="1y")
-    assert body["method"] == "valuation"
+    assert body["method"] == "postings"
     assert body["start"] == (today() - timedelta(days=60)).isoformat()
     assert Decimal(body["current"]) == Decimal("-299000.00")
     assert Decimal(body["change"]) == Decimal("1000.00")

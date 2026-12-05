@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from hypothesis import strategies as st
@@ -31,6 +32,13 @@ from purser.admin.setup_code import generate as _generate_setup_code
 # (tests/test_ledger_day.py) pin purser.clock to their own instant.
 os.environ["TZ"] = "UTC"
 time.tzset()
+
+# Every test that drives the MCP server through a real client passes this to
+# its HTTP client. A tool result arrives on a response stream, and httpx2's
+# default 5-second timeout cuts a slow call short on a busy CI runner; the MCP
+# client then reports only "SSE stream ended without a response" (#1111).
+# These are the MCP SDK's own defaults for the client it would build itself.
+MCP_HTTP_TIMEOUT = httpx2.Timeout(30.0, read=300.0)
 
 
 # One clock per test (#533). The application reads the ledger day through

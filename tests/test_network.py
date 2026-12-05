@@ -176,9 +176,11 @@ class TestReachMode:
         assert not network.public_url_is_local("http://192.0.2.10:8000")
 
     def test_the_guide_link_follows_the_docs_setting(self) -> None:
-        assert network.guide_url(None).startswith(network.DOCS_SITE + "/tutorials/ai-setup/#")
-        assert network.guide_url("https://docs.example.com/purser/").startswith(
-            "https://docs.example.com/purser/tutorials/ai-setup/#use-purser-from-another"
+        assert network.guide_url(None) == (
+            network.DOCS_SITE + "/how-to/docker-compose/#reach-purser-from-other-machines"
+        )
+        assert network.guide_url("https://docs.example.com/purser/") == (
+            "https://docs.example.com/purser/how-to/docker-compose/#reach-purser-from-other-machines"
         )
         assert network.proxy_guide_url("https://docs.example.com/purser/") == (
             "https://docs.example.com/purser/how-to/reverse-proxy/"

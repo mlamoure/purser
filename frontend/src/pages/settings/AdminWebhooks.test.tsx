@@ -87,6 +87,10 @@ describe("Settings, events: webhooks (#1014)", () => {
     await user.type(within(form).getByLabelText("Payee or description contains"), "refund, payroll");
     expect(within(form).getByText(/with an amount filter, only events that have an amount are sent/)).toBeInTheDocument();
     expect(within(form).getByText(/can be read by anyone on the way/)).toBeInTheDocument();
+    // The once-per-row rule is the webhooks' own: it sits by the box that turns it off (#1052).
+    expect(within(form).getByLabelText(/Also send every correction/)).toHaveAccessibleDescription(
+      /announces a row once, when it first matches/,
+    );
     await user.click(within(form).getByRole("button", { name: "Add" }));
 
     await waitFor(() => expect(create).toHaveBeenCalled());
@@ -375,6 +379,21 @@ describe("Settings, events: webhooks (#1014)", () => {
     expect(
       await screen.findByText(/Purser cannot read this webhook's filters: nothing is sent/),
     ).toBeInTheDocument();
+  });
+
+  it("says plainly when a receiver stopped accepting deliveries, and since when (#1021)", async () => {
+    mockApi({
+      "GET /webhooks": ok([
+        { ...GENERIC, failing_since: "2026-11-28T11:00:00Z", given_up: 3 },
+        { ...OPENCLAW, failing_since: null, given_up: 0 },
+      ]),
+      "GET /webhooks/event-types": ok(TYPES),
+    });
+    renderWithProviders(<AdminWebhooks />);
+    const line = await screen.findByText(/Its receiver has not accepted a delivery since/);
+    expect(line).toHaveTextContent(/2026/);
+    expect(line).toHaveTextContent(/3 deliveries given up\.$/);
+    expect(screen.getAllByText(/has not accepted a delivery/)).toHaveLength(1);
   });
 
   it("shows an empty list and the two ways to add one", async () => {

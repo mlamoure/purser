@@ -26,7 +26,17 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
-from sqlalchemy import LargeBinary, and_, func, or_, select, true, tuple_, type_coerce
+from sqlalchemy import (
+    LargeBinary,
+    and_,
+    func,
+    or_,
+    select,
+    true,
+    tuple_,
+    type_coerce,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, defer
@@ -43,6 +53,10 @@ log = get_logger(__name__)
 MAX_ATTEMPTS = 5
 BACKOFF_BASE_SECONDS = 60  # 1m, 4m, 16m, 64m
 ADMIN_BATCH = 100  # due deliveries attempted per cycle
+# A delivery still undelivered this long after it was queued is given up
+# (failed) however many attempts it had (#1021): a receiver that was away
+# gets the last day's events when it returns, never an older backlog.
+GIVE_UP_AFTER = timedelta(hours=24)
 HTTP_TIMEOUT_SECONDS = 10.0
 # OpenClaw answers after admission and gives up admitting after 15 seconds
 # (503): wait past that, so an admitted turn is not mistaken for a timeout.
@@ -1212,7 +1226,9 @@ def _post(
     but its status line and headers: the body is never read, logged or
     returned. Redirects are never followed. A request past the deadline is
     abandoned (its socket closed) and raises ``httpx.TimeoutException``."""
-    from purser import event_subscriptions
+    from purser import event_subscriptions, inert
+
+    inert.refuse()  # a copy started inert calls out to no one (decision 200)
 
     phase = min(event_subscriptions.HTTP_TIMEOUT_SECONDS, deadline)
     owned = client is None
@@ -1271,6 +1287,11 @@ def send_test(
     its headers, and return the status the receiver answered. Nothing is
     stored but the audit row; no database transaction is open while the
     request is on the wire."""
+    from purser import inert
+
+    # An inert copy refuses before the test's slot is written (decision 200):
+    # the refusal is no failed test and uses up no test.
+    inert.refuse()
     # The webhook's row is locked while the count is read and this test's
     # slot is written, so tests sent at once are counted one after another.
     subscription = session.get(WebhookSubscription, subscription_id, with_for_update=True)
@@ -1475,9 +1496,84 @@ def _deliver_one(
     return outcome, prepared is not None and response_status is None
 
 
+def give_up_stale(session: Session) -> int:
+    """Give up (failed) every admin delivery still waiting GIVE_UP_AFTER
+    after it was queued (#1021), so a receiver that was away is not sent a
+    day-old backlog when it returns. A row that cannot be read keeps its own
+    audited rule (#757). Returns how many were given up; the caller commits."""
+    given_up = session.execute(
+        update(WebhookDelivery)
+        .where(
+            WebhookDelivery.subscription_id.is_not(None),
+            WebhookDelivery.status == "pending",
+            WebhookDelivery.unreadable_since.is_(None),
+            WebhookDelivery.created_at < func.now() - GIVE_UP_AFTER,
+        )
+        .values(status="failed")
+        .returning(WebhookDelivery.subscription_id)
+    ).scalars()
+    per_webhook: dict[uuid.UUID | None, int] = {}
+    for subscription_id in given_up:
+        per_webhook[subscription_id] = per_webhook.get(subscription_id, 0) + 1
+    for subscription_id, count in per_webhook.items():
+        log.warning(
+            "webhook.deliveries_given_up", subscription_id=str(subscription_id), count=count
+        )
+    return sum(per_webhook.values())
+
+
+def receiver_health(
+    session: Session, subscription_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """Per webhook, whether its receiver has stopped accepting deliveries
+    (#1021): ``failing_since`` is set when a delivery was tried and not
+    accepted after the last one that was: that last accepted time, or, when
+    none ever was, when the first one tried was queued. ``given_up`` counts
+    the deliveries given up since the last accepted one was queued. Both
+    start over once a delivery gets through."""
+    if not subscription_ids:
+        return {}
+    d = WebhookDelivery
+    ok = (
+        select(
+            d.subscription_id.label("subscription_id"),
+            func.max(d.last_attempt_at).label("at"),
+            func.max(d.created_at).label("queued"),
+        )
+        .where(d.subscription_id.in_(subscription_ids), d.status == "delivered")
+        .group_by(d.subscription_id)
+        .subquery()
+    )
+    # Tried and not accepted, and not the unreadable rule's doing (#757).
+    refused = and_(d.attempts > 0, d.status != "delivered", d.unreadable_since.is_(None))
+    rows = session.execute(
+        select(
+            d.subscription_id,
+            ok.c.at,
+            func.max(d.last_attempt_at).filter(refused),
+            func.min(d.created_at).filter(refused),
+            func.count(d.id).filter(
+                d.status == "failed",
+                d.skipped_at.is_(None),
+                or_(ok.c.queued.is_(None), d.created_at >= ok.c.queued),
+            ),
+        )
+        .outerjoin(ok, ok.c.subscription_id == d.subscription_id)
+        .where(d.subscription_id.in_(subscription_ids))
+        .group_by(d.subscription_id, ok.c.at)
+    ).all()
+    health: dict[uuid.UUID, dict[str, Any]] = {}
+    for subscription_id, accepted, last_refused, first_queued, given_up in rows:
+        if last_refused is not None and (accepted is None or last_refused > accepted):
+            since = accepted or first_queued
+            health[subscription_id] = {"failing_since": since, "given_up": int(given_up)}
+    return health
+
+
 def process_due(session: Session, *, client: httpx.Client | None = None) -> dict[str, int]:
     """Attempt due deliveries; 2xx marks delivered, failures back off
-    exponentially and give up (status=failed) after MAX_ATTEMPTS.
+    exponentially and give up (status=failed) after MAX_ATTEMPTS, or once
+    queued GIVE_UP_AFTER ago (``give_up_stale``, counted as failed).
 
     One poison delivery (a malformed URL, any unexpected error) must never
     wedge the batch: the failed attempt is recorded on that delivery alone
@@ -1503,6 +1599,8 @@ def process_due(session: Session, *, client: httpx.Client | None = None) -> dict
     from purser import event_subscriptions
 
     key = event_subscriptions._KeyCheck(session)
+    given_up = give_up_stale(session)
+    session.commit()
     now = datetime.now(UTC)
     # Deliveries made in one fan-out share created_at (the transaction's
     # now()), so the event's own (at, id) breaks the tie, as in the agents'
@@ -1538,7 +1636,7 @@ def process_due(session: Session, *, client: httpx.Client | None = None) -> dict
         ).all()
     )
     session.commit()
-    stats = {"delivered": 0, "retried": 0, "failed": 0}
+    stats = {"delivered": 0, "retried": 0, "failed": given_up}
     started = time.monotonic()
     unreachable: set[uuid.UUID] = set()
     for delivery_id, subscription_id in due:
@@ -1645,7 +1743,11 @@ def run_cycle(session: Session) -> dict[str, int]:
     catches its own failures, so agents' subscriptions can neither delay nor
     undo the admin webhooks. A process whose key fails the encryption canary
     does none of it. The counts add both kinds."""
-    from purser import event_subscriptions
+    from purser import event_subscriptions, inert
+
+    # An inert copy runs no cycle (decision 200): the restored queue is left
+    # exactly as it was, no attempt counted and nothing marked failing.
+    inert.refuse()
 
     totals = {"late_bills_emitted": 0, "deliveries_created": 0}
     stats = {"delivered": 0, "retried": 0, "failed": 0}

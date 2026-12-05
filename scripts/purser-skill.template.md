@@ -9,7 +9,7 @@ description: >-
   with a read + write token — the agent acts with the user's authority, and
   can request its own access but can never mint or widen it.
 metadata:
-  version: "1.33.0"
+  version: "1.34.0"
 ---
 <!--
 Source of skills/purser/SKILL.md, which scripts/export_skills.py generates:
@@ -48,7 +48,7 @@ home network is the human's own project. In short:
 
    ```bash
    mkdir purser && cd purser
-   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/docker-compose.yml
+   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.1/docker-compose.yml
    docker compose pull
    ```
 
@@ -252,7 +252,7 @@ An admin-scoped API token can mint tokens; do not give routine agents that scope
 - Every tool publishes a title and four behaviour hints (read-only,
   destructive, idempotent, open world), so your host can let the read-only
   tools run without asking and keep asking before destructive ones. A tool
-  marked idempotent (`reconcile_account`, `void_lot`, `upsert_lots`,
+  marked idempotent (`void_lot`, `upsert_lots`, `accept_reconciliation_adjustment`,
   `record_vest`, for example) is safe to retry after a timeout. Hints grant
   nothing: your token's scopes still decide what you may call.
 - **Events.** Purser offers the MCP Events extension, which your runtime
@@ -271,8 +271,8 @@ An admin-scoped API token can mint tokens; do not give routine agents that scope
   `events/subscribe` to an origin is refused with `approval: "requested"`:
   tell the person to open Settings, Agents & API, Events and select Allow,
   then subscribe again. `approval: "dismissed"` means they said no: do not
-  ask for that origin again. Steps: "Have your agent watch for events" in
-  the docs.
+  ask for that origin again. To set up a watch the user asks for ("tell me
+  when X happens"), load the `watch-for-events` skill.
 
 ## 5. Topic how-tos
 

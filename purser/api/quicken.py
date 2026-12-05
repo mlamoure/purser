@@ -29,30 +29,37 @@ import shutil
 import stat
 import tempfile
 import time
-from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from psycopg import errors as pg_errors
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 
-from purser import networth, qif_import, quicken_import, quicken_investments, quicken_reader
+from purser import import_mapping, networth, qif_import, quicken_import, quicken_investments
 from purser.admin.auth import WriteToken, require_read
+from purser.admin.security import is_admin
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
     BALANCE_ONLY_DOC,
+    CATEGORY_MAP_DOC,
     AccountOptions,
     CategoryOverride,
+    CreateTarget,
     ImportPreviewAccount,
     ImportPreviewResponse,
     ImportResult,
+    UnclearedOlderThan,
     service_overrides,
+    service_targets,
+)
+from purser.api.import_models import (
+    SUGGESTED_DOC as _SUGGESTED_DOC,
 )
 from purser.api.quicken_investment_models import (
     InvestmentImportResult,
@@ -61,33 +68,18 @@ from purser.api.quicken_investment_models import (
     investment_half,
 )
 from purser.core import quicken_mac
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError
 from purser.models import ApiToken
 
-DbSession = Annotated[Session, Depends(get_session)]
-
 router = APIRouter(prefix="/import/quicken", tags=["import"])
+
 
 # The routes that take a file upload, for the body limit (purser.api.app).
 UPLOAD_PATHS = ("/import/quicken", "/import/quicken/preview")
 
 # The options part is JSON text: a mapping per account and per category.
 _OPTIONS_LIMIT = 4 * 1024 * 1024
-
-
-class CreateAccount(BaseModel):
-    """The Purser account to create for a file account. Every field is
-    optional: the name defaults to the file account's, the type to the
-    preview's ``suggested_type`` and the path to its ``suggested_path``."""
-
-    name: str | None = None
-    type: str | None = None
-    path: str | None = None
-
-
-class CreateTarget(BaseModel):
-    create: CreateAccount
 
 
 _ACCOUNT_MAP_DOC = (
@@ -98,47 +90,14 @@ _ACCOUNT_MAP_DOC = (
 )
 
 
-class UnclearedOlderThan(BaseModel):
-    """What to do with rows the file marks uncleared that are dated before
-    `before` (a date, or `"cutoff"`: the account's own cutoff, every row of
-    an account that has none) or more than `days` before today: `post` lands
-    them posted, as Quicken's own balance counts them; `leave_out` does not
-    import them; `expected` is no rule (an account's own entry uses it to
-    keep the request-wide rule off it). Give `before` or `days`, not both; a
-    date keeps the request the same request whenever it runs. Without a rule
-    every uncleared row lands `expected`, however old. A transfer is decided
-    as one, on the date it is booked: it posts when the rule of either
-    side's account posts it, and is left out only when both leave it out;
-    opening balances always post."""
-
-    days: int | None = Field(default=None, ge=0, le=36500)
-    before: date | Literal["cutoff"] | None = None
-    action: Literal["post", "leave_out", "expected"]
-
-    @model_validator(mode="after")
-    def _one_threshold(self) -> Self:
-        if self.action == "expected":
-            if self.days is not None or self.before is not None:
-                raise ValueError("action expected takes neither days nor before")
-        elif (self.days is None) == (self.before is None):
-            raise ValueError("give one of days or before")
-        return self
-
-    def service(self) -> quicken_import.OldUncleared:
-        return quicken_import.OldUncleared(self.days, self.action, self.before)
-
-
 class QuickenAccountOptions(AccountOptions):
-    """The shared per-account options, and two the data-file import adds:
-    `uncleared`, this account's own rule for old uncleared rows (over the
-    request's `uncleared_older_than`, #850), and `left_out_category`, for an
-    account the request leaves out (null in `account_map`, or an investment
-    account it omits): the category path the one-leg rows of transfers into
-    it take on the imported side instead of the uncategorized placeholder
-    (#856). One that does not exist is created under `income` or
-    `expenses`."""
+    """The shared per-account options, and one the data-file import adds:
+    `left_out_category`, for an account the request leaves out (null in
+    `account_map`, or an investment account it omits): the category path the
+    one-leg rows of transfers into it take on the imported side instead of
+    the uncategorized placeholder (#856). One that does not exist is created
+    under `income` or `expenses`."""
 
-    uncleared: UnclearedOlderThan | None = None
     left_out_category: str | None = Field(default=None, min_length=1)
 
 
@@ -146,7 +105,7 @@ class QuickenPreviewRequest(BaseModel):
     account_map: dict[str, str | CreateTarget | None] = Field(
         default={}, description=_ACCOUNT_MAP_DOC
     )
-    category_map: dict[str, str] = {}  # Quicken category (Parent:Child) -> category path
+    category_map: dict[str, str | None] = Field(default={}, description=CATEGORY_MAP_DOC)
     # Payee-level category overrides, first match wins (issue #812): exactly
     # as for QIF and CSV. The preview reports what each would decide.
     category_overrides: list[CategoryOverride] | None = None
@@ -157,6 +116,10 @@ class QuickenPreviewRequest(BaseModel):
     # #841): holdings, closes and cash of the investment accounts account_map
     # names. Each account's cutoff above is its cash cutoff there.
     investments: InvestmentOptions | None = None
+    # After the rows are in, close each Purser account whose file account is
+    # closed and holds nothing, on the file's closing date. The preview takes
+    # it too, so its `suggested_request` keeps what the request says.
+    close_closed: bool = False
     review: list[str] = Field(
         default=[],
         description=(
@@ -169,30 +132,7 @@ class QuickenPreviewRequest(BaseModel):
 
 
 class QuickenImportRequest(QuickenPreviewRequest):
-    # After the rows are in, close each Purser account whose file account is
-    # closed and holds nothing, on the file's closing date.
-    close_closed: bool = False
-
-
-class WillCreate(BaseModel):
-    name: str
-    type: str
-    path: str
-
-
-class ExistingAccount(BaseModel):
-    """The Purser account a file account's suggested path (`match: path`) or
-    its name (`match: name`, one account of that name only) already finds.
-    `review` (issue #895) says why the match is only a suggestion to
-    confirm: one of the two is closed and the other open. A starting
-    request (`--write-request`) maps an account to it only when `review` is
-    null."""
-
-    id: str
-    path: str
-    match: Literal["path", "name"]
-    closed: bool
-    review: str | None = None
+    pass
 
 
 class CutoffBlock(BaseModel):
@@ -239,7 +179,6 @@ class QuickenPreviewAccount(ImportPreviewAccount):
 
     quicken_type: str
     suggested_type: str | None
-    suggested_path: str | None
     investment: bool
     closed: bool
     closed_on: str | None
@@ -247,44 +186,7 @@ class QuickenPreviewAccount(ImportPreviewAccount):
     first_date: str | None
     last_date: str | None
     skipped: bool
-    will_create: WillCreate | None
-    found_created: str | None = None
-    existing_account: ExistingAccount | None = None
     cutoff_check: CutoffCheck | None = None
-
-
-class CategoryTarget(BaseModel):
-    path: str
-    entries: int
-    total: str
-    exists: bool  # false: the commit creates this category
-
-
-class QuickenCategory(BaseModel):
-    """A file category, over every line of the file. ``resolves_to`` is where
-    its lines go under ``category_map``: an unmapped category takes ``income``
-    for money in and ``expenses`` for money out, so one used both ways has
-    two paths, and ``exists: false`` marks a path the commit creates.
-    ``suggested_path`` is the one path its Quicken ``kind`` implies; ``error``
-    says why a name yields no path (the commit refuses it until it is
-    mapped). Lines that ``category_overrides`` send elsewhere are reported in
-    ``category_summary``. ``error`` is also the refusal of a ``category_map``
-    target the commit refuses before it starts (#984): a system account
-    under ``equity`` (name the category in ``balance_only_categories``
-    instead), an account, a new path outside ``income`` and ``expenses``."""
-
-    name: str
-    kind: str | None
-    entries: int
-    total: str
-    mapped: bool
-    # Named in `balance_only_categories` (#983): its lines book to the
-    # balance-adjustments category, expenses.reconciliation_adjustments, the
-    # one path `resolves_to` lists.
-    balance_only: bool = False
-    resolves_to: list[CategoryTarget]
-    suggested_path: str | None
-    error: str | None
 
 
 class ReconciliationBalance(BaseModel):
@@ -385,6 +287,13 @@ class ImportOverlap(BaseModel):
     rows: int
     held_rows: int
     months: list[OverlapMonth]
+    cutoff: str = Field(
+        description=(
+            "YYYY-MM-DD: the first row the account already holds in those months. As "
+            "`account_options.cutoff` for these file accounts, the import takes only the "
+            "file's rows dated before it and leaves the months to what is held."
+        )
+    )
 
 
 class QuickenPreviewResponse(ImportPreviewResponse):
@@ -392,10 +301,12 @@ class QuickenPreviewResponse(ImportPreviewResponse):
     file: QuickenFileSummary
     warnings: list[FileWarning]
     overlaps: list[ImportOverlap]
-    category_details: list[QuickenCategory]
     reconciliation: list[AccountReconciliation]
     # With `investments` in the request: the investment accounts' half.
     investments: InvestmentPreviewResponse | None = None
+    suggested_request: "QuickenImportRequest" = Field(  # type: ignore[assignment]
+        description=_SUGGESTED_DOC
+    )
 
 
 class ClosedAccount(BaseModel):
@@ -414,7 +325,6 @@ class LeftOpenAccount(BaseModel):
 
 
 class QuickenImportResult(ImportResult):
-    accounts_created: list[str]
     # Accounts `create` entries found because an earlier run created them.
     accounts_found: list[str] = Field(default_factory=list)
     warnings: list[FileWarning]
@@ -468,20 +378,6 @@ def _multipart_body(model: type[BaseModel]) -> dict[str, Any]:
             }
         },
     }
-
-
-def _targets(
-    account_map: dict[str, str | CreateTarget | None],
-) -> dict[str, quicken_import.Target]:
-    out: dict[str, quicken_import.Target] = {}
-    for name, target in account_map.items():
-        if isinstance(target, CreateTarget):
-            out[name] = quicken_import.CreateAccount(
-                name=target.create.name, type=target.create.type, path=target.create.path
-            )
-        else:
-            out[name] = target
-    return out
 
 
 # Uploaded data files wait here while they are read: a directory of Purser's
@@ -634,15 +530,11 @@ def is_too_large(exc: BaseException) -> bool:
 
 def _file_error(exc: quicken_mac.QuickenFileError, path: Path) -> HTTPException:
     """A file the reader refused: its message, without the server's temporary
-    path, as a 422 carrying the case's ``code``; 503 when no reader process
-    could be started (``unavailable``: the file was never looked at)."""
+    path, as a 422 carrying the case's ``code``."""
     message = str(exc).replace(str(path), "the uploaded file")
-    code = (
-        status.HTTP_503_SERVICE_UNAVAILABLE
-        if exc.code == "unavailable"
-        else status.HTTP_422_UNPROCESSABLE_CONTENT
+    return HTTPException(
+        status.HTTP_422_UNPROCESSABLE_CONTENT, detail={"code": exc.code, "message": message}
     )
-    return HTTPException(code, detail={"code": exc.code, "message": message})
 
 
 def service_request(body: QuickenPreviewRequest) -> dict[str, Any]:
@@ -650,7 +542,7 @@ def service_request(body: QuickenPreviewRequest) -> dict[str, Any]:
     and ``purser import-quicken``."""
     rule = body.uncleared_older_than
     return {
-        "account_map": _targets(body.account_map),
+        "account_map": service_targets(body.account_map),
         "category_map": body.category_map,
         "category_overrides": service_overrides(body.category_overrides),
         "balance_only_categories": body.balance_only_categories,
@@ -673,22 +565,77 @@ def service_request(body: QuickenPreviewRequest) -> dict[str, Any]:
     }
 
 
-def _preview(session: Session, path: Path, body: QuickenPreviewRequest) -> dict[str, Any]:
-    # The upload is the data file alone: whatever sat beside it is not here.
-    source = quicken_reader.read_register(path, standalone=True)
+def without_investments[Body: QuickenPreviewRequest](
+    body: Body, source: quicken_mac.QuickenFile
+) -> Body:
+    """The request, with no investment half when the file has no investment
+    account: there is nothing for it to read, and a file whose investment
+    tables are of another Quicken version is then imported all the same."""
+    if body.investments is None or any(account.investment for account in source.accounts):
+        return body
+    return body.model_copy(update={"investments": None})
+
+
+def suggested_request(
+    session: Session, body: QuickenPreviewRequest, result: dict[str, Any], *, admin: bool = True
+) -> dict[str, Any]:
+    """The preview's `suggested_request` (decision 204), as JSON: what the
+    page, an agent and `purser import-quicken --write-request` start from.
+    For a caller without the admin scope, the investment accounts are left
+    out (decision 204 (7)): only an admin may create or switch hand-held
+    holdings accounts."""
+    given = body.model_dump(mode="json", exclude_unset=True)
+    return QuickenImportRequest.model_validate(
+        import_mapping.quicken_suggested_request(session, given, result, admin=admin)
+    ).model_dump(mode="json")
+
+
+def preview_file(
+    session: Session,
+    path: Path,
+    body: QuickenPreviewRequest,
+    *,
+    standalone: bool = True,
+    operator: bool = False,
+    source: quicken_mac.QuickenFile | None = None,
+    admin: bool = True,
+) -> dict[str, Any]:
+    """The preview of a data file under a request, both halves, with the
+    request to start from. Shared with ``purser import-quicken``, which has
+    read the file already (``source``)."""
+    if source is None:
+        source = quicken_mac.read(path, standalone=standalone)
+    body = without_investments(body, source)
     result = quicken_import.preview(session, source, **service_request(body))
     result["investments"] = investment_half(
-        session, path, body, token=None, apply=False, register_source=source
+        session,
+        path,
+        body,
+        token=None,
+        apply=False,
+        standalone=standalone,
+        operator=operator,
+        register_source=source,
     )
     quicken_investments.merge_override_report(result, result["investments"])
     quicken_investments.merge_balance_only(result, result["investments"])
+    quicken_investments.merge_new_transactions(result, result["investments"])
+    result["suggested_request"] = suggested_request(session, body, result, admin=admin)
     return result
+
+
+def _preview(
+    session: Session, path: Path, body: QuickenPreviewRequest, admin: bool
+) -> dict[str, Any]:
+    # The upload is the data file alone: whatever sat beside it is not here.
+    return preview_file(session, path, body, admin=admin)
 
 
 def _commit(
     session: Session, path: Path, body: QuickenImportRequest, token: ApiToken
 ) -> dict[str, Any]:
-    source = quicken_reader.read_register(path, standalone=True)
+    source = quicken_mac.read(path, standalone=True)
+    body = without_investments(body, source)
     options = service_request(body)
     result = quicken_import.commit(
         session,
@@ -710,6 +657,7 @@ def _commit(
     )
     quicken_investments.merge_override_report(result, result["investments"])
     quicken_investments.merge_balance_only(result, result["investments"])
+    quicken_investments.merge_new_transactions(result, result["investments"])
     session.commit()
     return result
 
@@ -739,13 +687,12 @@ async def preview(
     the ledger; needs read scope, and write because the file is uploaded to
     the server's disk. A file that cannot be read answers 422 with a `code`
     (`not_quicken`, `not_a_database`, `unsupported_schema`, `in_use`, `damaged`,
-    `too_large`: reading it went past the reader's memory or time limit) and
-    a message saying what to do; 503 with `unavailable` when the server could
-    not start the process that reads the file."""
+    `too_large`: reading it needed more memory than Purser allows) and a
+    message saying what to do."""
     body, path = await _receive(request, QuickenPreviewRequest)
     try:
         return QuickenPreviewResponse.model_validate(
-            await run_in_threadpool(_preview, session, path, body)
+            await run_in_threadpool(_preview, session, path, body, is_admin(token.scopes))
         )
     except quicken_mac.QuickenFileError as exc:
         raise _file_error(exc, path) from exc

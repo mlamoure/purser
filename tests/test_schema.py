@@ -25,7 +25,6 @@ EXPECTED_TABLES = {
     "postings",
     "matches",
     "holdings_snapshots",
-    "valuations",
     "events",
     "webhook_subscriptions",
     "audit_log",

@@ -12,16 +12,13 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 
 from purser import ledger
 from purser.admin.auth import ReadToken
 from purser.api.disclosure import Emits, disclose
-from purser.db import get_session
-
-DbSession = Annotated[Session, Depends(get_session)]
+from purser.db import DbSession
 
 router = APIRouter(prefix="/spending", tags=["spending"])
 

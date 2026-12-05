@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { Button, ErrorText, Input, Label } from "../../components/ui";
 import { api, errorDetail } from "../../lib/api";
+import { formatDate } from "../../lib/dates";
 import { useStepRunner } from "./useStepRunner";
 
 export type Discovered = components["schemas"]["DiscoveredOut"];
@@ -18,6 +19,9 @@ export type MapTarget = (
 ) & {
   /** Start the account from the bank's reported balance (decision 123). */
   starting_balance?: boolean;
+  /** Import only rows dated on or after this day (the account's feed start,
+   * decision 207). */
+  feed_start?: string;
 };
 
 /** The real (non-category) account types the ledger accepts, in the order a
@@ -145,7 +149,7 @@ export function MapFeedAccountForm({
     queryKey: ["accounts", "map-targets"],
     queryFn: async () => {
       const { data, error: err } = await api.GET("/accounts", {
-        params: { query: { include_hidden: true } },
+        params: { query: { include_hidden: true, include_proposed_feed_start: true } },
       });
       if (err) throw new Error(errorDetail(err));
       return data ?? [];
@@ -159,14 +163,24 @@ export function MapFeedAccountForm({
     if (!pathEdited) setPath(defaultPath(nextType, nextName, account.external_id));
   };
 
-  const targetType =
-    mode === "existing" ? candidates.find((a) => a.id === accountId)?.type : type;
+  const chosen = mode === "existing" ? candidates.find((a) => a.id === accountId) : undefined;
+  const targetType = mode === "existing" ? chosen?.type : type;
+  // Mapping onto an account that already has rows: Purser proposes importing
+  // from the day after its last posted row, since a new connection may name
+  // the bank account differently and bring that history in again (decision
+  // 207). An account whose own start date is already later keeps it.
+  const [feedStart, setFeedStart] = useState<{ accountId: string; value: string } | null>(null);
+  const proposedStart = chosen?.proposed_feed_start ?? null;
+  const startValue =
+    feedStart && feedStart.accountId === accountId ? feedStart.value : (proposedStart ?? "");
+  const startField = mode === "existing" && proposedStart !== null;
+  const fromDay = startField && startValue ? { feed_start: startValue } : {};
   const canStartFromBank = targetType !== undefined && STARTING_BALANCE_TYPES.has(targetType);
   const starting = canStartFromBank && startFromBank ? { starting_balance: true } : {};
 
   const target = (): MapTarget =>
     mode === "existing"
-      ? { account_id: accountId, ...starting }
+      ? { account_id: accountId, ...starting, ...fromDay }
       : {
           create: {
             name: name.trim() || bankName,
@@ -280,6 +294,29 @@ export function MapFeedAccountForm({
               </option>
             ))}
           </select>
+          {startField && (
+            <div className="space-y-1 pt-2">
+              <Label htmlFor={`${id}-feed-start`}>Import transactions from</Label>
+              <Input
+                id={`${id}-feed-start`}
+                type="date"
+                className="w-48"
+                value={startValue}
+                aria-describedby={`${id}-feed-start-help`}
+                onChange={(e) => setFeedStart({ accountId, value: e.target.value })}
+              />
+              <p id={`${id}-feed-start-help`} className="text-xs text-muted-foreground">
+                Proposed: {formatDate(proposedStart)}, the day after this account&apos;s last posted transaction.
+                A new connection can name the bank account differently, so an earlier day can bring the same
+                transactions in twice.
+              </p>
+            </div>
+          )}
+          {chosen?.feed_start && !startField && (
+            <p className="pt-2 text-xs text-muted-foreground">
+              Transactions import from {formatDate(chosen.feed_start)}, this account&apos;s own start date.
+            </p>
+          )}
         </div>
       )}
 

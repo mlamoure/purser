@@ -669,7 +669,6 @@ class TestAwards:
             withheld_quantity=Decimal("9"),
             fmv=Decimal("40"),
             token=None,
-            force_new_lot=True,
         )
         out = awards.record_vest(db_session, **kw)
         assert out.event_id is not None and out.net == 16
@@ -708,7 +707,9 @@ class TestAwards:
             ),
         )
         awards.commit_awards(db_session, capture, expect_hash=preview.plan_hash, token=None)
-        with pytest.raises(awards.VestConflict, match="possible_duplicate"):
+        # Unlinked, the vest's shares would be counted beside the captured
+        # lot's: more lots than shares (decision 191 leaves this to coverage).
+        with pytest.raises(service.LotRuleError, match="lots never hold more"):
             awards.record_vest(
                 db_session,
                 award="G-1",

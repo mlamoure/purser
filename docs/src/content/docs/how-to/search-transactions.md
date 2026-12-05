@@ -77,6 +77,7 @@ in quotes (`"paye:x"`) to search the text itself.
 | `date:2026-01..2026-03` | from the start of January to the end of March |
 | `status:pending` | one status, or several: `status:pending,posted` |
 | `is:needs-review` | rows that [need review](../../how-to/review-new-transactions/): a bank-sync row with no category, or a reconciliation adjustment |
+| `-is:needs-review` | every row that does not need review; `category:uncategorized -is:needs-review status:pending,posted` lists the [imported rows with no category](../../how-to/review-new-transactions/#imported-rows-with-no-category) |
 
 `amount:` compares the size of the amount, so it takes no minus sign; combine
 it with `is:debit` or `is:credit` for the direction. In a register (or with

@@ -1,13 +1,13 @@
 ---
 title: Reconcile an account
-description: Match an account to its statement balance, see what Purser posts and records, and how a reconciliation stays honest when history changes afterwards.
+description: Match an account to its statement balance on any date, see the one transaction Purser posts, and undo it by voiding that transaction.
 ---
 
 Reconciling tells Purser "the statement says this account held X at the end
-of this date". Purser compares X with its own balance for that date, posts one
-adjustment for any difference, and records the claim. From then on, every read
-of the account re-checks the claim, so a reconciled balance never goes stale
-silently.
+of this date". Purser compares X with its own balance for that date and posts
+one transaction for the difference, so the balance on that date matches the
+bank. That is all a reconciliation is: you can do it as of any date, as often
+as you like, and to take one back you void its transaction.
 
 A newly mapped bank account is a different case: it lacks only the balance
 from before its first transaction, which Purser sets by itself from the bank's
@@ -35,9 +35,11 @@ value on the date: the difference posts against the system account
 `equity.revaluation` as a change in value, not to the adjustments category
 (see [Track a house or other asset](../hand-valued-assets/)).
 
-A loan balance is a valuation. Record a valuation for a loan instead, with
-`POST /accounts/{id}/valuations` or the MCP tool `record_valuation` (see
-[Recording a valuation](../../explanation/balances/#recording-a-valuation)).
+A loan reconciles to the balance its lender states, entered as the statement
+prints it (the amount owed, positive). Like an asset's, the difference posts
+against `equity.revaluation`, not to the adjustments category, and needs no
+review (see [Loans](../../explanation/balances/#loans)). On a loan's page in the
+Purser UI, **Record balance** does the same.
 
 Reconciling a credit card checks what the card owed on the statement date;
 it does not change what you plan to pay. To make the upcoming card payment
@@ -81,7 +83,7 @@ that live difference. Available balance is a separate bank quantity, not the
 reconciliation target. See [Bank balance reads](../simplefin/#read-bank-balances-without-administration).
 
 `POST /accounts/{id}/reconcile` needs write scope. Start with a dry run. It
-runs the same computation, conflicts included, and writes nothing:
+runs the same computation and writes nothing:
 
 ```json
 {
@@ -105,27 +107,31 @@ runs the same computation, conflicts included, and writes nothing:
   "adjustment": "25.0000",
   "adjustment_tx_id": null,
   "category": "expenses.reconciliation_adjustments",
-  "reconciled_through": "2026-09-30",
-  "created": false,
+  "balance_today": "1310.0000",
+  "last_reconciled_on": "2026-09-30",
   "dry_run": true
 }
 ```
 
-`ledger_balance` is Purser's balance on that date before any adjustment, and
-`adjustment` is what it will post. If the adjustment is not what you expect,
-look for a missing or duplicated transaction before you commit. Then send the
-same body without `dry_run`. The answer is the same, with `created: true` and
-the new ids.
+`ledger_balance` is Purser's balance on that date before the adjustment, and
+`adjustment` is what it will post. `balance_today` is the account's balance
+today with the adjustment, in the same basis. If the adjustment is not what
+you expect, look for a missing or duplicated transaction before you commit.
+Then send the same body without `dry_run`. The answer is the same, with the
+new ids.
 
-`as_of` is the statement date, today (in the household time zone, UTC by default) or earlier. A future date is
-rejected.
+`as_of` is the statement date, today (in the household time zone, UTC by
+default) or earlier. A future date is rejected, and so is a closed account;
+nothing else is.
 
 ## What Purser records
 
 - **One adjustment, when needed.** A difference becomes one ordinary posted
   transaction dated on the statement date, in the category
   `expenses.reconciliation_adjustments`, with the payee "Balance
-  reconciliation". It
+  reconciliation". Its description names the bank's figure and the date, as
+  the statement shows it ("Reconciled to 425.00 on 2026-09-30" for a card
+  owing 425.00), with your note beside it. It
   [needs review](../../how-to/review-new-transactions/#reconciliation-adjustments),
   so you see every adjustment, including one an agent made: if you find what
   it was, recategorize or split it like any other transaction; if it is right
@@ -136,63 +142,88 @@ rejected.
   spending or income**: no spending total or budget counts it, and reports
   show it on its own line (see
   [Categories](../../explanation/categories/#balance-adjustments)).
-- **A clean reconcile too.** When the ledger already matches, nothing is
-  posted, and the reconciliation is still recorded with an adjustment of 0.
-- **The marker.** The account's `reconciled_through` moves to the statement
-  date.
+- **A reconcile that already matches too.** When the register already matches,
+  nothing is posted, and the reconciliation is still recorded with an
+  adjustment of 0.
+- **Last reconciled.** The account's `last_reconciled_on` (on
+  `GET /accounts/{id}`, the accounts list and the agent tool `list_accounts`)
+  is the newest date among its reconciliations that still stand. Voiding a
+  reconciliation's adjustment takes it out, so that date moves back. It is
+  information only: nothing is refused or checked because of it.
 - **An audit row and an event.** Every reconciliation writes an audit row and
   emits [`account.reconciled`](../../reference/events-webhooks/).
+
+## Reconcile oldest first
+
+An adjustment dated on the statement date moves the balance of every later
+day too. Reconciling statements in date order therefore posts each difference
+once. Reconciling an earlier date after a later one moves the later date off
+by the earlier adjustment.
+
+For example, you reconcile December 31 to 1260.00, which posts 10.00, and then
+November 30 to 760.00, which posts another 10.00. December 31 now reads
+1270.00, and so does today. The answer's `balance_today` shows this at once.
+Reconciling December 31 again posts -10.00 and puts it right, but the cleaner
+order is November first, then December.
+
+The same holds for a house's values or a loan's balances: enter a history of
+them oldest first.
 
 ## When history changes later
 
 A transaction dated on or before a reconciled date can still arrive or change
 after you reconcile: a late import, an edit or correction, or a pending hold
-that disappears. Purser does not rewrite the reconciliation when that happens.
-It re-checks the claim every time you read it:
+that disappears. Purser does not re-check or rewrite the reconciliation when
+that happens: the register is what it is told, and a bank-fed account's
+[balance check](../simplefin/) shows today's difference from the bank.
 
-- `GET /accounts/{id}` (and the accounts list) carries `reconciliation`, the
-  latest reconciliation with `ledger_balance` (the balance on that date now),
-  `difference` (ledger balance minus target) and `in_balance`. The `component`
-  identifies cash-only brokerage claims. A changing share price cannot move a
-  cash reconciliation; a backdated cash transaction can.
-- `GET /accounts/{id}/reconciliations` lists every reconciliation, newest
-  first, each re-checked the same way.
-- The agent tool `list_accounts` carries the same check for each reconciled
-  account.
+For example, you reconcile September 30 to 1250.00, which posts 25.00 for a
+deposit the register lacked, and then that 25.00 deposit, dated September 29,
+imports late. September 30 now reads 1275.00. The adjustment was standing in
+for the deposit: void it like any entry (`POST /transactions/{id}/void`, MCP
+`void_transaction`), and September 30 reads 1250.00 again. Or reconcile
+September 30 again: it posts -25.00, and the two adjustments net to nothing.
+Voiding keeps the history cleaner.
 
-For example, you reconcile September 30 to 1250.00, and then a 10.00 deposit
-dated September 29 imports late. The reconciliation now reads
-`"in_balance": false`, `"difference": "10.0000"`.
+### Undo a reconciliation
 
-To resolve it, find the change. If it was entered by mistake, correct it, and
-the reconciliation reads `in_balance` again. If it is real, the adjustment
-posted at the time was probably standing in for it. Reconcile the next
-statement: its adjustment nets the difference out, and the older
-reconciliation stays visible as out of balance.
+To take a reconciliation back, void its adjustment (reason `other`, with a
+note). The balance on its date moves back by the adjustment, and the
+reconciliation no longer counts for `last_reconciled_on`. Restore undoes the
+void. Reconciling the same date again afterwards posts whatever difference
+remains. A reconciliation that posted nothing has nothing to undo.
+
+A house's or a loan's adjustment is a change in its value: undo it with
+**Undo** (`reverse_value_change`) instead; void refuses it.
 
 ### Undo an adjustment you made for a duplicate
 
 If you reconciled while a duplicate bank row was in the ledger, the
 adjustment absorbed it. Void the duplicate itself (see
 [Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
-The void answers `reconciliation_affected: true` when the row is dated in the
-reconciled period, and the reconciliation then reads out of balance by the
-duplicate's amount. Reconcile again to the same statement: the new
-adjustment takes the old one back, and the ledger says what happened. An
-adjustment itself is never voided.
+The balance on the statement date then moves by the duplicate's amount: void
+the adjustment too, and both are gone.
 
-## Retries and conflicts
+## Reconcile the same date again
 
-Retrying is safe. The same date, balance and basis returns the recorded result
-with `created: false` while the ledger still matches. Once the ledger has moved,
-the retry fails with 409 instead of looking like a success. The response body
-`detail` says why:
+Nothing stops a second reconcile of a date. It posts whatever difference
+remains between the figure and the register on that date:
 
-| `detail.code` | Meaning |
-| --- | --- |
-| `reconciliation_moved` | This reconciliation is recorded, but the balance on that date has changed since. `detail.difference` is the ledger balance minus the target. |
-| `reconciliation_conflict` | A different balance or basis is already recorded for that date. Each account has at most one reconciliation per date. |
-| `reconciliation_out_of_order` | The date is before the account's latest reconciliation. Reconcile that date or a later one. |
+- **A retry of the same figure** (an agent's retry after a timeout, say)
+  posts nothing: `adjustment` is 0 and `adjustment_tx_id` is null. The first
+  call's adjustment stands.
+- **A different figure** (you mistyped the first one) posts the difference
+  from the first. Both adjustments then need review. Voiding the wrong one
+  and reconciling again leaves one adjustment for the true difference.
+- **The other basis** on the same date posts the pending rows' amount, as you
+  told it to.
+
+A reconcile dated before a bank-fed account's
+[starting balance](../starting-balance/) is absorbed by the starting balance
+at the next sync: the starting balance gives way to rows older than the
+account's first feed transaction, and an adjustment there is one of them, so
+the date reads as before. The adjustment stays, and stays in review until you
+void it.
 
 ## For agents
 
@@ -210,25 +241,22 @@ The MCP tool `reconcile_account` takes the same inputs and needs write scope.
 
 Do a dry run first, read `adjustment` back to the user, and commit only when
 they agree. Never flip a card statement's sign yourself. Purser does that.
+When backfilling several statements, go oldest first.
 
-A loan statement is not reconciled. Record its figure with the MCP
-tool `record_valuation` (write scope), entered as printed, with
-`convention` set to `statement`:
+A loan statement reconciles the same way, its amount owed entered as printed
+(positive); Purser posts the difference against `equity.revaluation`:
 
 ```json
 {
   "account": "liabilities.mortgage",
   "as_of": "2026-09-30",
-  "value": "250000.00",
-  "convention": "statement"
+  "statement_balance": "250000.00"
 }
 ```
 
-Purser stores `-250000.0000`, the ledger sign of an amount owed, and reports it
-as the loan's balance from then on. Without `convention`, `value` is read in
-the ledger's sign, so a positive figure on a loan is refused rather than
-recorded as an asset. Here too, never flip the sign yourself.
+The loan's register then reads `-250000.0000` on that date, the ledger sign
+of an amount owed. Here too, never flip the sign yourself.
 
 The design and its trade-offs are in
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-section 3.7 and decision 61.
+section 3.7 and decisions 61 and 215.

@@ -21,7 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text
 
 from tests import quicken_investment_store as store
 from tests.conftest import today
@@ -292,6 +292,7 @@ def test_payee_memory_never_learns_the_balance_category(seeded: TestClient, engi
     from purser import categorize
     from purser.db import get_sessionmaker
     from purser.feed.importer import UNCATEGORIZED_EXPENSE, category_for_new_row
+    from purser.models import Account
 
     lender = (
         "!Account\nNMortgage One\nTOth L\n^\n!Type:Oth L\n"
@@ -299,8 +300,11 @@ def test_payee_memory_never_learns_the_balance_category(seeded: TestClient, engi
         "D9/1'23\nT498,000.00\nPExample Loan Servicer\nLAdjustment\n^\n"
     )
     _ok(seeded.post("/import/qif", json=_body(lender, balance_only_categories=["Adjustment"])))
+    # The fee is on the loan, where the adjustment lines are: memory is kept
+    # per account and direction (#1134), so only there is the exclusion read.
     later = (
-        "!Account\nNChecking\nTBank\n^\n!Type:Bank\nD10/5'23\nT-75.00\nPExample Loan Servicer\n^\n"
+        "!Account\nNMortgage One\nTOth L\n^\n!Type:Oth L\n"
+        "D10/5'23\nT-75.00\nPExample Loan Servicer\n^\n"
     )
     _ok(seeded.post("/import/qif", json=_body(later)))
     with engine.connect() as conn:
@@ -313,8 +317,13 @@ def test_payee_memory_never_learns_the_balance_category(seeded: TestClient, engi
         ).scalar_one()
     assert where == UNCATEGORIZED_EXPENSE
     with get_sessionmaker()() as session:
+        # Asked on the loan, for money going out: where the adjustment lines
+        # are (#1134 keys memory by account and direction).
+        mortgage = session.execute(
+            select(Account).where(Account.path == "liabilities.mortgage")
+        ).scalar_one()
         category, from_memory = category_for_new_row(
-            session, payee_name="Example Loan Servicer", income=False
+            session, payee_name="Example Loan Servicer", account=mortgage, income=False
         )
         assert (category.path, from_memory) == (UNCATEGORIZED_EXPENSE, False)
         offer = categorize._load_offer(session)

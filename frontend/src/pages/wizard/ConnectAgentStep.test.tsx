@@ -1,12 +1,16 @@
 import { screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
+import { networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { ConnectAgentStep } from "./ConnectAgentStep";
 
 describe("ConnectAgentStep", () => {
   it("mints a read + write token under the chosen name and shows it once", async () => {
-    mockApi({ "POST /tokens": ok({ token: "synthetic-agent-token" }, 201) });
+    mockApi({
+      "POST /tokens": ok({ token: "synthetic-agent-token" }, 201),
+      "GET /config/network": ok(networkOut()),
+    });
     const onExit = vi.fn();
     const { user } = renderWithProviders(<ConnectAgentStep onExit={onExit} />);
 
@@ -25,6 +29,14 @@ describe("ConnectAgentStep", () => {
 
     expect(onExit).toHaveBeenCalledOnce();
     expect(screen.queryByText("synthetic-agent-token")).not.toBeInTheDocument();
+  });
+
+  it("names where tokens are managed as the UI names it (#1000)", () => {
+    renderWithProviders(<ConnectAgentStep onExit={vi.fn()} />);
+
+    expect(
+      screen.getByText(/from Settings, under Agents & API, on the\s+Tokens tab\./),
+    ).toBeInTheDocument();
   });
 
   it("can be skipped without minting a token", async () => {

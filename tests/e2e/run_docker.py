@@ -263,6 +263,7 @@ def main() -> int:
                     "-m",
                     "pytest",
                     "tests/e2e/test_onboarding.py",
+                    "tests/e2e/test_import_page.py",
                     "-q",
                     "--tb=short",
                 ],

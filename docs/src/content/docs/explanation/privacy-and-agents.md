@@ -175,7 +175,9 @@ Purser's tests keep it in step with what the prompts contain.
 By itself Purser sends only transactions that have no category, at most a
 daily limit of them (200 unless you change it), newest first, and each one
 once per model. A transaction that already has a category is sent only when
-you, or an agent acting for you, ask for it. See
+you, or an agent acting for you, ask for it. An agent's asks, made with an
+API token, count toward the same daily limit, dry runs included, and each
+transaction it sends is recorded in the audit log. See
 [How many transactions are sent](../../how-to/local-model/#how-many-transactions-are-sent).
 
 Where it goes depends on the provider you choose:

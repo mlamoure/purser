@@ -275,7 +275,6 @@ class VoidOutcome:
     prior_status: str
     reason: str | None
     duplicate_of: uuid.UUID | None
-    reconciliation_affected: bool
     dry_run: bool
 
 
@@ -408,7 +407,6 @@ def _posted_refusal(session: Session, tx: Transaction) -> str | None:
     from purser import ledger, transfers
     from purser.feed import trueup
     from purser.holdings import cash as trade_cash
-    from purser.models import AccountReconciliation
 
     if transfers.is_transfer(tx):
         return (
@@ -439,8 +437,6 @@ def _posted_refusal(session: Session, tx: Transaction) -> str | None:
             "this row is marked as a securities trade: change it back to a category first "
             "(update_transaction with category, or PATCH /transactions/{id}), then void it"
         )
-    if ledger.is_opening_cash(tx.postings):
-        return ledger.OPENING_CASH_REFUSAL
     if ledger.is_starting_balance(tx.postings):
         return (
             "this row is the account's starting balance, which Purser derives from the bank's "
@@ -449,23 +445,14 @@ def _posted_refusal(session: Session, tx: Transaction) -> str | None:
         )
     if ledger.is_value_change(tx.postings):
         return (
-            "this row is a change in an asset's value; reverse it (reverse_value_change, or "
-            "POST /value-changes/{id}/reverse)"
+            "this row is a change in an asset's value or a loan's balance; reverse it "
+            "(reverse_value_change, or POST /value-changes/{id}/reverse)"
         )
     if ledger.has_system_leg(tx.postings):
         return "this row is one of Purser's own entries, not a bank row; it is not voided"
-    from purser import lineage
-
-    chain = [tx.id, *lineage.correction_ancestry(session, [tx.id])[tx.id]]
-    adjustment = session.execute(
-        select(AccountReconciliation.id).where(AccountReconciliation.adjustment_tx_id.in_(chain))
-    ).first()
-    if adjustment is not None:
-        return (
-            "this row is the difference a reconcile posted, not a bank row: fix the rows it "
-            "stood for (void the duplicate itself), then reconcile again to the same "
-            "statement, and the new adjustment takes it back; or accept it, or recategorize it"
-        )
+    # A reconciliation's adjustment is an entry like any other (#914,
+    # decision 198): voided and restored the same way. Voiding it is how a
+    # reconciliation is taken back (decision 215).
     real = _real_legs(tx)
     if len(tx.postings) != 2 or len(real) != 1:
         return "only a row with one real leg and one category leg can be voided"
@@ -508,29 +495,6 @@ def _bank_hash(session: Session, tx: Transaction) -> str | None:
         .where(Transaction.id.in_(earlier), Transaction.content_hash.is_not(None))
         .limit(1)
     ).scalar_one_or_none()
-
-
-def _reconciliation_affected(session: Session, tx: Transaction) -> bool:
-    """Whether the row is dated on or before an account's reconciled-through
-    day: the void makes that claim read stale, as any backdated correction
-    does (decision 61), and the answer says so."""
-    from purser.feed import opening_cash
-
-    for leg in _real_legs(tx):
-        through = leg.account.reconciled_through
-        if through is None:
-            continue
-        absorbed = opening_cash.absorbs(session, leg.account_id, tx.date)
-        if absorbed is not None:
-            # A brokerage account's opening cash (#688 slice 2) takes the
-            # row's amount back, dated at its own entry: the balance moves
-            # only on the days from that entry up to the day before the row.
-            if absorbed <= through < tx.date:
-                return True
-            continue
-        if tx.date <= through:
-            return True
-    return False
 
 
 def _reseat(session: Session, account_ids: Collection[uuid.UUID]) -> None:
@@ -617,7 +581,6 @@ def void(
             prior_status=core.Status.EXPECTED.value,
             reason=None,
             duplicate_of=None,
-            reconciliation_affected=False,
             dry_run=dry_run,
         )
     _refuse_voided(session, tx)
@@ -639,6 +602,13 @@ def void(
     from purser.ledger.accounts import _assert_accounts_open
 
     _assert_accounts_open(session, accounts)
+    # A merged split or a merge's record row is never voided by hand (#1042
+    # A8): unmerge first.
+    from purser import merges
+
+    held = merges.refusal_for(session, tx, "a void")
+    if held is not None:
+        raise LedgerError(held)
     posted = tx.status == core.Status.POSTED.value
     if posted:
         corrected = session.execute(
@@ -686,7 +656,6 @@ def void(
             f"{named.id}); voiding this one too would leave neither counted. Restore "
             "that void first if this is the row that should not count"
         )
-    affected = _reconciliation_affected(session, tx)
     prior = tx.status
     leg = _own_leg(tx)
     counted = None
@@ -709,7 +678,6 @@ def void(
             prior_status=prior,
             reason=reason,
             duplicate_of=duplicate_of,
-            reconciliation_affected=affected,
             dry_run=True,
         )
     bank_row = _bank_row(session, tx)
@@ -751,7 +719,6 @@ def void(
             "reason": reason,
             "duplicate_of": str(duplicate_of) if duplicate_of else None,
             "note": note,
-            "reconciliation_affected": affected,
         },
     )
     if counted is not None:
@@ -772,7 +739,6 @@ def void(
         prior_status=prior,
         reason=reason,
         duplicate_of=duplicate_of,
-        reconciliation_affected=affected,
         dry_run=False,
     )
 

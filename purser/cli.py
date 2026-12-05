@@ -1,8 +1,10 @@
 """Role commands: one image, multiple roles (serve / worker / migrate)."""
 
+import ctypes
+import sys
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 import uvicorn
@@ -85,7 +87,12 @@ def _require_settings() -> None:
 
 
 def _require_encryption_key() -> None:
-    """Every role fails fast, pre-bind, without a usable key (issue #93)."""
+    """Every role fails fast, pre-bind, without a usable key (issue #93).
+    A process that holds the key is not dumpable (``PR_SET_DUMPABLE`` 0): the
+    kernel writes no core file of it, whatever the host's core handler, and
+    other processes of its user cannot read its memory or environment."""
+    if sys.platform.startswith("linux"):
+        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
     _require_settings()
     try:
         crypto.ensure_key()
@@ -134,18 +141,7 @@ def _record_env_timezone(connection: Connection) -> None:
     )
 
 
-def run_migrations(database_url: str | None = None) -> None:
-    """Upgrade the database to head under the migration lock, then check the
-    encryption canary. ``database_url`` defaults to PURSER_DATABASE_URL.
-
-    The lock and the upgrade share one connection: it is handed to
-    migrations/env.py via ``cfg.attributes``, so the lock is held by the very
-    session that runs every revision (env.py runs them all in one transaction)
-    and is released in ``finally`` only after that transaction has committed
-    or rolled back. NullPool makes closing the connection end the session, so
-    the lock can never linger in a connection pool.
-    """
-    from alembic import command
+def _alembic_config() -> Any:
     from alembic.config import Config
 
     # Repo layout first; fall back to the copy packaged into the wheel so
@@ -161,7 +157,34 @@ def run_migrations(database_url: str | None = None) -> None:
             migrations = packaged / "migrations"
     cfg = Config(str(ini))
     cfg.set_main_option("script_location", str(migrations))
+    return cfg
 
+
+def upgrade_in_transaction(connection: Any) -> None:
+    """Every migration to head on ``connection`` inside its open transaction,
+    which the caller rolls back: ``purser merges preflight`` on a database
+    not yet upgraded (Postgres DDL is transactional)."""
+    from alembic import command
+
+    cfg = _alembic_config()
+    cfg.attributes["connection"] = connection
+    command.upgrade(cfg, "head")
+
+
+def run_migrations(database_url: str | None = None) -> None:
+    """Upgrade the database to head under the migration lock, then check the
+    encryption canary. ``database_url`` defaults to PURSER_DATABASE_URL.
+
+    The lock and the upgrade share one connection: it is handed to
+    migrations/env.py via ``cfg.attributes``, so the lock is held by the very
+    session that runs every revision (env.py runs them all in one transaction)
+    and is released in ``finally`` only after that transaction has committed
+    or rolled back. NullPool makes closing the connection end the session, so
+    the lock can never linger in a connection pool.
+    """
+    from alembic import command
+
+    cfg = _alembic_config()
     engine = create_engine(
         database_url or get_settings().database_url, poolclass=NullPool, hide_parameters=True
     )
@@ -196,6 +219,16 @@ def _run_migrations_checked() -> None:
         raise typer.Exit(1) from exc
 
 
+def _convert_split_backing() -> None:
+    """Split lines still backed the old way become merges (#1042, A9): after
+    the migrations, before serving, so nothing reads them half-converted.
+    Never stops the start: a failure leaves the lines as they were (logged;
+    Needs attention lists them; the daily pass retries)."""
+    from purser import merges
+
+    merges.convert_pending()
+
+
 @app.command()
 def keygen() -> None:
     """Print a fresh Fernet key for PURSER_ENCRYPTION_KEY (or its key file)."""
@@ -213,29 +246,15 @@ def migrate() -> None:
     log.info("migrations applied")
 
 
-def _close_proc_entry() -> None:
-    """Close this process's ``/proc`` entry (its environment holds the
-    encryption key and the database URL) to other processes of the same
-    user, such as a Quicken reader's child (#878), from the start: not only
-    once this process has read a file itself."""
-    from purser import quicken_reader
-
-    if not quicken_reader.not_dumpable():
-        log.warning(
-            "process environment stays readable by other processes of this user",
-            reason="prctl(PR_SET_DUMPABLE, 0) failed or is not available",
-        )
-
-
 @app.command()
 def serve() -> None:
     """Run migrations, then serve the API with the in-process scheduler."""
     _require_encryption_key()
     settings = get_settings()
     configure_logging(settings.log_level)
-    _close_proc_entry()
     _run_migrations_checked()
     log.info("migrations applied")
+    _convert_split_backing()
     # First-run setup needs the code this prints (issue #657, decision 157):
     # one log line, at every start, until the first administrator exists.
     from purser.admin import setup_code
@@ -243,7 +262,11 @@ def serve() -> None:
     setup_code.announce()
 
     scheduler = None
-    if not settings.disable_scheduler:
+    if settings.inert:
+        # A copy started inert (#813, decision 200): no job runs, and every
+        # outbound call refuses (purser.inert). The web app and API serve.
+        log.warning("purser started inert: no scheduler, no outbound calls")
+    elif not settings.disable_scheduler:
         from purser.scheduler import build_scheduler
 
         scheduler = build_scheduler()
@@ -320,9 +343,18 @@ def worker() -> None:
     _require_encryption_key()
     settings = get_settings()
     configure_logging(settings.log_level)
-    _close_proc_entry()
     _run_migrations_checked()
+    _convert_split_backing()
 
+    if settings.inert:
+        # A copy started inert (#813, decision 200) runs no job. The worker
+        # stays up idle: an exit would restart-loop under compose's restart.
+        log.warning("purser worker started inert: no jobs run")
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            return
     from purser.scheduler import build_scheduler
 
     scheduler = build_scheduler()
@@ -385,8 +417,11 @@ def import_quicken(
         typer.Option(
             "--request",
             help="A JSON file with the import options, the same as the REST request: "
-            "account_map, category_map, category_overrides, account_options, "
-            "uncleared_older_than, close_closed.",
+            "account_map, category_map, category_overrides, balance_only_categories, "
+            "account_options, uncleared_older_than, close_closed, and investments "
+            "(security_map, account_options, price_dates, replace_closes, skip_providers), "
+            "with which the same run also "
+            "records what the investment accounts held.",
         ),
     ] = None,
     write_request: Annotated[
@@ -398,7 +433,10 @@ def import_quicken(
         ),
     ] = None,
     apply: Annotated[
-        bool, typer.Option("--apply", help="Import (default is a dry run that writes nothing).")
+        bool,
+        typer.Option(
+            "--apply", help="Import (default is a dry run that writes nothing). Needs --request."
+        ),
     ] = False,
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the full preview or result as JSON.")
@@ -409,10 +447,16 @@ def import_quicken(
     Reads the file directly (read-only): every account, open or closed, its
     register rows, split lines, categories and exact transfer links. A dry
     run by default: it prints each account with what would be imported and
-    the file's balance at each year end, and changes nothing. With --request
-    and --apply it imports through the same pipeline as the QIF and CSV
-    imports (content-hash idempotent: a second run creates nothing), then
-    prints the ledger's balance beside the file's.
+    the file's balance at each year end, and changes nothing; with
+    `investments` in the request it also prints the investment accounts'
+    part. --apply needs --request: it imports through the same pipeline as
+    the QIF and CSV imports (content-hash idempotent: a second run creates
+    nothing), then prints the ledger's balance beside the file's.
+
+    What the reader met that deserves a look (rows it could not read, an
+    unknown account type) is printed as `warning:` lines. A file it cannot
+    read (locked, encrypted, not a Quicken data file) stops with one
+    `error:` line saying what to do.
 
     Quit Quicken first, or copy the .quicken file while Quicken is closed.
     An operator command: it needs the database and the encryption key, not a
@@ -422,7 +466,6 @@ def import_quicken(
     """
     _require_encryption_key()
     configure_logging(get_settings().log_level)
-    _close_proc_entry()
     _run_migrations_checked()
 
     from purser.admin.quicken import run_import
@@ -571,6 +614,38 @@ def replay_archive(
     run_replay(connection_id, since=date_type.fromisoformat(since) if since else None, execute=yes)
 
 
+merges_app = typer.Typer(
+    help="Split entries settled by bank rows (#1042): the upgrade's conversion of split backing.",
+    pretty_exceptions_show_locals=False,
+)
+app.add_typer(merges_app, name="merges")
+
+
+@merges_app.command("preflight")
+def merges_preflight() -> None:
+    """Report what the upgrade to merges does to this database's backed split
+    lines, before upgrading: run it with the new image against the database
+    as it is. It converts for real inside a transaction and rolls it back,
+    so the counts are exactly what the upgrade will do; lines it cannot
+    convert are listed as kept, with the reason (closed_account,
+    backing_changed, error). On an upgraded database it reports the lines
+    still in the old model. Changes nothing; never migrates. Retired with the
+    conversion in the release after the one that ships merges (decision 221)."""
+    _require_encryption_key()
+    configure_logging(get_settings().log_level)
+    import json
+
+    from purser import merges
+    from purser.db import get_sessionmaker
+
+    with get_sessionmaker()() as session:
+        try:
+            report = merges.preflight(session, upgrade=upgrade_in_transaction)
+        finally:
+            session.rollback()
+    typer.echo(json.dumps(report, indent=2, default=str))
+
+
 @admin_app.command("purge-retired-rows")
 def purge_retired_rows(
     ref: Annotated[
@@ -637,7 +712,7 @@ def purge_retired_rows(
     or an agent entered. Without --batch or --row, lists the batches. The dry
     run prints the rows that go (every one with --full), every outside row that
     comes back, every transfer that absorbed a selected row, each
-    account's balance change, starting balance and reconciliations after, and
+    account's balance change, starting balance and bank comparison after, and
     what it refuses; --apply hard-deletes exactly that, audited. Manual imports
     are batches too — name only the batch you mean.
     """
@@ -655,86 +730,6 @@ def purge_retired_rows(
         execute=apply,
         include_corrections=include_corrections,
         all_accounts=all_accounts,
-        full=full,
-    )
-
-
-@admin_app.command("withdraw-reconciliation")
-def withdraw_reconciliation(
-    ref: Annotated[str, typer.Argument(help="Account path or UUID.")],
-    as_of: Annotated[
-        str | None,
-        typer.Option(
-            "--as-of", help="The reconciliation's date (ISO). Omit to list the account's."
-        ),
-    ] = None,
-    include_later: Annotated[
-        bool,
-        typer.Option("--include-later", help="Withdraw every later reconciliation too."),
-    ] = False,
-    keep_later: Annotated[
-        bool,
-        typer.Option(
-            "--keep-later",
-            help="Leave later reconciliations in place; they then read out of balance.",
-        ),
-    ] = False,
-    include_reviewed: Annotated[
-        bool,
-        typer.Option(
-            "--include-reviewed",
-            help="Withdraw even an adjustment a person accepted or explained.",
-        ),
-    ] = False,
-    unlink: Annotated[
-        bool,
-        typer.Option(
-            "--unlink",
-            help="Undo links from the adjustment's lineage to rows outside it instead of refusing.",
-        ),
-    ] = False,
-    full: Annotated[
-        bool,
-        typer.Option(
-            "--full",
-            help="List every row of each list in the report instead of the first 10.",
-        ),
-    ] = False,
-    apply: Annotated[
-        bool,
-        typer.Option("--apply", "--yes", help="Execute (default is a dry run)."),
-    ] = False,
-) -> None:
-    """Withdraw a reconciliation: delete its adjustment (with its lineage) and its claim.
-
-    For a reconciliation whose adjustment plugged history that has since been
-    imported (issue #847). Refused while later reconciliations build on it or
-    a person accepted or explained the adjustment, unless asked explicitly.
-    Dry run by default; audited.
-    """
-    if include_later and keep_later:
-        typer.echo("error: --include-later and --keep-later exclude each other", err=True)
-        raise typer.Exit(2)
-    _require_encryption_key()
-    configure_logging(get_settings().log_level)
-    _run_migrations_checked()
-
-    from datetime import date as date_type
-
-    from purser.admin.reconciliation_withdraw import run_withdraw
-
-    try:
-        on = date_type.fromisoformat(as_of) if as_of else None
-    except ValueError as exc:
-        typer.echo(f"error: {as_of!r} is not an ISO date", err=True)
-        raise typer.Exit(2) from exc
-    run_withdraw(
-        ref,
-        as_of=on,
-        later="include" if include_later else "keep" if keep_later else "refuse",
-        include_reviewed=include_reviewed,
-        unlink=unlink,
-        execute=apply,
         full=full,
     )
 
@@ -757,51 +752,6 @@ def rotate_key() -> None:
     from purser.admin.rotate_key import run_rotate
 
     run_rotate()
-
-
-@admin_app.command("rotate-plaid-tokens", hidden=True)  # Plaid is not released (#1030)
-def rotate_plaid_tokens() -> None:
-    """Have Plaid issue a new access token for every Plaid link (#688).
-
-    For use after a suspected leak of the database or its backups: Plaid's
-    `/item/access_token/invalidate` returns a new token and the old one
-    stops working at once. Each link is rotated and committed on its own and
-    audited as `connection.rotate_token`; a link Plaid refuses is reported
-    and left as it was. Needs the Plaid keys stored in Settings. Prints only
-    institution names and outcomes, never a token.
-    """
-    from purser.api.plaid import UNAVAILABLE
-
-    if not get_settings().plaid_enabled:  # Plaid is not released (#1030)
-        typer.echo(UNAVAILABLE, err=True)
-        raise typer.Exit(1)
-    _require_encryption_key()
-    configure_logging(get_settings().log_level)
-    _run_migrations_checked()
-
-    from purser.db import get_sessionmaker
-    from purser.feed import plaid_link
-
-    failed = 0
-    with get_sessionmaker()() as session:
-        items = plaid_link.active_items(session)
-        if not items:
-            typer.echo("No Plaid links to rotate.")
-            return
-        for item in items:
-            label = item.institution_name or str(item.connection_id)
-            try:
-                plaid_link.rotate_token(
-                    session, connection_id=item.connection_id, actor_token_id=None
-                )
-                session.commit()
-                typer.echo(f"rotated: {label}")
-            except plaid_link.PlaidLinkError as exc:
-                session.rollback()
-                failed += 1
-                typer.echo(f"not rotated: {label}: {exc}", err=True)
-    if failed:
-        raise typer.Exit(1)
 
 
 if __name__ == "__main__":

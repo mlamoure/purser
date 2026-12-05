@@ -21,8 +21,11 @@ event all read it.
 
 **Settled.** When a flat hand entry settles against a bank row, the bank row
 takes the entry's category (``take_entry_category``, decision 177): the person
-named this very transaction. A category a person or an agent already chose on
-the bank row stays.
+named this very transaction. A schedule's flat occurrence passes its category
+the same way (decision 189): the schedule is their standing instruction. A
+category a person or an agent already chose on the bank row stays. Undoing
+the match gives the bank row back the category it had before
+(``restore_entry_category``), unless a person changed it since.
 
 **Transfers.** ``refuse_one_sided_transfer`` keeps out the expected transfer
 that would lose a side: with a bank feed on one account only, the matcher
@@ -68,9 +71,23 @@ SOURCE_HAND_ENTRY = "hand_entry"
 # person's (or an agent's) choice, tagged "manual" like a hand entry's (#981).
 SOURCE_PERSON = "person"
 
+# The provenance ``source`` the bank row's category carries once a schedule's
+# occurrence gave it (#1079, decision 189): the schedule is the person's (or
+# their agent's) standing instruction for every occurrence.
+SOURCE_SCHEDULE = "schedule"
+
 # The categorize sources that are a person's (or an agent's) decision rather
 # than automation's: apply-history and the carry-over leave them alone.
-PERSON_SOURCES = (SOURCE_HAND_ENTRY, SOURCE_PERSON)
+PERSON_SOURCES = (SOURCE_HAND_ENTRY, SOURCE_PERSON, SOURCE_SCHEDULE)
+
+# The sources a settled entry gives (rather than a person's own choice on the
+# row): undoing the match takes them back (decision 189).
+ENTRY_SOURCES = (SOURCE_HAND_ENTRY, SOURCE_SCHEDULE)
+
+# The source recorded when an undone match gives back a category no writer
+# recorded a source for (the uncategorized placeholder, a row's category from
+# before provenance was kept): automation's, so no "manual" tag.
+SOURCE_MATCH_UNDONE = "match_undone"
 
 
 def entered_by_hand(tx: Transaction) -> bool:
@@ -181,7 +198,7 @@ def refuse_one_sided_transfer(
 # ---------------------------------------------------------------------------
 
 
-def _flat_category(tx: Transaction) -> tuple[Posting, Posting] | None:
+def flat_category(tx: Transaction) -> tuple[Posting, Posting] | None:
     """(real leg, category leg) of a flat row: one real leg, one category
     leg that is no system account, not a split; None for any other shape."""
     from purser.ledger.accounts import is_system_account
@@ -210,8 +227,9 @@ def category_chosen_by_person(session: Session, row: Transaction) -> bool:
     is a hand entry or a person (``PERSON_SOURCES``); a person's
     ``transaction.update`` of the pending row in place, or a person's
     correction (``transaction.correct``) whose replacement is this row,
-    counts when it changed the category leg — a description edit does not,
-    and the walk goes on to the row the correction replaced. With no record
+    counts when it changed the category leg. An explicit category selection
+    on a pending row also counts when the posting already had that category.
+    A description edit alone walks on to the earlier choice. With no record
     left (the audit retention pruned it) a row an automated writer made
     (origin ``rule``) is automation and any other row keeps its category:
     changing a person's choice is the one wrong answer."""
@@ -225,7 +243,7 @@ def _category_choice(session: Session, row: Transaction) -> tuple[str | None, Au
     None (automation, or no category) — and the deciding audit entry."""
     from purser.categorize import UNCATEGORIZED_PATHS
 
-    legs = _flat_category(row)
+    legs = flat_category(row)
     if legs is None or legs[1].account.path in UNCATEGORIZED_PATHS:
         return None, None
     current: uuid.UUID | None = row.id
@@ -256,7 +274,9 @@ def _category_choice(session: Session, row: Transaction) -> tuple[str | None, Au
             if entry.action == "transaction.categorize":
                 source = after.get("source")
                 return (str(source), entry) if source in PERSON_SOURCES else (None, entry)
-            if _posting_accounts(change.get("before")) != _posting_accounts(after):
+            if after.get("source") == SOURCE_PERSON or _posting_accounts(
+                change.get("before")
+            ) != _posting_accounts(after):
                 return SOURCE_PERSON, entry
             if entry.action == "transaction.correct" and replaced is None:
                 # The person's correction kept the category: it came from
@@ -268,6 +288,26 @@ def _category_choice(session: Session, row: Transaction) -> tuple[str | None, Au
         origin = previous.origin if previous is not None else origin
         current = replaced
     return ("kept", None) if origin != "rule" else (None, None)
+
+
+def category_source(session: Session, row: Transaction) -> str | None:
+    """Where the category ``row`` carries came from, as its history records
+    it: ``hand_entry``, ``person`` or ``schedule`` for a person's (or an
+    agent's) choice, ``person`` too when no record is left of a row no rule
+    made (``category_chosen_by_person`` keeps that one as well), else the
+    source automation recorded (``rule``, ``deterministic``, ``ai``), or None
+    when nothing records one. A posted row that takes a pending's category
+    takes this source with it (decision 219), so the category reads, and is
+    protected, as it was on the pending."""
+    kind, entry = _category_choice(session, row)
+    if kind == "kept":
+        return SOURCE_PERSON
+    if kind is not None:
+        return kind
+    if entry is not None and entry.action == "transaction.categorize":
+        source = ((entry.before_after or {}).get("after") or {}).get("source")
+        return str(source) if source else None
+    return None
 
 
 def _pending_choice(session: Session, row: Transaction) -> tuple[Transaction, AuditLog] | None:
@@ -294,14 +334,58 @@ def _author(session: Session, entry: Transaction) -> ApiToken | None:
     return session.get(ApiToken, entry.created_by) if entry.created_by is not None else None
 
 
+def _entry_provenance(
+    session: Session, entry: Transaction, match: "Match"
+) -> tuple[dict[str, Any], ApiToken | None, Any] | None:
+    """(provenance, actor, origin) of what ``entry`` gives the bank row it
+    settled, or None when it gives nothing (an import's uncleared row).
+
+    A hand entry names this very transaction, by its author (decision 177);
+    a schedule's occurrence is the schedule's standing instruction, recorded
+    by whoever confirmed the match: the person or agent who decided it, else
+    the matcher itself (decision 189)."""
+    from purser.core import ledger as core
+    from purser.ledger.tx_create import _actor_origin
+    from purser.models import Schedule
+
+    if entered_by_hand(entry):
+        return (
+            {
+                "source": SOURCE_HAND_ENTRY,
+                "hand_entry_id": str(entry.id),
+                "match_id": str(match.id),
+                "reason": f"settled against the hand entry {entry.id}",
+            },
+            _author(session, entry),
+            core.Origin(entry.origin),
+        )
+    if entry.schedule_id is None:
+        return None
+    schedule = session.get(Schedule, entry.schedule_id)
+    name = schedule.name if schedule is not None else str(entry.schedule_id)
+    token = session.get(ApiToken, match.decided_by) if match.decided_by is not None else None
+    return (
+        {
+            "source": SOURCE_SCHEDULE,
+            "schedule_id": str(entry.schedule_id),
+            "occurrence_id": str(entry.id),
+            "match_id": str(match.id),
+            "reason": f"settled the {entry.date.isoformat()} occurrence of the schedule {name}",
+        },
+        token,
+        _actor_origin(token),
+    )
+
+
 def take_entry_category(
     session: Session, *, entry: Transaction, bank_row: Transaction, match: "Match"
 ) -> Transaction | None:
     """The bank row ``entry`` just settled against takes the entry's category
-    (decision 177): a flat hand entry names the category of this very
-    transaction, so a rule's, payee memory's or the AI classifier's answer on
-    the bank row is replaced, and an uncategorized one filled. A category a
-    person or an agent chose on the bank row stays
+    (decisions 177 and 189): a flat hand entry names the category of this
+    very transaction, and a schedule's flat occurrence is the schedule's
+    standing instruction for it, so a rule's, payee memory's or the AI
+    classifier's answer on the bank row is replaced, and an uncategorized one
+    filled. A category a person or an agent chose on the bank row stays
     (``category_chosen_by_person``). The bank row keeps its amount, date,
     payee and description — posted is truth — except that a bank row with no
     payee takes the entry's.
@@ -309,14 +393,19 @@ def take_entry_category(
     Through the ledger's own recategorization: a pending row is edited in
     place, a posted one corrected by reversal and replacement (the match
     stays on the corrected original, the matcher's bank row, as it does for
-    every correction, §5). Audited ``transaction.categorize`` with the
-    entry's author as the actor and ``source`` ``hand_entry`` naming the
-    entry, which is the category's provenance. Returns the row that carries
-    the category now, or None when nothing changed: not a hand entry, not a
-    flat entry and bank row, or a person's. When the bank row already
-    carries the category (automation chose the same one), nothing in the
-    ledger changes, and the audit row alone records the provenance
-    (``provenance_only``), so the category counts as the person's.
+    every correction, §5). Audited ``transaction.categorize`` naming the
+    entry (``_entry_provenance``: source ``hand_entry`` by the entry's
+    author, or ``schedule`` by whoever confirmed the match), which is the
+    category's provenance, with the category and source the row had before
+    (``previous_category_id``, with its path for a reader, and
+    ``previous_source``), which undoing the match
+    gives back (``restore_entry_category``). Returns the row that carries the
+    category now, or None when nothing changed: an entry that names no
+    category, not a flat entry and bank row, or a person's. When the bank
+    row already carries the category (automation chose the same one),
+    nothing in the ledger changes, and the audit row alone records the
+    provenance (``provenance_only``), so the category counts as the
+    person's.
 
     Nothing here moves a real account's balance: only the category leg
     changes (and, on a posted row, the reversal pair nets to zero on the
@@ -326,9 +415,11 @@ def take_entry_category(
     from purser.categorize import UNCATEGORIZED_PATHS
     from purser.core import ledger as core
 
-    if not entered_by_hand(entry):
+    given = _entry_provenance(session, entry, match)
+    if given is None:
         return None
-    entry_legs = _flat_category(entry)
+    provenance, token, origin = given
+    entry_legs = flat_category(entry)
     if entry_legs is None:
         return None  # a split or a transfer entry settles as before
     entry_real, entry_category = entry_legs
@@ -349,7 +440,7 @@ def take_entry_category(
         bank_row = head
     if bank_row.status not in ("pending", "posted") or bank_row.superseded_by is not None:
         return None
-    bank_legs = _flat_category(bank_row)
+    bank_legs = flat_category(bank_row)
     if bank_legs is None:
         return None  # a transfer, a split, a trade's cash: not a category to move
     real, bank_category = bank_legs
@@ -357,27 +448,31 @@ def take_entry_category(
         return None
     if real.currency.strip() != category.currency.strip():
         return None
-    if category_chosen_by_person(session, bank_row):
+    kind, decided = _category_choice(session, bank_row)
+    if kind is not None:
         return None
-    token = _author(session, entry)
-    origin = core.Origin(entry.origin)
-    provenance: dict[str, Any] = {
-        "source": SOURCE_HAND_ENTRY,
-        "hand_entry_id": str(entry.id),
-        "match_id": str(match.id),
-        "reason": f"settled against the hand entry {entry.id}",
+    # What undoing the match gives back (decision 189): the category the row
+    # carries now and the source automation recorded for it.
+    previous_source = None
+    if decided is not None and decided.action == "transaction.categorize":
+        previous_source = ((decided.before_after or {}).get("after") or {}).get("source")
+    provenance = {
+        **provenance,
+        "previous_category_id": str(bank_category.account_id),
+        "previous_category": str(bank_category.account.path),
+        "previous_source": previous_source,
     }
     chosen = _pending_choice(session, bank_row)
     if chosen is not None:
         # A person's choice on the pending this row posted from is theirs
         # for this row too: it wins over the entry's, and the row records it
         # as the person's, by the person.
-        pending, decided = chosen
-        pending_legs = _flat_category(pending)
+        pending, choice = chosen
+        pending_legs = flat_category(pending)
         assert pending_legs is not None  # _category_choice read a category leg
         category = pending_legs[1].account
-        if decided.actor_token_id is not None:
-            token = session.get(ApiToken, decided.actor_token_id)
+        if choice.actor_token_id is not None:
+            token = session.get(ApiToken, choice.actor_token_id)
         if token is not None:
             from purser.ledger.tx_create import _actor_origin
 
@@ -385,12 +480,21 @@ def take_entry_category(
         provenance = {
             "source": SOURCE_PERSON,
             "pending_id": str(pending.id),
-            "hand_entry_id": str(entry.id),
-            "match_id": str(match.id),
+            **{k: v for k, v in provenance.items() if k.endswith("_id")},
             "reason": f"the category chosen on the pending row {pending.id}",
         }
         if real.currency.strip() != category.currency.strip():
             return None
+    elif bank_row.status == "posted" and entry.schedule_id is not None:
+        # A schedule with lines splits the posted row into them (decision
+        # 189); asked about instead, the row takes the category below.
+        from purser import schedule_lines
+
+        split = schedule_lines.settle(
+            session, entry=entry, bank_row=bank_row, match=match, token=token, provenance=provenance
+        )
+        if split is not None:
+            return split
     payee = None
     if bank_row.payee_id is None and entry.payee is not None:
         payee = entry.payee.name
@@ -449,3 +553,116 @@ def take_entry_category(
         },
     )
     return bank_row
+
+
+def restore_entry_category(
+    session: Session, *, match: "Match", actor_token_id: uuid.UUID | None
+) -> Transaction | None:
+    """Undoing ``match`` gives its bank row back the category it had before
+    the match gave it one (decision 189, amending 177): the category the
+    entry's categorization recorded (``previous_category_id``, so a rename
+    or a move since does not lose it), through the
+    ledger's own recategorization (a pending row in place, a posted one by
+    reversal and replacement of origin ``rule``, automation's), audited
+    ``transaction.categorize`` by whoever undid the match with the source
+    automation had recorded (``previous_source``, else
+    ``SOURCE_MATCH_UNDONE``), ``restored: true`` and the ``match_id``. A
+    category that was already the entry's (``provenance_only``) changes
+    nothing in the ledger: the audit row alone records it as automation's
+    again.
+
+    Nothing is given back when a person or an agent changed the category
+    after the match (the row's latest category decision is not this match's
+    entry), when the category came from a person's choice on the pending
+    (source ``person``), when the categorization recorded no earlier
+    category (one written before decision 189), or when the line's row is no
+    longer live (voided, taken back by the bank). The caller holds the bank
+    line (``matching.lock_bank_line``) before the match row, the lock order,
+    so the category read here is the one written. Returns the row that
+    carries the category now, or None when nothing changed in the ledger."""
+    from purser import audit, lineage
+    from purser import ledger as ledger_service
+    from purser.core import ledger as core
+
+    head_id = lineage.current_rows(session, [match.posted_id])[match.posted_id]
+    head = session.get(Transaction, head_id)
+    if head is None or head.status not in ("pending", "posted") or head.superseded_by is not None:
+        return None
+    if head.split_account_id is not None:
+        # A schedule's split takes its own way back (decision 189).
+        from purser import schedule_lines
+
+        return schedule_lines.give_back(
+            session, head=head, match=match, actor_token_id=actor_token_id
+        )
+    if head.status == "posted":
+        # A schedule that asked about this row: its card goes with the match.
+        from purser import schedule_lines
+
+        schedule_lines.withdraw_card(session, head=head, match=match, actor_token_id=actor_token_id)
+    _kind, decided = _category_choice(session, head)
+    if decided is None or decided.action != "transaction.categorize":
+        return None
+    given = (decided.before_after or {}).get("after") or {}
+    if (
+        given.get("match_id") != str(match.id)
+        or given.get("source") not in ENTRY_SOURCES
+        or "previous_category_id" not in given
+    ):
+        return None
+    legs = flat_category(head)
+    if legs is None:
+        return None
+    real, current = legs
+    # By id: a category renamed or moved since the settle is still the one.
+    previous = session.get(Account, uuid.UUID(given["previous_category_id"]))
+    if previous is None or real.account.closed_at is not None:
+        return None
+    token = session.get(ApiToken, actor_token_id) if actor_token_id is not None else None
+    provenance: dict[str, Any] = {
+        "source": given.get("previous_source") or SOURCE_MATCH_UNDONE,
+        "restored": True,
+        "match_id": str(match.id),
+        "reason": "the match that gave this category was undone",
+    }
+    if given.get("provenance_only") or current.account_id == previous.id:
+        audit.record(
+            session,
+            actor_token_id=actor_token_id,
+            action="transaction.categorize",
+            entity_type="transaction",
+            entity_id=head.id,
+            before={"category": str(current.account.path)},
+            after={"category": str(previous.path), "provenance_only": True, **provenance},
+        )
+        return None
+    ledger_service.lock_rows(session, [head])
+    if head.status == "posted":
+        specs = core.expand_flat(
+            account_id=real.account_id,
+            category_id=previous.id,
+            amount=core.quantize(Decimal(real.amount)),
+            currency=real.currency.strip(),
+        )
+        return ledger_service.reverse_and_replace_with_specs(
+            session,
+            tx=head,
+            token=token,
+            replacement_specs=specs,
+            origin=core.Origin.RULE,
+            action="transaction.categorize",
+            audit_extra={**provenance, "category": str(previous.path)},
+        )
+    before = {"category": str(current.account.path)}
+    current.account = previous  # relationship, not FK (expire_on_commit=False)
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="transaction.categorize",
+        entity_type="transaction",
+        entity_id=head.id,
+        before=before,
+        after={"category": str(previous.path), **provenance},
+    )
+    return head

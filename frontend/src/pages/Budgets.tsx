@@ -419,7 +419,11 @@ export default function Budgets() {
                 variant="ghost"
                 className="text-destructive"
                 disabled={selected.is_active || remove.isPending}
-                title={selected.is_active ? "The active budget cannot be deleted. Archive it or make another budget active first." : undefined}
+                disabledReason={
+                  selected.is_active
+                    ? "The active budget cannot be deleted. Archive it or make another budget active first."
+                    : null
+                }
                 onClick={() => {
                   if (window.confirm(`Delete ${selected.name} and all its lines? This cannot be undone.`)) remove.mutate();
                 }}

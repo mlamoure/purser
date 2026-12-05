@@ -3,8 +3,9 @@
 import uuid
 from collections.abc import Collection, Iterator
 from functools import lru_cache
-from typing import Any
+from typing import Annotated, Any
 
+from fastapi import Depends
 from sqlalchemy import ColumnElement, Engine, all_, any_, create_engine, event, literal
 from sqlalchemy.dialects.postgresql import ARRAY, TEXT
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -34,12 +35,31 @@ def text_in(column: Any, values: Collection[str]) -> ColumnElement[bool]:
     return column == any_(literal(list(values), _TEXT_ARRAY))  # type: ignore[no-any-return]
 
 
+# The pool has a connection for every thread of the process that can use one
+# at once (#941): anyio's worker threads, which run the sync routes, their
+# dependencies, the audit writes and the MCP tools (anyio's default, 40), and
+# the in-process scheduler's (APScheduler's default, 10). Connections past
+# POOL_SIZE are opened while in use and closed after. A request that still
+# finds every connection taken waits POOL_TIMEOUT seconds, not SQLAlchemy's
+# 30, and is answered 503 "try again" (api.app.pool_busy_handler).
+POOL_SIZE = 10
+MAX_OVERFLOW = 40
+POOL_TIMEOUT = 5
+
+
 @lru_cache
 def get_engine() -> Engine:
     # hide_parameters: a database error's text (logged when a job or a sync
     # fails) names the statement but never its bound values, which can be a
     # row's figures or a provider's ids (#688 slice 2 review, L3).
-    return create_engine(get_settings().database_url, pool_pre_ping=True, hide_parameters=True)
+    return create_engine(
+        get_settings().database_url,
+        pool_pre_ping=True,
+        hide_parameters=True,
+        pool_size=POOL_SIZE,
+        max_overflow=MAX_OVERFLOW,
+        pool_timeout=POOL_TIMEOUT,
+    )
 
 
 @lru_cache
@@ -60,3 +80,15 @@ def get_session() -> Iterator[Session]:
     """FastAPI dependency yielding a request-scoped session."""
     with get_sessionmaker()() as session:
         yield session
+
+
+# A route's session, closed when the route returns, before its response is
+# sent (scope "function", #941). The audit middleware writes the call's row
+# and background tasks run while the response is sent, each in a session of
+# its own; with FastAPI's default ("request") the route's session kept its
+# connection until after that, so every request needed two connections at
+# once and a burst of them exhausted the pool. Routes and the auth dependency
+# all take this one alias: FastAPI caches a dependency per scope, so a
+# get_session of the other scope in the same request would be a second
+# session (tests/test_db_pool.py checks every route).
+DbSession = Annotated[Session, Depends(get_session, scope="function")]

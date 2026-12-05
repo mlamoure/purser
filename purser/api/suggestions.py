@@ -15,7 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -26,11 +26,9 @@ from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.matching import MatchOut
 from purser.api.rules import RuleOut, _Accounts
 from purser.api.schedules import ScheduleOut
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Match, Rule, Schedule, Transaction
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/suggestions", tags=["suggestions"])
 
@@ -41,7 +39,6 @@ SuggestionKind = Literal[
     "transfer_pair",
     "split",
     "trade_rule",
-    "price_change",
     "sign_change",
     "split_backing",
 ]
@@ -60,13 +57,11 @@ class SuggestionOut(BaseModel):
             "transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on "
             "two accounts that nothing links automatically (draft = the pair; accept confirms "
             "the transfer, reject remembers it is not one). "
-            "split: split like last time? A new bank row from a payee whose last split a person "
-            "or an agent made (draft = the row and the lines to apply; accept splits it). "
+            "split: split like last time? A new bank row from a payee with a split a person or "
+            "an agent made for a close amount (draft = the row and the lines to apply; accept "
+            "splits it). "
             "trade_rule: proposed by marking a row a securities trade (draft = a categorize "
             "rule that marks rows like it on that brokerage account as a securities trade). "
-            "price_change: a fixed-amount schedule's latest charges posted at a new price "
-            "(draft = schedule_id, from_amount, to_amount; accept sets the schedule's amount, "
-            "reject dismisses that price). "
             "sign_change: a problem, not an offer — the bank re-sent transactions the ledger "
             "holds with the opposite sign, so it may have changed how it signs amounts on that "
             "account (draft = account, count, skipped, imported, pairs; accept acknowledges it, "
@@ -99,22 +94,22 @@ class SuggestionOut(BaseModel):
         description=(
             "The typed draft accept applies unchanged. schedule: name, account, "
             "counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, "
-            "category, autopost_policy. transfer_link: from_account, to_account, payee, "
-            "payee_id, amount_exact, window_days, effective_from. match: expected_id, "
-            "posted_id, account, label, expected_date, expected_amount, posted_date, "
-            "posted_amount, variance (posted - expected). transfer_pair: outgoing_id, "
-            "incoming_id, from_account, to_account, amount (moved, positive), outgoing_date, "
-            "incoming_date, date_gap_days, outgoing_description, incoming_description. split: "
-            "transaction_id, template_id, account, date, amount, template_amount, payee, lines "
-            "({target, amount, memo, backing_ids}). trade_rule: account, account_id, "
-            "match_field, match_mode, match_text, direction. sign_change: account, account_id, "
-            "feed_invert (the account's setting when last seen), count, skipped, imported, "
-            "first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the "
-            "line was one a person voided}: what the bank "
-            "sent before and now, raw, before feed_invert; at most 20). split_backing: "
-            "split_transaction_id, split_account, split_date, payee, line_target, line_amount "
-            "(flat-form sign; the leg on account is its negation), account, rows ({id, date, "
-            "amount, status}), automatic."
+            "category, autopost_policy. transfer_link: from_account, to_account, payee, payee_id, "
+            "amount_exact, window_days, effective_from. match: expected_id, posted_id, account, "
+            "label, expected_date, expected_amount, posted_date, posted_amount, variance (posted -"
+            " expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount"
+            " (moved, positive), outgoing_date, incoming_date, date_gap_days, "
+            "outgoing_description, incoming_description. split: transaction_id, template_id, "
+            "account, date, amount, template_amount, payee, lines ({target, amount, memo, "
+            "backing_ids}); for a schedule's lines (decision 189) schedule_id, schedule and "
+            "difference instead of the template. trade_rule: account, account_id, match_field, "
+            "match_mode, match_text, direction. sign_change: account, account_id, feed_invert (the"
+            " account's setting when last seen), count, skipped, imported, first_date, last_date, "
+            "pairs ({date, was, now, original_id, outcome, voided when the line was one a person "
+            "voided}: what the bank sent before and now, raw, before feed_invert; at most 20). "
+            "split_backing: split_transaction_id, split_account, split_date, payee, line_target, "
+            "line_amount (flat-form sign; the leg on account is its negation), account, rows ({id,"
+            " date, amount, status}), automatic."
         )
     )
     evidence_summary: dict[str, Any]
@@ -170,10 +165,10 @@ class TransferPairDecisionOut(BaseModel):
     )
 
 
-class AutoConfirmOfferOut(BaseModel):
+class AmountMatchOfferOut(BaseModel):
     """After a person confirms a match of a schedule that still asks (#705):
     offer to confirm its occurrences automatically from now on (PATCH
-    /schedules/{schedule_id} with auto_confirm)."""
+    /schedules/{schedule_id} with amount_match)."""
 
     schedule_id: uuid.UUID
     confirmed: int = Field(description="the schedule's confirmed matches, this one included")
@@ -185,8 +180,8 @@ class AutoConfirmOfferOut(BaseModel):
 
 class PriceChangeOfferOut(BaseModel):
     """After a person confirms a match whose bank row differs from a fixed
-    schedule's amount (#715): offer to make it the schedule's amount (PATCH
-    /schedules/{schedule_id} with amount)."""
+    schedule's amount (decision 197): offer to make it the schedule's amount
+    (PATCH /schedules/{schedule_id} with amount)."""
 
     schedule_id: uuid.UUID
     from_amount: Decimal = Field(description="the schedule's amount now")
@@ -264,10 +259,10 @@ class DecisionOut(BaseModel):
     )
     price_change_offer: PriceChangeOfferOut | None = Field(
         default=None,
-        description="match accepts on a fixed schedule whose bank row differs by enough to "
-        "count (decision 146), unless it ignores price changes",
+        description="match accepts on a fixed schedule whose bank row's amount differs from "
+        "the schedule's (decision 197): offer it as the new amount",
     )
-    auto_confirm_offer: AutoConfirmOfferOut | None = Field(
+    amount_match_offer: AmountMatchOfferOut | None = Field(
         default=None,
         description="match accepts: the schedule may now confirm its occurrences on its own "
         "(decision 142); null when it already does, or has fewer than two confirmed matches",
@@ -313,6 +308,7 @@ def suggestion_out(
                     "[].draft.incoming_description",
                     "[].evidence_summary.note",
                     "[].draft.lines[].memo",
+                    "[].draft.schedule",
                     "[].draft.match_text",
                 ),
                 amount=(
@@ -323,6 +319,7 @@ def suggestion_out(
                     "[].draft.from_amount",
                     "[].draft.to_amount",
                     "[].draft.template_amount",
+                    "[].draft.difference",
                     "[].draft.lines[].amount",
                     # A sign change's pairs: what the bank sent before and now.
                     "[].draft.pairs[].was",
@@ -423,7 +420,6 @@ class SuggestionCountsOut(BaseModel):
     transfer_pair: int
     split: int
     trade_rule: int = 0
-    price_change: int = 0
     sign_change: int = 0
     split_backing: int = 0
 
@@ -461,6 +457,7 @@ def suggestion_counts(
                     "draft.incoming_description",
                     "evidence_summary.note",
                     "draft.lines[].memo",
+                    "draft.schedule",
                     "draft.match_text",
                     # The full evidence only this route returns (#648 M2): a
                     # match card's bank row text, an agent proposal's note.
@@ -475,6 +472,7 @@ def suggestion_counts(
                     "draft.from_amount",
                     "draft.to_amount",
                     "draft.template_amount",
+                    "draft.difference",
                     "draft.lines[].amount",
                     "draft.pairs[].was",
                     "draft.pairs[].now",
@@ -505,7 +503,7 @@ def get_suggestion(suggestion_id: uuid.UUID, token: ReadToken, session: DbSessio
     return suggestion_out(session, row, with_evidence=True)
 
 
-def _auto_confirm_offer(session: Session, match: Match) -> dict[str, Any] | None:
+def _amount_match_offer(session: Session, match: Match) -> dict[str, Any] | None:
     from purser import schedules as schedules_service
     from purser.models import Transaction
 
@@ -513,23 +511,22 @@ def _auto_confirm_offer(session: Session, match: Match) -> dict[str, Any] | None
     if expected is None or expected.schedule_id is None:
         return None
     schedule = session.get(Schedule, expected.schedule_id)
-    return schedules_service.auto_confirm_offer(session, schedule) if schedule else None
+    return schedules_service.amount_match_offer(session, schedule) if schedule else None
 
 
 def _price_change_offer(session: Session, match: Match) -> dict[str, Any] | None:
-    from purser import price_changes
-    from purser.core import price_changes as core_price
+    from purser import schedules as schedules_service
     from purser.matching import _load_tx
 
     expected = session.get(Transaction, match.expected_id)
     if expected is None or expected.schedule_id is None:
         return None
     schedule = session.get(Schedule, expected.schedule_id)
-    scheduled = price_changes.fixed_amount(schedule) if schedule is not None else None
-    if schedule is None or scheduled is None or schedule.on_price_change == "ignore":
+    scheduled = schedules_service.fixed_amount(schedule) if schedule is not None else None
+    if schedule is None or scheduled is None:
         return None
-    posted = price_changes.posted_amount(schedule, _load_tx(session, match.posted_id))
-    if posted is None or not core_price.counts(scheduled, posted, price_changes.threshold()):
+    posted = schedules_service.posted_amount(schedule, _load_tx(session, match.posted_id))
+    if posted is None or posted == scheduled:
         return None
     return {"schedule_id": schedule.id, "from_amount": scheduled, "to_amount": posted}
 
@@ -622,9 +619,9 @@ def decide(
         and isinstance(created, Match)
         and created.state == "confirmed"
     ):
-        offer = _auto_confirm_offer(session, created)
+        offer = _amount_match_offer(session, created)
         if offer is not None:
-            out.auto_confirm_offer = AutoConfirmOfferOut(**offer)
+            out.amount_match_offer = AmountMatchOfferOut(**offer)
         price_offer = _price_change_offer(session, created)
         if price_offer is not None:
             out.price_change_offer = PriceChangeOfferOut(**price_offer)

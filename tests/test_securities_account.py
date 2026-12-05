@@ -357,7 +357,7 @@ class TestMachineryLeavesTradeCashAlone:
         assert position is not None
         income = importer._uncategorized(db_session, income=True)
         linked = []
-        for days in (12, 8, 4):  # more than memory needs (two)
+        for days in (12, 8, 4):  # more than memory needs (one)
             day = _weekday_before(days)
             row = ledger.create_flat_transaction(
                 db_session,
@@ -385,7 +385,10 @@ class TestMachineryLeavesTradeCashAlone:
         payee_ids = {tx.payee_id for tx in linked}
         assert len(payee_ids) == 1 and None not in payee_ids  # the bank's payee, kept
         assert all(ledger.has_system_leg(tx.postings) for tx in linked)
-        assert categorize.payee_memory(db_session, payee_ids.pop()) is None
+        assert (
+            categorize.payee_memory(db_session, payee_ids.pop(), account=account, inflow=True)
+            is None
+        )
 
     def test_the_trade_row_needs_no_review(
         self, trade: dict[str, str], admin_client: TestClient

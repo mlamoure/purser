@@ -228,11 +228,17 @@ class DigestTransactions(TypedDict):
     truncated: bool
 
 
+class VanishedTransaction(NotableTransaction):
+    account: NotRequired[str]
+    retained_transfer_id: NotRequired[str]
+    review_transfer_to: NotRequired[str]
+
+
 class DigestVanishedPendings(TypedDict):
     # Pending rows the bank dropped without a posted successor (#282): all
     # counted, those above the materiality bar itemized (largest first).
     count: int
-    notable: list[NotableTransaction]
+    notable: list[VanishedTransaction]
     truncated: bool
 
 
@@ -506,8 +512,8 @@ class BalanceHistoryResult(TypedDict):
     # End-of-day balances over EVERY day with activity in the window, never
     # the sampled subset — that is what makes publishing a downsampled series
     # honest — and never an intra-day row (decision 63). On the series' own
-    # basis (`method`, decision 129): a brokerage or loan account also ranks
-    # its snapshot or valuation days. Null only when the window holds no
+    # basis (`method`, decision 129): a brokerage account also ranks its
+    # snapshot days. Null only when the window holds no
     # activity at all.
     low: BalanceHistoryExtreme | None
     high: BalanceHistoryExtreme | None
@@ -893,6 +899,9 @@ class PlanItem(TypedDict):
     row: NotRequired[int | None]
     lot_id: NotRequired[str | None]
     quantity: NotRequired[str | None]
+    # An award change's figure before it: the granted units a grant_increase
+    # replaces, a reschedule's old units, the old cancelled or vested count.
+    before: NotRequired[str | None]
     message: NotRequired[str]
 
 

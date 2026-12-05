@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from purser import audit, sharing
 from purser.models import ApiToken, AuditLog, AuditReceipt
+from tests.conftest import MCP_HTTP_TIMEOUT
 from tests.test_mcp import LiveServer, live_server  # noqa: F401
 
 
@@ -69,6 +70,43 @@ def test_empty_duplicate_mcp_tiers_and_aggregate_counts() -> None:
     assert not sharing.summarize({"items": [], "total": "12.34"})["empty"]
     assert sharing.summarize("unstructured narrative")["partial"]
     assert "private" not in json.dumps(sharing.summarize({"token": "private"}))
+
+
+def test_payee_groups_are_merchant_names_counted_as_payees() -> None:
+    """#939: a spending answer grouped by payee names each payee under
+    ``key`` (and ``name`` on REST); other groupings name categories or months.
+    The group of rows without a payee names no one."""
+    rest = {
+        "group_by": "payee",
+        "groups": [
+            {"key": "Synthetic Grocer", "name": "Synthetic Grocer", "total": "40.00"},
+            {"key": "(none)", "name": "(none)", "total": "5.00"},
+        ],
+        "grand_total": "45.00",
+    }
+    mcp_rows = {"group_by": "payee", "rows": [{"key": "Synthetic Grocer", "total": "40.00"}]}
+    for body in (rest, mcp_rows):
+        summary = sharing.summarize(body)
+        assert summary["sensitive_fields"] == ["payee"]
+        assert "Merchant names" in summary["data_types"]
+        assert (summary["record_count"], summary["count_unit"]) == (
+            len(body.get("groups") or body.get("rows")),
+            "payees",
+        )
+        assert "Synthetic Grocer" not in json.dumps(summary)
+    referenced = sharing.summarize({"group_by": "payee", "rows": [{"key": "py_synthetic0"}]})
+    assert referenced["sensitive_fields"] == []
+    assert referenced["data_types"] == ["Merchant references"]
+    nobody = sharing.summarize({"group_by": "payee", "rows": [{"key": "(none)"}]})
+    assert nobody["sensitive_fields"] == [] and nobody["data_types"] == []
+    for group_by, key, unit in (
+        ("category", "expenses.food", "categories"),
+        ("month", "2026-10", "months"),
+    ):
+        summary = sharing.summarize({"group_by": group_by, "groups": [{"key": key, "name": key}]})
+        assert summary["sensitive_fields"] == []
+        assert not {"Merchant names", "Merchant references"} & set(summary["data_types"])
+        assert (summary["record_count"], summary["count_unit"]) == (1, unit)
 
 
 def test_rest_summary_identity_and_server_filters(
@@ -349,7 +387,7 @@ def test_real_mcp_direct_resource_and_tool_have_one_record_each(
 
     async def run() -> None:
         async with (
-            httpx2.AsyncClient(headers=headers(token)) as http,
+            httpx2.AsyncClient(headers=headers(token), timeout=MCP_HTTP_TIMEOUT) as http,
             streamable_http_client(f"{live_server.url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as client,
         ):

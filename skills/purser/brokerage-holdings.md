@@ -99,10 +99,10 @@ purchase (the first one of a symbol opens its position).
 - On a position that tracks lots, a purchase is ONE lot. When the broker's lot
   list was already captured, the purchase is one of those lots: pass
   `lot=<its reference or lot_id>` to link it (no second lot; the cash moves
-  as usual; an unknown lot basis takes the price paid). A `possible_duplicate`
-  refusal names the lots of that day: link the captured one that is this
-  purchase, never record a purchase already recorded again, and pass
-  `force_new_lot=true` only when it is a different purchase.
+  as usual; an unknown lot basis takes the price paid). Unlinked, a purchase
+  the captured list already shows is refused (`coverage`) when a complete
+  capture dated later already counts its shares, and otherwise adds them
+  again; a different purchase of the same day simply opens its own lot.
   `link_not_absorbed` means no count from the broker dated between the
   purchase and the lot's capture day includes the shares: record the
   broker's count for such a day with `record_position`, then link; never
@@ -204,7 +204,8 @@ broker's own lot choice when shown; else ask the human or use `lot_method`).
 - `record_vest(account, award=<grant reference or award_id>, vest_date,
   gross_quantity, withheld_quantity, fmv)` when a vest happens. If the lot list
   already holds that vest's lot, pass `lot=<its reference or lot_id>` to link
-  it (no shares added); a `possible_duplicate` refusal means exactly that. A
+  it (no shares added); unlinked, it is refused (`coverage`) when a later
+  complete capture already counts its shares, and otherwise adds them again. A
   vest whose every unit was withheld is recorded with withheld = gross (no
   shares). A refusal that the units exceed the grant means the figures
   disagree with the broker's: ask, do not adjust them.

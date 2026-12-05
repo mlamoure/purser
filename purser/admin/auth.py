@@ -10,12 +10,11 @@ from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy.orm import Session
 
 from purser import network
 from purser.admin import security, service
 from purser.config import get_settings
-from purser.db import get_session
+from purser.db import DbSession
 from purser.models import ApiToken
 
 SESSION_COOKIE = "purser_session"
@@ -51,9 +50,7 @@ def cross_site(request: Request) -> bool:
     return network.normalize_origin(origin) not in own
 
 
-def get_current_token(
-    request: Request, session: Annotated[Session, Depends(get_session)]
-) -> ApiToken:
+def get_current_token(request: Request, session: DbSession) -> ApiToken:
     raw: str | None = None
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
@@ -75,7 +72,6 @@ def get_current_token(
     token = service.authenticate_token(session, raw)
     if token is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired credentials")
-    session.commit()  # persist last_used_at
     # request.state is backed by the ASGI scope, so the audit middleware sees
     # the resolved actor after the response (issue #122). Its absence is the
     # "nothing to audit" signal for public/unauthenticated requests.
@@ -83,6 +79,9 @@ def get_current_token(
     from purser.sharing import identity
 
     request.state.audit_identity = identity(session, token)
+    # Persist last_used_at. Last, so the session holds no connection while
+    # the request waits for a thread to run its route (#941).
+    session.commit()
     return token
 
 

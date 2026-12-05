@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from purser import ledger as ledger_service
 from purser import networth
 from purser.core import ledger as core
-from purser.models import HoldingsSnapshot, Valuation
+from purser.models import HoldingsSnapshot
 
 START = date(2026, 4, 1)
 END = date(2026, 6, 30)
@@ -122,22 +122,8 @@ class TestAttributionExample:
             ]
         )
         # loan principal: -291000 -> -288900 (paying principal shrinks the liability)
-        db_session.add_all(
-            [
-                Valuation(
-                    account_id=mortgage.id,
-                    as_of=START,
-                    value=Decimal("-291000.00"),
-                    source="manual",
-                ),
-                Valuation(
-                    account_id=mortgage.id,
-                    as_of=END - timedelta(days=1),
-                    value=Decimal("-288900.00"),
-                    source="manual",
-                ),
-            ]
-        )
+        _post(db_session, mortgage, Decimal("-291000.00"), START)
+        _post(db_session, mortgage, Decimal("2100.00"), END - timedelta(days=1))
         db_session.flush()
 
         buckets = networth.attribution(db_session, start=START, end=END)
@@ -156,7 +142,7 @@ class TestAttributionExample:
 def test_attribution_sums_to_period_delta(
     clean_db: None, db_session: Session, specs: list[dict]
 ) -> None:
-    """Property: whatever mix of account classes, valuations, holdings, and
+    """Property: whatever mix of account classes, holdings, and
     postings exists, sum(bucket deltas) == net_worth(end) - net_worth(start),
     exactly (Decimal equality). Holds over the whole ledger, so example
     accumulation across hypothesis runs cannot break it."""
@@ -169,21 +155,7 @@ def test_attribution_sums_to_period_delta(
             path=f"assets.h{uuid4().hex[:12]}_{i}",  # unique across accumulated examples
             actor_token_id=None,
         )
-        if spec["type"] in ("property", "loan"):
-            db_session.add(
-                Valuation(
-                    account_id=account.id, as_of=START, value=spec["start_value"], source="manual"
-                )
-            )
-            db_session.add(
-                Valuation(
-                    account_id=account.id,
-                    as_of=END - timedelta(days=1),
-                    value=spec["start_value"] + spec["end_delta"],
-                    source="manual",
-                )
-            )
-        elif spec["type"] == "brokerage":
+        if spec["type"] == "brokerage":
             db_session.add(
                 HoldingsSnapshot(
                     account_id=account.id, as_of=START, symbol="X", market_value=spec["start_value"]

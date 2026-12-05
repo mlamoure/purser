@@ -8,17 +8,15 @@ the system account ``equity.revaluation``; its value on a date is set through
 import uuid
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from purser import assets, ledger, networth
 from purser.admin.auth import WriteToken
-from purser.db import get_session
-
-DbSession = Annotated[Session, Depends(get_session)]
+from purser.db import DbSession
 
 router = APIRouter(tags=["assets"])
 
@@ -31,8 +29,8 @@ class ValueChangeCreate(BaseModel):
     amount: Decimal = Field(
         decimal_places=4,
         max_digits=20,
-        description="The change, signed: positive when the asset gained value, negative "
-        "when it lost value. Nonzero.",
+        description="The change, signed in ledger sign: positive when an asset gained value or "
+        "a loan's amount owed fell, negative the other way. Nonzero.",
     )
     note: str | None = Field(
         default=None,
@@ -102,9 +100,10 @@ def record_value_change(
     response: Response,
     background_tasks: BackgroundTasks,
 ) -> ValueChangeOut:
-    """Record a change in a hand-valued asset's value (type `property`): one
-    posted entry dated `as_of` between the asset and the system account
-    `equity.revaluation`, so net worth moves and spending reports do not. To
+    """Record a change in a hand-valued asset's value (type `property`) or a
+    loan's balance: one posted entry dated `as_of` between the account and
+    the system account `equity.revaluation`, so net worth moves and spending
+    reports do not. `kind` `capital` is for an asset only. To
     set the value on a date instead ("worth X"), use `POST
     /accounts/{id}/reconcile`. A wrong change is undone with `POST
     /value-changes/{transaction_id}/reverse`."""

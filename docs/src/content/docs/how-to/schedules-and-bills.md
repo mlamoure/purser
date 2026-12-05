@@ -11,7 +11,7 @@ you when a bill is late or its price changed.
 ## Create a schedule
 
 Recurrence is an RFC 5545 `RRULE` (the same syntax calendars use). Create a
-schedule on the Purser UI's **Bills & forecast** page (its cadence picker writes the
+schedule on the Purser UI's **Bills & income** page (its cadence picker writes the
 rule for you), over REST (`POST /schedules`) or MCP with `create_schedule` — an
 agent that parses a statement email calls this tool directly (Purser never
 parses email server-side). The schedule is created active. An agent acting on
@@ -45,8 +45,8 @@ their amount from confirmed matches (`estimate_basis`: `last`, `rolling_avg_3`,
 Once two settled amounts differ, the forecast shows an estimated occurrence
 with its range — the lowest and highest of the last six together with the
 estimate (see [Estimate range](../../explanation/forecasting/#estimate-range)).
-The Purser UI marks an estimated amount `≈ −$95.00`, muted, with its basis on
-hover, and a screen reader hears "estimated −$95.00"; the forecast, the
+The Purser UI marks an estimated amount `≈ −$95.00`, muted, with its basis in
+a tooltip (on hover or keyboard focus), and a screen reader hears "estimated −$95.00"; the forecast, the
 overdue bills and the forecast widget mark an estimated occurrence the same
 way. A fixed amount carries no mark.
 
@@ -54,6 +54,41 @@ way. A fixed amount carries no mark.
 that name their day (`BYMONTHDAY=6,20`, `BYDAY=FR`) barely need it; rules that
 do not (`FREQ=WEEKLY;INTERVAL=2` — every other week) take their phase from it,
 so pass the last real occurrence. `FREQ` must be `DAILY` or coarser.
+
+### An end date, or once
+
+A schedule can **end on a date**: a loan's last payment, a subscription you
+cancelled, a seasonal bill. Send `ends_on` (`"2027-06-30"`) on create or edit
+(MCP `create_schedule` / `update_schedule`), or choose **Ends: On a date** in
+the form; you never write `UNTIL` yourself. The date is inclusive: an
+occurrence on it still happens, none after it. Setting or moving the end drops
+the expected instances after it, except one you edited or whose amount or date
+you confirmed (as with any rule change), and keeps the ones on or before it,
+including a late one still waiting for its bank row; `ends_on: null` (MCP `""`)
+removes it. Purser keeps the end in the rule as its `UNTIL` (replacing a `COUNT`), so a
+rule that already carries `UNTIL` shows its end, and any `EXDATE` or `RDATE`
+lines in the rule are kept as written. The table reads "monthly on the 2,
+until Dec 31, 2026".
+
+A payment that happens **once** (a lump-sum contribution, an estimated tax
+payment, a tuition bill) is `once: true` with `dtstart` the day it happens and
+no `rrule` (the form's **Once** cadence; `dtstart` is required on an edit
+too). It makes one expected instance on that day, even a day already past, where
+it waits as a late bill like any other, and the forecast counts it once; matching, the amount option and
+split lines work as for any schedule. A rule with `COUNT=1` reads as once, and
+the table shows "once on Jan 2, 2027".
+
+When a schedule has nothing left to come (its end passed, its one occurrence
+settled or was skipped) and no instance is still waiting for its bank row, it
+is **finished**: it takes the status `ended`, keeps its history, stops
+materializing and leaves the active list. Like an ended schedule it cannot be
+edited or resumed; create a new one to start again.
+
+```json
+{ "payee": "Example Tuition", "account": "assets.checking",
+  "once": true, "dtstart": "2027-01-02",
+  "amount": "-2500.00", "category": "expenses.education" }
+```
 
 ## Recurring transfers
 
@@ -91,7 +126,7 @@ A card payment estimated from the card's current balance usually runs high:
 you pay the **statement balance** from the last close, and the card has new
 charges since. Purser cannot read statements (SimpleFIN carries no statement
 figure), so you or your agent record it against the payment it is due on —
-on the Bills & forecast page (**Statement** on a card payment's instance), over
+on the Bills & income page (**Statement** on a card payment's instance), over
 REST, or with MCP `record_statement_balance`. An agent reading a statement
 email ("statement balance 8,347.00, payment due October 19") makes one call
 (add `"minimum_due"` when the statement prints one and the schedule pays the
@@ -202,7 +237,7 @@ Instances are yours to edit; the rule never overrides what you touched:
   an override: the instance stays un-pinned and keeps following the estimate.
 - **Reset** an overridden occurrence (`POST /transactions/{id}/reset-instance`,
   MCP `reset_instance`, write scope; the **Reset** button on a pinned row in
-  the Bills & forecast page). The pin is cleared and the instance takes the rule's
+  the Bills & income page). The pin is cleared and the instance takes the rule's
   date (its slot), name, payee and current estimate again, and a recorded
   card statement is removed. If the rule no longer has that slot, or
   estimates nothing, the instance is dropped instead.
@@ -230,9 +265,22 @@ terminal and keeps history (`POST /schedules/{id}/pause`, `/resume`, `/end`;
 MCP `end_schedule` with `action` set to `pause`, `resume` or `end`). `GET /schedules/{id}` lists the live instances with
 their slot, pinned and overdue flags; `next_due` is always the earliest live
 instance — an overdue one counts, because it is still due. In the Purser UI the
-same actions live on the Bills & forecast page (expand a schedule for its instances;
+same actions live on the Bills & income page (expand a schedule for its instances;
 pinned rows carry Reset) and on the account register, where a materialized row is marked `scheduled`
 and its more-actions menu (**⋯**) offers Override, Mark paid and Skip.
+
+## See an account's forecast
+
+The **Bills & income** page lists the rules; what they do to a balance is
+drawn on each account's page. **View forecast** beside an account's group
+opens that account with its forecast on for the next 30 days: in its
+**Balance** card the history is the solid line up to Today and the forecast
+the dashed line after it, one step for each day a scheduled transaction
+lands. Choose how far back (**History**) and how far ahead (**Forecast**: Off,
+30d, 90d, 1Y) separately; selecting a day ahead opens that day's expected
+rows in the register, where each can be overridden, marked paid or skipped.
+[Forecasting](../../explanation/forecasting/#where-you-see-it-in-the-purser-ui)
+explains the ranges and their defaults.
 
 ## Expected instances and matching
 
@@ -241,6 +289,18 @@ posted or pending row when it arrives. **The posted amount always wins** — the
 expectation is replaced by reality, and the difference is recorded as a
 variance. Variance feeds future estimates, and a breach beyond the threshold
 emits a `variance.threshold` event.
+
+**The bank row takes the schedule's category.** Once a match is confirmed (on
+its own or by you or an agent), the bank row gets the occurrence's category,
+replacing what a rule, the payee's history or the AI model gave it at import; a
+category you or an agent chose on the bank row stays. The register tags it
+**schedule**, and rules and the AI leave it alone from then on. A transfer
+schedule changes no category. Matching runs after each scheduled bank sync (and
+once a day), before the AI is asked to categorize what is left, so a bill that
+settles on its own never reaches it. **Undoing the match** (`POST
+/matching/{match_id}/unmatch`) gives the bank row back the category it had
+before, unless someone changed it after the match, and opens the instance
+again.
 
 A match to a **pending** row follows that row. When the bank posts it, the
 match moves to the posted row and the bill stays paid (a proposed match is
@@ -262,38 +322,97 @@ whether the bank posts it, you post the pending yourself
 (`POST /transactions/{id}/post`), or the bank's posted row for the other side
 of a pending transfer arrives and posts the whole transfer.
 
-## When it posts
+## Split lines
 
-Some bills vary on purpose: a utility, a paycheck, interest, a card payment.
-Their amount is only known once it posts, so by default each one waits for you
-to confirm it in **Needs attention**. A schedule's **When it posts** setting
-(`auto_confirm`) can confirm them for you:
+A paycheck or a loan payment arrives as one bank row but is several things:
+gross pay, taxes, insurance and a transfer to savings. Give its schedule
+**lines**, and each bank row it settles is split into them as if you had
+split it yourself. Lines are written as a
+[split](../../how-to/split-transactions/)'s are: a category or an `[Account]`, an
+amount in the schedule's sign, an optional memo. In the schedule form open
+**Split into lines…**, or **Use a transaction's lines…** to copy one of the
+payee's split rows. Over the API it is `lines` on `POST /schedules` and
+`PATCH /schedules/{id}` (`lines_from` copies a split transaction, `[]`
+removes the lines); an agent does it in one `update_schedule` call.
 
-| `auto_confirm` | When a bank row arrives for an occurrence |
+```json
+{ "lines": [
+    { "category": "income.salary", "amount": "4000.00", "memo": "Gross pay" },
+    { "category": "expenses.taxes", "amount": "-900.00" },
+    { "category": "[assets.savings]", "amount": "-600.00" } ] }
+```
+
+The occurrence itself stays one expected row in the schedule's category, so
+the forecast and budgets are unchanged. On a fixed schedule sent lines and no
+amount, the amount becomes their total. A pending bank row takes the
+schedule's category and is split when the bank posts it. A row you or an
+agent already categorized or split is left as it is. Undoing the match
+removes the split, first undoing any merge that settled one of its account
+lines; a split you made from the schedule's card is yours and stays.
+
+**When the amount differs** from the lines' total (`on_difference`):
+
+| Choice | What happens |
 | --- | --- |
-| `ask` (default) | It waits as a match card for you to confirm. |
-| `within` | It is confirmed when the difference is at most `auto_confirm_amount` (money) or `auto_confirm_percent` of the scheduled amount; either one passing is enough. Otherwise it waits. |
-| `any` | It is confirmed whatever the amount. |
+| Add it to a line (`line`, default) | The difference goes onto the line `difference_target` names, else the largest line in the row's direction (gross pay on a paycheck). |
+| Put it in its own category (`category`) | The lines stay as written and one more line carries the difference to the category `difference_target` names. |
+| Ask me (`ask`) | Nothing is split on its own: the row gets a split card with the lines and the difference, to accept or edit. With the exact amount it is split. |
 
-The dates must be within `auto_confirm_days` (0 to 5, default 3). A rule never
-confirms a bank row whose payee doesn't match, or one when another bank row is
-as likely: those always wait for you. Setting a rule confirms the schedule's
-waiting cards it covers at once.
+A difference applied on its own shows in the row's history ("3.12 added to
+Salary"). A line whose category or account was deleted, closed or changed
+currency since, also gives the split card instead.
 
-Set it on the schedule form, or after you confirm a card: once a schedule has
-two confirmed matches, the card offers to confirm it automatically from then on,
-within the smallest of 1, 2, 5, 10 or 25 % its last differences fit, or at any
-amount. Over REST it is `auto_confirm`, `auto_confirm_amount`,
-`auto_confirm_percent` and `auto_confirm_days` on `POST /schedules` and
-`PATCH /schedules/{id}`; agents pass the same arguments to `create_schedule`
-and `update_schedule` (whose answer counts the cards it settled,
-`auto_confirmed`). A schedule an agent proposes always starts at `ask`.
+## How much the amount may differ
+
+When a bank row arrives for an occurrence, Purser matches it on its own when
+the match is **certain**: no other bank row is as likely, the payee and the
+date agree (closely enough on their own, or the payee and dates within
+`match_days`, 0 to 5, default 3), and the amount passes the schedule's **Amount
+may differ** option (`amount_match`):
+
+| `amount_match` | The bank row's amount may differ by |
+| --- | --- |
+| `exact` | Nothing: the bank row has the occurrence's amount. The default for a **fixed** amount (a subscription, a rent payment). |
+| `within` | At most `within_amount` (money) or `within_percent` of the scheduled amount; either one passing is enough. |
+| `any` | Any amount. The default for an **estimated** amount (a utility, a paycheck, interest) and for a card payment sized from its statement. |
+
+The form shows the option for both kinds, and switching a schedule between
+fixed and estimated (or turning statement sizing on or off) moves it to the new
+kind's default unless you choose another. A bank row whose payee and date are
+certain but whose amount the option does not allow waits as a card in **Needs
+attention** that says the amount changed (a transaction you entered by hand
+counts as `exact` too). With **Any amount**, a different charge from the same
+payee that arrives inside the date window before the real one can settle the
+bill: for a payee that also sends other amounts (an employer that pays a bonus,
+a shop you also buy from), choose **Within an amount or percent**.
+
+Whether a certain match is confirmed on its own or waits for you is the
+household's choice, not the schedule's: **Settings → General → When a bank row
+arrives for something Purser already recorded** (`auto_match`), "Match on its
+own when certain" (the default) or "Recommend (needs approval)". Under
+Recommend every match waits as a card in **Needs attention**, whatever the
+schedule's setting; a card the matcher would have settled says "A certain
+match. Waiting for your approval because matching is set to Recommend.", and
+switching back settles those at the next matching pass. A match that is not
+certain always waits.
+
+Changing the setting confirms the schedule's waiting cards it now makes certain,
+at once. After you confirm a card of an `exact` schedule with two confirmed
+matches, the card offers a tolerance: the smallest of 1, 2, 5, 10 or 25 % its
+last differences fit, or, for an estimated amount, any amount. Over REST it is `amount_match`,
+`within_amount`, `within_percent` and `match_days` on `POST /schedules` and
+`PATCH /schedules/{id}` (a field the API does not know is refused);
+agents pass the same arguments to `create_schedule` and `update_schedule`
+(whose answer counts the cards it settled, `auto_confirmed`). A schedule an
+agent proposes starts at its kind's default.
 
 Everything a rule confirmed in the last 7 days is listed under **Confirmed
 automatically** in Needs attention (`GET /matching/auto-confirmed`), with the
 difference. **Send to review** (`POST /matching/{match_id}/review`) undoes one:
 the bill is open again with the same bank row proposed, and neither the matcher
-nor the rule confirms that occurrence again; it is yours to decide.
+nor the rule confirms that occurrence again; it is yours to decide. It stays
+yours when the bank replaces the row: a pending charge that posts, or a row
+merged into a transfer, moves the card to the posted row or the transfer.
 
 ## Late bills
 
@@ -321,7 +440,9 @@ over REST, `PATCH /accounts/{id}`
 with `{"min_balance": "500.00"}`; or have your agent call
 `update_account(account, min_balance="500.00")`. Each night Purser projects the
 next 30 days of every account with a floor, schedules included, and emits a
-`forecast.shortfall` event when the projection drops below it. Clear the floor
+`forecast.shortfall` event when the projection drops below it. The account's
+page shows the same projection: its Balance card draws the floor as a line and
+names the first day below it. Clear the floor
 (`null`, or `""` in `update_account`) to stop the warnings. See
 [Shortfalls](../../explanation/forecasting/#shortfalls) for the sign rules and
 which account types take a floor.
@@ -359,37 +480,23 @@ as one you created: its `source` (`manual`, `detected` or `agent`) only records
 where it came from. Patterns still waiting for your decision are not listed;
 `suggestions_open` counts them, and they live in the
 [suggestions inbox](../../how-to/suggestions/). In MCP Apps hosts the recurring
-widget shows that count as a footer. When a recurring charge posts at a new amount, Purser emits a
-`recurring.price_changed` event and the change lands in that price history, so
-"what am I paying, and what changed?" is one tool call.
+widget shows that count as a footer. A confirmed charge at a new amount lands
+in that price history, so "what am I paying, and what changed?" is one tool
+call. Purser emits a `recurring.price_changed` event when a recurring amount
+changes: an estimated schedule's estimate moves after a confirmed match, or a
+fixed schedule's amount is updated to a new price.
 
 ### A fixed amount at a new price
 
-A schedule with a **fixed** amount is matched whatever its bank row's amount (the
-bank's amount is what the ledger keeps). Its **If the amount changes** setting
-(`on_price_change`) says what else happens:
-
-| `on_price_change` | When a charge posts at a different amount |
-| --- | --- |
-| `alert` (default) | Once the latest charges agree on the new price, a price-change card under **Payment variations** in Needs attention offers **Update the schedule** (its amount becomes the new price) or **Dismiss** (that price is not raised again), and `recurring.price_changed` is emitted. |
-| `ask` | The match waits as a card to confirm instead of settling on its own; confirming it offers to update the amount. |
-| `ignore` | Nothing: the charge is matched and recorded. |
-
-What counts, set in **Settings → General → Price changes** (or `PUT /config`):
-
-- A difference counts when it reaches **$1.00 or 2 % of the amount, whichever is
-  smaller** (`price_change_min_amount`, `price_change_min_percent`): 9.99 →
-  10.49 counts, 20.00 → 20.15 does not.
-- It is a price change once the latest **2** charges agree on it
-  (`price_change_confirm_after`, 1 to 6), so a prorated month, a refund netted in
-  or a one-time fee stays a single difference.
-- A schedule's first charge never counts, and neither does an occurrence whose
-  amount you set yourself or recorded a statement for.
-- New schedules take the **New schedules** choice (`price_change_default`).
-
-Agents set it with `on_price_change` on `create_schedule` and `update_schedule`;
-the card is a `kind='price_change'` suggestion. A schedule whose amount really
-varies should be `estimated` instead; see [When it posts](#when-it-posts).
+A schedule with a **fixed** amount matches on its own only at that amount
+(`exact`, unless you chose another option). A charge at a new price waits as a
+card under **Payment variations** that says the amount changed: confirming it
+settles the bill and offers to make the new price the schedule's amount
+(**Update the schedule**). Updating a fixed amount, there or in the form, emits
+`recurring.price_changed` (`fixed: true`). Agents confirm the card with
+`decide_suggestion` and set the amount with `update_schedule(amount=...)`. A
+schedule whose amount really varies should be `estimated` instead; see
+[How much the amount may differ](#how-much-the-amount-may-differ).
 
 The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
@@ -406,8 +513,9 @@ the history, whether the correction was made by a person, an agent or a rule.
 ## Estimate certainty on one occurrence
 
 An **Estimate** badge identifies an uncertain amount, date, or both. Open its
-accessible details on the **Bills & forecast** page (on a schedule's occurrence
-or in the forecast) to see the basis, evidence and original estimate. **Confirmed upcoming** is still scheduled; it is not posted
+accessible details on the **Bills & income** page (on a schedule's occurrence)
+or under an account's forecast (**Upcoming and estimate details** in its Balance
+card) to see the basis, evidence and original estimate. **Confirmed upcoming** is still scheduled; it is not posted
 cash. **Match awaiting review** is a proposal, while **Matched actual** identifies
 a linked posted transaction. A link to a pending bank entry is labelled separately.
 

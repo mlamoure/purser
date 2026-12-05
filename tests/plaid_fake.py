@@ -595,10 +595,6 @@ class FakePlaid:
             awkward_holdings_body(item_id) if awkward else holdings_body(item_id),
         )
         self.answer("/item/remove", {"request_id": "req-rm"})
-        self.answer(
-            "/item/access_token/invalidate",
-            {"new_access_token": ACCESS_TOKEN_MARK + "-rotated", "request_id": "req-rot"},
-        )
         self.answer("/institutions/get", {"institutions": [], "total": 1, "request_id": "req-i"})
         self.history([])  # holdings only: no investment transactions yet
         return self

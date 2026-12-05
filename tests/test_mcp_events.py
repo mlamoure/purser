@@ -14,7 +14,7 @@ from mcp_types import Request, RequestParams
 from pydantic import ConfigDict, TypeAdapter
 from sqlalchemy import Engine
 
-from tests.conftest import today
+from tests.conftest import MCP_HTTP_TIMEOUT, today
 from tests.event_receiver import Receiver, new_secret, standard_webhooks_verify
 from tests.test_mcp import LiveServer
 
@@ -67,7 +67,9 @@ def session_calls(
 
         out: list[dict[str, Any]] = []
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):

@@ -26,9 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from purser import events
-from tests import test_split_backing
 from tests.test_feed import FeedHarness, _serve_accounts
-from tests.test_split_backing import _cards, _pay
 from tests.test_splits_feed import _connect, _row
 
 PROBE_TYPE = "probe.unregistered"
@@ -69,6 +67,10 @@ def _read_token(client: TestClient) -> dict[str, str]:
     resp = client.post("/tokens", json={"name": "reader", "scopes": ["read"]})
     assert resp.status_code == 201, resp.text
     return {"Authorization": f"Bearer {resp.json()['token']}"}
+
+
+def _pay() -> list[dict[str, Any]]:
+    return [_row("pay", 5, "2500.00", "EXAMPLE PAYROLL")]
 
 
 def _what_tokens_get(client: TestClient) -> None:
@@ -128,20 +130,24 @@ class TestARunningInstance:
     ) -> None:
         """Inside the true-up's savepoint: the adjustment still posts."""
         from purser.feed import trueup
+        from tests import test_merges
 
-        cid, _, _ = test_split_backing.TestTrueUp()._setup(harness, auto=False)
+        # A paycheck's plan entry the person keeps (the plan never sends its
+        # row): the true-up is free to correct it (#1042 A3).
+        pays = [_row("pay", 5, "2500.00", "EXAMPLE PAYROLL")]
+        cid = test_merges._connect(harness, pays)
         client = harness.client
-        harness.sync(cid)
-        (card,) = _cards(client, "open")
-        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "reject"})
+        (pay,) = [r for r in test_merges._live(client, "assets.checking") if r["payee"]]
+        split_id = test_merges._split(client, pay["id"], "-600.00")
+        resp = client.post("/merges/keep", json={"entries": [{"transaction_id": split_id}]})
         assert resp.status_code == 200, resp.text
-        real = trueup.held_for_split_cards
+        real = trueup.held_for_split_entries
 
         def held(session: Any, account: Any, as_of: Any) -> Any:
             _probe(session, "true_up")
             return real(session, account, as_of)
 
-        monkeypatch.setattr(trueup, "held_for_split_cards", held)
+        monkeypatch.setattr(trueup, "held_for_split_entries", held)
         result = harness.sync(cid)
         (adjusted,) = result["balance_true_ups"]
         assert Decimal(adjusted["amount"]) == Decimal("-600.00")

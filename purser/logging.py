@@ -182,7 +182,10 @@ def configure_logging(level: str = "INFO") -> None:
         wrapper_class=structlog.make_filtering_bound_logger(
             getattr(logging, level.upper(), logging.INFO)
         ),
-        logger_factory=structlog.PrintLoggerFactory(sys.stdout),
+        # No fixed stream: each line goes to the sys.stdout of the moment, so
+        # a process that swaps it (a test runner, a CLI under a test) never
+        # leaves the cached loggers writing to a stream since closed.
+        logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=True,
     )
 

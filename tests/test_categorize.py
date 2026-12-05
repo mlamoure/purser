@@ -2,6 +2,8 @@
 corrections feeding back — and full function with AI off."""
 
 import json
+from datetime import date, timedelta
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -123,11 +125,13 @@ class TestDeterministicMemory:
             row = json.loads(crypto.decrypt(bytes(enc)))
         assert row["after"]["source"] == "deterministic"
 
-    def test_single_occurrence_is_not_enough(self, seeded: None, client: TestClient) -> None:
+    def test_one_occurrence_is_enough(self, seeded: None, client: TestClient) -> None:
+        """#1134: one accepted row is the payee's memory (no two-row minimum)."""
         _posted(client, "New Cafe", "expenses.dining")  # only once
-        _pending(client, "New Cafe")
+        tx_id = _pending(client, "New Cafe")
         stats = client.post("/categorize/run").json()
-        assert stats["unresolved"] == 1
+        assert stats["deterministic"] == 1
+        assert client.get(f"/transactions/{tx_id}").json()["category_path"] == "expenses.dining"
 
 
 def _mock_ai_transport(reply: str, seen: list[dict]) -> httpx.MockTransport:
@@ -454,7 +458,15 @@ class TestBornCategorizedImports:
     """Issue #111: the deterministic pass runs at import — rows are born
     categorized when payee memory knows the payee."""
 
-    def _import_row(self, migrated_engine: Engine, payee: str, *, tx_hash: str) -> str:
+    def _import_row(
+        self,
+        migrated_engine: Engine,
+        payee: str,
+        *,
+        tx_hash: str,
+        account_path: str = "assets.checking",
+        amount: str = "-25.00",
+    ) -> str:
         """Run the importer's creation path directly (no feed harness needed)."""
         import purser.db
         from purser import ledger
@@ -462,13 +474,15 @@ class TestBornCategorizedImports:
         from purser.feed.importer import category_for_new_row
 
         with purser.db.get_sessionmaker()() as session:
-            account = ledger.account_by_path(session, "assets.checking")
-            category, from_memory = category_for_new_row(session, payee_name=payee, income=False)
+            account = ledger.account_by_path(session, account_path)
+            category, from_memory = category_for_new_row(
+                session, payee_name=payee, account=account, income=Decimal(amount) > 0
+            )
             tx = ledger.create_flat_transaction(
                 session,
                 account_ref=str(account.id),
                 category_ref=str(category.id),
-                amount=core.quantize(__import__("decimal").Decimal("-25.00")),
+                amount=core.quantize(Decimal(amount)),
                 date=today(),
                 payee_name=payee,
                 requested_status=core.Status.POSTED,
@@ -491,14 +505,31 @@ class TestBornCategorizedImports:
         assert detail["status"] == "posted"  # born categorized — no correction chain
         assert detail["reverses_id"] is None
 
-    def test_single_occurrence_stays_uncategorized_at_import(
+    def test_one_occurrence_is_enough_at_import(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
-        _posted(client, "One Timer", "expenses.dining")  # only once — below threshold
+        _posted(client, "One Timer", "expenses.dining")  # one row is the memory (#1134)
         tx_id = self._import_row(migrated_engine, "One Timer", tx_hash="h-born-2")
-        assert (
-            client.get(f"/transactions/{tx_id}").json()["category_path"] == "expenses.uncategorized"
-        )
+        assert client.get(f"/transactions/{tx_id}").json()["category_path"] == "expenses.dining"
+
+    def test_an_imported_row_learns_from_its_account_and_direction(
+        self, accounts: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """#1134 at import: the feed and file importers ask with the incoming
+        row's account and sign, before the row exists."""
+        _entry(client, "Broker", DIVIDENDS, account=BROKER, amount="12.00")
+        _entry(client, "Example Store", CLOTHING)
+        _entry(client, "Example Cafe", "expenses.dining", account=CARD_A)
+
+        def born(payee: str, tx_hash: str, **row: str) -> str:
+            tx_id = self._import_row(migrated_engine, payee, tx_hash=tx_hash, **row)
+            category: str = client.get(f"/transactions/{tx_id}").json()["category_path"]
+            return category
+
+        assert born("Broker", "h-1134-1", amount="-500.00") == "expenses.uncategorized"
+        assert born("Broker", "h-1134-2", account_path=BROKER, amount="12.00") == DIVIDENDS
+        assert born("Example Store", "h-1134-3", amount="15.00") == "income.uncategorized"
+        assert born("Example Cafe", "h-1134-4", account_path=CARD_B) == "expenses.dining"
 
     def test_pending_history_never_seeds_import_categorization(
         self, seeded: None, client: TestClient, migrated_engine: Engine
@@ -822,3 +853,300 @@ class TestTransferCategorization:
         assert before <= live_savings(), (
             "the automated pass re-consumed a pair the user explicitly unlinked"
         )
+
+
+SALARY, TAXES = "income.salary", "expenses.taxes"
+EMPLOYER = "Example Employer"
+
+
+def _paycheck_categories(client: TestClient) -> None:
+    for name, type_, path in (
+        ("Salary", "category_income", SALARY),
+        ("Taxes", "category_expense", TAXES),
+    ):
+        resp = client.post("/categories", json={"name": name, "type": type_, "path": path})
+        assert resp.status_code == 201, resp.text
+
+
+def _deposit(client: TestClient, category: str, amount: str, status: str = "posted") -> str:
+    resp = client.post(
+        "/transactions",
+        json={
+            "account": "assets.checking",
+            "category": category,
+            "amount": amount,
+            "date": today().isoformat(),
+            "payee": EMPLOYER,
+            "status": status,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    tx_id: str = resp.json()["id"]
+    return tx_id
+
+
+def _split_paycheck(client: TestClient) -> None:
+    """A posted deposit a person split into gross pay and three tax lines."""
+    tx_id = _deposit(client, "expenses.uncategorized", "2300.00")
+    lines = [
+        {"category": SALARY, "amount": "3000.00"},
+        {"category": TAXES, "amount": "-400.00"},
+        {"category": TAXES, "amount": "-200.00"},
+        {"category": TAXES, "amount": "-100.00"},
+    ]
+    resp = client.put(f"/transactions/{tx_id}/split", json={"lines": lines})
+    assert resp.status_code == 200, resp.text
+
+
+class TestPayeeMemoryCountsFlatRows:
+    """#1077: a split's lines say what the parts of one row are, not what the
+    payee is. Payee memory counts flat rows only."""
+
+    def _next_deposit(self, client: TestClient) -> str | None:
+        tx_id = _deposit(client, "expenses.uncategorized", "2300.00", status="pending")
+        client.post("/categorize/run")
+        category: str | None = client.get(f"/transactions/{tx_id}").json()["category_path"]
+        return category
+
+    def test_split_history_alone_teaches_nothing(self, seeded: None, client: TestClient) -> None:
+        _paycheck_categories(client)
+        for _ in range(3):
+            _split_paycheck(client)
+        assert self._next_deposit(client) == "expenses.uncategorized"
+
+    def test_flat_history_is_remembered(self, seeded: None, client: TestClient) -> None:
+        _paycheck_categories(client)
+        _deposit(client, SALARY, "2300.00")
+        _deposit(client, SALARY, "2300.00")
+        assert self._next_deposit(client) == SALARY
+
+    def test_flat_rows_are_remembered_beside_splits(self, seeded: None, client: TestClient) -> None:
+        _paycheck_categories(client)
+        for _ in range(3):
+            _split_paycheck(client)
+        _deposit(client, SALARY, "2300.00")
+        _deposit(client, SALARY, "2300.00")
+        assert self._next_deposit(client) == SALARY
+
+
+# #1134, decision 212: payee memory is the category last chosen for the
+# payee on the row's own account, for money going the same way; with no
+# history there, the last choice on another account of the same type.
+CARD_A, CARD_B, BROKER = "liabilities.card_a", "liabilities.card_b", "assets.broker"
+CLOTHING, REFUNDS, DIVIDENDS = "expenses.clothing", "income.refunds", "income.dividends"
+
+
+@pytest.fixture
+def accounts(seeded: None, admin_client: TestClient) -> None:
+    """Beside ``seeded``'s checking account: two credit cards and a
+    brokerage account, and the categories the tests below choose."""
+    for name, type_, path in (
+        ("Card A", "credit_card", CARD_A),
+        ("Card B", "credit_card", CARD_B),
+        ("Broker", "brokerage", BROKER),
+    ):
+        resp = admin_client.post("/accounts", json={"name": name, "type": type_, "path": path})
+        assert resp.status_code == 201, resp.text
+    for name, type_, path in (
+        ("Clothing", "category_expense", CLOTHING),
+        ("Pets", "category_expense", "expenses.pets"),
+        ("Services", "category_expense", "expenses.services"),
+        ("Uncategorized income", "category_income", "income.uncategorized"),
+        ("Refunds", "category_income", REFUNDS),
+        ("Dividends", "category_income", DIVIDENDS),
+    ):
+        resp = admin_client.post("/categories", json={"name": name, "type": type_, "path": path})
+        assert resp.status_code == 201, resp.text
+
+
+def _entry(
+    client: TestClient,
+    payee: str,
+    category: str,
+    *,
+    account: str = "assets.checking",
+    amount: str = "-20.00",
+    days_ago: int = 0,
+    status: str = "posted",
+) -> str:
+    resp = client.post(
+        "/transactions",
+        json={
+            "account": account,
+            "category": category,
+            "amount": amount,
+            "date": (today() - timedelta(days=days_ago)).isoformat(),
+            "payee": payee,
+            "status": status,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    tx_id: str = resp.json()["id"]
+    return tx_id
+
+
+def _next_row(
+    client: TestClient, payee: str, *, account: str = "assets.checking", amount: str = "-20.00"
+) -> str:
+    """A new pending row of ``payee``, uncategorized, after one categorize
+    pass (no provider): the category payee memory gave it, or the
+    placeholder of its sign."""
+    placeholder = "income.uncategorized" if amount[0] != "-" else "expenses.uncategorized"
+    tx_id = _entry(client, payee, placeholder, account=account, amount=amount, status="pending")
+    client.post("/categorize/run")
+    category: str = client.get(f"/transactions/{tx_id}").json()["category_path"]
+    return category
+
+
+class TestPayeeMemoryIsTheLastChoice:
+    def test_dividends_on_a_brokerage_never_categorize_a_checking_debit(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """Acceptance 1: a payee that carries dividends inside a brokerage
+        account gives a contribution on checking nothing (no row of its own
+        account, none on another checking account): it goes on to the AI or
+        stays uncategorized."""
+        for days_ago in (90, 60, 30):
+            _entry(client, "Broker", DIVIDENDS, account=BROKER, amount="12.00", days_ago=days_ago)
+        # Money out on the brokerage too, so only the account type keeps it
+        # from the checking debit.
+        _entry(client, "Broker", "expenses.services", account=BROKER, amount="-5.00", days_ago=10)
+        assert _next_row(client, "Broker", amount="-500.00") == "expenses.uncategorized"
+        # On the brokerage account itself the dividends are remembered.
+        assert _next_row(client, "Broker", account=BROKER, amount="12.00") == DIVIDENDS
+
+    def test_a_correction_of_the_latest_row_sticks(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """Acceptance 2: one corrected row beats any number of earlier ones."""
+        rows = [
+            _entry(client, "Example P2P", "expenses.services", days_ago=days)
+            for days in (50, 40, 30, 20, 10)
+        ]
+        resp = client.patch(f"/transactions/{rows[-1]}", json={"category": "expenses.pets"})
+        assert resp.status_code == 200, resp.text
+        assert _next_row(client, "Example P2P") == "expenses.pets"
+
+    def test_a_correction_of_an_older_row_wins_over_a_newer_untouched_row(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """Acceptance 2: the category most recently SET counts, not the row
+        with the latest date: a correction made today to last month's row is
+        the latest choice."""
+        older = _entry(client, "Example P2P", "expenses.services", days_ago=30)
+        _entry(client, "Example P2P", "expenses.services", days_ago=5)
+        resp = client.patch(f"/transactions/{older}", json={"category": "expenses.pets"})
+        assert resp.status_code == 200, resp.text
+        assert _next_row(client, "Example P2P") == "expenses.pets"
+
+    def test_a_refund_learns_only_from_earlier_refunds(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """Acceptance 3: money in and money out of one payee on one account
+        are remembered apart."""
+        for days_ago in (40, 30, 20):
+            _entry(client, "Example Store", CLOTHING, days_ago=days_ago)
+        assert _next_row(client, "Example Store", amount="15.00") == "income.uncategorized"
+        _entry(client, "Example Store", REFUNDS, amount="15.00", days_ago=10)
+        assert _next_row(client, "Example Store", amount="15.00") == REFUNDS
+        # The purchases still remember their own category.
+        assert _next_row(client, "Example Store") == CLOTHING
+
+    def test_a_new_card_learns_from_another_card_not_from_checking(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """Acceptance 4: with no history on its own account, a row takes the
+        last choice on another account of the same type."""
+        # The card's row first: checking's rows are the newer choices, so only
+        # the account type keeps them out.
+        _entry(client, "Example Cafe", "expenses.dining", account=CARD_A, days_ago=40)
+        _entry(client, "Example Cafe", "expenses.groceries", days_ago=30)
+        _entry(client, "Example Cafe", "expenses.groceries", days_ago=20)
+        assert _next_row(client, "Example Cafe", account=CARD_B) == "expenses.dining"
+
+    def test_the_rows_own_account_comes_before_its_type(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        _entry(client, "Example Cafe", "expenses.groceries", account=CARD_B, days_ago=40)
+        _entry(client, "Example Cafe", "expenses.dining", account=CARD_A, days_ago=5)
+        assert _next_row(client, "Example Cafe", account=CARD_B) == "expenses.groceries"
+        assert _next_row(client, "Example Cafe", account=CARD_A) == "expenses.dining"
+
+    def test_the_alias_group_still_pools_renamed_payees(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """A retroactive rename points a raw payee at a friendly one: the
+        raw payee's rows are the friendly payee's memory (#174)."""
+        import purser.db
+        from purser import ledger
+        from purser import rules as rules_service
+
+        _entry(client, "EXAMPLE CAFE 0042", "expenses.dining", days_ago=10)
+        with purser.db.get_sessionmaker()() as session:
+            raw = ledger.resolve_payee(session, "EXAMPLE CAFE 0042")
+            friendly = ledger.resolve_payee(session, "Example Cafe")
+            rules_service.alias_payee(session, source_id=raw.id, target_id=friendly.id, token=None)
+            session.commit()
+        assert _next_row(client, "Example Cafe") == "expenses.dining"
+
+    def test_a_file_import_asks_memory_for_each_rows_account_and_learns_within_the_run(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """A file row with no category takes payee memory for its own account
+        (the file importers pass the row's account and sign). Rows of the same
+        run are memory too, as they were before: they are written in file
+        order, so a later row learns from an earlier one, and now one is
+        enough."""
+        _entry(client, "Example Cafe", "expenses.dining", account=CARD_A, days_ago=400)
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            "D1/5'25\nT-30.00\nPExample Grocer\nLGroceries\n^\n"
+            "D1/12'25\nT-31.00\nPExample Grocer\n^\n"
+            "D1/19'25\nT-12.00\nPExample Cafe\n^\n"
+        )
+        resp = client.post(
+            "/import/qif", json={"content": qif, "account_map": {"Checking": "assets.checking"}}
+        )
+        assert resp.status_code == 200, resp.text
+        rows = client.get(
+            "/transactions", params={"account": "assets.checking", "status": ["posted"]}
+        ).json()["items"]
+        by_amount = {Decimal(r["amount"]): r["category_path"] for r in rows}
+        assert by_amount[Decimal("-31.00")] == "expenses.groceries"
+        # The card's choice is not checking's memory.
+        assert by_amount[Decimal("-12.00")] == "expenses.uncategorized"
+
+    def _import_checking(self, client: TestClient, day: date, category: str) -> None:
+        """One file row of "Example P2P" on checking, dated ``day``."""
+        qif = (
+            "!Account\nNChecking\nTBank\n^\n!Type:Bank\n"
+            f"D{day.month}/{day.day}'{day.year % 100:02d}\nT-20.00\nPExample P2P\nL{category}\n^\n"
+        )
+        resp = client.post(
+            "/import/qif", json={"content": qif, "account_map": {"Checking": "assets.checking"}}
+        )
+        assert resp.status_code == 200, resp.text
+
+    def test_older_history_imported_later_does_not_outrank_a_correction(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """A file row nobody has corrected has no known set time: it counts
+        by its date, so history imported after a person's correction (feed
+        first, Quicken history after) does not become the latest choice."""
+        row = _entry(client, "Example P2P", "expenses.services", days_ago=20)
+        resp = client.patch(f"/transactions/{row}", json={"category": "expenses.pets"})
+        assert resp.status_code == 200, resp.text
+        self._import_checking(client, today() - timedelta(days=400), "Groceries")
+        assert _next_row(client, "Example P2P") == "expenses.pets"
+
+    def test_a_file_row_dated_after_a_correction_counts_by_its_date(
+        self, accounts: None, client: TestClient
+    ) -> None:
+        """The file row is imported BEFORE the correction, so by creation
+        time the correction is the later choice; by its date (after the
+        correction) the file row is. Only the date reading passes."""
+        row = _entry(client, "Example P2P", "expenses.services", days_ago=20)
+        self._import_checking(client, today() + timedelta(days=2), "Groceries")
+        resp = client.patch(f"/transactions/{row}", json={"category": "expenses.pets"})
+        assert resp.status_code == 200, resp.text
+        assert _next_row(client, "Example P2P") == "expenses.groceries"

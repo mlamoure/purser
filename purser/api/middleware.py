@@ -225,6 +225,15 @@ class AuditMiddleware:
                 return
             complete = True
             code = response_start["status"] if response_start else 500
+            if strict and code == 503 and scope.get("state", {}).get("audit_pool_busy"):
+                # Every database connection was taken (#941): the answer is the
+                # prompt 503 "busy", and a strict call row would wait on the same
+                # full pool, then replace it with "capture unavailable". Answer
+                # first; record the row as a browser call's is, if the pool frees.
+                strict = False
+                if response_start is not None:
+                    await send(response_start)
+                await send({"type": "http.response.body", "body": b"".join(chunks)})
             if not strict:
                 with contextlib.suppress(Exception):
                     event = await capture(code, strict=False, oversized=captured > sharing.MAX_BODY)

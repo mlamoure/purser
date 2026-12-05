@@ -9,7 +9,7 @@ import { actionWords, predicateWords } from "./ruleSentence";
 
 type RuleState = "draft" | "active" | "disabled" | "archived";
 
-type Rule = {
+export type Rule = {
   id: string;
   type: string;
   state: RuleState;
@@ -20,6 +20,8 @@ type Rule = {
   note: string | null;
   /** transfer_link only: how many days apart the pair's legs may post; null otherwise. */
   window_days: number | null;
+  /** categorize only: the target account is closed, so the rule files nothing (decision 201). */
+  target_closed: boolean;
 };
 
 const STATE_VARIANT: Record<RuleState, "default" | "green" | "amber" | "red"> = {

@@ -101,7 +101,7 @@ class TestCoreScoring:
         noise = core_matching.MatchInput(
             id=uuid.uuid4(), date=date(2026, 7, 2), amount=Decimal("123"), normalized_payee=""
         )
-        pairs = core_matching.detect_transfer_pairs([out, inc, noise])
+        pairs = core_matching.detect_transfer_pairs([out, inc, noise], window=3)
         assert len(pairs) == 1
         assert pairs[0].outgoing_id == out.id
         assert pairs[0].incoming_id == inc.id
@@ -132,7 +132,9 @@ class TestCoreScoring:
             normalized_payee="",
             account_id=account_b,
         )
-        pairs = core_matching.detect_transfer_pairs([out, same_account_refund, true_counterpart])
+        pairs = core_matching.detect_transfer_pairs(
+            [out, same_account_refund, true_counterpart], window=3
+        )
         assert len(pairs) == 1
         assert pairs[0].outgoing_id == out.id
         assert pairs[0].incoming_id == true_counterpart.id
@@ -159,7 +161,7 @@ class TestCoreScoring:
             normalized_payee="",
             account_id=uuid.uuid4(),
         )
-        pairs = core_matching.detect_transfer_pairs([out, inc, far])
+        pairs = core_matching.detect_transfer_pairs([out, inc, far], window=3)
         assert len(pairs) == 1
         assert pairs[0].date_gap_days == 3
 
@@ -185,8 +187,8 @@ class TestCoreScoring:
             normalized_payee="",
             account_id=uuid.uuid4(),
         )
-        first = core_matching.detect_transfer_pairs([out, early, late])
-        second = core_matching.detect_transfer_pairs([out, late, early])
+        first = core_matching.detect_transfer_pairs([out, early, late], window=3)
+        second = core_matching.detect_transfer_pairs([out, late, early], window=3)
         assert first == second
         assert first[0].incoming_id == early.id
 
@@ -301,8 +303,14 @@ class TestMatchingFlow:
             TODAY + timedelta(days=1),
             payee="City Utilities",
         )
+        # A hand entry settles on its own only at its exact amount (decision
+        # 197): the different amount waits, saying so, and is confirmed.
         stats = client.post("/matching/run").json()
-        assert stats["auto_matched"] == 1
+        assert (stats["auto_matched"], stats["proposed"]) == (0, 1)
+        (proposal,) = client.get("/matching/proposed").json()
+        assert proposal["state"] == "proposed"
+        confirmed = client.post(f"/matching/{proposal['id']}/confirm")
+        assert confirmed.status_code == 200, confirmed.text
 
         detail = client.get(f"/transactions/{expected_id}").json()
         assert detail["status"] == "void"
@@ -335,6 +343,8 @@ class TestMatchingFlow:
             payee="City Utilities",
         )
         client.post("/matching/run")
+        (proposal,) = client.get("/matching/proposed").json()
+        assert client.post(f"/matching/{proposal['id']}/confirm").status_code == 200
         with migrated_engine.connect() as conn:
             count = conn.execute(
                 text("SELECT COUNT(*) FROM events WHERE type = 'variance.threshold'")
@@ -1011,7 +1021,7 @@ class TestAHeldProposalNeverStopsThePass:
                 "estimate_basis": "last",
                 "amount": "-180.00",
                 "payee": "City Utilities",
-                "auto_confirm": "any",
+                "amount_match": "any",
             },
         )
         assert resp.status_code == 201, resp.text

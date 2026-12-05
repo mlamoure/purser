@@ -1,9 +1,9 @@
 """Net worth engine (DESIGN §8).
 
-Net worth at time T = sum of postings <= T (cash-flow accounts, incl.
-brokerage cash) + latest holdings snapshot <= T (brokerage market value)
-+ latest valuation <= T (loans). A hand-valued asset (property) is a ledger
-whose value is its postings (decision 113). Categories never count.
+Net worth at time T = sum of postings <= T (every real account, incl.
+brokerage cash) + latest holdings snapshot <= T (brokerage market value).
+A hand-valued asset (property, decision 113) and a loan (decision 190) are
+ledgers whose value is their postings. Categories never count.
 Materialized nightly into net_worth_daily.
 """
 
@@ -12,179 +12,32 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date as date_type
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, NamedTuple
 
 from sqlalchemy import and_, case, func, literal_column, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased
 
-from purser import audit, balances, clock, events, reconciliation
+from purser import balances, clock
 from purser import ledger as ledger_service
-from purser.core import ledger as core
 from purser.core import sampling
 from purser.holdings import overlay
 from purser.holdings.overlay import Holding
 from purser.ledger import LedgerError
-from purser.ledger.errors import refuse_out_of_range
 from purser.models import (
     Account,
     HoldingsSnapshot,
     NetWorthDaily,
     Posting,
     Transaction,
-    Valuation,
 )
-
-# Accounts valued by their latest valuation row rather than postings: loans,
-# whose feed reports a balance and nothing else. A hand-valued asset
-# (property) left this set in decision 113: its value is its postings, and a
-# change in value is an entry against equity.revaluation (purser.assets).
-VALUATION_TYPES = {"loan"}
-
-# The newest valuation first: by date, then by when it was recorded, so of two
-# rows on one date the later recorded wins (#565). The id only breaks a tie
-# between rows recorded in the same instant. Every reader orders with this.
-VALUATION_NEWEST_FIRST = (Valuation.as_of.desc(), Valuation.created_at.desc(), Valuation.id.desc())
 
 # The longest window a daily net-worth series spans: ten years. A day not
 # already stored is a full per-account valuation computed live, so the bound
 # keeps one read from computing thousands of them. Shared by series() and by
 # the named `all` window of the net_worth tool and its resource (#343).
 SERIES_CAP_DAYS = 3660
-
-# How the sign of a valuation's figure reads (decision 71). A valuation is
-# STORED in ledger sign — a liability is negative while money is owed, the
-# sign SimpleFIN reports (§7.3) and every reader of valuations assumes. A
-# caller may instead give the figure as the statement prints it, which is
-# converted exactly as reconciliation converts a statement balance (§3.7).
-CONVENTION_LEDGER = "ledger"
-CONVENTION_STATEMENT = "statement"
-CONVENTIONS = (CONVENTION_LEDGER, CONVENTION_STATEMENT)
-
-# What a valuation's NUMERIC(20,4) column holds exactly.
-_MAX_ABS = Decimal("1e16")
-
-
-def _storable_value(value: Decimal) -> Decimal:
-    """``value`` when the valuations column holds it exactly, else LedgerError:
-    Postgres would round extra decimal places away silently. REST's request
-    model refuses these first; MCP ``record_valuation`` relies on this check
-    (decision 73)."""
-    try:
-        if not value.is_finite() or abs(value) >= _MAX_ABS:
-            raise LedgerError("value is out of range")
-        if value != value.quantize(core.QUANT):
-            raise LedgerError("value has more than 4 decimal places")
-    except InvalidOperation as exc:
-        raise LedgerError("value is out of range") from exc
-    return value
-
-
-def ledger_signed_value(account: Account, value: Decimal, convention: str) -> Decimal:
-    """``value`` for ``account`` in ledger sign, or LedgerError when its sign
-    cannot be trusted.
-
-    In the ledger convention, a positive figure on a liability would make the
-    debt an asset: in net worth, on every balance surface, and in the
-    pay-in-full schedule basis, which counts only a negative balance as owed.
-    Such a figure is far likelier an amount owed typed the way the statement
-    prints it, so it is refused with both ways to say it, never guessed."""
-    if convention == CONVENTION_STATEMENT:
-        return reconciliation.to_ledger_sign(account.type, value)
-    if convention != CONVENTION_LEDGER:
-        raise LedgerError(f"convention must be one of: {', '.join(CONVENTIONS)}")
-    if account.type in reconciliation.LIABILITY_TYPES and value > 0:
-        raise LedgerError(
-            f"{account.path} is a {account.type} account: a positive valuation would "
-            "make it an asset. Valuations are in ledger sign, where an amount owed is "
-            f"negative. Send {-value}, or send {value} with convention 'statement' to "
-            "give the figure as the statement shows it."
-        )
-    return value
-
-
-def _not_valued(account: Account) -> str:
-    """Why ``account`` takes no valuation, and where its balance comes from
-    instead (decision 81). Every reader of valuations reads loan accounts
-    only, so a valuation on any other type would be stored, audited and
-    announced, and then never read."""
-    if account.type == "property":
-        return (
-            f"{account.path} is a hand-valued asset: its value is a ledger, changed by "
-            "entries. Record a change (MCP record_value_change, or POST "
-            "/accounts/{id}/value-changes) or its value on a date (MCP reconcile_account, "
-            "or POST /accounts/{id}/reconcile)."
-        )
-    if account.type == "brokerage":
-        source = (
-            "its transactions plus the market value of its latest holdings snapshot, "
-            "which the feed records"
-        )
-    else:
-        source = (
-            "its transactions. To bring it to a statement's balance, reconcile it "
-            "(MCP reconcile_account, or POST /accounts/{id}/reconcile)"
-        )
-    return (
-        f"{account.path} is a {account.type} account: valuations apply only to loan "
-        f"accounts. Its balance comes from {source}."
-    )
-
-
-def record_valuation(
-    session: Session,
-    *,
-    account_ref: str,
-    as_of: date_type,
-    value: Decimal,
-    source: str = "manual",
-    convention: str = CONVENTION_LEDGER,
-    actor_token_id: uuid.UUID | None,
-) -> Valuation:
-    """Record ``account_ref``'s value on ``as_of``. Only a loan account takes
-    one (decisions 81, 113). ``value`` is in ledger sign unless
-    ``convention`` is ``statement`` (decision 71); the stored row, the audit
-    entry and the event all carry the ledger-sign figure."""
-    account = ledger_service.resolve_account(session, account_ref)
-    if account.is_virtual:
-        raise LedgerError("valuations attach to real accounts")
-    if account.type not in VALUATION_TYPES:
-        raise LedgerError(_not_valued(account))
-    if source not in ("manual", "statement", "api"):
-        raise LedgerError("source must be manual | statement | api")
-    refuse_out_of_range(as_of, "as_of")
-    value = ledger_signed_value(account, _storable_value(value), convention)
-    valuation = Valuation(account_id=account.id, as_of=as_of, value=value, source=source)
-    session.add(valuation)
-    session.flush()
-    balances.mark_dirty(session, as_of, networth_only=True)
-    audit.record(
-        session,
-        actor_token_id=actor_token_id,
-        action="valuation.create",
-        entity_type="valuation",
-        entity_id=valuation.id,
-        after={"account_id": str(account.id), "as_of": as_of.isoformat(), "value": str(value)},
-    )
-    events.emit(
-        session,
-        type_="valuation.recorded",
-        entity_type="account",
-        entity_id=account.id,
-        payload={"as_of": as_of.isoformat(), "value": str(value), "source": source},
-    )
-    return valuation
-
-
-def list_valuations(session: Session, account_id: uuid.UUID) -> list[Valuation]:
-    return list(
-        session.execute(
-            select(Valuation)
-            .where(Valuation.account_id == account_id)
-            .order_by(*VALUATION_NEWEST_FIRST)
-        ).scalars()
-    )
 
 
 def holdings_set_on(
@@ -239,39 +92,6 @@ def latest_holdings(
     )
 
 
-def valuation_balances(
-    session: Session,
-    account_ids: list[uuid.UUID] | None = None,
-    as_of: date_type | None = None,
-) -> dict[uuid.UUID, tuple[Decimal, date_type]]:
-    """Presentation overlay for account surfaces (DESIGN §8, decision 42):
-    the latest valuation at or before ``as_of`` (default the ledger day) per
-    OPEN loan account, as {account_id: (value, valuation_as_of)}.
-
-    Postings stay the ledger truth — ``ledger.account_balances()`` and the
-    running-balance store are untouched (parity probe and close_account
-    depend on postings-sum semantics); surfaces overlay this map on top.
-    Accounts at/past their close date are omitted so stale valuations never
-    resurrect a closed account (same cutoff rule as ``net_worth_at``).
-    """
-    effective = as_of or clock.ledger_today()
-    stmt = (
-        select(Valuation.account_id, Valuation.value, Valuation.as_of, Account.closed_at)
-        .distinct(Valuation.account_id)
-        .join(Account, Account.id == Valuation.account_id)
-        .where(Account.type.in_(VALUATION_TYPES), Valuation.as_of <= effective)
-        .order_by(Valuation.account_id, *VALUATION_NEWEST_FIRST)
-    )
-    if account_ids is not None:
-        stmt = stmt.where(Valuation.account_id.in_(account_ids))
-    overlay: dict[uuid.UUID, tuple[Decimal, date_type]] = {}
-    for account_id, value, valued_as_of, closed_at in session.execute(stmt):
-        if closed_at is not None and effective >= clock.ledger_date(closed_at):
-            continue
-        overlay[account_id] = (Decimal(value), valued_as_of)
-    return overlay
-
-
 def _set_market_value(h: Any) -> Any:
     """The market value of one snapshot set, as an aggregate over its rows
     (``h`` must be the ``HoldingsSnapshot`` alias named ``h``, which
@@ -314,8 +134,7 @@ def holdings_addends(
     ``balances.balance_asof(as_of)`` for the point-in-time ones). Returning a
     total instead would force one basis on all of them.
 
-    Sibling of :func:`valuation_balances`, and the same cutoff rule: accounts
-    at/past their close date are omitted so a stale snapshot never resurrects
+    Accounts at/past their close date are omitted so a stale snapshot never resurrects
     a closed account. Zero-valued snapshots are omitted too — an account with
     nothing to add reports plain ``postings``.
     """
@@ -361,8 +180,8 @@ def holdings_addends(
 
 class ReportedBalance(NamedTuple):
     """What an account surface shows: ``balance`` with the ``method`` that
-    produced it, the overlay's ``as_of`` (None when postings alone), and the
-    ``postings`` basis riding alongside (decision 42's ``postings_balance``)."""
+    produced it, the holdings snapshot's ``as_of`` (None when postings alone),
+    and the ``postings`` basis riding alongside (``postings_balance``)."""
 
     balance: Decimal
     method: str
@@ -373,15 +192,10 @@ class ReportedBalance(NamedTuple):
 def _apply_overlays(
     account_id: uuid.UUID,
     posted: Decimal,
-    valuations: dict[uuid.UUID, tuple[Decimal, date_type]],
     markets: dict[uuid.UUID, tuple[Decimal, date_type]],
 ) -> ReportedBalance:
-    """The overlay rule, in one place: a valuation REPLACES the postings
-    basis (decision 42), a holdings market value ADDS to it (decision 50),
-    and everything else is the basis alone."""
-    if account_id in valuations:
-        value, valued_as_of = valuations[account_id]
-        return ReportedBalance(value, "valuation", valued_as_of, posted)
+    """The overlay rule, in one place: a holdings market value ADDS to the
+    postings basis (decision 50), and everything else is the basis alone."""
     if account_id in markets:
         addend, snapshot_as_of = markets[account_id]
         return ReportedBalance(posted + addend, "postings+holdings", snapshot_as_of, posted)
@@ -395,7 +209,7 @@ def reported_balances(
 ) -> dict[uuid.UUID, ReportedBalance]:
     """Reported balances for many accounts off the LIVE postings basis
     (``ledger.account_balances`` — every pending/posted row regardless of
-    date), with both overlays applied. This is what the account listing, the
+    date), with the holdings overlay applied. This is what the account listing, the
     register headline, ``describe``/``list_accounts`` and the forecast's
     opening balance all show, so they agree by construction.
 
@@ -404,16 +218,12 @@ def reported_balances(
     one includes future-dated rows, that one stops at ``as_of``.
     """
     postings = ledger_service.account_balances(session, account_ids)
-    valuations = valuation_balances(session, account_ids, as_of=as_of)
     markets = holdings_addends(session, account_ids, as_of=as_of)
-    # Union, not just the postings keys: a balance-only mortgage or a
-    # holdings-only brokerage has no postings row at all and must still
-    # report its overlay.
-    ids = account_ids if account_ids is not None else list({*postings, *valuations, *markets})
+    # Union, not just the postings keys: a holdings-only brokerage has no
+    # postings row at all and must still report its overlay.
+    ids = account_ids if account_ids is not None else list({*postings, *markets})
     return {
-        account_id: _apply_overlays(
-            account_id, postings.get(account_id, Decimal(0)), valuations, markets
-        )
+        account_id: _apply_overlays(account_id, postings.get(account_id, Decimal(0)), markets)
         for account_id in ids
     }
 
@@ -426,37 +236,22 @@ def account_balance_at(
     ``GET /accounts/{id}/balance``, MCP ``account_balance`` and the
     per-account balance series.
 
-    Open loans answer with their latest valuation (decision 42); open
-    brokerage adds its latest holdings market value to the postings basis
-    (decision 50); everything else is the stored running balance alone
-    (decision 37 register semantics — chain heads, pending included, never
-    recomputed). ``overlay_as_of`` is the valuation/snapshot date, or None
-    when the answer is postings alone.
+    Open brokerage adds its latest holdings market value to the postings
+    basis (decision 50); everything else, loans included (decision 190), is
+    the stored running balance alone (decision 37 register semantics — chain
+    heads, pending included, never recomputed). ``overlay_as_of`` is the
+    snapshot date, or None when the answer is postings alone.
     """
     reported = _apply_overlays(
         account.id,
         balances.balance_asof(session, account.id, as_of),
-        valuation_balances(session, [account.id], as_of=as_of),
         holdings_addends(session, [account.id], as_of=as_of),
     )
     return reported.balance, reported.method, reported.as_of
 
 
-# Same LATERAL last-row-<=-d shape as balances._SERIES, for the two overlay
-# sources. One indexed seek per requested date instead of a query per date.
-_VALUATION_SERIES = text(
-    """
-SELECT d::date AS as_of, v.value, v.as_of AS valued_as_of
-FROM unnest(CAST(:dates AS date[])) AS d
-LEFT JOIN LATERAL (
-    SELECT value, as_of FROM valuations
-    WHERE account_id = CAST(:a AS UUID) AND as_of <= d
-    ORDER BY as_of DESC, created_at DESC, id DESC LIMIT 1  -- VALUATION_NEWEST_FIRST
-) v ON true
-ORDER BY d
-"""
-)
-
+# Same LATERAL last-row-<=-d shape as balances._SERIES, for the holdings
+# overlay. One indexed seek per requested date instead of a query per date.
 # GROUP BY as_of then LIMIT 1 = the total of the newest snapshot SET at or
 # before d (a snapshot is many symbol rows sharing one as_of).
 _HOLDINGS_SERIES = text(
@@ -489,17 +284,16 @@ def account_balance_series(
     Branches ONCE on account type rather than per date, because an account
     does not change how it is valued mid-window:
 
-    - loan -> the valuations series (``valuation``); the running
-      balance store is not consulted at all
     - brokerage -> the running balance plus that date's holdings market value
       (``postings+holdings``)
-    - everything else -> the running balance alone (``postings``)
+    - everything else, loans included -> the running balance alone
+      (``postings``)
 
     The closed-account cutoff applies per DATE, not per account: history
     before the close date keeps its overlay, and from the close date onward
     the account answers from postings (which closing zeroed), so a stale
-    valuation or snapshot can never resurrect it mid-series. An overlay
-    account with no valuation/snapshot yet falls back to postings for those
+    snapshot can never resurrect it mid-series. A brokerage account with no
+    snapshot yet falls back to postings for those
     dates, exactly as the point-in-time surfaces do.
     """
     if not dates:
@@ -511,16 +305,6 @@ def account_balance_series(
         return closed_on is None or day < closed_on
 
     params = {"a": str(account.id), "dates": list(dates)}
-    if account.type in VALUATION_TYPES:
-        out: dict[date_type, Decimal] = {}
-        for day, value, _valued_as_of in session.execute(_VALUATION_SERIES, params):
-            out[day] = (
-                Decimal(value)
-                if value is not None and open_on(day)
-                else postings.get(day, Decimal(0))
-            )
-        return out, "valuation"
-
     if account.type == "brokerage":
         rows = list(session.execute(_HOLDINGS_SERIES, params))
         # The feed rows a feed values at 0, in the sets these dates read, add
@@ -559,9 +343,9 @@ def account_balance_series(
     return postings, "postings"
 
 
-# The days in [s, e] on which an overlay account's reported balance can move:
-# a running-balance row (its postings basis), and a holdings snapshot set for
-# brokerage or a valuation for a loan. A snapshot is valued at its own as_of
+# The days in [s, e] on which a brokerage account's reported balance can move:
+# a running-balance row (its postings basis), and a holdings snapshot set. A
+# snapshot is valued at its own as_of
 # (decision 92: a later close never re-values an older set), so between two of
 # these days the reported balance is flat.
 _OVERLAY_ACTIVITY = {
@@ -571,16 +355,6 @@ SELECT date FROM account_running_balances
 WHERE account_id = CAST(:a AS UUID) AND date >= :s AND date <= :e
 UNION
 SELECT as_of FROM holdings_snapshots
-WHERE account_id = CAST(:a AS UUID) AND as_of >= :s AND as_of <= :e
-ORDER BY 1
-"""
-    ),
-    "loan": text(
-        """
-SELECT date FROM account_running_balances
-WHERE account_id = CAST(:a AS UUID) AND date >= :s AND date <= :e
-UNION
-SELECT as_of FROM valuations
 WHERE account_id = CAST(:a AS UUID) AND as_of >= :s AND as_of <= :e
 ORDER BY 1
 """
@@ -600,9 +374,9 @@ def account_window_extremes(
     holds no activity.
 
     A postings account ranks its running-balance days
-    (``balances.window_extremes``, decision 63). A brokerage or loan account's
-    value also moves on days with no posting — a new holdings snapshot, a new
-    valuation — and from its close date the account answers from postings, so
+    (``balances.window_extremes``, decision 63). A brokerage account's
+    value also moves on days with no posting — a new holdings snapshot — and
+    from its close date the account answers from postings, so
     those days are ranked too, each valued by :func:`account_balance_series`.
     Every such day, not a sample, so downsampling never hides an extreme."""
     if account.type not in _OVERLAY_ACTIVITY:
@@ -635,6 +409,19 @@ def net_worth_at(session: Session, as_of: date_type) -> dict[str, Any]:
     return net_worth_on(session, [as_of])[as_of]
 
 
+def _in_net_worth() -> Any:
+    """The accounts net worth sums: every real account, and
+    ``equity.split_clearing`` (#1042, decision 185): a settled split entry's
+    money between the split's date and its bank row's date. The split
+    counted it from its own date (owner: entries count in net worth), so
+    without it history would dip until the bank's date. It is zero once
+    both dates have passed."""
+    return or_(
+        Account.is_virtual.is_(False),
+        Account.path == ledger_service.SPLIT_CLEARING_PATH,
+    )
+
+
 def _postings_by_day(
     session: Session, first: date_type, last: date_type
 ) -> dict[uuid.UUID, list[tuple[date_type, Decimal]]]:
@@ -657,7 +444,7 @@ def _postings_by_day(
         .join(Transaction, Transaction.id == Posting.transaction_id)
         .join(Account, Account.id == Posting.account_id)
         .where(
-            Account.is_virtual.is_(False),
+            _in_net_worth(),
             Transaction.status.in_(["pending", "posted"]),
             Transaction.date <= last,
         )
@@ -667,24 +454,6 @@ def _postings_by_day(
     out: dict[uuid.UUID, list[tuple[date_type, Decimal]]] = {}
     for account_id, day, total in rows:
         out.setdefault(account_id, []).append((day, Decimal(total)))
-    return out
-
-
-def _valuations_by_day(
-    session: Session, last: date_type
-) -> dict[uuid.UUID, list[tuple[date_type, Decimal]]]:
-    """Every valuation of a valued account through ``last``, in
-    :data:`VALUATION_NEWEST_FIRST` reversed, so the last one at or before a
-    day is the one that day reads (of two on one date, the later recorded)."""
-    rows = session.execute(
-        select(Valuation.account_id, Valuation.as_of, Valuation.value)
-        .join(Account, Account.id == Valuation.account_id)
-        .where(Account.type.in_(VALUATION_TYPES), Valuation.as_of <= last)
-        .order_by(Valuation.account_id, Valuation.as_of, Valuation.created_at, Valuation.id)
-    )
-    out: dict[uuid.UUID, list[tuple[date_type, Decimal]]] = {}
-    for account_id, as_of, value in rows:
-        out.setdefault(account_id, []).append((as_of, Decimal(value)))
     return out
 
 
@@ -761,17 +530,16 @@ def net_worth_on(session: Session, dates: Sequence[date_type]) -> dict[date_type
     """Net worth on each of ``dates``, as ``{date: {as_of, assets,
     liabilities, net_worth, breakdown}}`` (DESIGN §8).
 
-    Per real account and day: a loan reads its latest valuation at or before
-    the day (its postings when it has none yet); every other account its
-    postings sum over all rows dated on or before the day, plus, for a
-    brokerage account, the market value of its latest snapshot set when that
-    is not zero (the same rule as :func:`holdings_addends`). A closed account
-    from its close date on contributes its postings alone, which closing
-    zeroed; before the close date it is untouched (§3.4).
+    Per real account and day: its postings sum over all rows dated on or
+    before the day, plus, for a brokerage account, the market value of its
+    latest snapshot set when that is not zero (the same rule as
+    :func:`holdings_addends`). A closed account from its close date on
+    contributes its postings alone, which closing zeroed; before the close
+    date it is untouched (§3.4).
 
-    Set-based (#610): three statements read every posting sum, valuation and
-    snapshot set the dates need, for every account at once, and the days are
-    then walked in order — never a query per account per day, so
+    Set-based (#610): two statements read every posting sum and snapshot
+    set the dates need, for every account at once, and the days are then
+    walked in order — never a query per account per day, so
     re-materializing years of history after an import costs a few
     statements, not one per account per day."""
     if not dates:
@@ -779,16 +547,9 @@ def net_worth_on(session: Session, dates: Sequence[date_type]) -> dict[date_type
     days = sorted(set(dates))
     first, last = days[0], days[-1]
     accounts = list(
-        session.execute(
-            select(Account).where(Account.is_virtual.is_(False)).order_by(Account.path)
-        ).scalars()
+        session.execute(select(Account).where(_in_net_worth()).order_by(Account.path)).scalars()
     )
     postings = _postings_by_day(session, first, last)
-    valuations = (
-        _valuations_by_day(session, last)
-        if any(a.type in VALUATION_TYPES for a in accounts)
-        else {}
-    )
     holdings = (
         _holdings_by_day(session, first, last)
         if any(a.type == "brokerage" for a in accounts)
@@ -808,45 +569,45 @@ def net_worth_on(session: Session, dates: Sequence[date_type]) -> dict[date_type
     for account in accounts:
         closed_on = clock.ledger_date(account.closed_at) if account.closed_at is not None else None
         basis = _RunningSum(postings.get(account.id, []))
-        valued = _Cursor(valuations.get(account.id, []))
         market = _Cursor(holdings.get(account.id, []))
         for day in days:
             # A closed account carries nothing into net worth from its close
             # date onward: the closing adjustment zeroed its postings, and
-            # stale valuations/holdings after that date must not resurrect it.
+            # stale holdings after that date must not resurrect it.
             # History BEFORE the close date is untouched (DESIGN §3.4).
             closed_cutoff = closed_on is not None and day >= closed_on
             method_parts: list[str] = []
             posted = basis.at(day)
-            valuation = valued.at(day)
             set_value = market.at(day)
-            if account.type in VALUATION_TYPES and not closed_cutoff and valuation is not None:
-                value = valuation
-                method_parts.append("valuation")
-            else:
-                value = posted
-                if value != 0:
-                    method_parts.append("postings")
-                if (
-                    account.type == "brokerage"
-                    and not closed_cutoff
-                    and set_value is not None
-                    and set_value != 0
-                ):
-                    value += set_value
-                    method_parts.append("holdings")
+            value = posted
+            if value != 0:
+                method_parts.append("postings")
+            if (
+                account.type == "brokerage"
+                and not closed_cutoff
+                and set_value is not None
+                and set_value != 0
+            ):
+                value += set_value
+                method_parts.append("holdings")
             if value == 0 and not method_parts:
                 continue
             result = out[day]
-            result["breakdown"].append(
-                {
-                    "account_id": account.id,
-                    "path": account.path,
-                    "type": account.type,
-                    "value": value,
-                    "method": "+".join(method_parts) or "postings",
-                }
-            )
+            if str(account.path) == ledger_service.SPLIT_CLEARING_PATH:
+                # Money between a split's date and its bank row's (decision
+                # 185) counts in the totals but is no account a person has:
+                # the breakdown does not list it (review of #1049, NIT 5).
+                result["in_transit"] = result.get("in_transit", Decimal(0)) + value
+            else:
+                result["breakdown"].append(
+                    {
+                        "account_id": account.id,
+                        "path": account.path,
+                        "type": account.type,
+                        "value": value,
+                        "method": "+".join(method_parts) or "postings",
+                    }
+                )
             if value >= 0:
                 result["assets"] += value
             else:
@@ -867,15 +628,14 @@ def earliest_activity_date(session: Session) -> date_type | None:
 
 def account_first_activity(session: Session, account: Account) -> date_type | None:
     """The first date ONE account has anything to report: its first stored
-    running-balance row, holdings snapshot or valuation, whichever is
+    running-balance row or holdings snapshot, whichever is
     earliest (#594). A chart window clamps its start here so a 5-year view
     of a one-year-old account does not open on four flat years of zero."""
     return session.execute(
         text(
             "SELECT LEAST("
             " (SELECT min(date) FROM account_running_balances WHERE account_id = CAST(:a AS UUID)),"
-            " (SELECT min(as_of) FROM holdings_snapshots WHERE account_id = CAST(:a AS UUID)),"
-            " (SELECT min(as_of) FROM valuations WHERE account_id = CAST(:a AS UUID)))"
+            " (SELECT min(as_of) FROM holdings_snapshots WHERE account_id = CAST(:a AS UUID)))"
         ),
         {"a": str(account.id)},
     ).scalar()
@@ -918,13 +678,13 @@ def account_balance_history(
     """The chart series for one account (#594): ``account_balance_series``
     over dates sampled across ``[start, end]``, so every point is the same
     reported balance the account header, MCP ``balance_history`` and net
-    worth use — holdings added for brokerage, valuations for loans.
+    worth use — holdings added for brokerage.
 
     ``start`` clamps forward to the account's first activity (never past
     ``end``). Extremes rank EVERY day with activity on the same reported
     basis (:func:`account_window_extremes`, decisions 63 and 129), so
-    sampling cannot hide a low — for an overlay account too, whose value also
-    moves on a snapshot's or a valuation's date."""
+    sampling cannot hide a low — for a brokerage account too, whose value also
+    moves on a snapshot's date."""
     first = account_first_activity(session, account)
     if first is not None and start < first:
         start = min(first, end)
@@ -972,13 +732,18 @@ def attribution(session: Session, *, start: date_type, end: date_type) -> list[d
     start_values = {b["account_id"]: Decimal(b["value"]) for b in worth[start]["breakdown"]}
     end_values = {b["account_id"]: Decimal(b["value"]) for b in worth[end]["breakdown"]}
     involved = set(start_values) | set(end_values)
-    if not involved:
+    if not involved and not (worth[start].get("in_transit") or worth[end].get("in_transit")):
         return []
     types = {
         a.id: a.type
         for a in session.execute(select(Account).where(Account.id.in_(involved))).scalars()
     }
     deltas: dict[str, Decimal] = {}
+    # Split entries in transit (the breakdown leaves them out) are cash on
+    # its way between two of the household's accounts: the partition holds.
+    moved = Decimal(worth[end].get("in_transit", 0)) - Decimal(worth[start].get("in_transit", 0))
+    if moved:
+        deltas["cash"] = moved
     for account_id in involved:
         bucket = ATTRIBUTION_BUCKETS.get(types.get(account_id, ""), "other")
         change = end_values.get(account_id, Decimal(0)) - start_values.get(account_id, Decimal(0))

@@ -13,7 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -21,11 +21,9 @@ from purser import budgets as service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.api.spending import BalanceAdjustmentsOut
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Budget
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/budgets", tags=["budgets"])
 

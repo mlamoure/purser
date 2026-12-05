@@ -1,9 +1,10 @@
 /* Plaid as a second, optional bank-feed provider (#688): the administrator's
  * own Plaid keys, Purser's estimate of the Items it has used, linking a
- * brokerage through Plaid's Hosted Link, and each linked Item's repair, token
- * rotation and removal. SimpleFIN stays the default feed. Every write here
- * needs an administrator's own browser sign-in, which the web app is; the
- * card is admin-only, so a member session never calls /plaid.
+ * brokerage through Plaid's Hosted Link, and each linked Item's repair and
+ * removal. SimpleFIN stays the default feed. The keys take admin scope (an
+ * admin API token may set them too); linking needs an administrator's own
+ * browser sign-in, which the web app is. The card is admin-only, so a member
+ * session never calls /plaid.
  *
  * The Hosted Link address is a bearer link for one person's bank sign-in:
  * it lives only in component state, never in the query cache. */
@@ -500,8 +501,8 @@ function NewLink({ status }: { status: PlaidStatus }) {
   );
 }
 
-/** One linked Item: what it is and what Plaid bills for it, with Repair,
- * Rotate access token and Remove from Plaid. */
+/** One linked Item: what it is and what Plaid bills for it, with Repair and
+ * Remove from Plaid. */
 function ItemRow({ item, onRemoved }: { item: PlaidItem; onRemoved: (r: PlaidRemove, name: string) => void }) {
   const invalidate = useInvalidateFeed();
   const id = useId();
@@ -510,25 +511,6 @@ function ItemRow({ item, onRemoved }: { item: PlaidItem; onRemoved: (r: PlaidRem
   const [removing, setRemoving] = useState(false);
   const [sure, setSure] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-
-  const rotate = useMutation({
-    mutationFn: async () => {
-      const { error: err } = await api.POST("/plaid/connections/{connection_id}/rotate-token", {
-        params: { path: { connection_id: item.connection_id } },
-      });
-      if (err) throw new Error(errorDetail(err));
-    },
-    onMutate: () => {
-      setError(null);
-      setNote(null);
-    },
-    onSuccess: () => {
-      setNote("A new access token is in place.");
-      void invalidate();
-    },
-    onError: (e) => setError(e.message),
-  });
 
   const remove = useMutation({
     mutationFn: async () => {
@@ -561,9 +543,6 @@ function ItemRow({ item, onRemoved }: { item: PlaidItem; onRemoved: (r: PlaidRem
       </p>
       <div className="flex flex-wrap items-start gap-2">
         <PlaidRepairButton connectionId={item.connection_id} institution={name} />
-        <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={() => rotate.mutate()}>
-          Rotate access token
-        </Button>
         {!removing && (
           <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>
             Remove from Plaid
@@ -606,11 +585,6 @@ function ItemRow({ item, onRemoved }: { item: PlaidItem; onRemoved: (r: PlaidRem
           </div>
         </div>
       )}
-      {note && (
-        <p role="status" className="text-muted-foreground">
-          {note}
-        </p>
-      )}
       <ErrorText>{error}</ErrorText>
     </li>
   );
@@ -622,7 +596,7 @@ export function PlaidCard() {
   const [removed, setRemoved] = useState<string | null>(null);
   return (
     <Card role="region" aria-label="Plaid">
-      <CardTitle>Plaid</CardTitle>
+      <CardTitle as="h3">Keys and links</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
         Optional. Bring your own Plaid keys to link a brokerage through Plaid; SimpleFIN stays your default bank
         feed.

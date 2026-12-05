@@ -129,7 +129,9 @@ function ConnectionsRow({ section }: { section: SettingsSection }) {
         const failing = groups.filter((g) => g.issue && !needsLogin(g)).length;
         const waiting = rows.filter(isWaiting).length;
         const stale = rows.filter((r) => r.inv?.stale && r.inv.connected).length;
-        if (login > 0) state = { text: `${plural(login, "bank")} need${login === 1 ? "s" : ""} a new login`, tone: "bad" };
+        const refused = inventory.data.find((c) => c.access_refused)?.access_refused;
+        if (refused) state = { text: refused, tone: "bad" };
+        else if (login > 0) state = { text: `${plural(login, "bank")} need${login === 1 ? "s" : ""} a new login`, tone: "bad" };
         else if (failing > 0) state = { text: `${plural(failing, "bank")} report${failing === 1 ? "s" : ""} an error`, tone: "warn" };
         else if (waiting > 0) state = { text: `${plural(waiting, "account")} not in Purser yet`, tone: "warn" };
         else if (stale > 0)

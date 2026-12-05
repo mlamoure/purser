@@ -402,29 +402,50 @@ function SymbolSettingsCard() {
   const [tiingo, setTiingo] = useState("");
   const [eodhd, setEodhd] = useState("");
   const [skip, setSkip] = useState(false);
+  const [dropFetched, setDropFetched] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const done = () => {
-    setError(null);
+  const [dropped, setDropped] = useState<string | null>(null);
+  const refresh = () => {
     qc.invalidateQueries({ queryKey: ["price-symbols"] });
     qc.invalidateQueries({ queryKey: ["price-status"] });
   };
+  const done = () => {
+    setError(null);
+    refresh();
+  };
   const save = useMutation({
     mutationFn: async () => {
-      const { data, error: err } = await api.PUT("/prices/symbols/{symbol}", {
-        params: { path: { symbol: symbol.trim() } },
+      const path = { symbol: symbol.trim() };
+      const { error: err } = await api.PUT("/prices/symbols/{symbol}", {
+        params: { path },
         body: { skip_providers: skip, aliases: { tiingo: tiingo.trim(), eodhd: eodhd.trim() } },
       });
       if (err) throw new Error(errorDetail(err));
-      return data;
+      if (!(skip && dropFetched)) return null;
+      // The closes a provider stored for it, say a listed security's that
+      // shares the ticker (#1017); its own closes stay.
+      const drop = await api.DELETE("/prices/symbols/{symbol}/provider-closes", {
+        params: { path },
+      });
+      if (drop.error || !drop.data) throw new Error(errorDetail(drop.error));
+      return drop.data;
     },
-    onSuccess: () => {
+    onSuccess: (drop) => {
       setSymbol("");
       setTiingo("");
       setEodhd("");
       setSkip(false);
+      setDropFetched(false);
+      setDropped(
+        drop ? `Removed ${drop.dropped} fetched ${drop.dropped === 1 ? "price" : "prices"} of ${drop.symbol}.` : null,
+      );
       done();
     },
-    onError: (e) => setError(e.message),
+    onError: (e) => {
+      // The setting may be saved though removing the fetched prices failed.
+      refresh();
+      setError(e.message);
+    },
   });
   const remove = useMutation({
     mutationFn: async (target: string) => {
@@ -441,6 +462,7 @@ function SymbolSettingsCard() {
     setTiingo(row.aliases.tiingo ?? "");
     setEodhd(row.aliases.eodhd ?? "");
     setSkip(row.skip_providers);
+    setDropFetched(false);
   };
 
   return (
@@ -509,9 +531,16 @@ function SymbolSettingsCard() {
           </span>
         </label>
       </div>
+      {skip && (
+        <label className="mt-3 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={dropFetched} onChange={(e) => setDropFetched(e.target.checked)} />
+          <span>Also remove the prices already fetched for it (the ones you entered stay)</span>
+        </label>
+      )}
       <Button className="mt-4" disabled={save.isPending || !symbol.trim()} onClick={() => save.mutate()}>
         Save symbol
       </Button>
+      {dropped && <p className="mt-2 text-sm text-muted-foreground">{dropped}</p>}
       <QueryState query={settings} what="the symbol settings" />
       <ErrorText>{error}</ErrorText>
     </Card>

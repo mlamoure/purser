@@ -73,7 +73,7 @@ by batch-checking content hashes. Investment lot history is explicitly OUT
 import hashlib
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date as date_type
 from datetime import timedelta
@@ -419,12 +419,21 @@ def _description_of(payee: str | None, memo: str | None, fallback: str = "QIF im
 def _flat_hash(
     qif_name: str, when: date_type, amount: Decimal, description: str, occurrence: int = 1
 ) -> str:
+    return _normalized_flat_hash(
+        qif_name, when, amount, core.normalize_payee(description), occurrence
+    )
+
+
+def _normalized_flat_hash(
+    qif_name: str, when: date_type, amount: Decimal, normalized: str, occurrence: int = 1
+) -> str:
+    """:func:`_flat_hash` of a description already normalized (#1088)."""
     return crypto.keyed_hash(
-        core.content_hash(
+        core.normalized_content_hash(
             external_account_id=f"qif:{qif_name}",
             date=when,
             amount=amount,
-            description=description,
+            normalized=normalized,
             occurrence=occurrence,
         )
     )
@@ -442,6 +451,26 @@ def _opening_hash(qif_name: str, when: date_type, amount: Decimal, occurrence: i
     )
 
 
+def _transfer_amount_text(amount: Decimal) -> str:
+    """A transfer's amount as its identity holds it (#837): the typed value
+    in one written form, however the file writes it (``500``, ``500.0`` and
+    ``500.00`` are ``500.00``): to the cent when it has two decimals or
+    fewer, with all its digits otherwise. Built from the digits, so exact
+    for any amount (no context rounding). An amount written to the cent
+    hashes exactly as before #837."""
+    _sign, digits, exponent = amount.as_tuple()  # abs() would round past 28 digits
+    assert isinstance(exponent, int)  # a parsed amount is finite
+    if not any(digits):
+        return "0.00"
+    while exponent < -2 and digits[-1] == 0:
+        digits, exponent = digits[:-1], exponent + 1
+    if exponent > -2:  # to the cent: pad with zeros
+        digits, exponent = digits + (0,) * (exponent + 2), -2
+    text = "".join(map(str, digits)).rjust(1 - exponent, "0")
+    whole, fraction = text[:exponent], text[exponent:]
+    return f"{whole.lstrip('0') or '0'}.{fraction}"
+
+
 def _transfer_hash(
     account_a: str, account_b: str, date_iso: str, amount: Decimal, occurrence: int = 1
 ) -> str:
@@ -450,7 +479,7 @@ def _transfer_hash(
             "qif-transfer",
             *sorted([account_a, account_b]),
             date_iso,
-            str(abs(amount)),
+            _transfer_amount_text(amount),
             *core.occurrence_part(occurrence),
         ]
     )
@@ -597,9 +626,14 @@ class _Leg:
     # A transfer line carved out of a split row (decision 87): classified like
     # any leg, but counted as its row's ``split_transfers``, never in a bucket.
     carved: bool = False
-    # What ``flat_hash`` is the hash of, beside account, date and amount: the
-    # description, or a carved line's own key.
-    flat_key: str = ""
+    # What ``flat_hash`` is the hash of, beside account, date and amount, in
+    # normalized form: the description, or for a carved line its own key
+    # ``split:<other>:<description>``. Kept as a short prefix (``split
+    # <other>``, empty for an uncarved leg) and the row's normalized
+    # description, which every line of a split row shares (#1088): one copy
+    # per row, however many lines it has.
+    flat_prefix: str = ""
+    flat_text: str = ""
     # For a transfer line of a split row: the flat hash of the WHOLE row, the
     # identity it has when it is imported without its lines (a CSV export
     # writes a split as one row). When the ledger already holds that row, the
@@ -614,6 +648,18 @@ class _Leg:
     # Such a line's payee: what the preview's near misses of the overrides
     # (issue #892) are counted over.
     payee: str | None = None
+
+    def flat_hash_at(self, occurrence: int = 1) -> str:
+        """The leg's one-leg identity, the ``occurrence``-th of its kind:
+        ``_flat_hash`` over its key, built from the shared parts. Normalizing
+        ``split:<other>:<description>`` gives the two parts joined by a space
+        (the colon is not kept), so the hashed text is unchanged."""
+        key = (
+            f"{self.flat_prefix} {self.flat_text}"
+            if self.flat_prefix and self.flat_text
+            else (self.flat_prefix or self.flat_text)
+        )
+        return _normalized_flat_hash(self.qif_name, self.date, self.amount, key, occurrence)
 
 
 @dataclass
@@ -870,14 +916,20 @@ def _collect(
         qif_category: str | None = None,
         placeholder: bool = False,
         lines: list[_SplitLineItem] | None = None,
+        normalized: str | None = None,
     ) -> str:
         """A flat row, or a split row's category part: identified by the flat
         hash over the file's ``T`` (``hash_amount``) whatever amount it books.
-        Returns that hash."""
-        content_hash = _flat_hash(qif_name, t.date, hash_amount, description)
+        Returns that hash. ``normalized`` is ``description`` already
+        normalized, when the caller has it."""
+        if normalized is None:
+            normalized = core.normalize_payee(description)
+        content_hash = _normalized_flat_hash(qif_name, t.date, hash_amount, normalized)
         occurrence = row_occurrence(content_hash)
         if occurrence > 1:
-            content_hash = _flat_hash(qif_name, t.date, hash_amount, description, occurrence)
+            content_hash = _normalized_flat_hash(
+                qif_name, t.date, hash_amount, normalized, occurrence
+            )
         all_hashes.add(content_hash)
         row_items.append(
             _RowItem(
@@ -911,7 +963,12 @@ def _collect(
         row_hash: str | None = None,
         override: int | None = None,
         file_category: str | None = None,
+        description: str | None = None,
+        normalized: str | None = None,
     ) -> None:
+        """One transfer leg. A split row passes its ``description`` and its
+        ``normalized`` form, built once for the row and shared by every line
+        (#1088): a memo is never copied or normalized once per line."""
         other_opts = _options_for(options, other)
         # A source that links the two sides of a transfer gives the other
         # side's date (decision 168). The transfer is identified and booked on
@@ -922,41 +979,47 @@ def _collect(
         other_date = peer_date or t.date
         booked = min(t.date, other_date)
         date_iso = booked.isoformat()
-        description = _description_of(t.payee, t.memo, fallback)
+        if description is None:
+            description = _description_of(t.payee, t.memo, fallback)
+        if normalized is None:
+            normalized = core.normalize_payee(description)
         first_transfer = _transfer_hash(qif_name, other, date_iso, amount)
-        # A carved split line's one-leg identity has its own key, so it can
-        # never collide with its row's flat hash over T (decision 87).
-        flat_key = f"split:{other}:{description}" if carved else description
-        first_flat = _flat_hash(qif_name, t.date, amount, flat_key)
+        # A carved split line's one-leg identity has its own key,
+        # ``split:<other>:<description>``, so it can never collide with its
+        # row's flat hash over T (decision 87).
+        flat_prefix = core.normalize_payee(f"split:{other}") if carved else ""
         # A skipped counterpart can never form a 2-leg transfer; treat
         # its side as "inside its cutoff" so this leg degrades to a
         # one-leg flat on the imported side (never links to a row we
         # are not importing).
         other_older = False if other in skip else _is_older(other_date, other_opts.cutoff)
+        leg = _Leg(
+            qif_name=qif_name,
+            other_name=other,
+            amount=amount,
+            date=t.date,
+            booked=booked,
+            description=description,
+            has_description=bool(t.payee or t.memo),
+            flat_hash="",  # set below, from the key's parts
+            self_older=_is_older(t.date, opts.cutoff),
+            other_older=other_older,
+            cleared=cleared,
+            cleared_mark=t.cleared,
+            carved=carved,
+            flat_prefix=flat_prefix,
+            flat_text=normalized,
+            row_hash=row_hash,
+            override=override,
+            file_category=file_category,
+            payee=t.payee if override is not None else None,
+        )
+        leg.flat_hash = leg.flat_hash_at()
         # Which transfer of several identical ones this leg belongs to is
         # settled after the whole file is read (see below).
         pending_legs.append(
             _PendingLeg(
-                leg=_Leg(
-                    qif_name=qif_name,
-                    other_name=other,
-                    amount=amount,
-                    date=t.date,
-                    booked=booked,
-                    description=description,
-                    has_description=bool(t.payee or t.memo),
-                    flat_hash=first_flat,
-                    self_older=_is_older(t.date, opts.cutoff),
-                    other_older=other_older,
-                    cleared=cleared,
-                    cleared_mark=t.cleared,
-                    carved=carved,
-                    flat_key=flat_key,
-                    row_hash=row_hash,
-                    override=override,
-                    file_category=file_category,
-                    payee=t.payee if override is not None else None,
-                ),
+                leg=leg,
                 first_transfer=first_transfer,
                 date_iso=date_iso,
                 pair_key=(t.date, other_date) if qif_name <= other else (other_date, t.date),
@@ -998,11 +1061,13 @@ def _collect(
         category_total = amount - transferred
         # No category part: the first transfer line carries the row's bucket.
         carrier = category_total == 0
+        # Built and normalized once for the row; every line shares them (#1088).
         description = _description_of(t.payee, t.memo, fallback)
+        normalized = core.normalize_payee(description)
         if carrier:
             # No row of its own is hashed, so no occurrence is consumed: the
             # whole row's identity is only looked up (see _Leg.row_hash).
-            row_hash = _flat_hash(qif_name, t.date, amount, description)
+            row_hash = _normalized_flat_hash(qif_name, t.date, amount, normalized)
             all_hashes.add(row_hash)
         elif len(lines) == 1:
             row_hash = add_row(
@@ -1016,6 +1081,7 @@ def _collect(
                 kind="flat",
                 qif_category=lines[0].category,
                 placeholder=lines[0].category is None,
+                normalized=normalized,
             )
         else:
             row_hash = add_row(
@@ -1028,6 +1094,7 @@ def _collect(
                 description=description,
                 kind="split",
                 lines=lines,
+                normalized=normalized,
             )
         for i, (other, share, peer_date, override, file_category) in enumerate(transfer_lines):
             carved = not (carrier and i == 0)
@@ -1043,6 +1110,8 @@ def _collect(
                 row_hash=row_hash,
                 override=override,
                 file_category=file_category,
+                description=description,
+                normalized=normalized,
             )
             if carved:
                 split_transfer_counts[qif_name] = split_transfer_counts.get(qif_name, 0) + 1
@@ -1183,6 +1252,8 @@ def _collect(
     # join it (issue #893), before the repeats are numbered.
     if matcher is not None:
         _pair_across_days(pending_legs, options, skip, matcher)
+    # Then two sides the file links that two registers date apart (#837).
+    _pair_linked_across_days(pending_legs, options, skip)
 
     # Number the repeats of one transfer identity (decision 68): the k-th leg
     # a file account carries for it joins transfer k, with the counterpart's
@@ -1210,9 +1281,7 @@ def _collect(
             )
             flat_occurrence = leg_flat_occurrence((entry.first_transfer, leg.flat_hash))
             if flat_occurrence > 1:
-                leg.flat_hash = _flat_hash(
-                    leg.qif_name, leg.date, leg.amount, leg.flat_key, flat_occurrence
-                )
+                leg.flat_hash = leg.flat_hash_at(flat_occurrence)
     for entry in pending_legs:  # groups in file order, as always
         transfer_hash = transfer_hash_of[id(entry)]
         all_hashes.add(transfer_hash)
@@ -1231,7 +1300,7 @@ def _collect(
             twins.setdefault(leg.flat_hash, []).append(leg)
     for sharing in twins.values():
         for occurrence, leg in enumerate(sharing[1:], start=2):
-            all_hashes.add(_flat_hash(leg.qif_name, leg.date, leg.amount, leg.flat_key, occurrence))
+            all_hashes.add(leg.flat_hash_at(occurrence))
 
     return _Collected(
         account_names=list(parsed.transactions.keys()),
@@ -1275,6 +1344,23 @@ def _check_override_work(
         raise LedgerError(str(exc)) from exc
 
 
+def _without_partner(pending: list[_PendingLeg]) -> list[tuple[int, _PendingLeg]]:
+    """(position, leg) of the legs no leg of the other account partners under
+    the same transfer identity: per identity, the k-th leg of each side (in
+    ``pair_key`` order) partners the other side's k-th; the rest are left."""
+    by_identity: dict[str, dict[str, list[tuple[int, _PendingLeg]]]] = {}
+    for position, entry in enumerate(pending):
+        sides = by_identity.setdefault(entry.first_transfer, {})
+        sides.setdefault(entry.leg.qif_name, []).append((position, entry))
+    loose: list[tuple[int, _PendingLeg]] = []
+    for sides in by_identity.values():
+        ordered = [sorted(side, key=lambda p: p[1].pair_key) for side in sides.values()]
+        paired = min(len(side) for side in ordered) if len(ordered) == 2 else 0
+        for side in ordered:
+            loose.extend(side[paired:])
+    return loose
+
+
 def _pair_across_days(
     pending: list[_PendingLeg],
     options: dict[str, QifAccountOptions],
@@ -1305,16 +1391,7 @@ def _pair_across_days(
     keeps its one-leg identity (its row's own flat hash), so a run before
     this pairing, or one without the entry, dedups against the same rows.
     """
-    by_identity: dict[str, dict[str, list[tuple[int, _PendingLeg]]]] = {}
-    for position, entry in enumerate(pending):
-        sides = by_identity.setdefault(entry.first_transfer, {})
-        sides.setdefault(entry.leg.qif_name, []).append((position, entry))
-    loose: list[tuple[int, _PendingLeg]] = []
-    for sides in by_identity.values():
-        ordered = [sorted(side, key=lambda p: p[1].pair_key) for side in sides.values()]
-        paired = min(len(side) for side in ordered) if len(ordered) == 2 else 0
-        for side in ordered:
-            loose.extend(side[paired:])
+    loose = _without_partner(pending)
 
     def window(entry: _PendingLeg) -> int | None:
         if entry.leg.override is None:
@@ -1407,6 +1484,79 @@ def _pair_across_days(
                 else (mate.leg.date, leg.date)
             )
             leg.other_older = _is_older(mate.leg.date, _options_for(options, leg.other_name).cutoff)
+
+
+def _pair_linked_across_days(
+    pending: list[_PendingLeg], options: dict[str, QifAccountOptions], skip: frozenset[str]
+) -> None:
+    """Pair the two sides of a transfer the file links (``[Account]`` on
+    both, no ``peer_date``) that two registers date apart, up to
+    :data:`DEFAULT_WITHIN_DAYS` (the household transfer window's default, a
+    constant: parsing is pure, decision 195) (#837). In place; pure.
+
+    Runs after :func:`_pair_across_days` over the legs still without a
+    partner and not paired there (a leg that pass paired carries two dates
+    in ``pair_key``), so a pair an ``[Account]`` entry made is never taken
+    from it. Only linked legs pair here. Pairs are chosen as there: nearest date
+    first, then file order, each leg once; a pair is booked and identified
+    on the earlier date, each side answering to its own cutoff."""
+    members = _without_partner(pending)
+    members = sorted(
+        (
+            (position, entry)
+            for position, entry in members
+            if entry.leg.override is None
+            and not entry.peer
+            # Not a leg the entries' pass paired: its two dates differ.
+            and entry.pair_key[0] == entry.pair_key[1]
+            and entry.leg.other_name not in skip
+            and entry.leg.qif_name != entry.leg.other_name
+        ),
+        key=lambda m: m[0],
+    )
+    # The other side's legs queued per (account, other account, amount,
+    # date) in file order (#960: never every candidate pair). For one
+    # distance, a free leg in file order takes the free leg at that distance
+    # with the smallest position, as _pair_across_days does.
+    queues: dict[tuple[str, str, str, date_type], deque[tuple[int, _PendingLeg]]] = {}
+    for member in members:
+        leg = member[1].leg
+        key = (leg.qif_name, leg.other_name, number_key(leg.amount), leg.date)
+        queues.setdefault(key, deque()).append(member)
+    taken: set[int] = set()
+    for gap in range(1, core_overrides.DEFAULT_WITHIN_DAYS + 1):
+        apart = timedelta(days=gap)
+        members = [m for m in members if id(m[1]) not in taken]
+        for _position, entry in members:
+            if id(entry) in taken:
+                continue
+            leg = entry.leg
+            best: tuple[int, _PendingLeg] | None = None
+            for day in _days_around(leg.date, apart):
+                queue = queues.get((leg.other_name, leg.qif_name, number_key(-leg.amount), day))
+                while queue and id(queue[0][1]) in taken:
+                    queue.popleft()
+                if queue and (best is None or queue[0][0] < best[0]):
+                    best = queue[0]
+            if best is None:
+                continue
+            taken.update((id(entry), id(best[1])))
+            mate = best[1]
+            booked = min(leg.date, mate.leg.date)
+            for one, other in ((entry, mate), (mate, entry)):
+                one.leg.booked = booked
+                one.date_iso = booked.isoformat()
+                one.first_transfer = _transfer_hash(
+                    one.leg.qif_name, one.leg.other_name, one.date_iso, one.leg.amount
+                )
+                one.pair_key = (
+                    (one.leg.date, other.leg.date)
+                    if one.leg.qif_name <= one.leg.other_name
+                    else (other.leg.date, one.leg.date)
+                )
+                one.leg.other_older = _is_older(
+                    other.leg.date, _options_for(options, one.leg.other_name).cutoff
+                )
 
 
 def _days_around(day: date_type, apart: timedelta) -> list[date_type]:
@@ -1885,7 +2035,20 @@ def _classify_group(
 
     # Split: the leg on the older side degrades to a one-leg flat; the inside
     # side is skipped (the feed owns it). A leg whose whole row is already in
-    # the ledger is skipped too, and its counterpart lands the same way.
+    # the ledger is skipped too, and its counterpart lands the same way. A
+    # transfer the ledger already holds whole, booked by a run with other
+    # cutoffs, is never booked again as a one-leg row (#837).
+    if seen(group.transfer_hash):
+        promoted = promote(
+            group.transfer_hash, any(leg.cleared_mark for leg in group.legs if leg.self_older)
+        )
+        for leg in group.legs:
+            if leg.self_older:
+                _dedup_or_promoted(leg, promoted)
+            else:
+                tally(leg).skipped_cutoff += 1
+        _booked_early()
+        return
     for leg in group.legs:
         c = tally(leg)
         if not leg.self_older:
@@ -1950,7 +2113,7 @@ def _one_leg_hash(leg: _Leg, planned: set[str], stored: Callable[[str], bool]) -
     occurrence = 1
     while content_hash in planned and not stored(content_hash):
         occurrence += 1
-        content_hash = _flat_hash(leg.qif_name, leg.date, leg.amount, leg.flat_key, occurrence)
+        content_hash = leg.flat_hash_at(occurrence)
     return content_hash
 
 
@@ -2145,7 +2308,7 @@ def preview(
     planned: frozenset[str] = frozenset(),
     uncleared_rule: UnclearedRule | UnclearedRules | None = None,
     balance_only_categories: Collection[str] | None = None,
-    category_map: Mapping[str, str] | None = None,
+    category_map: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """DB-aware, strictly read-only mapping preview.
 
@@ -2180,6 +2343,7 @@ def preview(
     )
     options = account_options or {}
     account_map = account_map or {}
+    effective_map = _rooted(parsed, options, effective_map)
     skip = skip | _unmapped_investment(parsed, {**account_map, **dict.fromkeys(planned, "")})
 
     mapped: dict[str, Account] = {}
@@ -2202,6 +2366,12 @@ def preview(
             session, collected, existing, {name: acct.id for name, acct in mapped.items()}
         ),
     )
+    # The commit refuses to write to a closed account (the ledger's
+    # read-only check): the preview refuses the same request (#1106 review).
+    written = _written_accounts(_actions)
+    for qif_name, target in mapped.items():
+        if target.closed_at is not None and not target.is_virtual and qif_name in written:
+            raise LedgerError(f"account {target.path} is closed (read-only)")
     # What each override would decide, and each file category's lines before
     # and after: the numbers the commit reports for the same request (#812).
     decisions = _override_decisions(collected, matcher)
@@ -2252,6 +2422,7 @@ def preview(
     dates = [t.date for txns in parsed.transactions.values() for t in txns if not t.investment]
     return {
         "accounts": accounts_out,
+        "new_transactions": new_transactions(_actions),
         "categories": categories,
         "date_range": {
             "start": min(dates).isoformat() if dates else None,
@@ -2260,7 +2431,36 @@ def preview(
         "total_transactions": sum(len(txns) for txns in parsed.transactions.values()),
         **override_report,
         **_balance_only_report(collected, _actions, decisions, effective_map, balance_names),
+        **_planned_categories(session, _actions, decisions, effective_map, options, skip),
     }
+
+
+def new_transactions(actions: Sequence["_Action"]) -> int:
+    """The transactions a plan adds to the ledger: each row, split row and
+    opening balance once, each transfer once for both its sides (a
+    completed one-leg transfer too). A promotion posts a row already there
+    and adds none. The preview and the commit report this same number."""
+    return sum(
+        isinstance(
+            action, _FlatCreate | _SplitCreate | _OpeningCreate | _TransferCreate | _Complete
+        )
+        for action in actions
+    )
+
+
+def _written_accounts(actions: Sequence["_Action"]) -> set[str]:
+    """The file accounts the plan books a row or a leg on. A promotion of
+    an earlier ``expected`` row is not counted: it names its row by hash."""
+    out: set[str] = set()
+    for action in actions:
+        if isinstance(action, _FlatCreate | _SplitCreate | _OpeningCreate):
+            out.add(action.qif_name)
+        elif isinstance(action, _TransferCreate):
+            out |= {action.from_name, action.to_name}
+        elif isinstance(action, _Complete):
+            out |= {action.transfer.from_name, action.transfer.to_name}
+            out |= {name for name, _hash, _amount in action.one_legs}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2273,7 +2473,7 @@ def import_qif(
     *,
     content: str,
     account_map: dict[str, str],
-    category_map: dict[str, str] | None = None,
+    category_map: dict[str, str | None] | None = None,
     category_overrides: Sequence[core_overrides.Override] | None = None,
     date_format: str = "mdy",
     account_options: dict[str, QifAccountOptions] | None = None,
@@ -2333,6 +2533,8 @@ def import_qif(
     _check_account_targets(matcher, {*parsed.transactions, *account_map, *new_accounts, *skip})
     account_map = dict(account_map)
     options = account_options or {}
+    # One path per file category, whatever the sign of each row (#821).
+    category_map = _rooted(parsed, options, category_map)
     actor = token.id if token else None
     raw = _archive_upload(session, content, source=fmt)
 
@@ -2396,6 +2598,9 @@ def import_qif(
     transfers_created = 0
     # One-leg rows of transfers the file links to a mapped account (#985).
     named: dict[uuid.UUID, tuple[_Leg, Account]] = {}
+    # The bank rows this import created: the result says how many of them
+    # have no category (#796).
+    created_rows: list[uuid.UUID] = []
 
     for action in actions:
         if isinstance(action, _OpeningCreate):
@@ -2421,47 +2626,17 @@ def import_qif(
         elif isinstance(action, _FlatCreate):
             account = _resolve(action.qif_name)
             override = decisions.get((action.content_hash, 0))
-            # The one-leg row of a transfer into an account left out: that
-            # account's left_out_category, when the request names one (#856).
-            left_out = (
-                options[action.leg.other_name].left_out_category
-                if action.leg is not None
-                and action.leg.other_name in skip
-                and action.leg.other_name in options
-                else None
+            (target,) = _category_targets(action, decisions, options, skip, category_map)
+            category = _category_for(
+                session,
+                target,
+                action.amount,
+                payee=action.payee,
+                account=account,
+                actor=actor,
+                created=created_categories,
+                cache=category_cache,
             )
-            if override is not None:
-                category = _override_category(
-                    session,
-                    override,
-                    action.amount,
-                    actor=actor,
-                    created=created_categories,
-                    cache=category_cache,
-                )
-            elif left_out is not None:
-                category = _resolve_category(
-                    session,
-                    left_out,
-                    action.amount,
-                    {left_out: left_out},
-                    actor_token_id=actor,
-                    created=created_categories,
-                    cache=category_cache,
-                )
-            elif action.placeholder:
-                category = _placeholder_category(session, action.amount)
-            else:
-                category = _resolve_category(
-                    session,
-                    action.qif_category,
-                    action.amount,
-                    category_map,
-                    payee_name=action.payee,
-                    actor_token_id=actor,
-                    created=created_categories,
-                    cache=category_cache,
-                )
             tx = ledger_service.create_flat_transaction(
                 session,
                 account_ref=str(account.id),
@@ -2475,6 +2650,7 @@ def import_qif(
                 token=None,
                 content_hash=action.content_hash,
             )
+            created_rows.append(tx.id)
             if (
                 action.leg is not None
                 and action.leg.other_name not in skip
@@ -2499,35 +2675,23 @@ def import_qif(
                 for position, line in enumerate(action.lines)
                 if (chosen := decisions.get((action.content_hash, position))) is not None
             ]
-            chosen_at = {position: chosen for position, _, chosen in decided}
+            targets = _category_targets(action, decisions, options, skip, category_map)
             lines = [
                 core.SplitLine(
-                    category_id=(
-                        _override_category(
-                            session,
-                            chosen_at[position],
-                            line.amount,
-                            actor=actor,
-                            created=created_categories,
-                            cache=category_cache,
-                        )
-                        if position in chosen_at
-                        else _placeholder_category(session, line.amount)
-                        if line.category is None
-                        else _resolve_category(
-                            session,
-                            line.category,
-                            line.amount,
-                            category_map,
-                            actor_token_id=actor,
-                            created=created_categories,
-                            cache=category_cache,
-                        )
+                    category_id=_category_for(
+                        session,
+                        target,
+                        line.amount,
+                        payee=None,
+                        account=account,
+                        actor=actor,
+                        created=created_categories,
+                        cache=category_cache,
                     ).id,
                     amount=line.amount,
                     memo=line.memo,
                 )
-                for position, line in enumerate(action.lines)
+                for target, line in zip(targets, action.lines, strict=True)
             ]
             tx = ledger_service.create_split_transaction(
                 session,
@@ -2542,6 +2706,7 @@ def import_qif(
                 token=None,
                 content_hash=action.content_hash,
             )
+            created_rows.append(tx.id)
             if decided:
                 _record_override(session, tx, actor=actor, fmt=fmt, split=True, decided=decided)
         elif isinstance(action, _Promote):
@@ -2568,6 +2733,7 @@ def import_qif(
 
     per_account = {name: counts[name].as_dict() for name in parsed.transactions}
     stats: dict[str, Any] = {
+        "new_transactions": new_transactions(actions),
         "imported": sum(c.would_import for c in counts.values()),
         "skipped": sum(c.skipped_dedup for c in counts.values()),
         "transfers_created": transfers_created,
@@ -2629,9 +2795,11 @@ def import_qif(
     )
     # Those the pass could not pair, each with the opposite row the named
     # account holds nearest its date, to confirm in one call (#985).
-    stats["transfers_unpaired"] = _unpaired_transfers(
-        session, named, reveal=token is None or security.can_read(token.scopes)
-    )
+    reveal = token is None or security.can_read(token.scopes)
+    stats["transfers_unpaired"] = _unpaired_transfers(session, named, reveal=reveal)
+    # Those it paired with a row that had a category, which the transfer
+    # replaced (#1008).
+    stats["transfers_paired"] = _paired_transfers(session, named, reveal=reveal)
     # What it left unlinked becomes the inbox's transfer_pair cards and the
     # transfer.candidate events (#386); its counts stay out of the import's.
     transfers.sync_candidate_suggestions(session, actor_token_id=actor)
@@ -2640,6 +2808,7 @@ def import_qif(
     from purser import starting_balance
 
     reseated = starting_balance.reseat_all(session)
+    stats["uncategorized"] = _uncategorized_count(session, created_rows)
 
     result = {
         **stats,
@@ -2665,6 +2834,32 @@ def import_qif(
     return result
 
 
+def _uncategorized_count(session: Session, ids: list[uuid.UUID]) -> int:
+    """How many of the rows ``ids`` names still book a category or split
+    line to an uncategorized category (#796): what the import leaves for the
+    person to categorize. Pending and posted rows only, as Needs attention
+    counts them: an uncleared row lands expected. A row the auto-link pass
+    merged into a transfer is superseded, so it no longer counts."""
+    if not ids:
+        return 0
+    from purser.review import LIVE_STATUSES, UNCATEGORIZED_PATHS
+
+    return int(
+        session.scalar(
+            select(func.count(func.distinct(Transaction.id)))
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .join(Account, Account.id == Posting.account_id)
+            .where(
+                id_in(Transaction.id, ids),
+                Transaction.status.in_(LIVE_STATUSES),
+                Transaction.superseded_by.is_(None),
+                Account.path.in_(UNCATEGORIZED_PATHS),
+            )
+        )
+        or 0
+    )
+
+
 # The most one-leg rows the result lists that the auto-link pass left
 # unpaired (#985); ``transfers_unpaired.count`` counts them all.
 _UNPAIRED_SHOWN = 100
@@ -2675,8 +2870,9 @@ def _unpaired_transfers(
 ) -> dict[str, Any]:
     """The one-leg rows of transfers the file links to a mapped account that
     are still one-sided after the auto-link pass (#985): no posted row of
-    the opposite amount on that account within the standard window, or the
-    setting ``transfer_auto_link`` is off. Each comes with the nearest such
+    the opposite amount on that account within the household's transfer
+    window (decision 195), or the
+    household option is "Recommend" (decision 186). Each comes with the nearest such
     row within ``TRANSFER_WINDOW_MAX_DAYS`` (``candidate``), when there is
     one, and the ``confirm_transfer`` arguments that pair the two. Rows the
     pass merged are not listed.
@@ -2748,6 +2944,68 @@ def _unpaired_transfers(
             }
         )
     return {"count": len(out), "rows": out[:_UNPAIRED_SHOWN], "candidates_withheld": not reveal}
+
+
+def _paired_transfers(
+    session: Session, named: dict[uuid.UUID, tuple[_Leg, Account]], *, reveal: bool = True
+) -> dict[str, Any]:
+    """The rows the auto-link pass paired with the one-leg rows of transfers
+    the file links to a mapped account (#985) that had a category, which the
+    transfer took the place of (#1008): each with the category it had, so a
+    person sees which categorized rows (a deposit a rule called salary)
+    became transfers, and can undo one (``POST /transactions/{id}/unlink-transfer``). An
+    uncategorized row is not listed: nothing of a person's was replaced.
+
+    ``reveal`` False (a token without ``read``, #1006): the rows are rows the
+    ledger already held, so only ``count`` is given (``rows_withheld``)."""
+    from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
+
+    merged = {
+        row.id: row.superseded_by
+        for row in session.execute(
+            select(Transaction).where(
+                id_in(Transaction.id, list(named)), Transaction.superseded_by.is_not(None)
+            )
+        ).scalars()
+        if row.superseded_by is not None
+    }
+    if not merged:
+        return {"count": 0, "rows": [], "rows_withheld": not reveal}
+    file_row_of = {transfer: row_id for row_id, transfer in merged.items()}
+    placeholders = {UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME}
+    out: list[dict[str, Any]] = []
+    for other in session.execute(
+        select(Transaction)
+        .where(
+            id_in(Transaction.superseded_by, list(file_row_of)),
+            Transaction.id.not_in(list(merged)),
+        )
+        .options(selectinload(Transaction.postings).selectinload(Posting.account))
+    ).scalars():
+        categories = sorted(
+            {p.account.path for p in other.postings if p.account.is_virtual} - placeholders
+        )
+        real = [p for p in other.postings if not p.account.is_virtual]
+        if not categories or len(real) != 1:
+            continue
+        assert other.superseded_by is not None
+        leg, account = named[file_row_of[other.superseded_by]]
+        out.append(
+            {
+                "file_account": leg.qif_name,
+                "transaction_id": str(other.superseded_by),
+                "date": other.date.isoformat(),
+                "amount": str(real[0].amount),
+                "names_account": account.path,
+                "categories": categories,
+            }
+        )
+    out.sort(key=lambda row: (row["date"], row["transaction_id"]))
+    return {
+        "count": len(out),
+        "rows": out[:_UNPAIRED_SHOWN] if reveal else [],
+        "rows_withheld": not reveal,
+    }
 
 
 def _pool_on(
@@ -2869,31 +3127,121 @@ def _promote_cleared(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_category(
+@dataclass(frozen=True)
+class _Target:
+    """Where one category line of a row the commit writes goes: a category
+    ``path``, the uncategorized ``placeholder``, payee memory (``memory``:
+    the category last chosen for the payee on the row's account, for money
+    going its way), or ``unresolved`` (``path`` is then the refusal). A target
+    the line's own file category decided names it (``file_category``)."""
+
+    kind: str
+    path: str | None = None
+    file_category: str | None = None
+
+
+def _category_targets(
+    action: "_FlatCreate | _SplitCreate",
+    decisions: "_Decisions",
+    options: dict[str, QifAccountOptions],
+    skip: frozenset[str],
+    category_map: Mapping[str, str | None],
+) -> list[_Target]:
+    """Each category line's target, in line order: the one decision the
+    commit books and the preview reports (#820). An override decides first
+    (#812), then a left-out account's ``left_out_category`` (#856), then the
+    placeholder, payee memory, or the file category under ``category_map``."""
+
+    def own(file_category: str | None, amount: Decimal) -> _Target:
+        if file_category is None:
+            return _Target("placeholder")
+        try:
+            return _Target(
+                "path", category_path(file_category, amount, category_map), file_category
+            )
+        except LedgerError as exc:
+            return _Target("unresolved", str(exc), file_category)
+
+    if isinstance(action, _SplitCreate):
+        return [
+            _Target("path", chosen.category)
+            if (chosen := decisions.get((action.content_hash, position))) is not None
+            else own(line.category, line.amount)
+            for position, line in enumerate(action.lines)
+        ]
+    override = decisions.get((action.content_hash, 0))
+    leg = action.leg
+    left_out = (
+        options[leg.other_name].left_out_category
+        if leg is not None and leg.other_name in skip and leg.other_name in options
+        else None
+    )
+    if override is not None or left_out is not None:
+        return [_Target("path", override.category if override is not None else left_out)]
+    if action.placeholder:
+        return [_Target("placeholder")]
+    if action.qif_category is None:
+        return [_Target("memory")]
+    return [own(action.qif_category, action.amount)]
+
+
+def _category_for(
     session: Session,
-    qif_category: str | None,
+    target: _Target,
     amount: Decimal,
-    category_map: dict[str, str],
     *,
-    payee_name: str | None = None,
-    actor_token_id: uuid.UUID | None,
+    payee: str | None,
+    account: Account,
+    actor: uuid.UUID | None,
     created: set[str],
-    cache: dict[str, Account] | None = None,
+    cache: dict[str, Account],
 ) -> Account:
+    """The category account of a target: found, or created along its path.
+    A history names the same few hundred categories on every row, so each
+    path is looked up once per import (``cache``, #810)."""
     from purser.feed.importer import category_for_new_row
 
-    if qif_category is None:
-        # Payee memory first — uncategorized only when history has no answer.
-        # (The batch-level qif.import audit covers provenance here.)
-        category, _ = category_for_new_row(session, payee_name=payee_name, income=amount > 0)
+    if target.kind == "unresolved":
+        raise LedgerError(target.path)
+    if target.kind == "placeholder":
+        return _placeholder_category(session, amount)
+    if target.kind == "memory":
+        # Payee memory first: uncategorized only when history has no answer.
+        category, _ = category_for_new_row(
+            session, payee_name=payee, account=account, income=amount > 0
+        )
         return category
-    path = category_path(qif_category, amount, category_map)
-    if cache is not None and path in cache:
-        return cache[path]
-    account = _category_at(session, path, actor_token_id=actor_token_id, created=created)
-    if cache is not None:
-        cache[path] = account
-    return account
+    assert target.path is not None
+    if target.path in _PLACEHOLDERS:
+        # The placeholder the path names, whatever the line's sign (a "No
+        # category" line's path was chosen by its sign already): never a
+        # category the import created (decision 204).
+        if target.path not in cache:
+            cache[target.path] = _placeholder_at(session, target.path, actor)
+        return cache[target.path]
+    if target.path not in cache:
+        cache[target.path] = _category_at(
+            session, target.path, actor_token_id=actor, created=created
+        )
+    return cache[target.path]
+
+
+def _placeholder_at(session: Session, path: str, actor: uuid.UUID | None) -> Account:
+    """The uncategorized placeholder at ``path``, made with its own name
+    when the ledger has none yet, audited for the importing token."""
+    from purser.feed.importer import UNCATEGORIZED_INCOME
+
+    try:
+        return ledger_service.account_by_path(session, path)
+    except NotFoundError:
+        income = path == UNCATEGORIZED_INCOME
+        return ledger_service.create_account(
+            session,
+            name="Uncategorized income" if income else "Uncategorized",
+            type_="category_income" if income else "category_expense",
+            path=path,
+            actor_token_id=actor,
+        )
 
 
 def _category_at(
@@ -2925,12 +3273,29 @@ def _category_at(
         return account
 
 
-def category_path(qif_category: str, amount: Decimal, category_map: Mapping[str, str]) -> str:
+# The uncategorized placeholders, where "No category" sends a line.
+_PLACEHOLDERS = frozenset({"expenses.uncategorized", "income.uncategorized"})
+
+
+def category_path(
+    qif_category: str, amount: Decimal, category_map: Mapping[str, str | None]
+) -> str:
     """The category path a file category resolves to for a row of ``amount``:
     its ``category_map`` entry, else its own name under ``income`` (a positive
-    row) or ``expenses``. Pure; the Quicken preview reports it (decision 168)."""
+    row) or ``expenses``. Pure; the Quicken preview reports it (decision 168).
+    A null entry is "No category" (decision 204): the uncategorized
+    placeholder of the row's sign, with no payee memory.
+
+    The planner passes :func:`rooted_map`, which already holds every file
+    category's one path: the sign of ``amount`` decides only for a name it
+    left out (one that yields no path, which then raises)."""
     if qif_category in category_map:
-        return category_map[qif_category]
+        mapped = category_map[qif_category]
+        if mapped is None:
+            from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
+
+            return UNCATEGORIZED_INCOME if amount > 0 else UNCATEGORIZED_EXPENSE
+        return mapped
     root = "income" if amount > 0 else "expenses"
     try:
         labels = [core.path_label(part) for part in qif_category.split(":")]
@@ -2940,6 +3305,121 @@ def category_path(qif_category: str, amount: Decimal, category_map: Mapping[str,
             "map it to a category path with category_map"
         ) from exc
     return ".".join([root, *labels])
+
+
+def category_roots(
+    lines: Iterable[tuple[str, Decimal]], kinds: Mapping[str, str]
+) -> dict[str, str]:
+    """The root, ``income`` or ``expenses``, of each file category, decided
+    once per category (#821): the type the file gives it (``kinds``), else
+    the sign of its total over ``lines`` (a total of zero or less is
+    spending). A refund then lands in its purchases' category, never in a
+    second category of the same name under the other root. Pure."""
+    totals: dict[str, Decimal] = {}
+    for category, amount in lines:
+        totals[category] = totals.get(category, Decimal(0)) + amount
+    return {
+        category: (
+            "income"
+            if kinds.get(category, "income" if total > 0 else "expense") == "income"
+            else "expenses"
+        )
+        for category, total in totals.items()
+    }
+
+
+def rooted_map(
+    lines: Iterable[tuple[str, Decimal]],
+    kinds: Mapping[str, str],
+    category_map: Mapping[str, str | None] | None,
+) -> dict[str, str | None]:
+    """``category_map`` with every other file category of ``lines`` mapped to
+    its own name under its one root (:func:`category_roots`). A name that
+    yields no path is left out, so resolving it still refuses as before."""
+    out: dict[str, str | None] = dict(category_map or {})
+    for category, root in category_roots(lines, kinds).items():
+        if category in out:
+            continue
+        try:
+            labels = [core.path_label(part) for part in category.split(":")]
+        except ValueError:
+            continue
+        out[category] = ".".join([root, *labels])
+    return out
+
+
+def file_category_lines(
+    parsed: core_qif.QifFile, options: dict[str, QifAccountOptions]
+) -> Iterator[tuple[str, Decimal]]:
+    """Every categorized line of the file's register history, with the
+    amount it books (an account's ``invert`` applied): what decides an
+    unmapped category's root (#821)."""
+    for name, rows in parsed.transactions.items():
+        opts = _options_for(options, name)
+        for t in rows:
+            if t.investment or t.scheduled:
+                continue
+            if t.splits:
+                for line in t.splits:
+                    if line.transfer_account is None and line.category is not None:
+                        yield line.category, _effective_amount(line.amount, opts)
+            elif t.transfer_account is None and t.category is not None:
+                yield t.category, _effective_amount(t.amount, opts)
+
+
+def _rooted(
+    parsed: core_qif.QifFile,
+    options: dict[str, QifAccountOptions],
+    category_map: Mapping[str, str | None] | None,
+) -> dict[str, str | None]:
+    return rooted_map(file_category_lines(parsed, options), parsed.category_kinds, category_map)
+
+
+def _planned_categories(
+    session: Session,
+    actions: Sequence["_Action"],
+    decisions: "_Decisions",
+    category_map: Mapping[str, str | None],
+    options: dict[str, QifAccountOptions],
+    skip: frozenset[str],
+) -> dict[str, Any]:
+    """The categories the commit of this plan resolves, chosen line by line
+    as the commit chooses them (#820): ``category_paths``, each file
+    category's path; ``categories_created``, the paths the commit creates,
+    as its own ``categories_created`` lists them; ``categories_unresolved``,
+    each file category that yields no path, with the refusal the commit
+    gives at its first line. Read-only."""
+    paths: dict[str, str] = {}
+    unresolved: dict[str, str] = {}
+    targets: set[str] = set()
+    for action in actions:
+        if not isinstance(action, _FlatCreate | _SplitCreate):
+            continue
+        for target in _category_targets(action, decisions, options, skip, category_map):
+            if target.kind == "unresolved":
+                assert target.file_category is not None and target.path is not None
+                unresolved.setdefault(target.file_category, target.path)
+            elif target.kind == "path":
+                assert target.path is not None
+                targets.add(target.path)
+                if target.file_category is not None:
+                    paths[target.file_category] = target.path
+    # Each target and every ancestor the commit would create along it. The
+    # placeholders are found or made as for a line without a category, never
+    # listed as created (decision 204).
+    prefixes = {
+        ".".join(parts[:depth])
+        for parts in (target.split(".") for target in targets - _PLACEHOLDERS)
+        for depth in range(1, len(parts) + 1)
+    }
+    found = _accounts_at(session, prefixes)
+    return {
+        "category_paths": dict(sorted(paths.items())),
+        "categories_created": sorted(prefixes - set(found)),
+        "categories_unresolved": [
+            {"name": name, "error": error} for name, error in sorted(unresolved.items())
+        ],
+    }
 
 
 def _placeholder_category(session: Session, amount: Decimal) -> Account:
@@ -3122,7 +3602,7 @@ def _accounts_at(session: Session, paths: Collection[str]) -> dict[str, Account]
     }
 
 
-def category_map_errors(session: Session, category_map: Mapping[str, str]) -> dict[str, str]:
+def category_map_errors(session: Session, category_map: Mapping[str, str | None]) -> dict[str, str]:
     """Why each ``category_map`` target the commit would refuse is refused
     (#984), by file category: one that is not a category (an account, a
     system account under ``equity``, a malformed path), or one that does not
@@ -3133,11 +3613,13 @@ def category_map_errors(session: Session, category_map: Mapping[str, str]) -> di
     distinct targets are looked up in one query (#1006): one lookup per
     target let a read-scoped preview run a query per entry, without limit."""
     check_request_accounts(None, category_map=category_map)
-    targets = {path.strip() for path in category_map.values()}
+    targets = {path.strip() for path in category_map.values() if path is not None}
     found = _accounts_at(session, [t for t in targets if not t.startswith("[")])
     errors: dict[str, str] = {}
     checked: dict[str, str | None] = {}
     for name, path in category_map.items():
+        if path is None:
+            continue  # "No category": the placeholder, always bookable
         where = f"category_map[{name!r}]"
         target = path.strip()
         if target not in checked:
@@ -3156,7 +3638,7 @@ def category_map_errors(session: Session, category_map: Mapping[str, str]) -> di
     return errors
 
 
-def check_category_map(session: Session, category_map: Mapping[str, str]) -> None:
+def check_category_map(session: Session, category_map: Mapping[str, str | None]) -> None:
     """Refuse, before any work, a ``category_map`` the commit could not book
     (#984): the preview reports the same refusal per category, and the
     commit no longer finds it minutes in, at the first row it books."""
@@ -3168,7 +3650,7 @@ def check_category_map(session: Session, category_map: Mapping[str, str]) -> Non
 
 
 def check_balance_only(
-    names: Collection[str] | None, category_map: Mapping[str, str] | None = None
+    names: Collection[str] | None, category_map: Mapping[str, str | None] | None = None
 ) -> frozenset[str]:
     """The request's ``balance_only_categories`` (#983), checked: names of
     file categories, at most as many as a file may name, none empty and none
@@ -3193,8 +3675,8 @@ def check_balance_only(
 
 
 def balance_map(
-    category_map: Mapping[str, str] | None, balance_names: frozenset[str]
-) -> dict[str, str]:
+    category_map: Mapping[str, str | None] | None, balance_names: frozenset[str]
+) -> dict[str, str | None]:
     """``category_map`` with each balance-only file category (#983) mapped
     to the balance-adjustments category: a name in
     ``balance_only_categories`` is that ``category_map`` entry, spelled so
@@ -3529,7 +4011,7 @@ def _balance_only_report(
     collected: _Collected,
     actions: list[_Action],
     decisions: _Decisions,
-    category_map: Mapping[str, str],
+    category_map: Mapping[str, str | None],
     names: frozenset[str],
 ) -> dict[str, Any]:
     """What this run books to the balance-adjustments category, out of
@@ -3778,28 +4260,6 @@ def _override_audit(
         "category_overrides_given": len(matcher.overrides),
         "category_overrides_unmatched": report["category_overrides_unmatched"],
     }
-
-
-def _override_category(
-    session: Session,
-    override: core_overrides.Override,
-    amount: Decimal,
-    *,
-    actor: uuid.UUID | None,
-    created: set[str],
-    cache: dict[str, Account] | None = None,
-) -> Account:
-    """The override's target: found, or created exactly as a mapped category
-    is (the same code, with the target as its own one-entry map)."""
-    return _resolve_category(
-        session,
-        override.category,
-        amount,
-        {override.category: override.category},
-        actor_token_id=actor,
-        created=created,
-        cache=cache,
-    )
 
 
 def _record_override(

@@ -193,6 +193,13 @@ class TestStatusAndIs:
             with pytest.raises(QueryError, match="needs-review"):
                 parse(f"is:{removed}")
 
+    def test_minus_needs_review_is_every_other_row(self) -> None:
+        # #796: the rows with no category that need no review are searched
+        # as category:uncategorized -is:needs-review.
+        assert parse("-is:needs-review").needs_review is False
+        assert parse("category:uncategorized -IS:Needs-Review").needs_review is False
+        assert parse("is:needs-review -is:needs-review").never
+
     @pytest.mark.parametrize("q", ["-amount:5", "-date:2026", "-status:void", "-is:debit"])
     def test_structured_clauses_take_no_minus(self, q: str) -> None:
         with pytest.raises(QueryError, match="not supported"):

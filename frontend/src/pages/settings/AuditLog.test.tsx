@@ -270,6 +270,39 @@ describe("Audit Log", () => {
     });
   });
 
+  it("opens a link to one request in every view and over all time (#990)", async () => {
+    mockApi({
+      "GET /audit/options": ok(options),
+      "GET /audit/activity": ok(page([{ ...entry, kind: "change", channel: "ui" }])),
+    });
+    renderWithProviders(<AuditLog />, { route: "/settings/audit?request_id=request-one" });
+    expect(await screen.findByText(/Related request: request-one/)).toBeInTheDocument();
+    const query = apiMock.GET.mock.calls.find(([path]) => path === "/audit/activity")![1]!
+      .params!.query!;
+    expect(query).toMatchObject({ view: "technical", request_id: "request-one" });
+    expect(query.since).toBeUndefined();
+  });
+
+  it("keeps a request link's own view and window", async () => {
+    mockApi({
+      "GET /audit/options": ok(options),
+      "GET /audit/activity": ok(page([])),
+    });
+    renderWithProviders(<AuditLog />, {
+      route: "/settings/audit?request_id=request-one&view=changes&since=2026-11-01T00:00:00Z",
+    });
+    await screen.findByText("No recorded activity matches these filters.");
+    expect(apiMock.GET).toHaveBeenCalledWith("/audit/activity", {
+      params: {
+        query: expect.objectContaining({
+          view: "changes",
+          since: "2026-11-01T00:00:00Z",
+          request_id: "request-one",
+        }),
+      },
+    });
+  });
+
   it("restores filters from a URL and lets custom dates change", async () => {
     mockApi({
       "GET /audit/options": ok(options),

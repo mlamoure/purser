@@ -18,7 +18,7 @@ other path may remove a posted row. This command does, by two selectors:
   opening balance, a patch or counter-entry) or an import row, named by the
   id of any row of its correction chain. A feed row (the archive rebuilds
   it: ``purge-feed-rows``), Purser's own entries (a starting balance, a
-  reconciliation adjustment: ``withdraw-reconciliation``) and a schedule's
+  reconciliation adjustment: void it) and a schedule's
   instance are refused with the way that does apply.
 
 What goes is the selection WITH EVERYTHING DERIVED FROM IT (the shared
@@ -294,8 +294,8 @@ def _row_seeds(
             continue
         if root_id in adjustments:
             refused.append(
-                f"row {named} is a reconciliation's adjustment; withdraw the reconciliation "
-                "with purser admin withdraw-reconciliation"
+                f"row {named} is a reconciliation's adjustment; void it instead (a property's "
+                "or a loan's value change: reverse it)"
             )
             continue
         if root.origin == core.Origin.SYSTEM.value and (
@@ -647,7 +647,7 @@ def _row_line(row: Transaction, account_id: uuid.UUID | None) -> str:
 
 def print_effects(plan: removal.RemovalPlan) -> None:
     """Each account the removal touches: rows, balance change, starting
-    balance, bank comparison and reconciliations after."""
+    balance and bank comparison after."""
     if not plan.effects:
         return
     typer.echo("  per account:")
@@ -674,11 +674,6 @@ def print_effects(plan: removal.RemovalPlan) -> None:
                 else f"moves by {removal.money(effect.change)} (until history replaces it)"
             )
             typer.echo(f"      bank comparison: {verdict}")
-        for rec in effect.reconciliations:
-            typer.echo(
-                f"      reconciliation {rec.as_of.isoformat()} ({rec.basis}): difference "
-                f"{removal.money(rec.difference_now)} -> {removal.money(rec.difference_after)}"
-            )
 
 
 def shown[T](items: Sequence[T], full: bool) -> tuple[Sequence[T], str]:

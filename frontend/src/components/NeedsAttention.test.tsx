@@ -12,7 +12,9 @@ import {
   attentionSummaryOut,
   balanceHistoryOut,
   matchSuggestion,
+  splitEntriesOut,
   splitSuggestion,
+  splitBackingSuggestion,
   transferPairSuggestion,
 } from "../test/fixtures";
 import {
@@ -24,6 +26,7 @@ import {
   emptyReview,
 } from "../test/attention";
 import { ATTENTION_KEY } from "../lib/attention";
+import { forecastOut } from "../test/overview";
 import { renderWithProviders } from "../test/render";
 import { shownText, spokenText } from "../test/a11y";
 import AccountRegister from "../pages/AccountRegister";
@@ -41,21 +44,10 @@ const match = (n: number) =>
     headline: `Example Electric ${n}`,
     draft: { ...matchSuggestion().draft, label: `Example Electric ${n}` },
   });
-const priceChange = (n: number): SuggestionOut =>
-  matchSuggestion({
-    id: `pc-${n}`,
-    kind: "price_change",
-    headline: `Example Streaming ${n}: the price changed`,
-    draft: {
-      version: 1,
-      schedule_id: `sch-${n}`,
-      account: "assets.checking",
-      label: `Example Streaming ${n}`,
-      from_amount: "-15.99",
-      to_amount: "-17.99",
-      occurrences: 2,
-    },
-  });
+const pair = (n: number): SuggestionOut =>
+  transferPairSuggestion({ id: `tp-${n}`, headline: `Link Example Pair ${n} as one transfer` });
+const backing = (n: number): SuggestionOut =>
+  splitBackingSuggestion({ id: `sb-${n}`, headline: `Attach Example Backing ${n}` });
 const schedule = (n: number): SuggestionOut =>
   transferPairSuggestion({
     id: `sched-${n}`,
@@ -423,23 +415,22 @@ describe("Needs attention card: panels (#770)", () => {
   });
 
   it("shows a type's first three suggestion cards across its kinds, then See all", async () => {
-    routeAttention({ open: [match(1), match(2), priceChange(1), priceChange(2)] });
+    routeAttention({ open: [pair(1), pair(2), backing(1), backing(2)] });
     renderWithProviders(<NeedsAttention />);
-    expect(await screen.findByText("Example Electric 1")).toBeInTheDocument();
-    expect(await screen.findByText(/Example Streaming 1/)).toBeInTheDocument();
-    expect(screen.queryByText(/Example Streaming 2/)).not.toBeInTheDocument();
+    expect(await screen.findByText("Link Example Pair 1 as one transfer")).toBeInTheDocument();
+    expect(await screen.findByText(/Attach Example Backing 1/)).toBeInTheDocument();
+    expect(screen.queryByText(/Attach Example Backing 2/)).not.toBeInTheDocument();
     // Kinds in the summary's order; each asked only for what the preview shows.
     expect(suggestionCalls(apiMock.GET)).toEqual([
-      { kind: "match", limit: 2, offset: 0, sort: "oldest" },
-      { kind: "price_change", limit: 1, offset: 0, sort: "oldest" },
+      { kind: "transfer_pair", limit: 2, offset: 0, sort: "oldest" },
+      { kind: "split_backing", limit: 1, offset: 0, sort: "oldest" },
     ]);
     // The same buttons as the page.
-    expect(within(card()).getAllByRole("button", { name: "Confirm" })).toHaveLength(2);
-    expect(within(card()).getByRole("button", { name: "Update the schedule" })).toBeInTheDocument();
+    expect(within(card()).getAllByRole("button", { name: "Link as transfer" })).toHaveLength(2);
     const all = within(card()).getByRole("link", {
-      name: "See all 4 payment variations: Payment variations, on the Needs attention page",
+      name: "See all 4 possible transfers: Possible transfers, on the Needs attention page",
     });
-    expect(all).toHaveAttribute("href", "/needs-attention?type=payment_variations");
+    expect(all).toHaveAttribute("href", "/needs-attention?type=possible_transfers");
   });
 
   it("keeps the bulk confirm button", async () => {
@@ -700,6 +691,12 @@ describe("Dashboard links issued before #750", () => {
     expect(at("attention=match&card=m-1")).toBe("/needs-attention?type=match&card=m-1");
     expect(at("attention=review")).toBe("/needs-attention?type=review");
     expect(at("attention=feed&account=a1")).toBe("/accounts/a1?feed_settings=1");
+    // Other uncategorized transactions' link (#796): the Transactions page,
+    // searched, on the account when it names one.
+    expect(at("attention=transactions&q=category%3Auncategorized+-is%3Aneeds-review")).toBe(
+      "/transactions?q=category%3Auncategorized+-is%3Aneeds-review",
+    );
+    expect(at("attention=transactions&q=x&account=a1&card=c")).toBe("/transactions?q=x&account=a1");
     expect(at("")).toBeNull();
   });
 
@@ -740,7 +737,6 @@ describe("Dashboard links issued before #750", () => {
       money_put_in: false,
       starting_balance: false,
       opening_balance: false,
-      opening_cash: false,
       split_unbacked: false,
       created_at: "2026-11-05T12:00:00Z",
     };
@@ -749,6 +745,7 @@ describe("Dashboard links issued before #750", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut({ id: "a1" })),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(forecastOut("a1", "200.0000", [["2026-11-03", "200.0000"]])),
       "GET /transactions": ok({ items: [row], total: 1, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -760,5 +757,24 @@ describe("Dashboard links issued before #750", () => {
     };
     expect(query.params.query).toMatchObject({ account: "a1", needs_review: true });
     await waitFor(() => expect(scrolledTo()).toContain(document.getElementById("transaction-tx-9")));
+  });
+});
+
+describe("Needs attention card — split entries to merge (#1042)", () => {
+  it("shows one small card per account listed, with Review opening the page on it", async () => {
+    const waitingOnly = splitEntriesOut({ account_id: "acct-quiet", account_name: "Quiet Plan", rows: [] });
+    routeAttention({
+      counts: { split_entries: 1 },
+      over: { "GET /merges": ok([splitEntriesOut(), waitingOnly]) },
+    });
+    renderWithProviders(<NeedsAttention />);
+    expect(await screen.findByText("2 split entries · 1 bank row")).toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/merges", { params: { query: {} } });
+    // An account with no row and nothing waiting long is not listed.
+    expect(screen.queryByText("Quiet Plan")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Review split entries: Example 401(k)" })).toHaveAttribute(
+      "href",
+      "/needs-attention?type=split_entries&card=acct-401k",
+    );
   });
 });

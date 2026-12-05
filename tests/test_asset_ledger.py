@@ -135,7 +135,7 @@ class TestValueChanges:
         assert resp.status_code == 422
         assert "future" in resp.json()["detail"]
 
-    @pytest.mark.parametrize("type_", ["checking", "loan", "brokerage"])
+    @pytest.mark.parametrize("type_", ["checking", "brokerage"])
     def test_other_account_types_are_refused(self, admin_client: TestClient, type_: str) -> None:
         account = _account(admin_client, type_=type_, name=type_)
         resp = _change(admin_client, account, "1.00")
@@ -231,44 +231,78 @@ class TestValueOnADate:
         body = resp.json()
         assert Decimal(body["adjustment"]) == Decimal("52300.00")
         assert body["category"] == "equity.revaluation"
-        assert body["created"] is True
         assert _balance(admin_client, house) == Decimal("452300.00")
         tx = admin_client.get(f"/transactions/{body['adjustment_tx_id']}").json()
         assert tx["value_change"] is True
-        assert tx["description"] == "Estimate midpoint"
+        # The figure stays on the entry, the note beside it (decision 215).
+        on = (today() - timedelta(days=30)).isoformat()
+        assert tx["description"] == f"Reconciled to 452300.00 on {on} (Estimate midpoint)"
 
-        # The same figure again is a no-op.
+        # The same figure again posts nothing.
         again = _target(admin_client, house, "452300.00", days_ago=30)
-        assert again.status_code == 200 and again.json()["created"] is False
+        assert again.status_code == 200 and Decimal(again.json()["adjustment"]) == 0
+        assert again.json()["adjustment_tx_id"] is None
         # Today's value, posted once.
-        today = _target(admin_client, house, "460000.00")
-        assert Decimal(today.json()["adjustment"]) == Decimal("7700.00")
+        now = _target(admin_client, house, "460000.00")
+        assert Decimal(now.json()["adjustment"]) == Decimal("7700.00")
         repeat = _target(admin_client, house, "460000.00")
-        assert repeat.json()["created"] is False
+        assert Decimal(repeat.json()["adjustment"]) == 0
         assert _balance(admin_client, house) == Decimal("460000.00")
 
-    def test_a_target_before_the_latest_is_refused_but_a_backdated_change_is_not(
+    def test_an_earlier_value_after_a_later_one_moves_the_later_one(
         self, admin_client: TestClient
     ) -> None:
+        """Nothing is refused (decision 215): the earlier entry shifts every
+        later day, so values entered newest first leave today's value off by
+        the earlier differences (the how-to says: oldest first). The answer's
+        balance_today shows it at once."""
         house = _account(admin_client)
-        assert _target(admin_client, house, "300000.00", days_ago=10).status_code == 200
-        early = _target(admin_client, house, "290000.00", days_ago=40)
-        assert early.status_code == 409
-        assert early.json()["detail"]["code"] == "reconciliation_out_of_order"
-        assert _change(admin_client, house, "1500.00", days_ago=40).status_code == 201
-        # The recorded target now reads out of balance by the backdated change.
-        (latest,) = admin_client.get(f"/accounts/{house}/reconciliations").json()[:1]
-        assert latest["in_balance"] is False
-        assert Decimal(latest["difference"]) == Decimal("1500.00")
+        assert _target(admin_client, house, "612500.00", days_ago=10).status_code == 200
+        oct_ = _target(admin_client, house, "605000.00", days_ago=40)
+        assert oct_.status_code == 200, oct_.text
+        assert Decimal(oct_.json()["adjustment"]) == Decimal("605000.00")
+        assert Decimal(oct_.json()["balance_today"]) == Decimal("1217500.00")
+        assert oct_.json()["last_reconciled_on"] == (today() - timedelta(days=10)).isoformat()
+        assert _balance(admin_client, house) == Decimal("1217500.00")
+        # Reconciling the newest date again puts it right.
+        fixed = _target(admin_client, house, "612500.00", days_ago=10)
+        assert Decimal(fixed.json()["adjustment"]) == Decimal("-605000.00")
+        assert _balance(admin_client, house) == Decimal("612500.00")
+        assert _balance(admin_client, house, days_ago=40) == Decimal("605000.00")
 
-    def test_a_reversed_target_change_shows_on_the_claim(self, admin_client: TestClient) -> None:
+    def test_reversing_a_target_change_is_its_undo(self, admin_client: TestClient) -> None:
         house = _account(admin_client)
         body = _target(admin_client, house, "1000.00").json()
+        assert admin_client.get(f"/accounts/{house}").json()["last_reconciled_on"] == (
+            today().isoformat()
+        )
         undone = admin_client.post(f"/value-changes/{body['adjustment_tx_id']}/reverse")
         assert undone.status_code == 200, undone.text
         assert _balance(admin_client, house) == Decimal("0")
-        (latest,) = admin_client.get(f"/accounts/{house}/reconciliations").json()[:1]
-        assert latest["in_balance"] is False
+        # The reconciliation no longer stands; setting the value again posts it.
+        assert admin_client.get(f"/accounts/{house}").json()["last_reconciled_on"] is None
+        again = _target(admin_client, house, "1000.00")
+        assert Decimal(again.json()["adjustment"]) == Decimal("1000.00")
+
+    def test_an_undone_value_no_longer_counts_as_last_valued(
+        self, admin_client: TestClient
+    ) -> None:
+        """Undoing a house's newest value moves "last valued" back to the
+        value before it, as it moves "last reconciled" (decision 215), so a
+        valuation the person took back never reads as fresh."""
+        house = _account(admin_client)
+        assert _target(admin_client, house, "300000.00", days_ago=40).status_code == 200
+        newest = _target(admin_client, house, "310000.00", days_ago=10).json()
+
+        def dates() -> tuple[str | None, str | None]:
+            body = admin_client.get(f"/accounts/{house}").json()
+            return body["asset"]["last_valued"], body["last_reconciled_on"]
+
+        ten, forty = ((today() - timedelta(days=d)).isoformat() for d in (10, 40))
+        assert dates() == (ten, ten)
+        undone = admin_client.post(f"/value-changes/{newest['adjustment_tx_id']}/reverse")
+        assert undone.status_code == 200, undone.text
+        assert dates() == (forty, forty)
 
     def test_a_card_reconcile_still_plugs_the_adjustments_category(
         self, admin_client: TestClient
@@ -300,8 +334,6 @@ class TestLedgerInvariants:
         self, admin_client: TestClient, db_session: Session, ops: list[tuple[str, int, int]]
     ) -> None:
         house = _account(admin_client)
-        latest_target: int | None = None
-        recorded: set[int] = set()
         for kind, cents, days in ops:
             figure = str(Decimal(cents) / 100)
             if kind == "change":
@@ -309,26 +341,9 @@ class TestLedgerInvariants:
                     continue
                 assert _change(admin_client, house, figure, days_ago=days).status_code == 201
                 continue
+            # Any date, any order, any number of times (decision 215).
             resp = _target(admin_client, house, figure, days_ago=days)
-            if days in recorded:
-                # One value per date: the same figure is a no-op while it holds; a
-                # different one, or one a later change moved, is a conflict.
-                assert resp.status_code in (200, 409), resp.text
-                if resp.status_code == 409:
-                    assert resp.json()["detail"]["code"] in (
-                        "reconciliation_conflict",
-                        "reconciliation_moved",
-                    )
-                else:
-                    assert resp.json()["created"] is False
-                continue
-            if latest_target is not None and days > latest_target:
-                assert resp.status_code == 409
-                assert resp.json()["detail"]["code"] == "reconciliation_out_of_order"
-                continue
             assert resp.status_code == 200, resp.text
-            recorded.add(days)
-            latest_target = days
             # Right after a target, the value on its date is the target.
             assert _balance(admin_client, house, days_ago=days) == Decimal(figure)
         db_session.expire_all()
@@ -358,20 +373,6 @@ class TestLedgerInvariants:
         assert _balance(admin_client, house) == sums.get(
             next((p for p in sums if p != "equity.revaluation"), ""), Decimal(0)
         )
-
-
-class TestValuationsAreForLoans:
-    def test_a_property_valuation_is_refused_with_its_two_ways(
-        self, admin_client: TestClient
-    ) -> None:
-        house = _account(admin_client)
-        resp = admin_client.post(
-            f"/accounts/{house}/valuations",
-            json={"as_of": today().isoformat(), "value": "1.00"},
-        )
-        assert resp.status_code == 422
-        detail = resp.json()["detail"]
-        assert "record_value_change" in detail and "reconcile_account" in detail
 
 
 class TestMcp:
@@ -429,12 +430,6 @@ class TestMcp:
         assert Decimal(target["adjustment"]) == Decimal("1000.00")
         assert reversed_["reversed"] is True
         assert Decimal(reversed_["balance"]) == Decimal("1000.00")
-        (refused,) = _mcp_call(
-            live_server.url,
-            token,
-            [("record_valuation", {"account": path, "as_of": today().isoformat(), "value": "1"})],
-        )
-        assert "record_value_change" in refused["error"]
 
 
 class TestFeedMappedAsset:
@@ -449,11 +444,11 @@ class TestFeedMappedAsset:
         house_id = _account(admin_client)
         account = ledger.get_account(db_session, uuid.UUID(house_id))
         fetch = SimpleNamespace(fetched_at=now())
-        importer._record_balance_valuation(db_session, fetch, {"balance": "410000.00"}, account)  # type: ignore[arg-type]
+        importer._record_reported_balance(db_session, fetch, {"balance": "410000.00"}, account)  # type: ignore[arg-type]
         db_session.commit()
         assert _balance(admin_client, house_id) == Decimal("410000.00")
-        importer._record_balance_valuation(db_session, fetch, {"balance": "410000.00"}, account)  # type: ignore[arg-type]
-        importer._record_balance_valuation(db_session, fetch, {"balance": "415000.00"}, account)  # type: ignore[arg-type]
+        importer._record_reported_balance(db_session, fetch, {"balance": "410000.00"}, account)  # type: ignore[arg-type]
+        importer._record_reported_balance(db_session, fetch, {"balance": "415000.00"}, account)  # type: ignore[arg-type]
         db_session.commit()
         assert _balance(admin_client, house_id) == Decimal("415000.00")
         rows = admin_client.get("/transactions", params={"account": house_id}).json()["items"]

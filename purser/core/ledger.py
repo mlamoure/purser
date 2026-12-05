@@ -403,12 +403,32 @@ def content_hash(
     :func:`occurrence_ordinals`). Occurrence 1 hashes exactly as before the
     ordinal existed.
     """
+    return normalized_content_hash(
+        external_account_id=external_account_id,
+        date=date,
+        amount=amount,
+        normalized=normalize_payee(description),
+        occurrence=occurrence,
+    )
+
+
+def normalized_content_hash(
+    *,
+    external_account_id: str,
+    date: date_type,
+    amount: Decimal,
+    normalized: str,
+    occurrence: int = 1,
+) -> str:
+    """:func:`content_hash` of a description already passed through
+    :func:`normalize_payee`, for a caller that hashes one description many
+    times (a split row's transfer lines, #1088)."""
     canonical = "|".join(
         [
             external_account_id,
             date.isoformat(),
             str(quantize(amount)),
-            normalize_payee(description),
+            normalized,
             *occurrence_part(occurrence),
         ]
     )

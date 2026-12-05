@@ -150,15 +150,17 @@ function LimitStatus({ status }: { status: CategorizeStatus }) {
       {status.unplaced > 0 && (
         <p>
           The model could not place {transactions(status.unplaced)}. They are not sent again
-          unless you change the model: categorize them yourself, or use Ask AI on one.
+          unless you change the model: categorize them yourself, or send one to the AI from its
+          register.
         </p>
       )}
     </div>
   );
 }
 
-/** `ai_daily_limit` (decision 161): the most transactions the automatic pass
- * sends to the provider in one day, with where it stands today. */
+/** `ai_daily_limit` (decision 161, #876): the most transactions the automatic
+ * pass and asks by an API token send to the provider in one day, with where
+ * it stands today. */
 export function DailyLimitCard({ initial }: { initial: ConfigOut }) {
   const [typed, setTyped] = useState(String(initial.values.ai_daily_limit));
   const [error, setError] = useState<string | null>(null);
@@ -170,9 +172,10 @@ export function DailyLimitCard({ initial }: { initial: ConfigOut }) {
     <Card>
       <CardTitle>Daily limit</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
-        The most transactions Purser sends to the model by itself in one day, newest first. The
-        rest stay uncategorized and are sent on a later day. Rules and your earlier choices are
-        not limited, and neither is Ask AI on transactions you choose.
+        The most transactions Purser sends to the model in one day, by itself (newest first; the
+        rest are sent on a later day) and when an agent or app asks with an API token. Rules and
+        your earlier choices are not limited, and neither are transactions you send to the AI
+        yourself.
       </p>
       <div className="flex flex-wrap items-end gap-2">
         <div className="space-y-1">

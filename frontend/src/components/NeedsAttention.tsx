@@ -34,12 +34,16 @@ import {
   ReviewAccountCards,
   reviewAccounts,
   SeeAllLink,
+  SplitEntriesCards,
   SuggestionCards,
   UncategorizedCounts,
   useBankLogins,
+  useClosedTargetRules,
+  ClosedTargetRulesList,
   useLateBills,
   useReviewSummary,
 } from "./AttentionTypes";
+import { listedForAttention, useSplitEntries } from "./register/Merge";
 
 /** How many items a panel shows. */
 const PREVIEW = 3;
@@ -355,6 +359,10 @@ function TypePanel({
     );
   } else if (body === "bank_connections") {
     items = <BankConnectionsPreview type={type} />;
+  } else if (body === "rules_to_closed_accounts") {
+    items = <ClosedTargetRulesPreview type={type} />;
+  } else if (body === "split_entries") {
+    items = <SplitEntriesPreview type={type} />;
   } else if (body === "suggestions") {
     items = (
       <>
@@ -411,6 +419,39 @@ function BankConnectionsPreview({ type }: { type: AttentionType }) {
           {rows.length > PREVIEW && <SeeAllLink type={type} text={`See all ${rows.length} bank logins`} />}
         </>
       )}
+    </BodyState>
+  );
+}
+
+/** Rules to closed accounts (#1105): the first few warnings. */
+function ClosedTargetRulesPreview({ type }: { type: AttentionType }) {
+  const rules = useClosedTargetRules();
+  return (
+    <BodyState query={rules} what="the rules">
+      {(rows) => (
+        <>
+          {rows.length ? <ClosedTargetRulesList rules={rows.slice(0, PREVIEW)} /> : <Nothing />}
+          {rows.length > PREVIEW && <SeeAllLink type={type} text={`See all ${rows.length} rules`} />}
+        </>
+      )}
+    </BodyState>
+  );
+}
+
+/** Split entries to merge (#1042): the first few accounts as small cards. */
+function SplitEntriesPreview({ type }: { type: AttentionType }) {
+  const read = useSplitEntries();
+  return (
+    <BodyState query={read} what="the split entries">
+      {(groups) => {
+        const listed = listedForAttention(groups);
+        return (
+          <>
+            {listed.length ? <SplitEntriesCards groups={listed.slice(0, PREVIEW)} /> : <Nothing />}
+            {listed.length > PREVIEW && <SeeAllLink type={type} text={`See all ${listed.length} accounts`} />}
+          </>
+        );
+      }}
     </BodyState>
   );
 }

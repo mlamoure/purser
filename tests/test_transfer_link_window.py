@@ -1,11 +1,16 @@
 """Per-rule date windows for declared transfer pairs (issue #210, DESIGN decision 66).
 
 A ``transfer_link`` rule may set ``window_days`` for the account pair it
-declares. The sweep applies it in two stages — the standard ±3-day window
-first, exactly as before, then the widened window over the rows still without
-a partner — so a wider window never changes what the standard one decides, and
-every undeclared pair keeps ±3 days. The activation confirm counts the sweep's
-own plan, so the projected count is the linked count.
+declares. The sweep applies it in two stages — the household's standard
+window first, exactly as before, then the widened window over the rows still
+without a partner — so a wider window never changes what the standard one
+decides, and every undeclared pair keeps the standard window. The activation
+confirm counts the sweep's own plan, so the projected count is the linked
+count.
+
+The database tests set the household's transfer window (decision 195) to 3
+days, the window they were written for, so their gaps keep their meaning;
+``tests/test_transfer_window_setting.py`` covers the setting itself.
 
 Synthetic data only. Every seeded date is a fixed day (offsets from DAY0), so
 nothing here depends on today or on where it falls in the month (#262).
@@ -55,6 +60,12 @@ def seeded(admin_client: TestClient) -> dict[str, str]:
         assert resp.status_code == 201, resp.text
         ids[path] = resp.json()["id"]
     return ids
+
+
+@pytest.fixture
+def three_day_window(admin_client: TestClient) -> None:
+    resp = admin_client.put("/config", json={"transfer_window_days": 3})
+    assert resp.status_code == 200, resp.text
 
 
 def _pair(
@@ -180,14 +191,14 @@ WINDOW_MAPS = st.dictionaries(
 class TestPairWindowCore:
     @given(rows=match_inputs())
     @settings(max_examples=200, deadline=None)
-    def test_the_default_window_is_the_global_one(
+    def test_a_number_is_the_same_window_for_every_pair(
         self, rows: list[core_matching.MatchInput]
     ) -> None:
-        """Omitting ``window`` and passing the global window for every pair
+        """A number of days and a function giving that number for every pair
         are the same detector — the standard stage is untouched."""
-        assert core_matching.detect_transfer_pairs(rows) == core_matching.detect_transfer_pairs(
-            rows, window=lambda out, inc: core_matching.TRANSFER_WINDOW_DAYS
-        )
+        assert core_matching.detect_transfer_pairs(
+            rows, window=5
+        ) == core_matching.detect_transfer_pairs(rows, window=lambda out, inc: 5)
 
     @given(rows=match_inputs(), windows=WINDOW_MAPS)
     @settings(max_examples=300, deadline=None)
@@ -238,10 +249,11 @@ class TestPairWindowCore:
         window = _windows({(ACCOUNTS[0], ACCOUNTS[1]): 5})
         (pair,) = core_matching.detect_transfer_pairs([out, other_in, declared_in], window=window)
         assert (pair.incoming_id, pair.date_gap_days) == (declared_in.id, 4)
-        # The standard window pairs neither: 4 days is one too many.
-        assert core_matching.detect_transfer_pairs([out, other_in, declared_in]) == []
+        # A 3-day window pairs neither: 4 days is one too many.
+        assert core_matching.detect_transfer_pairs([out, other_in, declared_in], window=3) == []
 
 
+@pytest.mark.usefixtures("three_day_window")
 class TestDeclaredPairWindow:
     @pytest.mark.parametrize(
         ("window_days", "links"),
@@ -337,6 +349,7 @@ class TestDeclaredPairWindow:
         assert _merged_into(migrated_engine, other_out) is None
 
 
+@pytest.mark.usefixtures("three_day_window")
 class TestStandardWindowUnchanged:
     def test_undeclared_pairs_keep_three_days(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -376,8 +389,11 @@ class TestStandardWindowUnchanged:
         assert _merged_into(migrated_engine, signal_far_out) is None
         assert _merged_into(migrated_engine, plain_near_out) is None
         assert _merged_into(migrated_engine, declared_too_far_out) is None
+        # The standard candidate, then the recommendation band (decision 195):
+        # the signal pair 4 days apart is offered, never linked; the declared
+        # pair 15 days apart is past both the band and the rule's 14 days.
         candidates = client.get("/matching/transfer-candidates").json()
-        assert [c["outgoing_id"] for c in candidates] == [plain_near_out]
+        assert [c["outgoing_id"] for c in candidates] == [signal_far_out, plain_near_out]
 
     def test_a_widened_window_never_takes_a_row_the_standard_window_paired(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -449,6 +465,7 @@ class TestStandardWindowUnchanged:
         assert _sweep()["transfers_auto_linked"] == 0
 
 
+@pytest.mark.usefixtures("three_day_window")
 class TestPreviewEqualsCommit:
     def test_projected_count_is_the_linked_count_with_a_wider_window(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -529,6 +546,7 @@ def live_server(migrated_engine: Engine) -> Iterator[LiveServer]:
     server.stop()
 
 
+@pytest.mark.usefixtures("three_day_window")
 class TestMcpRuleTools:
     @pytest.fixture
     def card(

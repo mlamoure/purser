@@ -26,6 +26,7 @@ SUGGESTION_TEXT = (
     "items[].draft.incoming_description",
     "items[].evidence_summary.note",
     "items[].draft.lines[].memo",
+    "items[].draft.schedule",
     "items[].draft.match_text",
 )
 SUGGESTION_AMOUNTS = (
@@ -36,6 +37,7 @@ SUGGESTION_AMOUNTS = (
     "items[].draft.from_amount",
     "items[].draft.to_amount",
     "items[].draft.template_amount",
+    "items[].draft.difference",
     "items[].draft.lines[].amount",
     "items[].draft.pairs[].was",
     "items[].draft.pairs[].now",
@@ -77,25 +79,23 @@ async def list_suggestions(
     on two accounts, close in date, that nothing links automatically — is it
     one transfer? (draft = both rows, from_account/to_account, amount, the
     dates and both bank texts). kind='split': "split like last time?" — a new
-    bank row from a payee whose last split a person or agent made (draft =
-    the row, the template split, and the lines to apply: the template's,
-    with the amount difference on its largest category line, and an account
-    line's one exact backing row when there is exactly one). kind='trade_rule':
+    bank row from a payee with a split a person or agent made for a close
+    amount (draft = the row, the template split, and the lines to apply: the
+    template's, with the amount difference on its largest category line, and
+    an account line's one exact backing row when there is exactly one).
+    kind='trade_rule':
     a rule proposed because a row was marked a securities trade — it would
     mark rows like it on that brokerage account the same way (draft =
     account, match_field, match_mode, match_text, direction).
-    kind='price_change': a fixed-amount schedule's latest charges posted at a
-    new price (draft = schedule_id, label, from_amount, to_amount); accept
-    sets the schedule's amount, reject dismisses that price.
     kind='sign_change': a problem, not an offer — the bank re-sent rows the
     ledger holds with the opposite sign, so it may have changed how it signs
     amounts on that account (draft = account, count, skipped, imported and
     pairs: date, was, now as the bank sent them); tell the person, never
     change a setting yourself; accept acknowledges it.
     kind='split_backing': a bank row (or one day's rows from one fetch) that
-    may be the other side of a split's unbacked account line (draft =
+    may settle a split entry, a split's waiting account line (draft =
     split_transaction_id, line_target, line_amount, account, rows); accept
-    attaches them. Omit kind for all. Each row carries a
+    merges them. Omit kind for all. Each row carries a
     one-line headline naming accounts as people know them (the draft keeps
     their paths, which other tools take), the typed draft accept would apply
     unchanged, an
@@ -167,22 +167,25 @@ async def decide_suggestion(
     the result) and reject rejects it for good — the matcher never proposes
     that pair again; it has nothing to edit, and a proposal already gone
     withdraws the suggestion with an error. A transfer_pair suggestion:
-    accept merges the two rows into one transfer, as confirm_transfer does
+    accept confirms the two rows as one transfer (or joins the bank row to the
+    transfer waiting for it), as confirm_transfer does
     (transfer{merged_transaction_id, suggestion_id} — the transfer_link rule
     the confirm proposed, when it proposed one), and reject means "not a
     transfer": nothing ever links that pair automatically; it has nothing to
     edit, and a pair whose rows moved on withdraws it with an error. A split
     suggestion: accept splits the row with the draft's lines (as
     split_transaction does; split{transaction_id} in the result) and
-    edit_then_accept with edits={"lines": [...]} (same line shape as
-    split_transaction) applies changed lines; reject (reject_scope=
+    edit_then_accept with edits={"lines": [...]} applies changed lines,
+    each {target, amount, memo?}: target is the category path or
+    [account path] the draft shows (split_transaction says category
+    instead); reject (reject_scope=
     counterparty: never for this payee on this account). A sign_change
     suggestion: accept acknowledges it once the person has seen it (nothing
     else changes; only a newly re-sent row opens it again). A split_backing
-    suggestion: accept attaches its rows to the split's account line without
-    rewriting the split (split_backing{transaction_id, backing_ids}); reject
-    means they are not its backing, remembered (exact only); nothing to
-    edit — re-split with backing_ids to choose other rows. reject
+    suggestion: accept merges its rows with the split entry (the rows become
+    the record on the account; split_backing{transaction_id, backing_ids});
+    reject means they are not its rows, remembered (exact only); nothing to
+    edit — merge_split_entries chooses other rows. reject
     is durable — reject_scope=counterparty means never suggest this
     payee/counterparty on this account again (for a transfer_link: this
     account pair, any payee; for a trade_rule: any trade rule for this

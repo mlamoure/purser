@@ -19,7 +19,7 @@ from purser import attention
 from purser.attention import Action
 from purser.mcp import presentation
 from purser.mcp._registry import _run, audited_tool
-from purser.privacy import Emits
+from purser.privacy import NOTHING, Emits
 
 # The structuredContent ceiling, in characters of compact JSON (what goes on
 # the wire). Larger than the summary tools' 1,900 because every item carries
@@ -38,8 +38,10 @@ from purser.privacy import Emits
 # With eleven types busy (sign changes, #638, and bank connections, #688,
 # decision 179) the first round is about 12,200 characters even with the
 # bank items carrying no message (measured on the busiest test world), so
-# the budget is 13,000.
-BUDGET_CHARS = 13000
+# the budget was 13,000. With twelve (Other uncategorized transactions,
+# #796: one item with its link and two actions, about 870 characters as a
+# group) the first round measures about 13,200, so the budget is 14,000.
+BUDGET_CHARS = 14000
 DEFAULT_LIMIT = 3
 
 _ITEM = "groups[].items[]"
@@ -50,6 +52,24 @@ class AttentionMore(TypedDict):
 
     tool: str
     arguments: dict[str, Any]
+
+
+class AttentionSplitEntry(TypedDict):
+    """A split entry waiting for its account's bank row (#1042)."""
+
+    transaction_id: str
+    line: int
+    date: str
+    amount: NotRequired[str | None]
+    waiting_days: int
+
+
+class AttentionBankRow(TypedDict):
+    """A bank row that could settle waiting split entries (#1042)."""
+
+    transaction_id: str
+    date: str
+    amount: NotRequired[str | None]
 
 
 class AttentionItem(TypedDict):
@@ -85,13 +105,28 @@ class AttentionItem(TypedDict):
     settings_url: NotRequired[str]
     # A bank login that needs the person (#688): its institution, provider
     # (simplefin or plaid), issue code, and what the person does
-    # (action: simplefin_bridge, repair, link_again, wait or check_history).
+    # (action: simplefin_bridge, repair or link_again).
     # Its id is an
     # opaque reference, never a connection's or the provider's own id.
     institution: NotRequired[str | None]
     provider: NotRequired[str]
     code: NotRequired[str | None]
     action: NotRequired[str]
+    # Split entries to merge (#1042): one account's waiting entries and the
+    # bank rows that could settle them, never paired; ``undone`` counts the
+    # merges the bank's change of a pending row took back this week.
+    entries: NotRequired[list[AttentionSplitEntry]]
+    bank_rows: NotRequired[list[AttentionBankRow]]
+    undone: NotRequired[int]
+    # Other uncategorized transactions (#796): its one item counts the rows
+    # (rows, above), their first and last dates and the search that lists them.
+    oldest_date: NotRequired[str]
+    newest_date: NotRequired[str]
+    q: NotRequired[str]
+    # A rule whose target account is closed (#1105): the rule's condition
+    # and the warning to show; ``account`` is the closed account's path.
+    rule: NotRequired[str]
+    message: NotRequired[str]
 
 
 class AttentionAccount(TypedDict):
@@ -210,6 +245,9 @@ def _part(group: dict[str, Any]) -> str:
             f"{group['title']} {group['counted']} in the last {group['days']} days "
             f"({group['count']} in all)"
         )
+    if group["key"] == "uncategorized_other" and group["items"]:
+        # One recommendation about many rows: say the rows.
+        return f"{group['title']} {group['items'][0]['rows']}"
     return f"{group['title']} {group['count']}"
 
 
@@ -251,6 +289,8 @@ def _narrowed(picture: dict[str, Any], kind: str, title: str) -> str:
             numbers = f"{count}, {group['counted']} of them in the last {group['days']} days"
         elif group["key"] == "confirmed_automatically":
             numbers = f"{count} in the last 7 days"
+        elif group["key"] == "uncategorized_other" and group["items"]:
+            numbers = f"{group['items'][0]['rows']} transactions"
         else:
             numbers = str(count)
         lead = f"{group['title']} ({_level_words(group['level'])}): {numbers}."
@@ -301,7 +341,13 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
         narrative=True,
         rule_text=True,
         description=(f"{_ITEM}.description", f"{_ITEM}.label"),
-        amount=(f"{_ITEM}.amount", f"{_ITEM}.posted_amount", f"{_ITEM}.variance"),
+        amount=(
+            f"{_ITEM}.amount",
+            f"{_ITEM}.posted_amount",
+            f"{_ITEM}.variance",
+            f"{_ITEM}.entries[].amount",
+            f"{_ITEM}.bank_rows[].amount",
+        ),
         # Fixed words and ready-made calls: never value-scrubbed, so a payee
         # named like a label or an argument ("Skip", "match") cannot rewrite
         # them, and the calls stay executable under any withhold.
@@ -321,6 +367,7 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
             f"{_ITEM}.provider",
             f"{_ITEM}.code",
             f"{_ITEM}.action",
+            f"{_ITEM}.q",
         ),
     ),
 )
@@ -342,22 +389,35 @@ async def needs_attention(
     tell the person, never change a setting yourself; Acknowledge once they
     have seen it), bank_connections (a bank login that needs the person: its
     institution, provider, code and action: simplefin_bridge, sign
-    in again at SimpleFIN Bridge; wait, the provider or the institution has
-    been unavailable long enough for the accounts to go stale, nothing to do
-    in Purser yet; another action, as a provider reports it; no
-    actions: tell the person, never ask for a bank password). To decide
+    in again at SimpleFIN Bridge; another action, as a provider reports it;
+    code con.access, with no institution: SimpleFIN Bridge refused Purser's
+    own access, renew it there; no actions: tell the person, never ask for a
+    bank password),
+    rules_to_closed_accounts (an active rule whose target account is closed,
+    so it files nothing: rule, account and message; no actions: the person
+    reopens the account or changes the rule). To decide
     (decide):
-    payment_variations (suggestion kinds match, then price_change),
+    payment_variations (suggestion kind match),
     possible_transfers (transfer_pair, then split_backing: a row that may be
     the other side of a split's account line), uncategorized (bank rows with no
     category), agent_proposals (an agent's pending rows: no items, its
     accounts link to each register's pending rows), then any suggestion kind
     added later (its own type, no actions). Recommendations (recommended,
     optional): recommended_schedules (schedule), category_rules (split, then
-    transfer_link, then trade_rule). Done for you (done):
+    transfer_link, then trade_rule), uncategorized_other (rows with no
+    category that need no review, such as imported history: count 1, one
+    item with rows, oldest_date, newest_date and q, the search_transactions
+    q that lists them; categorize them with update_transaction or a rule;
+    its actions, Snooze 30d and Don't show this again, are
+    dismiss_recommendation calls, for when the person says so). Done for
+    you (done):
     confirmed_automatically (what schedules' rules confirmed and the rows the
-    import attached to a split's account line in the last 7 days; nothing to
-    decide — a split_backing item is detached with split_transaction).
+    import matched to a split entry in the last 7 days; nothing to decide —
+    unmerge undoes a split_backing item's merge). split_entries (decide):
+    per account, split entries waiting for its bank row and the rows that
+    could settle them, never paired; Merge needs the entries and rows the
+    person chooses (merge_split_entries), Keep (an entry waiting over 21
+    days) keep_split_entries.
 
     total counts the problem and decide types: what the web app shows on
     its Needs attention link. Uncategorized adds only its rows dated within
@@ -460,3 +520,32 @@ async def attention_details(
         )
 
     return await _run(op)
+
+
+@audited_tool(kind="write", entity="config", scope="write", emits=NOTHING)
+async def dismiss_recommendation(
+    decision: str, kind: str = attention.UNCATEGORIZED_OTHER
+) -> dict[str, Any]:
+    """Hide a recommendation that is not a suggestion (write scope): kind
+    uncategorized_other, Other uncategorized transactions, is the only one.
+    decision (required): snooze hides it for 30 days, never until restored,
+    restore shows it again. Only the recommendation goes: the count stays in describe's
+    review.uncategorized_other. Suggestions are snoozed or rejected with
+    decide_suggestion. Offer it only when the person says so (its
+    needs_attention item carries both as actions)."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser.mcp._registry import _principal, _token_row
+
+        return attention.dismiss(
+            session,
+            type_key=kind,
+            decision=decision,
+            actor_token_id=_token_row(session, _principal()).id,
+        )
+
+    out = await _run(op)
+    from purser import appsettings
+
+    appsettings.invalidate()
+    return out

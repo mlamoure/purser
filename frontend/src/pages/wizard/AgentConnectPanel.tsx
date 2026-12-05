@@ -3,7 +3,7 @@ import { ClientInstructions } from "./ClientInstructions";
 import { CopyButton } from "./CopyButton";
 
 /** The freshly minted agent token (shown once) plus copy-paste MCP setup for
- * the chosen client, pointed at this browser's origin. */
+ * the chosen client, at the address the server gives agents (#874). */
 export function AgentConnectPanel({ token, onFinish }: { token: string; onFinish: () => void }) {
   return (
     <div className="space-y-4">

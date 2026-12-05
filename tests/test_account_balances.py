@@ -1,13 +1,12 @@
 """Overlay-aware account balances (DESIGN §8, decisions 42/50, issues
 #169/#196).
 
-Account surfaces report an open loan/property account's latest valuation as
-its balance, and add an open brokerage account's latest holdings market value
+Account surfaces add an open brokerage account's latest holdings market value
 on top of its postings basis; postings stay the fallback and keep riding
-along for flows that operate on them (close). Both overlays are
-presentation-only — the running balance store and
-``ledger.account_balances()`` are pinned elsewhere (test_running_balances.py)
-and stay postings-sums.
+along for flows that operate on them (close). A loan reports its register
+like every other account (decision 190). The overlay is presentation-only —
+the running balance store and ``ledger.account_balances()`` are pinned
+elsewhere (test_running_balances.py) and stay postings-sums.
 """
 
 import uuid
@@ -41,12 +40,15 @@ def seeded(admin_client: TestClient) -> dict[str, str]:
     return ids
 
 
-def _valuation(client: TestClient, account_id: str, value: str, on: date) -> None:
+def _lender(client: TestClient, account_id: str, value: str, on: date) -> None:
+    """The balance the lender states on ``on`` (ledger sign), set by a
+    reconcile: it posts the difference against equity.revaluation."""
+    owed = str(-Decimal(value))
     resp = client.post(
-        f"/accounts/{account_id}/valuations",
-        json={"as_of": on.isoformat(), "value": value},
+        f"/accounts/{account_id}/reconcile",
+        json={"as_of": on.isoformat(), "statement_balance": owed},
     )
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code in (200, 201), resp.text
 
 
 def _holdings(session: Session, account_id: str, on: date, *symbols: tuple[str, str]) -> None:
@@ -69,67 +71,65 @@ def _holdings(session: Session, account_id: str, on: date, *symbols: tuple[str, 
 
 
 class TestAccountSurfaces:
-    def test_loan_with_valuation_and_no_postings(
+    def test_a_balance_only_loan_reports_its_register(
         self, seeded: dict[str, str], client: TestClient
     ) -> None:
-        """The Harbor-mortgage shape: balance-only feed, zero transactions."""
+        """Decision 190: a loan with only the lender's figure reports it from
+        its register, like every other account."""
         mortgage = seeded["liabilities.mortgage"]
-        _valuation(client, mortgage, "-665824.83", today() - timedelta(days=20))
+        _lender(client, mortgage, "-665824.83", today() - timedelta(days=20))
 
         single = client.get(f"/accounts/{mortgage}").json()
         assert Decimal(single["balance"]) == Decimal("-665824.83")
-        assert single["balance_method"] == "valuation"
-        assert single["balance_as_of"] == (today() - timedelta(days=20)).isoformat()
-        assert Decimal(single["postings_balance"]) == Decimal("0")
+        assert single["balance_method"] == "postings"
+        assert single["balance_as_of"] is None
+        assert single["postings_balance"] is None
 
         listed = {
             a["path"]: a for a in client.get("/accounts", params={"include_balances": True}).json()
         }
         assert Decimal(listed["liabilities.mortgage"]["balance"]) == Decimal("-665824.83")
-        assert listed["liabilities.mortgage"]["balance_method"] == "valuation"
+        assert listed["liabilities.mortgage"]["balance_method"] == "postings"
         assert listed["assets.checking"]["balance_method"] == "postings"
         assert listed["assets.checking"]["postings_balance"] is None
 
-    def test_valuation_wins_over_postings(self, seeded: dict[str, str], client: TestClient) -> None:
-        """The auto-loan shape: payment-split postings plus a feed valuation."""
+    def test_every_loan_row_counts(self, seeded: dict[str, str], client: TestClient) -> None:
+        """#815: a row after the lender's figure moves the balance."""
         carloan = seeded["liabilities.carloan"]
+        _lender(client, carloan, "-12174.63", today() - timedelta(days=5))
         resp = client.post(
             "/transactions",
             json={
                 "account": "liabilities.carloan",
                 "category": "expenses.interest",
                 "amount": "421.57",
-                "date": (today() - timedelta(days=5)).isoformat(),
+                "date": (today() - timedelta(days=1)).isoformat(),
                 "status": "posted",
             },
         )
         assert resp.status_code == 201, resp.text
-        _valuation(client, carloan, "-12174.63", today() - timedelta(days=1))
 
         single = client.get(f"/accounts/{carloan}").json()
-        assert Decimal(single["balance"]) == Decimal("-12174.63")
-        assert single["balance_method"] == "valuation"
-        assert Decimal(single["postings_balance"]) == Decimal("421.57")
+        assert Decimal(single["balance"]) == Decimal("-11753.06")
+        assert single["balance_method"] == "postings"
 
-    def test_balance_endpoint_picks_valuation_asof(
+    def test_balance_endpoint_answers_a_loan_from_its_register(
         self, seeded: dict[str, str], client: TestClient
     ) -> None:
         mortgage = seeded["liabilities.mortgage"]
-        _valuation(client, mortgage, "-670000.00", today() - timedelta(days=30))
-        _valuation(client, mortgage, "-665824.83", today() - timedelta(days=2))
+        _lender(client, mortgage, "-670000.00", today() - timedelta(days=30))
+        _lender(client, mortgage, "-665824.83", today() - timedelta(days=2))
 
         current = client.get(f"/accounts/{mortgage}/balance").json()
         assert Decimal(current["balance"]) == Decimal("-665824.83")
-        assert current["method"] == "valuation"
+        assert current["method"] == "postings"
 
         between = client.get(
             f"/accounts/{mortgage}/balance",
             params={"as_of": (today() - timedelta(days=10)).isoformat()},
         ).json()
         assert Decimal(between["balance"]) == Decimal("-670000.00")
-        assert between["method"] == "valuation"
 
-        # Before the first valuation: postings fallback (0 — no activity).
         before = client.get(
             f"/accounts/{mortgage}/balance",
             params={"as_of": (today() - timedelta(days=40)).isoformat()},
@@ -137,7 +137,7 @@ class TestAccountSurfaces:
         assert Decimal(before["balance"]) == Decimal("0")
         assert before["method"] == "postings"
 
-    def test_no_valuation_falls_back_to_postings(
+    def test_a_loan_with_nothing_reports_zero(
         self, seeded: dict[str, str], client: TestClient
     ) -> None:
         mortgage = seeded["liabilities.mortgage"]
@@ -250,7 +250,7 @@ class TestAccountSurfaces:
     def test_closed_brokerage_answers_postings_not_stale_snapshot(
         self, seeded: dict[str, str], client: TestClient, db_session: Session
     ) -> None:
-        """Same cutoff rule as valuations and net_worth_at: closing zeroed the
+        """Same cutoff rule as net_worth_at: closing zeroed the
         postings, and a lingering snapshot must not resurrect the account."""
         brokerage = seeded["assets.brokerage"]
         _holdings(db_session, brokerage, today() - timedelta(days=2), ("VTI", "2625.00"))
@@ -309,7 +309,7 @@ class TestAccountSurfaces:
         from purser import networth as networth_service
 
         mortgage, brokerage = seeded["liabilities.mortgage"], seeded["assets.brokerage"]
-        _valuation(client, mortgage, "-665824.83", today() - timedelta(days=20))
+        _lender(client, mortgage, "-665824.83", today() - timedelta(days=20))
         _holdings(db_session, brokerage, today() - timedelta(days=2), ("VTI", "2625.00"))
         dates = [today() - timedelta(days=n) for n in (30, 10, 0)]
 
@@ -317,9 +317,7 @@ class TestAccountSurfaces:
         loan_series, loan_method = networth_service.account_balance_series(
             db_session, loan, dates=dates
         )
-        assert loan_method == "valuation"
-        # Before the first valuation the overlay has nothing to say, so the
-        # postings basis answers — same fallback as the point-in-time surface.
+        assert loan_method == "postings"  # a loan is a ledger (decision 190)
         assert loan_series[dates[0]] == Decimal("0")
         assert loan_series[dates[1]] == Decimal("-665824.83")
 
@@ -334,43 +332,3 @@ class TestAccountSurfaces:
         checking = ledger_service.get_account(db_session, uuid.UUID(seeded["assets.checking"]))
         _, cash_method = networth_service.account_balance_series(db_session, checking, dates=dates)
         assert cash_method == "postings"
-
-    def test_series_applies_the_close_cutoff_per_date(
-        self, seeded: dict[str, str], client: TestClient, db_session: Session
-    ) -> None:
-        """History BEFORE the close date keeps its overlay; from the close
-        date onward the account answers from postings, so a stale valuation
-        cannot resurrect it partway through a series."""
-        from purser import ledger as ledger_service
-        from purser import networth as networth_service
-
-        mortgage = seeded["liabilities.mortgage"]
-        _valuation(client, mortgage, "-665824.83", today() - timedelta(days=20))
-        assert client.post(f"/accounts/{mortgage}/close", json={}).status_code == 200
-
-        db_session.expire_all()
-        loan = ledger_service.get_account(db_session, uuid.UUID(mortgage))
-        before, after = today() - timedelta(days=10), today()
-        series, _method = networth_service.account_balance_series(
-            db_session, loan, dates=[before, after]
-        )
-        assert series[before] == Decimal("-665824.83")
-        assert series[after] == Decimal("0")
-
-    def test_closed_loan_answers_postings_not_stale_valuation(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        """A closed account's postings were zeroed at close; a lingering
-        valuation must not resurrect it (same cutoff as net_worth_at)."""
-        mortgage = seeded["liabilities.mortgage"]
-        _valuation(client, mortgage, "-665824.83", today() - timedelta(days=20))
-        resp = client.post(f"/accounts/{mortgage}/close", json={})
-        assert resp.status_code == 200, resp.text
-
-        single = client.get(f"/accounts/{mortgage}").json()
-        assert single["balance_method"] == "postings"
-        assert Decimal(single["balance"]) == Decimal("0")
-
-        endpoint = client.get(f"/accounts/{mortgage}/balance").json()
-        assert endpoint["method"] == "postings"
-        assert Decimal(endpoint["balance"]) == Decimal("0")

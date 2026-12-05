@@ -277,15 +277,15 @@ class TestAutoLinkAtImport:
     def test_kill_switch_disables_pass_and_sweep_catches_up(
         self, harness: Harness, client: TestClient, migrated_engine: Engine
     ) -> None:
-        resp = client.put("/config", json={"transfer_auto_link": False})
+        resp = client.put("/config", json={"auto_match": "recommend"})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["values"]["transfer_auto_link"] is False
+        assert resp.json()["values"]["auto_match"] == "recommend"
 
         harness.use_payload(self.SIGNAL_PAYLOAD)
         connection_id = harness.connect_and_map_both()
         assert _event_count(migrated_engine, "transfer.auto_linked") == 0
 
-        assert client.put("/config", json={"transfer_auto_link": True}).status_code == 200
+        assert client.put("/config", json={"auto_match": "when_certain"}).status_code == 200
         # Next import-triggered pass links the already-imported pair.
         harness.sync(connection_id)
         assert _event_count(migrated_engine, "transfer.auto_linked") == 1
@@ -382,7 +382,120 @@ class TestAbsorb:
         savings = next(a for a in accounts if a["path"] == "assets.savings")
         assert Decimal(savings["balance"]) == Decimal("500.00")  # no duplicate leg
 
-    def test_late_counterpart_without_signal_is_left_alone(
+    def test_under_recommend_a_late_counterpart_waits_as_a_card(
+        self, harness: Harness, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """Under "Recommend" a bank row for a transfer the person recorded
+        joins it only when approved (decision 196, which ends 186's exception
+        for absorbs): until then it is a card and both rows count."""
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness.use_payload(two_account_payload([], []))
+        connection_id = harness.connect_and_map_both()
+        transfer_id = self._manual_transfer(client, status="posted")
+
+        harness.use_payload(
+            two_account_payload(
+                [],
+                [
+                    {
+                        "id": "late-in",
+                        "posted": _epoch(15),
+                        "amount": "500.00",
+                        "description": "TRANSFER FROM CHECKING",
+                    }
+                ],
+            )
+        )
+        harness.sync(connection_id)
+
+        assert _event_count(migrated_engine, "transfer.absorbed") == 0
+        # Offered (the register's candidate; these synthetic dates are older
+        # than the inbox's 60 days, so no card).
+        candidates = client.get("/matching/transfer-candidates").json()
+        assert [c["outgoing_id"] for c in candidates] == [transfer_id]
+        accounts = client.get("/accounts", params={"include_balances": True}).json()
+        savings = next(a for a in accounts if a["path"] == "assets.savings")
+        assert Decimal(savings["balance"]) == Decimal("1000.00")  # until approved
+
+    def test_under_recommend_a_rule_to_a_fed_account_waits_for_the_card(
+        self, harness: Harness, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """#1089 round 2 (F1): under "Recommend" a categorize rule (or an AI
+        answer) naming an account with its own feed leaves the row as it is,
+        even before that account's row arrives; when it does, the pair is one
+        transfer_pair card, whichever row came first, and nothing merges."""
+        import uuid
+        from datetime import time, timedelta
+
+        from purser import appsettings, categorize, db, transfers
+        from purser.ai_providers import Suggestion
+        from purser.models import Transaction
+        from tests.conftest import today
+        from tests.test_transfer_pair_suggestions import _categorize_pass, _categorize_rule
+
+        def recent(days_ago: int) -> int:
+            # Inside the card window: the newer row at most 60 days old.
+            on = today() - timedelta(days=days_ago)
+            return int(datetime.combine(on, time(12), tzinfo=UTC).timestamp())
+
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness.use_payload(two_account_payload([], []))
+        connection_id = harness.connect_and_map_both()
+        out_row = {
+            "id": "first-out",
+            "posted": recent(3),
+            "amount": "-500.00",
+            "description": "ONLINE TRANSFER TO RESERVE",
+        }
+        harness.use_payload(two_account_payload([out_row], []))
+        harness.sync(connection_id)
+        _categorize_rule(client, "online transfer", "[assets.savings]")
+
+        assert _categorize_pass()["rule"] == 0
+        (checking_row,) = client.get("/transactions", params={"account": "assets.checking"}).json()[
+            "items"
+        ]
+        assert checking_row["is_transfer"] is False
+        # The AI's answer of the same account is refused the same way.
+        answer = Suggestion(category_path="[assets.savings]", confidence=0.99, model="synthetic")
+        with db.get_sessionmaker()() as session:
+            row = session.get(Transaction, uuid.UUID(checking_row["id"]))
+            assert row is not None
+            verdict = categorize._judge(
+                session, appsettings.effective(), row, answer, transfers.SuppressedPairs()
+            )
+            assert verdict.category is None
+
+        harness.use_payload(
+            two_account_payload(
+                [out_row],
+                [
+                    {
+                        "id": "later-in",
+                        "posted": recent(2),
+                        "amount": "500.00",
+                        "description": "TRANSFER FROM CHECKING",
+                    }
+                ],
+            )
+        )
+        harness.sync(connection_id)
+        _categorize_pass()
+
+        assert _event_count(migrated_engine, "transfer.absorbed") == 0
+        assert _event_count(migrated_engine, "transfer.auto_linked") == 0
+        cards = client.get(
+            "/suggestions", params={"kind": "transfer_pair", "status": "open"}
+        ).json()
+        assert len(cards) == 1
+        accounts = client.get("/accounts", params={"include_balances": True}).json()
+        balance = {a["path"]: Decimal(a["balance"]) for a in accounts}
+        assert (balance["assets.checking"], balance["assets.savings"]) == (
+            Decimal("-500.00"),
+            Decimal("500.00"),
+        )
+
+    def test_late_counterpart_without_signal_joins_by_amount_and_date(
         self, harness: Harness, client: TestClient, migrated_engine: Engine
     ) -> None:
         harness.use_payload(two_account_payload([], []))
@@ -404,7 +517,9 @@ class TestAbsorb:
         )
         harness.sync(connection_id)
 
-        assert _event_count(migrated_engine, "transfer.absorbed") == 0
+        # Decision 196: the exact amount within the window is the evidence;
+        # the text need not name a transfer.
+        assert _event_count(migrated_engine, "transfer.absorbed") == 1
         rows = client.get("/transactions", params={"account": "assets.savings"}).json()["items"]
-        assert len(rows) == 2  # the transfer leg AND the untouched import
+        assert len(rows) == 1  # the transfer leg only: the import joined it
         assert client.get(f"/transactions/{transfer_id}").json()["status"] == "posted"

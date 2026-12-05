@@ -39,7 +39,6 @@ from purser.models import (
     HoldingsCapture,
     Lot,
     Position,
-    PositionEvent,
     RawFetch,
 )
 
@@ -470,6 +469,12 @@ def commit_awards(
             assert vest is not None and c.quantity is not None
             vest.quantity = c.quantity
             vest.updated_at = func.now()
+        elif c.kind == "grant_increase":
+            # Dividend units the broker added (#913, decision 199).
+            target = session.get(Award, c.award_id)
+            assert target is not None and c.quantity is not None
+            target.granted_quantity = c.quantity
+            target.updated_at = func.now()
         elif c.kind == "cancel":
             target = session.get(Award, c.award_id)
             assert target is not None and c.quantity is not None
@@ -598,7 +603,6 @@ def record_vest(
     lot: str | None = None,
     lot_ref: str | None = None,
     plan: str | None = None,
-    force_new_lot: bool = False,
     note: str | None = None,
     source_note: str | None = None,
     token: ApiToken | None,
@@ -616,9 +620,8 @@ def record_vest(
       the fair market value as its basis when both are known. No event, no
       shares added.
     - Otherwise a ``vest`` event adds the net shares and opens their lot
-      (basis: the fair market value per share; ``lot_ref`` its reference).
-      Refused when the position already holds an unlinked lot acquired that
-      day (``possible_duplicate``): link it, or pass ``force_new_lot``.
+      (basis: the fair market value per share; ``lot_ref`` its reference),
+      whatever lots that day already holds (decision 191).
     """
     today = today or clock.ledger_today()
     found = resolve_award(session, award=award, account=account)
@@ -642,7 +645,7 @@ def record_vest(
         raise LedgerError(
             "a vest has gross units above zero and withholds at most all of them (net >= 0)"
         )
-    if net == 0 and (lot is not None or lot_ref is not None or force_new_lot):
+    if net == 0 and (lot is not None or lot_ref is not None):
         raise LedgerError(
             "every unit of this vest was withheld: it delivers no shares, so there is no lot "
             "to open or link"
@@ -651,8 +654,8 @@ def record_vest(
         holdings.require_manual(acct)
     if fmv is not None:
         fmv = holdings.checked(core.check_price, fmv, "fmv")
-    if lot is not None and (lot_ref is not None or force_new_lot):
-        raise LedgerError("lot links an existing lot; lot_ref and force_new_lot open a new one")
+    if lot is not None and lot_ref is not None:
+        raise LedgerError("lot links an existing lot; lot_ref names a new one")
     vest = session.execute(
         select(AwardVest)
         .where(
@@ -711,8 +714,6 @@ def record_vest(
             linked = _linkable(session, found, position, lot, vest_date, net, fmv)
             lot_id = linked.id
         else:
-            if position is not None and not force_new_lot:
-                _refuse_duplicate(session, position, vest_date)
             if position is None:
                 position = holdings._new_position(
                     session,
@@ -937,32 +938,6 @@ def _linkable(
     if bought is not None:
         raise VestConflict(f"lot {row.id} is the purchase recorded by buy {bought.id}")
     return row
-
-
-def _refuse_duplicate(session: Session, position: Position, vest_date: date) -> None:
-    rows = session.execute(
-        select(Lot.id).where(
-            Lot.position_id == position.id,
-            Lot.acquired_on == vest_date,
-            Lot.voided_at.is_(None),
-            ~select(AwardVest.id).where(AwardVest.lot_id == Lot.id).exists(),
-            # A lot whose opening event was reversed is dead (and voided by
-            # the reversal): never a duplicate.
-            ~select(PositionEvent.id)
-            .where(PositionEvent.reverses_id == Lot.opened_by_event_id)
-            .exists(),
-        )
-    ).scalars()
-    found = list(rows)
-    if found:
-        raise VestConflict(
-            f"possible_duplicate: {position.symbol} already holds {len(found)} lot(s) "
-            f"acquired {vest_date.isoformat()} no vest links "
-            f"({', '.join(str(i) for i in found)}); if one is a captured lot no purchase "
-            "links, pass lot to link the one holding this vest's shares (no shares are "
-            "added); a lot a buy opened or links is that purchase and cannot be linked, so "
-            "pass force_new_lot if this vest is a different lot"
-        )
 
 
 def update_vest(

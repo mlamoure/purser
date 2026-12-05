@@ -6,13 +6,14 @@
  * switches, the bank feed's sign setting, hide or unhide, close or reopen.
  * Each option opens its editor in a panel under the header. */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown } from "lucide-react";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
+import { FLOOR_TYPES, invalidateBalanceChart } from "../../lib/accountChart";
 import { accountTypeLabel } from "../../lib/labels";
 import { formatMoney, moneyEditText, moneySign, negateMoney } from "../../lib/money";
 import { categoriesQuery, namesFrom } from "../../lib/names";
@@ -29,9 +30,6 @@ type AccountOut = components["schemas"]["AccountOut"];
 
 const selectClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 
-// The account types a floor applies to (mirrors the server's FLOOR_TYPES,
-// #466): cash-flow accounts whose forecast projects their postings.
-const FLOOR_TYPES = new Set(["checking", "savings", "cash", "credit_card"]);
 // A decimal string with at most 4 places (NUMERIC(20,4)); the server checks too.
 const FLOOR_PATTERN = /^-?\d{1,16}(\.\d{1,4})?$/;
 
@@ -68,6 +66,8 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
   const isAdmin = useIsAdmin();
   useDocumentTitle(account?.name ?? "Account");
   const [editor, setEditor] = useState<Editor>(null);
+  // The panels' switches say what they do as help text under them (#1114).
+  const helpId = useId();
   const [error, setError] = useState<string | null>(null);
   const feedLine = useFeedLine(account);
   // `?feed_settings=1` (a sign change's link, #638) opens the account's feed
@@ -106,6 +106,8 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
   const invalidate = () => {
     if (account) qc.invalidateQueries({ queryKey: ["account", account.id] });
     qc.invalidateQueries({ queryKey: ["accounts"] });
+    // A new floor or a closed account changes the Balance card's forecast.
+    invalidateBalanceChart(qc);
   };
   const patch = useMutation({
     mutationFn: async (body: components["schemas"]["AccountUpdate"]) => {
@@ -188,11 +190,6 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
             <p className="text-[1.75rem] font-semibold leading-tight tracking-tight">
               {formatMoney(account.balance, { currency: account.currency })}
             </p>
-            {account.balance_method === "valuation" && (
-              <p className="text-xs text-muted-foreground">
-                valuation{account.balance_as_of ? ` as of ${formatDate(account.balance_as_of)}` : ""}
-              </p>
-            )}
             {account.balance_method === "postings+holdings" && (
               <p className="text-xs text-muted-foreground">
                 cash {formatMoney(account.postings_balance, { currency: account.currency })} + holdings
@@ -283,32 +280,43 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
             </label>
           )}
           {account.holdings_source === "feed" && (
-            <label
-              className="flex items-center gap-2 text-sm text-muted-foreground"
-              title="After each sync, Purser compares the balance the broker reported with this account's cash plus the holdings from the same sync. When they differ by a cent or more (a buy or sell the broker never sent as a row, say), it posts one 'Balance adjustment (invested cash)' entry for the difference, which is neither spending nor income. Turning this off stops future adjustments; past ones stay."
-            >
-              <input
-                type="checkbox"
-                checked={account.balance_true_up}
-                disabled={patch.isPending}
-                onChange={(e) => patch.mutate({ balance_true_up: e.target.checked })}
-              />
-              Keep cash in step with the broker's balance
-            </label>
+            <div className="space-y-1">
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  aria-describedby={`${helpId}-true-up`}
+                  checked={account.balance_true_up}
+                  disabled={patch.isPending}
+                  onChange={(e) => patch.mutate({ balance_true_up: e.target.checked })}
+                />
+                Keep cash in step with the broker's balance
+              </label>
+              <p id={`${helpId}-true-up`} className="max-w-prose pl-5 text-xs text-muted-foreground">
+                After each sync, Purser compares the balance the broker reported with this account's cash plus the
+                holdings from the same sync. When they differ by a cent or more (a buy or sell the broker never sent as
+                a row, say), it posts one 'Balance adjustment (invested cash)' entry for the difference, which is
+                neither spending nor income. Turning this off stops future adjustments; past ones stay.
+              </p>
+            </div>
           )}
           {isAdmin && account.holdings_source === "manual" && (
-            <label
-              className="flex items-center gap-2 text-sm text-muted-foreground"
-              title="The feed's balance for this account is its cash (a cash sweep), not the account's total value. When on, each sync compares that balance with the account's transactions and reports drift, like a checking account's."
-            >
-              <input
-                type="checkbox"
-                checked={account.feed_balance_is_cash}
-                disabled={patch.isPending}
-                onChange={(e) => patch.mutate({ feed_balance_is_cash: e.target.checked })}
-              />
-              Feed balance is cash
-            </label>
+            <div className="space-y-1">
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                <input
+                  type="checkbox"
+                  aria-describedby={`${helpId}-cash`}
+                  checked={account.feed_balance_is_cash}
+                  disabled={patch.isPending}
+                  onChange={(e) => patch.mutate({ feed_balance_is_cash: e.target.checked })}
+                />
+                Feed balance is cash
+              </label>
+              <p id={`${helpId}-cash`} className="max-w-prose pl-5 text-xs text-muted-foreground">
+                The feed's balance for this account is its cash (a cash sweep), not the account's total value. When on,
+                each sync compares that balance with the account's transactions and reports drift, like a checking
+                account's.
+              </p>
+            </div>
           )}
         </Panel>
       )}
@@ -318,28 +326,35 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
               (§7.1, decision 43): feed configuration, admin only. It applies
               to rows imported from now on; rows already in the register keep
               their sign. */}
-          <label
-            id="feed-settings"
-            className={cn(
-              "flex items-center gap-2 text-sm text-muted-foreground",
-              feedSettingsAsked && "rounded-md px-1 ring-2 ring-primary ring-offset-2",
-            )}
-            title="Turn on when the bank sends this account's money in as negative and money out as positive. Purser flips the sign of every transaction it imports from now on; transactions already in the register keep theirs, so correct any that landed backwards."
-          >
-            <input
-              type="checkbox"
-              checked={account.feed_invert}
-              disabled={patch.isPending}
-              onChange={(e) => {
-                const next = e.target.checked;
-                const message = next
-                  ? "Flip the sign of every transaction the bank sends for this account from now on? Transactions already here keep their sign."
-                  : "Stop flipping the sign of this account's transactions from now on? Transactions already here keep their sign.";
-                if (window.confirm(message)) patch.mutate({ feed_invert: next });
-              }}
-            />
-            The bank sends amounts with the opposite sign
-          </label>
+          <div className="space-y-1">
+            <label
+              id="feed-settings"
+              className={cn(
+                "flex items-center gap-2 text-sm text-muted-foreground",
+                feedSettingsAsked && "rounded-md px-1 ring-2 ring-primary ring-offset-2",
+              )}
+            >
+              <input
+                type="checkbox"
+                aria-describedby={`${helpId}-invert`}
+                checked={account.feed_invert}
+                disabled={patch.isPending}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  const message = next
+                    ? "Flip the sign of every transaction the bank sends for this account from now on? Transactions already here keep their sign."
+                    : "Stop flipping the sign of this account's transactions from now on? Transactions already here keep their sign.";
+                  if (window.confirm(message)) patch.mutate({ feed_invert: next });
+                }}
+              />
+              The bank sends amounts with the opposite sign
+            </label>
+            <p id={`${helpId}-invert`} className="max-w-prose pl-5 text-xs text-muted-foreground">
+              Turn on when the bank sends this account's money in as negative and money out as positive. Purser flips the
+              sign of every transaction it imports from now on; transactions already in the register keep theirs, so
+              correct any that landed backwards.
+            </p>
+          </div>
         </Panel>
       )}
       {editor === "close" && !closed && (
@@ -604,12 +619,13 @@ function CloseAccountPanel({
   onError: (message: string) => void;
 }) {
   const [category, setCategory] = useState("expenses.adjustments");
-  // The balancing adjustment zeroes POSTINGS — a loan headline balance is a
-  // valuation, so use the postings figure when present.
+  // The balancing adjustment zeroes POSTINGS — a brokerage headline adds
+  // holdings, so use the postings figure when present.
   const postingsBalance = account.postings_balance ?? account.balance ?? "0";
-  // A hand-valued asset closes with its leftover as a change in value, never
-  // a category (#569); "Sell or dispose…" sets the date.
-  const isAsset = account.type === "property";
+  // A hand-valued asset or a loan closes with its leftover as a change in
+  // value, never a category (#569, decision 190); for an asset "Sell or
+  // dispose…" sets the date.
+  const isAsset = account.type === "property" || account.type === "loan";
   const needsAdjustment = moneySign(postingsBalance) !== 0 && !isAsset;
 
   const categories = useQuery({ ...categoriesQuery, enabled: needsAdjustment });
@@ -639,8 +655,10 @@ function CloseAccountPanel({
       </p>
       {isAsset && moneySign(postingsBalance) !== 0 && (
         <p className="text-sm text-muted-foreground">
-          Closing today posts this as a change in value, so the asset closes at zero. To close on a sale date,
-          use Sell or dispose… instead.
+          {account.type === "loan"
+            ? "Closing today posts this as a change in its balance, so the loan closes at zero."
+            : "Closing today posts this as a change in value, so the asset closes at zero. To close " +
+              "on a sale date, use Sell or dispose… instead."}
         </p>
       )}
       {needsAdjustment && (

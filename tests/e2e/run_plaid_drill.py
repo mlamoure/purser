@@ -25,16 +25,15 @@ this checkout (both removed at the end):
    value equal to Plaid's balance where Plaid's cash reconciles, and the
    difference shown on the feed status where it does not. The value is the
    broker's balance with the account's investment transactions in (#688
-   slice 2): the opening cash keeps it where the true-up alone would.
+   slice 2): the starting balance the history sets keeps it where the
+   true-up alone would (decision 194).
 3b. Investment transactions (slice 2): every page archived in the sync's
    bundle and the answer whole; every row Plaid counts
    (``total_investment_transactions``) a cash row, a share movement or a
    counted skip; per mapped account one ledger row and one movement per row
-   Plaid sent and its opening cash set, or (where Plaid's figures are not
-   trusted) its movements recorded, its cash rows held, the reason on the
-   feed status and, for a reason only the institution can change, nothing in
-   Needs attention; a second full-window sync adds nothing and leaves every
-   balance where it was.
+   Plaid sent and its starting balance set, where Plaid's figures are not
+   trusted too (no row is held); a second full-window sync adds nothing and
+   leaves every balance where it was.
 4. ``/sandbox/item/reset_login`` (Sandbox only) puts the link into
    ``ITEM_LOGIN_REQUIRED``; a sync raises the Problems item **Bank
    connections**, shown on the Needs attention page.
@@ -322,11 +321,16 @@ def main() -> int:
             return None
 
         def ledger_counts(mapped: dict[str, str]) -> dict[str, list[int]]:
-            """Per mapped account: imported rows, share movements, opening cash
-            rows (the drill's own read of its throwaway database)."""
+            """Per mapped account: imported rows, share movements, starting
+            balance rows (the drill's own read of its throwaway database)."""
             from sqlalchemy import func
 
-            from purser.models import BrokerageOpeningCash, Posting, ShareMovement, Transaction
+            from purser.models import (
+                AccountStartingBalance,
+                Posting,
+                ShareMovement,
+                Transaction,
+            )
 
             out: dict[str, list[int]] = {}
             with get_sessionmaker()() as s:
@@ -342,12 +346,12 @@ def main() -> int:
                         .select_from(ShareMovement)
                         .where(ShareMovement.account_id == aid)
                     )
-                    opening = s.get(BrokerageOpeningCash, aid) is not None
+                    opening = s.get(AccountStartingBalance, aid) is not None
                     out[external_id] = [int(rows or 0), int(moved or 0), int(opening)]
             return out
 
         def history_status(
-            connection_id: str, bundle: dict[str, Any], mapped: dict[str, str], *, inventory_fn: Any
+            connection_id: str, bundle: dict[str, Any], mapped: dict[str, str]
         ) -> None:
             """The investment transactions of the latest bundle against the
             ledger, through Purser's own pure mapping of what Plaid sent."""
@@ -377,49 +381,21 @@ def main() -> int:
                 f"{accounted} of total_investment_transactions {info.get('total')}",
             )
             counts = ledger_counts(mapped)
-            waiting = {
-                a["account"]: a.get("history_waiting")
-                for c in inventory_fn()
-                for login in c["logins"]
-                for a in login["accounts"]
-                if a.get("account")
-            }
             for entry in account_set["accounts"]:
                 account_id = mapped.get(entry["id"])
                 if account_id is None:
                     continue
                 rows = entry.get("transactions") or []
-                cash = sum(
-                    1
-                    for r in rows
-                    if Decimal(r["amount"]) != 0
-                    and (r.get("movement") or {}).get("kind") != "cancel"
-                )
+                cash = sum(1 for r in rows if Decimal(r["amount"]) != 0)
                 moves = sum(1 for r in rows if r.get("movement"))
                 got_rows, got_moves, opening = counts[entry["id"]]
-                path = call("GET", f"/accounts/{account_id}")["path"]
-                if waiting.get(path):
-                    # Its cash rows wait; its movements never do (#688 D1).
-                    check(
-                        f"{entry['name']}: cash rows held, movements recorded, the reason shown",
-                        got_rows == 0 and got_moves == moves and not opening,
-                        f"history_waiting {waiting[path]}, movements {got_moves}/{moves}",
-                    )
-                    if waiting[path] in ("unvested_holdings", "currency"):
-                        status = call("GET", "/attention/summary")
-                        bank = next(t for t in status["types"] if t["key"] == "bank_connections")
-                        check(
-                            f"{entry['name']}: a standing note, not a Needs attention item",
-                            bank["count"] == 0,
-                            f"bank_connections {bank['count']}",
-                        )
-                    continue
+                # No row waits (decision 194): every account takes its rows.
                 check(
                     f"{entry['name']}: one cash row and one movement per row Plaid sent",
                     (got_rows, got_moves) == (cash, moves),
                     f"rows {got_rows}/{cash}, movements {got_moves}/{moves}",
                 )
-                check(f"{entry['name']}: its opening cash is set", bool(opening) or not cash)
+                check(f"{entry['name']}: its starting balance is set", bool(opening) or not cash)
 
         def access_token(connection_id: str) -> str | None:
             with get_sessionmaker()() as s:
@@ -627,7 +603,6 @@ def main() -> int:
                 connection_id,
                 bundle,
                 mapped,
-                inventory_fn=lambda: call("GET", "/connections/inventory"),
             )
             before = ledger_counts(mapped)
             values = {a: call("GET", f"/accounts/{a}/balance")["balance"] for a in mapped.values()}
@@ -716,8 +691,6 @@ def main() -> int:
                 for t in call("GET", "/attention/summary")["types"]
                 if t["key"] == "bank_connections"
             )
-            # What stays is the link's investment history item, if any
-            # account's rows wait (#688 slice 2: action check_history).
             actions = [
                 login.get("action")
                 for c in call("GET", "/connections/inventory")
@@ -725,7 +698,7 @@ def main() -> int:
             ]
             check(
                 "the Problems item cleared",
-                "repair" not in actions and bank["count"] == actions.count("check_history"),
+                "repair" not in actions and bank["count"] == 0,
                 f"count {bank['count']}, actions {actions}",
             )
 

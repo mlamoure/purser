@@ -13,7 +13,6 @@ describe("resolveType", () => {
   it.each([
     ["payment_variations", "payment_variations"],
     ["match", "payment_variations"],
-    ["price_change", "payment_variations"],
     ["auto_confirmed", "confirmed_automatically"],
     ["trade_rule", "category_rules"],
   ])("%s opens %s", (key, type) => {

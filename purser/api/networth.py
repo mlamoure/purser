@@ -1,29 +1,24 @@
-"""Net worth, holdings, and valuations API."""
+"""Net worth and holdings API."""
 
 import uuid
 from datetime import date as date_type
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel
 
 from purser import clock
 from purser import networth as service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.positions import HoldingsSummaryLineOut
-from purser.db import get_session
+from purser.db import DbSession
 from purser.holdings.overlay import Holding
 from purser.ledger import LedgerError, NotFoundError
-from purser.models import Valuation
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/networth", tags=["networth"])
 holdings_router = APIRouter(prefix="/holdings", tags=["holdings"])
-valuations_router = APIRouter(prefix="/accounts/{account_id}/valuations", tags=["valuations"])
 
 
 class BreakdownItem(BaseModel):
@@ -97,33 +92,6 @@ class HoldingOut(BaseModel):
         )
 
 
-class ValuationCreate(BaseModel):
-    as_of: date_type
-    value: Decimal = Field(
-        decimal_places=4,
-        max_digits=20,
-        description="The account's value on as_of, in ledger sign unless `convention` says "
-        "otherwise: a loan is NEGATIVE while money is owed. A "
-        "positive value on a loan is rejected (422) rather than recorded as an asset.",
-    )
-    source: str = "manual"
-    convention: Literal["ledger", "statement"] = Field(
-        default="ledger",
-        description="How `value`'s sign reads. `ledger` (default): as Purser stores it, a "
-        "loan negative when owed. `statement`: as the statement prints it, a loan POSITIVE "
-        "when owed (a credit balance is negative); Purser negates it into ledger sign, the "
-        "same conversion reconciliation applies.",
-    )
-
-
-class ValuationOut(BaseModel):
-    id: uuid.UUID
-    account_id: uuid.UUID
-    as_of: date_type
-    value: Decimal
-    source: str
-
-
 def _handle(exc: LedgerError) -> HTTPException:
     code = status.HTTP_404_NOT_FOUND if isinstance(exc, NotFoundError) else 422
     return HTTPException(code, str(exc))
@@ -136,7 +104,7 @@ def net_worth(
     as_of: Annotated[date_type | None, Query()] = None,
 ) -> NetWorthOut:
     """Point-in-time net worth with a per-account breakdown — consistent for
-    any historical date (postings <= T, latest snapshot/valuation <= T)."""
+    any historical date (postings <= T, latest holdings snapshot <= T)."""
     result = service.net_worth_at(session, as_of or clock.ledger_today())
     return NetWorthOut(
         as_of=result["as_of"],
@@ -336,54 +304,3 @@ def list_holdings(
             HoldingOut.from_model(h) for h in service.latest_holdings(session, acct.id, as_of)
         )
     return out
-
-
-@valuations_router.post("", status_code=status.HTTP_201_CREATED)
-def create_valuation(
-    account_id: uuid.UUID,
-    body: ValuationCreate,
-    token: WriteToken,
-    session: DbSession,
-    background_tasks: BackgroundTasks,
-) -> ValuationOut:
-    """Record a loan account's value on a date: the balance it reports (its
-    latest valuation replaces the postings sum). Any other account type is
-    refused (422): its balance comes from its transactions, plus holdings for
-    a brokerage account. A hand-valued asset (type property) is a ledger:
-    `POST /accounts/{id}/value-changes` or `POST /accounts/{id}/reconcile`.
-    The answer's `value` is in ledger sign whichever `convention` the request
-    used."""
-    try:
-        valuation = service.record_valuation(
-            session,
-            account_ref=str(account_id),
-            as_of=body.as_of,
-            value=body.value,
-            source=body.source,
-            convention=body.convention,
-            actor_token_id=token.id,
-        )
-    except LedgerError as exc:
-        raise _handle(exc) from exc
-    session.commit()
-    background_tasks.add_task(service.consume_watermark)
-    return ValuationOut(
-        id=valuation.id,
-        account_id=valuation.account_id,
-        as_of=valuation.as_of,
-        value=valuation.value,
-        source=valuation.source,
-    )
-
-
-@valuations_router.get("", dependencies=[disclose(NOTHING)])
-def list_valuations(
-    account_id: uuid.UUID, token: ReadToken, session: DbSession
-) -> list[ValuationOut]:
-    rows: list[Valuation] = service.list_valuations(session, account_id)
-    return [
-        ValuationOut(
-            id=v.id, account_id=v.account_id, as_of=v.as_of, value=v.value, source=v.source
-        )
-        for v in rows
-    ]

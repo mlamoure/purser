@@ -229,7 +229,7 @@ def test_first_run_agent_access_and_logout() -> None:
             else:
                 page.get_by_role("button", name="Skip for now", exact=True).click()
             playwright.expect(
-                page.get_by_text("Import bank history (optional)", exact=True)
+                page.get_by_text("Import history (optional)", exact=True)
             ).to_be_visible()
             audit(page, "import history", findings)
             page.get_by_role("button", name="Skip for now", exact=True).click()

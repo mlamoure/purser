@@ -38,7 +38,7 @@ describe("Selection (#437 present)", () => {
   });
 });
 
-describe("Selection: Ask AI to categorize (#776)", () => {
+describe("Selection: Send to AI for categorization (#776, #1046)", () => {
   const OTHER = {
     ...ROW,
     id: "22222222-2222-4222-8222-222222222222",
@@ -56,7 +56,7 @@ describe("Selection: Ask AI to categorize (#776)", () => {
     renderWithProviders(<Selection />, { route });
     expect(await screen.findByText("Example Bakery")).toBeInTheDocument();
     await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
-    expect(screen.queryByRole("button", { name: "Ask AI to categorize" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send to AI for categorization" })).not.toBeInTheDocument();
   });
 
   it("asks about every selected row, shows each answer and follows a replaced row", async () => {
@@ -103,7 +103,7 @@ describe("Selection: Ask AI to categorize (#776)", () => {
     const { user } = renderWithProviders(<Selection />, { route });
 
     await screen.findByText("Example Bakery");
-    await user.click(await screen.findByRole("button", { name: "Ask AI to categorize" }));
+    await user.click(await screen.findByRole("button", { name: "Send to AI for categorization" }));
 
     expect(apiMock.POST).toHaveBeenCalledWith("/categorize/ask", {
       body: { transaction_ids: [ROW.id, OTHER.id], dry_run: false },
@@ -147,13 +147,13 @@ describe("Selection: Ask AI to categorize (#776)", () => {
     });
     const { user } = renderWithProviders(<Selection />, { route });
     await screen.findByText("Example Bakery");
-    await user.click(await screen.findByRole("button", { name: "Ask AI to categorize" }));
+    await user.click(await screen.findByRole("button", { name: "Send to AI for categorization" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Asked the AI about 0 transactions: 2 not asked. The provider failed (provider returned HTTP 500).",
     );
 
     mockApi({ "POST /categorize/ask": fail(422, "AI categorization has a provider but no model.") });
-    await user.click(screen.getByRole("button", { name: "Ask AI to categorize" }));
+    await user.click(screen.getByRole("button", { name: "Send to AI for categorization" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("a provider but no model");
   });
 });

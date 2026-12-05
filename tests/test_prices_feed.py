@@ -150,3 +150,18 @@ class TestNotCovered:
         """POST /prices/fetch carries ``not_covered`` (no provider here: empty)."""
         body = admin_client.post("/prices/fetch").json()
         assert body["not_covered"] == []
+
+
+def test_dropping_provider_closes_unvalues_a_feed_row_again(admin_client: TestClient) -> None:
+    """#1017: a zero-valued feed row valued from a provider's close (decision
+    92) is unpriced again once that symbol's provider closes are dropped."""
+    _tiingo(admin_client)
+    symbol = _symbol()
+    _feed(symbol, (5, "0"))
+    prices.run_fetch(today=today(), client=_client(_windows([])))
+    assert not _unpriced(symbol)
+    resp = admin_client.delete(f"/prices/symbols/{symbol}/provider-closes")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["feed_accounts_revalued"] == 1
+    assert resp.json()["accounts_reprojected"] == 0
+    assert _stored(symbol) == [] and _unpriced(symbol)

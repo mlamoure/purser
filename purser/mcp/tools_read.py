@@ -45,11 +45,20 @@ def _review_summary(session: Session) -> dict[str, Any]:
     from purser import review as review_service
 
     counts = review_service.counts(session)
+    other = counts["uncategorized_other"]
     return {
         "needs_review": counts["total"],
         "uncategorized": counts[review_service.REASON_UNCATEGORIZED],
         "reconciliation_adjustments": counts[review_service.REASON_ADJUSTMENT],
         "tool": "review_batch",
+        # Rows with no category that need no review (imported history, #796):
+        # not in needs_review; search_transactions q finds them.
+        "uncategorized_other": {
+            "count": other["count"],
+            "oldest_date": _iso(other["oldest_date"]),
+            "newest_date": _iso(other["newest_date"]),
+            "q": other["q"],
+        },
     }
 
 
@@ -90,10 +99,9 @@ async def describe() -> dict[str, Any]:
             "conventions": {
                 "amounts": "decimal strings; negative = money out of the account",
                 "balances": (
-                    "loan balances are the latest valuation "
-                    "(marked balance_method='valuation'); a hand-valued asset "
-                    "(type property) is a ledger changed by record_value_change "
-                    "and set on a date by reconcile_account; brokerage adds its "
+                    "a hand-valued asset (type property) or a loan is a ledger "
+                    "changed by record_value_change and set on a date by "
+                    "reconcile_account; brokerage adds its "
                     "latest holdings market value to the postings sum "
                     "(balance_method='postings+holdings'; holdings come from the "
                     "feed or, for holdings_source=manual, from record_position); "
@@ -179,23 +187,6 @@ async def describe() -> dict[str, Any]:
     return await _run(op)
 
 
-def _reconciliation_field(check: Any) -> dict[str, Any]:
-    """`reconciliation` key for a reconciled account (absent otherwise — token
-    budget): its latest reconciliation, re-checked against the ledger now."""
-    if check is None:
-        return {}
-    row = check.reconciliation
-    return {
-        "reconciliation": {
-            "as_of": row.as_of.isoformat(),
-            "basis": row.basis,
-            "component": check.component,
-            "in_balance": check.in_balance,
-            "difference": _amount(check.difference),
-        }
-    }
-
-
 def _iso(day: Any) -> str | None:
     return day.isoformat() if day is not None else None
 
@@ -204,22 +195,20 @@ def _iso(day: Any) -> str | None:
     kind="read", entity="account", scope="read", emits=Emits(external_ids=("[].external_id",))
 )
 async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
-    """Real accounts with current balances (pending+posted). Loan accounts
-    report their latest valuation instead of the postings sum
-    (marked balance_method='valuation'); brokerage accounts add their latest
-    holdings market value on top of it (balance_method='postings+holdings').
-    Both carry the overlay's balance_as_of date. A reconciled account carries
-    `reconciliation`: its latest reconciled date, basis and component (cash
-    only for brokerage, balance for other accounts), and whether the
-    ledger still matches the statement on that date (difference = ledger
-    minus statement target, ledger sign; nonzero means a later write moved
-    it). A hand-valued asset (type property) carries asset_kind (house, car,
-    ...) and, when it secures loans, equity (its value plus those loans,
-    ledger sign) with secured_loans (their paths); a secured loan carries
-    secured_by (the asset's path). An asset whose value is older than its
-    revalue_after_days carries value_stale=true and last_valued. Every asset
-    carries gain (the sum of its changes in value) and money_put_in (its
-    purchase and transfers); together they are its value."""
+    """Real accounts with current balances (pending+posted). Brokerage accounts
+    add their latest holdings market value on top of the postings sum
+    (balance_method='postings+holdings', with the snapshot's
+    balance_as_of date). A reconciled account carries
+    last_reconciled_on: the newest date it was reconciled to, among the
+    reconciliations that still stand (information only). A hand-valued
+    asset (type property) carries asset_kind (house, car, ...) and, when
+    it secures loans, equity (its value plus those loans, ledger sign)
+    with secured_loans (their paths); a secured loan carries secured_by
+    (the asset's path). An asset whose value is older than its
+    revalue_after_days carries value_stale=true and last_valued. Every
+    asset carries gain (the sum of its changes in value) and
+    money_put_in (its purchase and transfers); together they are its
+    value."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import assets as assets_service
@@ -233,7 +222,7 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
             ).scalars()
         )
         reported = networth_service.reported_balances(session) if include_balances else {}
-        checks = reconciliation_service.latest_checks(session, accounts)
+        reconciled = reconciliation_service.last_reconciled(session, [a.id for a in accounts])
         paths = {a.id: a.path for a in accounts}
         asset_ids = [a.id for a in accounts if a.type in assets_service.ASSET_TYPES]
         asset_rows = assets_service.details_for(session, asset_ids)
@@ -265,7 +254,11 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
                 # keys present only on overlay-valued accounts (token budget)
                 **(_method_field(reported.get(a.id)) if include_balances else {}),
                 # present only on reconciled accounts (token budget)
-                **_reconciliation_field(checks.get(a.id)),
+                **(
+                    {"last_reconciled_on": reconciled[a.id].isoformat()}
+                    if a.id in reconciled
+                    else {}
+                ),
                 # hand-valued assets and secured loans only (#567)
                 **(
                     {
@@ -314,33 +307,21 @@ async def feed_status() -> dict[str, Any]:
     many accounts it delivers and how many feed a ledger account. A login
     that needs the person carries action: simplefin_bridge (sign in again at
     SimpleFIN Bridge), or another action a provider reports (tell the
-    person what it says; you cannot act on it).
-    history_pending: true, for a provider that reports it, means the
-    account's history may still be arriving; never tell the person it is
-    complete. A login whose holdings did not arrive shows its issue with
+    person what it says; you cannot act on it). When SimpleFIN Bridge
+    refused Purser's own access, every login of that connection reads
+    needs_login with that issue and action simplefin_bridge (renew the
+    access at the Bridge). A login whose holdings did
+    not arrive shows its issue with
     status error, and not_read for accounts this version does not read.
     Then only the accounts that need
     attention: not_connected (a feed account no ledger account takes, e.g. a
     newly opened one; one the user chose to ignore is not listed), stale Nd
     (the bank balance has not updated for N days), an act.* code (the bank
     failed to deliver it), cash_mismatch D (the provider's cash and the balance
-    less holdings differ by D, so no cash adjustment was made), not_updated (the
-    latest sync got no holdings for it), history_waiting R (its cash
-    transactions wait, its share movements are recorded: no cash figure
-    Purser trusts, reason R such as cash_mismatch or unvested_holdings;
-    turning its balance true-up off lands them without moving today's
-    balance, the person's choice), unresolved_cancel N / type_missing N /
-    type_unknown N / no_security N / amount_sign N (share movements held
-    for the person to resolve in Settings, Connections),
-    cash_other_currency N (cash rows in another currency, not booked),
-    rows_unreadable N (rows skipped for a field Purser cannot read; the
-    rest imported),
-    reconciliation_affected (a reconciled day's balance moved: that
-    reconciliation reads stale), unvested_holdings
+    less holdings differ by D, so no cash adjustment was made), unvested_holdings
     (holdings counted at their vested figures, so the account reads below
     the broker's balance), ambiguous_id.
-    One more count is for a provider this version does not offer. Account
-    numbers are never shown. Use it for "did a new account show up?" or "which bank needs
+    Account numbers are never shown. Use it for "did a new account show up?" or "which bank needs
     me?". A not_connected account carries a ref: map_feed_accounts maps it.
     Never ask the person for a bank password; they sign in on the feed's or
     the bank's own page."""
@@ -356,8 +337,7 @@ async def feed_status() -> dict[str, Any]:
 @audited_tool(kind="read", entity="account", scope="read", emits=NOTHING)
 async def account_balance(account: str, as_of: str | None = None) -> dict[str, Any]:
     """Point-in-time balance of one real account (UUID or path). Open
-    loan accounts answer with their latest valuation at or before
-    as_of (method 'valuation'); open brokerage accounts add their latest
+    brokerage accounts add their latest
     holdings market value on top of the postings basis (method
     'postings+holdings'); everything else answers from the STORED running
     balances alone (method 'postings'; register semantics: chain-head
@@ -446,7 +426,7 @@ async def search_transactions(
     excludes; word~ allows one typo; payee: desc: memo: scope one;
     payee:py_... is that payee), plus account:, category:, amount:>100 or
     10..20 (magnitude; is:debit|credit), date:2026-10 or 2026-01..2026-03,
-    status:pending,posted, is:needs-review. One word with no hits may add
+    status:pending,posted, [-]is:needs-review. One word with no hits may add
     did_you_mean.
 
     include_voided=true also lists the zero rows voids left (void_transaction;
@@ -571,7 +551,12 @@ async def search_transactions(
     emits=Emits(
         payee=True,
         description=("description", "postings[].memo", "split.lines[].memo", "void.note"),
-        amount=("postings[].amount", "split.lines[].amount", "void.amount"),
+        amount=(
+            "postings[].amount",
+            "split.lines[].amount",
+            "void.amount",
+            "merge.covers[].amount",
+        ),
     ),
 )
 async def get_transaction(transaction_id: str) -> dict[str, Any]:
@@ -582,11 +567,13 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
     account line). A voided row carries `void` ({void_id, original_id,
     reason, duplicate_of?, note?, amount}: the zero row a void left and the
     row it took out both carry it); void_transaction with restore=true
-    undoes it. A split's account line no bank row backs yet says unbacked:
-    true, and suggestion_id when a split_backing suggestion offers a row for
-    it; backed_automatically (a date) marks rows the import attached on its
-    own. To attach or detach, call split_transaction with the same lines and
-    changed backing_ids: no correction pair, the split keeps its id."""
+    undoes it. A split's account line is a split entry: one no bank row
+    settles yet says unbacked: true (and suggestion_id when a split_backing
+    suggestion offers a row for it); a settled one names its merge_id
+    (backed_automatically, a date, when Purser matched it on its own), a
+    kept one kept: true. A bank row that settles split entries carries
+    `merge` ({merge_id, covers: [{transaction_id, date, line, amount}]}):
+    unmerge undoes it."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -602,6 +589,9 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                 if line["kind"] != "account":
                     return {}
                 found = states.get((line["target"], line["amount"]), {})
+                if line.get("merge_kind") == "kept":
+                    return {"kept": True, "merge_id": str(line["merge_id"])}
+                merged = {"merge_id": str(line["merge_id"])} if line.get("merge_id") else {}
                 if not line["backing_ids"]:
                     return {
                         "unbacked": True,
@@ -612,7 +602,10 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                         ),
                     }
                 auto = found.get("backed_automatically")
-                return {"backed_automatically": auto["at"].date().isoformat()} if auto else {}
+                return {
+                    **merged,
+                    **({"backed_automatically": auto["at"].date().isoformat()} if auto else {}),
+                }
 
             split = {
                 "split": {
@@ -672,9 +665,36 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
             },
             **split,
             **void,
+            **_merge_record(session, t),
         }
 
     return await _run(op)
+
+
+def _merge_record(session: Session, t: Any) -> dict[str, Any]:
+    """``merge`` on a bank row that is a merge's record (#1042)."""
+    from purser import ledger as ledger_service
+    from purser import merges
+
+    if t.split_account_id is not None or not ledger_service.has_clearing_leg(t.postings):
+        return {}
+    record = merges.merge_of_rows(session, [t.id]).get(t.id)
+    if record is None:
+        return {}
+    return {
+        "merge": {
+            "merge_id": str(record.id),
+            "covers": [
+                {
+                    "transaction_id": c["transaction_id"],
+                    "date": c["date"].isoformat() if c["date"] else None,
+                    "line": c["line"],
+                    "amount": _amount(c["amount"]),
+                }
+                for c in merges.covers(session, record)
+            ],
+        }
+    }
 
 
 # Keys of a history change an MCP answer omits when null.
@@ -747,23 +767,58 @@ async def list_categories(include_descriptions: bool = False) -> list[str] | lis
     return await _run(op)
 
 
+def _lines_out(described: dict[str, Any]) -> dict[str, Any]:
+    """A schedule's split lines as a tool answers them: money as strings."""
+    return {
+        **described,
+        "lines": [{**line, "amount": _amount(line["amount"])} for line in described["lines"]],
+    }
+
+
+def _cadence_out(rrule: str) -> dict[str, Any]:
+    """A schedule's end and one-time flag (decision 211), only when set: most
+    schedules repeat with no end, and the list stays short."""
+    from purser.core import forecasting as core_forecasting
+
+    out: dict[str, Any] = {}
+    if core_forecasting.is_once(rrule):
+        out["once"] = True
+    if (ends_on := core_forecasting.rule_until(rrule)) is not None:
+        out["ends_on"] = ends_on.isoformat()
+    return out
+
+
 @audited_tool(
     kind="read",
     entity="schedule",
     scope="read",
     emits=Emits(
-        payee=True, narrative=True, description=("[].name", "[].memo"), amount=("[].amount",)
+        payee=True,
+        narrative=True,
+        description=("[].name", "[].memo", "[].lines[].memo"),
+        amount=("[].amount", "[].lines[].amount"),
     ),
 )
 async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     """Bill/income schedules with next due dates. name is the label (memo,
     else payee, else the transfer counterparty); payee and memo are the
-    fields create_schedule and update_schedule take."""
+    fields create_schedule and update_schedule take. A schedule with split
+    lines also carries lines, on_difference and difference_target; one with
+    an end carries ends_on (the last day an occurrence can fall on), and a
+    one-time schedule once: true."""
 
     def op(session: Session) -> list[dict[str, Any]]:
-        from purser.models import Account, Schedule
+        from purser import schedule_lines
+        from purser.models import Account, Schedule, ScheduleLine
 
-        stmt = select(Schedule).options(selectinload(Schedule.payee)).order_by(Schedule.next_due)
+        stmt = (
+            select(Schedule)
+            .options(
+                selectinload(Schedule.payee),
+                selectinload(Schedule.lines).selectinload(ScheduleLine.account),
+            )
+            .order_by(Schedule.next_due)
+        )
         if status is not None:
             stmt = stmt.where(Schedule.status == status)
         schedules = list(session.execute(stmt).scalars())
@@ -797,10 +852,11 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
                 ),
                 "category": str(s.category_path) if s.category_path else None,
                 "next_due": s.next_due.isoformat() if s.next_due else None,
-                "auto_confirm": s.auto_confirm,
-                "on_price_change": s.on_price_change,
+                "amount_match": s.amount_match,
                 "status": s.status,
                 "source": s.source,
+                **(_lines_out(schedule_lines.describe(s)) if s.lines else {}),
+                **_cadence_out(s.rrule),
             }
             for s in schedules
         ]

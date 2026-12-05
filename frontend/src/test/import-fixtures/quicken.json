@@ -1,0 +1,3015 @@
+{
+ "member_preview_first": {
+  "accounts": [
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 11,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 11,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Brokerage One",
+    "quicken_type": "BROKERAGENORMAL",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.brokerage_one",
+    "suggested_type": "brokerage",
+    "transactions": 11,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": true,
+    "closed_on": "2025-03-31",
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 5,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Old Plan",
+    "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.old_plan",
+    "suggested_type": "brokerage",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 4,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 1
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "first_date": "2024-01-02",
+    "found_created": null,
+    "investment": false,
+    "last_date": "2025-03-20",
+    "mapped": null,
+    "name": "Everyday Checking",
+    "quicken_type": "CHECKING",
+    "sign": {
+     "negative": "0",
+     "net": "5000.00",
+     "positive": "5000.00",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.everyday_checking",
+    "suggested_type": "checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [],
+  "categories_created": [],
+  "categories_unresolved": [],
+  "category_details": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {},
+  "category_summary": [
+   {
+    "after": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "file_category": null,
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2025-03-20",
+   "start": "2024-01-02"
+  },
+  "file": {
+   "accounts": 3,
+   "amount_mismatches": 0,
+   "deleted_lines": 0,
+   "deleted_rows": 0,
+   "duplicate_account_names": 0,
+   "investment_transactions": 16,
+   "linked_transfers": 4,
+   "model_version": "ModelBundle 1",
+   "off_noon_dates": 0,
+   "reminders": 0,
+   "transactions": 5,
+   "transfer_categories": 0,
+   "unknown_account_types": 0,
+   "unlinked_transfers": 0,
+   "unreadable_rows": 0
+  },
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": null,
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": null,
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "categories": [],
+   "category_errors": [],
+   "category_overrides": [],
+   "downloaded_splits": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "reconciliation": {
+    "accounts": [],
+    "left_out_file_accounts": [
+     "Brokerage One",
+     "Old Plan"
+    ],
+    "net_worth": [
+     {
+      "as_of": "2026-11-17",
+      "difference": "-3366.72",
+      "difference_without_left_out": "-1790.00",
+      "file_left_out": "1576.72",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "4100.00",
+      "purser_net_worth": "2310.00"
+     }
+    ]
+   },
+   "requires_admin": false,
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": false,
+     "symbol": null,
+     "ticker": null
+    }
+   ],
+   "warnings": []
+  },
+  "new_transactions": 5,
+  "overlaps": [],
+  "reconciliation": [],
+  "suggested_request": {
+   "account_map": {
+    "Brokerage One": null,
+    "Everyday Checking": "assets.everyday_checking",
+    "Old Plan": null
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "category_overrides": null,
+   "close_closed": true,
+   "investments": {
+    "account_options": {},
+    "price_dates": "all",
+    "replace_closes": false,
+    "security_map": {},
+    "skip_providers": []
+   },
+   "review": [
+    "Brokerage One: an investment account, left out (null). Only an admin can import its holdings: leave it out, or ask an admin to run the import.",
+    "Old Plan: an investment account, left out (null). Only an admin can import its holdings: leave it out, or ask an admin to run the import."
+   ],
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 21,
+  "warnings": []
+ },
+ "member_preview_suggested": {
+  "accounts": [
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 11,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 11,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Brokerage One",
+    "quicken_type": "BROKERAGENORMAL",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": true,
+    "suggested_path": "assets.brokerage_one",
+    "suggested_type": "brokerage",
+    "transactions": 11,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": true,
+    "closed_on": "2025-03-31",
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 5,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Old Plan",
+    "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": true,
+    "suggested_path": "assets.old_plan",
+    "suggested_type": "brokerage",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 4,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 1
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "first_date": "2024-01-02",
+    "found_created": null,
+    "investment": false,
+    "last_date": "2025-03-20",
+    "mapped": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking",
+     "type": "checking"
+    },
+    "name": "Everyday Checking",
+    "quicken_type": "CHECKING",
+    "sign": {
+     "negative": "0",
+     "net": "5000.00",
+     "positive": "5000.00",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.everyday_checking",
+    "suggested_type": "checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [],
+  "categories_created": [],
+  "categories_unresolved": [],
+  "category_details": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {},
+  "category_summary": [
+   {
+    "after": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "file_category": null,
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2025-03-20",
+   "start": "2024-01-02"
+  },
+  "file": {
+   "accounts": 3,
+   "amount_mismatches": 0,
+   "deleted_lines": 0,
+   "deleted_rows": 0,
+   "duplicate_account_names": 0,
+   "investment_transactions": 16,
+   "linked_transfers": 4,
+   "model_version": "ModelBundle 1",
+   "off_noon_dates": 0,
+   "reminders": 0,
+   "transactions": 5,
+   "transfer_categories": 0,
+   "unknown_account_types": 0,
+   "unlinked_transfers": 0,
+   "unreadable_rows": 0
+  },
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": null,
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": null,
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "categories": [],
+   "category_errors": [],
+   "category_overrides": [],
+   "downloaded_splits": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "reconciliation": {
+    "accounts": [],
+    "left_out_file_accounts": [
+     "Brokerage One",
+     "Old Plan"
+    ],
+    "net_worth": [
+     {
+      "as_of": "2026-11-17",
+      "difference": "-3366.72",
+      "difference_without_left_out": "-1790.00",
+      "file_left_out": "1576.72",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "4100.00",
+      "purser_net_worth": "2310.00"
+     }
+    ]
+   },
+   "requires_admin": false,
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": false,
+     "symbol": null,
+     "ticker": null
+    }
+   ],
+   "warnings": []
+  },
+  "new_transactions": 5,
+  "overlaps": [],
+  "reconciliation": [
+   {
+    "account": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking"
+    },
+    "balances": [
+     {
+      "as_of": "2024-12-31",
+      "difference": null,
+      "file_balance": "1500.0000",
+      "kind": "year_end",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     },
+     {
+      "as_of": "2025-03-20",
+      "difference": null,
+      "file_balance": "4100.0000",
+      "kind": "last_row",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     }
+    ],
+    "file_account": "Everyday Checking",
+    "left_out": {
+     "cutoff": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "old_uncleared": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "reminders": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "zero_amount": {
+      "rows": 0,
+      "total": "0.0000"
+     }
+    },
+    "status": null
+   }
+  ],
+  "suggested_request": {
+   "account_map": {
+    "Brokerage One": null,
+    "Everyday Checking": "assets.everyday_checking",
+    "Old Plan": null
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "category_overrides": null,
+   "close_closed": true,
+   "investments": {
+    "account_options": {},
+    "price_dates": "all",
+    "replace_closes": false,
+    "security_map": {},
+    "skip_providers": []
+   },
+   "review": [],
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 21,
+  "warnings": []
+ },
+ "preview_first": {
+  "accounts": [
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 11,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 11,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Brokerage One",
+    "quicken_type": "BROKERAGENORMAL",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.brokerage_one",
+    "suggested_type": "brokerage",
+    "transactions": 11,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": true,
+    "closed_on": "2025-03-31",
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 5,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Old Plan",
+    "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.old_plan",
+    "suggested_type": "brokerage",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": null
+   },
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 4,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 1
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "first_date": "2024-01-02",
+    "found_created": null,
+    "investment": false,
+    "last_date": "2025-03-20",
+    "mapped": null,
+    "name": "Everyday Checking",
+    "quicken_type": "CHECKING",
+    "sign": {
+     "negative": "0",
+     "net": "5000.00",
+     "positive": "5000.00",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.everyday_checking",
+    "suggested_type": "checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [],
+  "categories_created": [],
+  "categories_unresolved": [],
+  "category_details": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {},
+  "category_summary": [
+   {
+    "after": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "file_category": null,
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2025-03-20",
+   "start": "2024-01-02"
+  },
+  "file": {
+   "accounts": 3,
+   "amount_mismatches": 0,
+   "deleted_lines": 0,
+   "deleted_rows": 0,
+   "duplicate_account_names": 0,
+   "investment_transactions": 16,
+   "linked_transfers": 4,
+   "model_version": "ModelBundle 1",
+   "off_noon_dates": 0,
+   "reminders": 0,
+   "transactions": 5,
+   "transfer_categories": 0,
+   "unknown_account_types": 0,
+   "unlinked_transfers": 0,
+   "unreadable_rows": 0
+  },
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": null,
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": null,
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "categories": [],
+   "category_errors": [],
+   "category_overrides": [],
+   "downloaded_splits": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "reconciliation": {
+    "accounts": [],
+    "left_out_file_accounts": [
+     "Brokerage One",
+     "Old Plan"
+    ],
+    "net_worth": [
+     {
+      "as_of": "2026-11-17",
+      "difference": "-3366.72",
+      "difference_without_left_out": "-1790.00",
+      "file_left_out": "1576.72",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "4100.00",
+      "purser_net_worth": "2310.00"
+     }
+    ]
+   },
+   "requires_admin": false,
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": false,
+     "needs_symbol": false,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": false,
+     "symbol": null,
+     "ticker": null
+    }
+   ],
+   "warnings": []
+  },
+  "new_transactions": 5,
+  "overlaps": [],
+  "reconciliation": [],
+  "suggested_request": {
+   "account_map": {
+    "Brokerage One": {
+     "create": {
+      "name": "Brokerage One",
+      "path": "assets.brokerage_one",
+      "type": "brokerage"
+     }
+    },
+    "Everyday Checking": "assets.everyday_checking",
+    "Old Plan": {
+     "create": {
+      "name": "Old Plan",
+      "path": "assets.old_plan",
+      "type": "brokerage"
+     }
+    }
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "category_overrides": null,
+   "close_closed": true,
+   "investments": {
+    "account_options": {},
+    "price_dates": "all",
+    "replace_closes": false,
+    "security_map": {},
+    "skip_providers": []
+   },
+   "review": [],
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 21,
+  "warnings": []
+ },
+ "preview_suggested": {
+  "accounts": [
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 11,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 11,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Brokerage One",
+    "quicken_type": "BROKERAGENORMAL",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.brokerage_one",
+    "suggested_type": "brokerage",
+    "transactions": 11,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": {
+     "name": "Brokerage One",
+     "path": "assets.brokerage_one",
+     "type": "brokerage"
+    }
+   },
+   {
+    "closed": true,
+    "closed_on": "2025-03-31",
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 5,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Old Plan",
+    "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.old_plan",
+    "suggested_type": "brokerage",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": {
+     "name": "Old Plan",
+     "path": "assets.old_plan",
+     "type": "brokerage"
+    }
+   },
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 4,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 1
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "first_date": "2024-01-02",
+    "found_created": null,
+    "investment": false,
+    "last_date": "2025-03-20",
+    "mapped": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking",
+     "type": "checking"
+    },
+    "name": "Everyday Checking",
+    "quicken_type": "CHECKING",
+    "sign": {
+     "negative": "0",
+     "net": "5000.00",
+     "positive": "5000.00",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.everyday_checking",
+    "suggested_type": "checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [],
+  "categories_created": [],
+  "categories_unresolved": [],
+  "category_details": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {},
+  "category_summary": [
+   {
+    "after": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "file_category": null,
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2025-03-20",
+   "start": "2024-01-02"
+  },
+  "file": {
+   "accounts": 3,
+   "amount_mismatches": 0,
+   "deleted_lines": 0,
+   "deleted_rows": 0,
+   "duplicate_account_names": 0,
+   "investment_transactions": 16,
+   "linked_transfers": 4,
+   "model_version": "ModelBundle 1",
+   "off_noon_dates": 0,
+   "reminders": 0,
+   "transactions": 5,
+   "transfer_categories": 0,
+   "unknown_account_types": 0,
+   "unlinked_transfers": 0,
+   "unreadable_rows": 0
+  },
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": {
+      "account": null,
+      "already_recorded": 1,
+      "cash": {
+       "already_recorded": 0,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 2,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 1,
+       "register_planned": {
+        "rows": 2,
+        "total": "1200.00"
+       },
+       "register_transfers": 2,
+       "register_transfers_total": "1200.00",
+       "rows_to_record": 8,
+       "securities_days": 5,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": null,
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Brokerage One"
+      ],
+      "first_day": "2024-01-10",
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": "2025-02-10",
+      "later_counts": [],
+      "needs_symbol": [],
+      "negative_days": 0,
+      "positions": 1,
+      "quantities_to_record": 6,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 1,
+      "switch_to_manual": false,
+      "will_create": {
+       "name": "Brokerage One",
+       "path": "assets.brokerage_one",
+       "type": "brokerage"
+      }
+     },
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": {
+      "account": null,
+      "already_recorded": 0,
+      "cash": {
+       "already_recorded": 0,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 0,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 0,
+       "register_planned": {
+        "rows": 2,
+        "total": "-300.00"
+       },
+       "register_transfers": 2,
+       "register_transfers_total": "-300.00",
+       "rows_to_record": 3,
+       "securities_days": 3,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": {
+       "balance": "0.00",
+       "closed_on": "2025-03-31",
+       "closes": true,
+       "detail": null,
+       "reason": null
+      },
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Old Plan"
+      ],
+      "first_day": null,
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": null,
+      "later_counts": [],
+      "needs_symbol": [
+       "EXAMPLE PLAN FUND"
+      ],
+      "negative_days": 0,
+      "positions": 0,
+      "quantities_to_record": 0,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 0,
+      "switch_to_manual": false,
+      "will_create": {
+       "name": "Old Plan",
+       "path": "assets.old_plan",
+       "type": "brokerage"
+      }
+     },
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "categories": [
+    {
+     "exists": false,
+     "file_category": "Dividend Income",
+     "path": "income.dividends",
+     "rows": 2,
+     "total": "26.72"
+    },
+    {
+     "exists": false,
+     "file_category": "Fees",
+     "path": "expenses.fees",
+     "rows": 1,
+     "total": "-25.00"
+    }
+   ],
+   "category_errors": [],
+   "category_overrides": [],
+   "downloaded_splits": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "reconciliation": {
+    "accounts": [
+     {
+      "account": null,
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-774.37",
+        "cash_unexplained": "-774.37",
+        "file_cash": "774.37",
+        "file_register_transfers": "2000.00",
+        "file_total": "2290.77",
+        "file_value": "1516.40",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1516.40"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-411.72",
+        "cash_unexplained": "-411.72",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1526.72",
+        "file_value": "1115.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1115.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-411.72",
+        "cash_unexplained": "-411.72",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1576.72",
+        "file_value": "1165.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1165.00"
+       }
+      ],
+      "cash_reproduced": false,
+      "file_accounts": [
+       "Brokerage One"
+      ]
+     },
+     {
+      "account": null,
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "1500.00",
+        "file_total": "1706.25",
+        "file_value": "1706.25",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1706.25"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       }
+      ],
+      "cash_reproduced": true,
+      "file_accounts": [
+       "Old Plan"
+      ]
+     }
+    ],
+    "left_out_file_accounts": [],
+    "net_worth": [
+     {
+      "as_of": "2024-12-31",
+      "difference": "-5497.02",
+      "difference_without_left_out": "-5497.02",
+      "file_left_out": "0.00",
+      "file_net_worth": "5497.02",
+      "file_net_worth_without_left_out": "5497.02",
+      "purser_net_worth": "0.00"
+     },
+     {
+      "as_of": "2025-12-31",
+      "difference": "-5626.72",
+      "difference_without_left_out": "-5626.72",
+      "file_left_out": "0.00",
+      "file_net_worth": "5626.72",
+      "file_net_worth_without_left_out": "5626.72",
+      "purser_net_worth": "0.00"
+     },
+     {
+      "as_of": "2026-11-17",
+      "difference": "-3366.72",
+      "difference_without_left_out": "-3366.72",
+      "file_left_out": "0.00",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "5676.72",
+      "purser_net_worth": "2310.00"
+     }
+    ]
+   },
+   "requires_admin": true,
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": {
+      "already": 0,
+      "to_keep": 0,
+      "to_record": 35,
+      "to_replace": 0
+     },
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": true,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": null,
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": true,
+     "needs_symbol": true,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": false,
+     "symbol": null,
+     "ticker": null
+    }
+   ],
+   "warnings": []
+  },
+  "new_transactions": 16,
+  "overlaps": [],
+  "reconciliation": [
+   {
+    "account": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking"
+    },
+    "balances": [
+     {
+      "as_of": "2024-12-31",
+      "difference": null,
+      "file_balance": "1500.0000",
+      "kind": "year_end",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     },
+     {
+      "as_of": "2025-03-20",
+      "difference": null,
+      "file_balance": "4100.0000",
+      "kind": "last_row",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     }
+    ],
+    "file_account": "Everyday Checking",
+    "left_out": {
+     "cutoff": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "old_uncleared": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "reminders": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "zero_amount": {
+      "rows": 0,
+      "total": "0.0000"
+     }
+    },
+    "status": null
+   }
+  ],
+  "suggested_request": {
+   "account_map": {
+    "Brokerage One": {
+     "create": {
+      "name": "Brokerage One",
+      "path": "assets.brokerage_one",
+      "type": "brokerage"
+     }
+    },
+    "Everyday Checking": "assets.everyday_checking",
+    "Old Plan": {
+     "create": {
+      "name": "Old Plan",
+      "path": "assets.old_plan",
+      "type": "brokerage"
+     }
+    }
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "category_overrides": null,
+   "close_closed": true,
+   "investments": {
+    "account_options": {},
+    "price_dates": "all",
+    "replace_closes": false,
+    "security_map": {},
+    "skip_providers": []
+   },
+   "review": [],
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 21,
+  "warnings": []
+ },
+ "preview_symbol": {
+  "accounts": [
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 11,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 11,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Brokerage One",
+    "quicken_type": "BROKERAGENORMAL",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.brokerage_one",
+    "suggested_type": "brokerage",
+    "transactions": 11,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": {
+     "name": "Brokerage One",
+     "path": "assets.brokerage_one",
+     "type": "brokerage"
+    }
+   },
+   {
+    "closed": true,
+    "closed_on": "2025-03-31",
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 5,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 0,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 0
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": null,
+    "first_date": null,
+    "found_created": null,
+    "investment": true,
+    "last_date": null,
+    "mapped": null,
+    "name": "Old Plan",
+    "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+    "sign": {
+     "negative": "0",
+     "net": "0",
+     "positive": "0",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.old_plan",
+    "suggested_type": "brokerage",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "brokerage",
+    "will_create": {
+     "name": "Old Plan",
+     "path": "assets.old_plan",
+     "type": "brokerage"
+    }
+   },
+   {
+    "closed": false,
+    "closed_on": null,
+    "counts": {
+     "completed_transfers": 0,
+     "in_file": 5,
+     "old_uncleared_posted": 0,
+     "one_leg_transfers": 0,
+     "opening_balances": 0,
+     "promoted": 0,
+     "skipped_cutoff": 0,
+     "skipped_dedup": 0,
+     "skipped_investment": 0,
+     "skipped_old_uncleared": 0,
+     "skipped_scheduled": 0,
+     "skipped_unmapped": 0,
+     "skipped_zero_amount": 0,
+     "split_remainders": 0,
+     "split_transfers": 0,
+     "transfers": 4,
+     "transfers_left_one_leg": 0,
+     "uncleared": 0,
+     "would_import": 1
+    },
+    "currency": "USD",
+    "cutoff_check": null,
+    "default_cutoff": null,
+    "existing_account": {
+     "closed": false,
+     "id": "00000000-0000-0000-0000-000000000001",
+     "match": "path",
+     "path": "assets.everyday_checking",
+     "review": null
+    },
+    "first_date": "2024-01-02",
+    "found_created": null,
+    "investment": false,
+    "last_date": "2025-03-20",
+    "mapped": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking",
+     "type": "checking"
+    },
+    "name": "Everyday Checking",
+    "quicken_type": "CHECKING",
+    "sign": {
+     "negative": "0",
+     "net": "5000.00",
+     "positive": "5000.00",
+     "suspect": false
+    },
+    "skipped": false,
+    "suggested_path": "assets.everyday_checking",
+    "suggested_type": "checking",
+    "transactions": 5,
+    "transfers_only": false,
+    "type": "checking",
+    "will_create": null
+   }
+  ],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories": [],
+  "categories_created": [],
+  "categories_unresolved": [],
+  "category_details": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "category_paths": {},
+  "category_summary": [
+   {
+    "after": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "before": {
+     "amount": "5000.00",
+     "lines": 1
+    },
+    "file_category": null,
+    "moved": []
+   }
+  ],
+  "date_range": {
+   "end": "2025-03-20",
+   "start": "2024-01-02"
+  },
+  "file": {
+   "accounts": 3,
+   "amount_mismatches": 0,
+   "deleted_lines": 0,
+   "deleted_rows": 0,
+   "duplicate_account_names": 0,
+   "investment_transactions": 16,
+   "linked_transfers": 4,
+   "model_version": "ModelBundle 1",
+   "off_noon_dates": 0,
+   "reminders": 0,
+   "transactions": 5,
+   "transfer_categories": 0,
+   "unknown_account_types": 0,
+   "unlinked_transfers": 0,
+   "unreadable_rows": 0
+  },
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": {
+      "account": null,
+      "already_recorded": 1,
+      "cash": {
+       "already_recorded": 0,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 2,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 1,
+       "register_planned": {
+        "rows": 2,
+        "total": "1200.00"
+       },
+       "register_transfers": 2,
+       "register_transfers_total": "1200.00",
+       "rows_to_record": 8,
+       "securities_days": 5,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": null,
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Brokerage One"
+      ],
+      "first_day": "2024-01-10",
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": "2025-02-10",
+      "later_counts": [],
+      "needs_symbol": [],
+      "negative_days": 0,
+      "positions": 1,
+      "quantities_to_record": 6,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 1,
+      "switch_to_manual": false,
+      "will_create": {
+       "name": "Brokerage One",
+       "path": "assets.brokerage_one",
+       "type": "brokerage"
+      }
+     },
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": {
+      "account": null,
+      "already_recorded": 0,
+      "cash": {
+       "already_recorded": 0,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 0,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 0,
+       "register_planned": {
+        "rows": 2,
+        "total": "-300.00"
+       },
+       "register_transfers": 2,
+       "register_transfers_total": "-300.00",
+       "rows_to_record": 3,
+       "securities_days": 3,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": {
+       "balance": "0.00",
+       "closed_on": "2025-03-31",
+       "closes": true,
+       "detail": null,
+       "reason": null
+      },
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Old Plan"
+      ],
+      "first_day": "2024-01-31",
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": "2025-03-15",
+      "later_counts": [],
+      "needs_symbol": [],
+      "negative_days": 0,
+      "positions": 1,
+      "quantities_to_record": 3,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 0,
+      "switch_to_manual": false,
+      "will_create": {
+       "name": "Old Plan",
+       "path": "assets.old_plan",
+       "type": "brokerage"
+      }
+     },
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "categories": [
+    {
+     "exists": false,
+     "file_category": "Dividend Income",
+     "path": "income.dividends",
+     "rows": 2,
+     "total": "26.72"
+    },
+    {
+     "exists": false,
+     "file_category": "Fees",
+     "path": "expenses.fees",
+     "rows": 1,
+     "total": "-25.00"
+    }
+   ],
+   "category_errors": [],
+   "category_overrides": [],
+   "downloaded_splits": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "reconciliation": {
+    "accounts": [
+     {
+      "account": null,
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-774.37",
+        "cash_unexplained": "-774.37",
+        "file_cash": "774.37",
+        "file_register_transfers": "2000.00",
+        "file_total": "2290.77",
+        "file_value": "1516.40",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1516.40"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-411.72",
+        "cash_unexplained": "-411.72",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1526.72",
+        "file_value": "1115.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1115.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "-411.72",
+        "cash_unexplained": "-411.72",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1576.72",
+        "file_value": "1165.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1165.00"
+       }
+      ],
+      "cash_reproduced": false,
+      "file_accounts": [
+       "Brokerage One"
+      ]
+     },
+     {
+      "account": null,
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "1500.00",
+        "file_total": "1706.25",
+        "file_value": "1706.25",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "-1706.25"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       }
+      ],
+      "cash_reproduced": true,
+      "file_accounts": [
+       "Old Plan"
+      ]
+     }
+    ],
+    "left_out_file_accounts": [],
+    "net_worth": [
+     {
+      "as_of": "2024-12-31",
+      "difference": "-5497.02",
+      "difference_without_left_out": "-5497.02",
+      "file_left_out": "0.00",
+      "file_net_worth": "5497.02",
+      "file_net_worth_without_left_out": "5497.02",
+      "purser_net_worth": "0.00"
+     },
+     {
+      "as_of": "2025-12-31",
+      "difference": "-5626.72",
+      "difference_without_left_out": "-5626.72",
+      "file_left_out": "0.00",
+      "file_net_worth": "5626.72",
+      "file_net_worth_without_left_out": "5626.72",
+      "purser_net_worth": "0.00"
+     },
+     {
+      "as_of": "2026-11-17",
+      "difference": "-3366.72",
+      "difference_without_left_out": "-3366.72",
+      "file_left_out": "0.00",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "5676.72",
+      "purser_net_worth": "2310.00"
+     }
+    ]
+   },
+   "requires_admin": true,
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": {
+      "already": 0,
+      "to_keep": 0,
+      "to_record": 35,
+      "to_replace": 0
+     },
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": true,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": {
+      "already": 0,
+      "to_keep": 0,
+      "to_record": 14,
+      "to_replace": 0
+     },
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": true,
+     "needs_symbol": false,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": true,
+     "symbol": "EXPLAN",
+     "ticker": null
+    }
+   ],
+   "warnings": []
+  },
+  "new_transactions": 16,
+  "overlaps": [],
+  "reconciliation": [
+   {
+    "account": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking"
+    },
+    "balances": [
+     {
+      "as_of": "2024-12-31",
+      "difference": null,
+      "file_balance": "1500.0000",
+      "kind": "year_end",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     },
+     {
+      "as_of": "2025-03-20",
+      "difference": null,
+      "file_balance": "4100.0000",
+      "kind": "last_row",
+      "ledger_balance": null,
+      "skipped_uncleared": "0.0000",
+      "starting_balance": null,
+      "transfer_timing": "0.0000",
+      "uncleared": null,
+      "unexplained": null
+     }
+    ],
+    "file_account": "Everyday Checking",
+    "left_out": {
+     "cutoff": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "old_uncleared": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "reminders": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "zero_amount": {
+      "rows": 0,
+      "total": "0.0000"
+     }
+    },
+    "status": null
+   }
+  ],
+  "suggested_request": {
+   "account_map": {
+    "Brokerage One": {
+     "create": {
+      "name": "Brokerage One",
+      "path": "assets.brokerage_one",
+      "type": "brokerage"
+     }
+    },
+    "Everyday Checking": "assets.everyday_checking",
+    "Old Plan": {
+     "create": {
+      "name": "Old Plan",
+      "path": "assets.old_plan",
+      "type": "brokerage"
+     }
+    }
+   },
+   "account_options": {},
+   "balance_only_categories": null,
+   "category_map": {},
+   "category_overrides": null,
+   "close_closed": true,
+   "investments": {
+    "account_options": {},
+    "price_dates": "all",
+    "replace_closes": false,
+    "security_map": {
+     "EXAMPLE PLAN FUND": "EXPLAN"
+    },
+    "skip_providers": [
+     "EXPLAN"
+    ]
+   },
+   "review": [],
+   "uncleared_older_than": {
+    "action": "post",
+    "before": "2026-08-19",
+    "days": null
+   }
+  },
+  "total_transactions": 21,
+  "warnings": []
+ },
+ "result": {
+  "accounts_created": [
+   "assets.brokerage_one",
+   "assets.old_plan"
+  ],
+  "accounts_found": [],
+  "balance_only": [],
+  "balance_only_largest": [],
+  "balance_only_pairs": [],
+  "balance_only_unused": [],
+  "categories_created": [],
+  "category_overrides": [],
+  "category_overrides_unmatched": [],
+  "category_overrides_unmatched_detail": [],
+  "closed": [],
+  "completed_transfers": 0,
+  "imported": 1,
+  "investments": {
+   "accounts": [
+    {
+     "cash_lines": 10,
+     "closed": false,
+     "closed_on": null,
+     "currency": "USD",
+     "file_account": "Brokerage One",
+     "first_day": "2024-01-10",
+     "last_day": "2025-02-10",
+     "plan": {
+      "account": "assets.brokerage_one",
+      "already_recorded": 7,
+      "cash": {
+       "already_recorded": 8,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 0,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 0,
+       "register_planned": null,
+       "register_transfers": 2,
+       "register_transfers_total": "1200.00",
+       "rows_to_record": 0,
+       "securities_days": 0,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": null,
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Brokerage One"
+      ],
+      "first_day": "2024-01-10",
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": "2025-02-10",
+      "later_counts": [],
+      "needs_symbol": [],
+      "negative_days": 0,
+      "positions": 1,
+      "quantities_to_record": 0,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 0,
+      "switch_to_manual": false,
+      "will_create": null
+     },
+     "quicken_type": "BROKERAGENORMAL",
+     "securities": 1,
+     "share_changes": 7,
+     "suggested_path": "assets.brokerage_one"
+    },
+    {
+     "cash_lines": 5,
+     "closed": true,
+     "closed_on": "2025-03-31",
+     "currency": "USD",
+     "file_account": "Old Plan",
+     "first_day": "2024-01-31",
+     "last_day": "2025-03-15",
+     "plan": {
+      "account": "assets.old_plan",
+      "already_recorded": 3,
+      "cash": {
+       "already_recorded": 3,
+       "carries": null,
+       "changed_days": [],
+       "future_rows": 0,
+       "handover": null,
+       "income_rows": 0,
+       "internal_transfers": 0,
+       "one_leg_transfers": 0,
+       "other_rows": 0,
+       "register_planned": null,
+       "register_transfers": 2,
+       "register_transfers_total": "-300.00",
+       "rows_to_record": 0,
+       "securities_days": 0,
+       "transfers": 0
+      },
+      "cash_cutoff": null,
+      "closing": null,
+      "conflicts": [],
+      "cutoff": null,
+      "cutoff_check": null,
+      "default_cash_cutoff": null,
+      "default_cutoff": null,
+      "file_accounts": [
+       "Old Plan"
+      ],
+      "first_day": "2024-01-31",
+      "future_days": 0,
+      "holdings_source": "manual",
+      "last_day": "2025-03-15",
+      "later_counts": [],
+      "needs_symbol": [],
+      "negative_days": 0,
+      "positions": 1,
+      "quantities_to_record": 0,
+      "refusal": null,
+      "splits_folded": 0,
+      "splits_to_record": 0,
+      "switch_to_manual": false,
+      "will_create": null
+     },
+     "quicken_type": "DEFERREDCOMPRETIREMENT401K",
+     "securities": 1,
+     "share_changes": 3,
+     "suggested_path": "assets.old_plan"
+    }
+   ],
+   "accounts_created": [],
+   "accounts_switched_to_manual": [
+    "assets.brokerage_one",
+    "assets.old_plan"
+   ],
+   "balance_only": [],
+   "balance_only_largest": [],
+   "balance_only_unused": [],
+   "cash_rows_recorded": 11,
+   "categories": [
+    {
+     "exists": true,
+     "file_category": "Dividend Income",
+     "path": "income.dividends",
+     "rows": 2,
+     "total": "26.72"
+    },
+    {
+     "exists": true,
+     "file_category": "Fees",
+     "path": "expenses.fees",
+     "rows": 1,
+     "total": "-25.00"
+    }
+   ],
+   "category_overrides": [],
+   "closed": [
+    {
+     "account": "assets.old_plan",
+     "closed_on": "2025-03-31",
+     "file_accounts": [
+      "Old Plan"
+     ]
+    }
+   ],
+   "closes_kept": 0,
+   "closes_recorded": 49,
+   "closes_replaced": 0,
+   "closes_unchanged": 0,
+   "conflicts": [],
+   "file": {
+    "income_rows": 1,
+    "investment_accounts": 2,
+    "investment_rows": 11,
+    "model_version": "ModelBundle 1",
+    "positions_checked": 2,
+    "positions_unverified": 0,
+    "quotes": 50,
+    "quotes_skipped": 0,
+    "securities": 2,
+    "share_rows": 9,
+    "split_rows": 1,
+    "unknown_action_rows": 0
+   },
+   "handovers_recorded": 0,
+   "income_rows_recorded": 2,
+   "left_open": [],
+   "not_imported": "No trade, tax lot or realized gain is imported: Purser records what each account held, what it was worth and its cash. The cash side of a day's trades is one row against equity.securities, never spending or income; dividends and interest are income. Cost basis comes from the broker's own file. Transfers between an investment account and a bank, card or loan account come with the register import: map the account there too, or its cash here stays short by them.",
+   "other_cash_rows_recorded": 1,
+   "positions_created": 2,
+   "quantities_recorded": 9,
+   "reconciliation": {
+    "accounts": [
+     {
+      "account": "assets.brokerage_one",
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "774.37",
+        "file_register_transfers": "2000.00",
+        "file_total": "2290.77",
+        "file_value": "1516.40",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "774.37",
+        "purser_total": "2290.77",
+        "purser_value": "1516.40",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1526.72",
+        "file_value": "1115.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "411.72",
+        "purser_total": "1526.72",
+        "purser_value": "1115.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "411.72",
+        "file_register_transfers": "1200.00",
+        "file_total": "1576.72",
+        "file_value": "1165.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "411.72",
+        "purser_total": "1576.72",
+        "purser_value": "1165.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       }
+      ],
+      "cash_reproduced": true,
+      "file_accounts": [
+       "Brokerage One"
+      ]
+     },
+     {
+      "account": "assets.old_plan",
+      "balances": [
+       {
+        "as_of": "2024-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "1500.00",
+        "file_total": "1706.25",
+        "file_value": "1706.25",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "1706.25",
+        "purser_value": "1706.25",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2025-12-31",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       },
+       {
+        "as_of": "2026-11-17",
+        "booked_by_overrides": "0.00",
+        "cash_difference": "0.00",
+        "cash_unexplained": "0.00",
+        "file_cash": "0.00",
+        "file_register_transfers": "-300.00",
+        "file_total": "0.00",
+        "file_value": "0.00",
+        "in_cash_history": true,
+        "in_history": true,
+        "purser_cash": "0.00",
+        "purser_total": "0.00",
+        "purser_value": "0.00",
+        "unpriced_in_file": 0,
+        "value_difference": "0.00"
+       }
+      ],
+      "cash_reproduced": true,
+      "file_accounts": [
+       "Old Plan"
+      ]
+     }
+    ],
+    "left_out_file_accounts": [],
+    "net_worth": [
+     {
+      "as_of": "2024-12-31",
+      "difference": "0.00",
+      "difference_without_left_out": "0.00",
+      "file_left_out": "0.00",
+      "file_net_worth": "5497.02",
+      "file_net_worth_without_left_out": "5497.02",
+      "purser_net_worth": "5497.02"
+     },
+     {
+      "as_of": "2025-12-31",
+      "difference": "0.00",
+      "difference_without_left_out": "0.00",
+      "file_left_out": "0.00",
+      "file_net_worth": "5626.72",
+      "file_net_worth_without_left_out": "5626.72",
+      "purser_net_worth": "5626.72"
+     },
+     {
+      "as_of": "2026-11-17",
+      "difference": "2310.00",
+      "difference_without_left_out": "2310.00",
+      "file_left_out": "0.00",
+      "file_net_worth": "5676.72",
+      "file_net_worth_without_left_out": "5676.72",
+      "purser_net_worth": "7986.72"
+     }
+    ]
+   },
+   "revalued_holdings": [],
+   "securities": [
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": {
+      "already": 35,
+      "to_keep": 0,
+      "to_record": 0,
+      "to_replace": 0
+     },
+     "first_quote": "2024-01-10",
+     "last_quote": "2026-10-31",
+     "mapped": true,
+     "needs_symbol": false,
+     "quotes_in_file": 35,
+     "security": "EXAMPLE FUND A",
+     "skip_providers": false,
+     "symbol": "EXA",
+     "ticker": "EXA"
+    },
+    {
+     "accounts": 1,
+     "close_disagreements": 0,
+     "closes": {
+      "already": 14,
+      "to_keep": 0,
+      "to_record": 0,
+      "to_replace": 0
+     },
+     "first_quote": "2024-01-31",
+     "last_quote": "2025-03-31",
+     "mapped": true,
+     "needs_symbol": false,
+     "quotes_in_file": 15,
+     "security": "EXAMPLE PLAN FUND",
+     "skip_providers": true,
+     "symbol": "EXPLAN",
+     "ticker": null
+    }
+   ],
+   "securities_days_recorded": 8,
+   "skip_providers_set": [
+    "EXPLAN"
+   ],
+   "splits_recorded": 1,
+   "transfers_recorded": 0,
+   "warnings": []
+  },
+  "left_open": [],
+  "new_transactions": 16,
+  "old_uncleared_posted": 0,
+  "one_leg_transfers": 0,
+  "opening_balances": 0,
+  "overlaps": [],
+  "per_account": {
+   "Brokerage One": {
+    "completed_transfers": 0,
+    "in_file": 11,
+    "old_uncleared_posted": 0,
+    "one_leg_transfers": 0,
+    "opening_balances": 0,
+    "promoted": 0,
+    "skipped_cutoff": 0,
+    "skipped_dedup": 0,
+    "skipped_investment": 11,
+    "skipped_old_uncleared": 0,
+    "skipped_scheduled": 0,
+    "skipped_unmapped": 0,
+    "skipped_zero_amount": 0,
+    "split_remainders": 0,
+    "split_transfers": 0,
+    "transfers": 0,
+    "transfers_left_one_leg": 0,
+    "uncleared": 0,
+    "would_import": 0
+   },
+   "Everyday Checking": {
+    "completed_transfers": 0,
+    "in_file": 5,
+    "old_uncleared_posted": 0,
+    "one_leg_transfers": 0,
+    "opening_balances": 0,
+    "promoted": 0,
+    "skipped_cutoff": 0,
+    "skipped_dedup": 0,
+    "skipped_investment": 0,
+    "skipped_old_uncleared": 0,
+    "skipped_scheduled": 0,
+    "skipped_unmapped": 0,
+    "skipped_zero_amount": 0,
+    "split_remainders": 0,
+    "split_transfers": 0,
+    "transfers": 4,
+    "transfers_left_one_leg": 0,
+    "uncleared": 0,
+    "would_import": 1
+   },
+   "Old Plan": {
+    "completed_transfers": 0,
+    "in_file": 5,
+    "old_uncleared_posted": 0,
+    "one_leg_transfers": 0,
+    "opening_balances": 0,
+    "promoted": 0,
+    "skipped_cutoff": 0,
+    "skipped_dedup": 0,
+    "skipped_investment": 5,
+    "skipped_old_uncleared": 0,
+    "skipped_scheduled": 0,
+    "skipped_unmapped": 0,
+    "skipped_zero_amount": 0,
+    "split_remainders": 0,
+    "split_transfers": 0,
+    "transfers": 0,
+    "transfers_left_one_leg": 0,
+    "uncleared": 0,
+    "would_import": 0
+   }
+  },
+  "promoted": 0,
+  "reconciliation": [
+   {
+    "account": {
+     "id": "00000000-0000-0000-0000-000000000001",
+     "path": "assets.everyday_checking"
+    },
+    "balances": [
+     {
+      "as_of": "2024-12-31",
+      "difference": "0.0000",
+      "file_balance": "1500.0000",
+      "kind": "year_end",
+      "ledger_balance": "1500.0000",
+      "skipped_uncleared": "0.0000",
+      "starting_balance": "0.0000",
+      "transfer_timing": "0.0000",
+      "uncleared": "0.0000",
+      "unexplained": "0.0000"
+     },
+     {
+      "as_of": "2025-03-20",
+      "difference": "0.0000",
+      "file_balance": "4100.0000",
+      "kind": "last_row",
+      "ledger_balance": "4100.0000",
+      "skipped_uncleared": "0.0000",
+      "starting_balance": "0.0000",
+      "transfer_timing": "0.0000",
+      "uncleared": "0.0000",
+      "unexplained": "0.0000"
+     }
+    ],
+    "file_account": "Everyday Checking",
+    "left_out": {
+     "cutoff": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "old_uncleared": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "reminders": {
+      "rows": 0,
+      "total": "0.0000"
+     },
+     "zero_amount": {
+      "rows": 0,
+      "total": "0.0000"
+     }
+    },
+    "status": "matches"
+   }
+  ],
+  "skipped": 0,
+  "skipped_cutoff": 0,
+  "skipped_investment": 16,
+  "skipped_old_uncleared": 0,
+  "skipped_scheduled": 0,
+  "skipped_unmapped": 0,
+  "skipped_zero_amount": 0,
+  "split_remainders": 0,
+  "split_transfers": 0,
+  "transfers_absorbed": 0,
+  "transfers_auto_linked": 0,
+  "transfers_created": 4,
+  "transfers_left_one_leg": 0,
+  "transfers_paired": {
+   "count": 0,
+   "rows": [],
+   "rows_withheld": false
+  },
+  "transfers_unpaired": {
+   "candidates_withheld": false,
+   "count": 0,
+   "rows": []
+  },
+  "uncategorized": 1,
+  "uncleared": 0,
+  "warnings": []
+ }
+}

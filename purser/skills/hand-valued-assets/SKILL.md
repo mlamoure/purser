@@ -26,9 +26,10 @@ scope; `list_accounts` shows each asset's value, `gain` and `money_put_in`.
 
 When you have a figure ("the appraisal says 612,500"), call
 `reconcile_account(account, as_of, statement_balance=<the value>,
-note=<where it came from>)`. It posts the difference; there is one value per
-date, and a date before the latest value is refused (record a backdated change
-instead).
+note=<where it came from>)`. It posts the difference between the figure and
+the value on that date, on any date. A value moves every later day, so enter a
+history of values oldest first: entered newest first, today's value ends up
+off by the earlier differences (`balance_today` in the answer shows it).
 
 A scheduled update (a monthly estimate, say) passes `reference` to
 `record_value_change` (for example `valuation-2026-12`) or relies on the
@@ -37,7 +38,16 @@ same-date reconcile, so a retry posts nothing.
 ## Corrections
 
 A wrong change is undone with `reverse_value_change(transaction_id)`, never
-`update_transaction`. `record_valuation` is for loans only.
+`update_transaction`.
+
+## Loans work the same way
+
+A loan is a ledger too. `record_value_change` moves its balance in ledger sign
+(`"300.00"` owed less, `"-120.00"` interest added), and `reconcile_account`
+sets it to the balance the lender states, owed as a positive figure. A loan with
+a lender feed follows the lender: each sync posts a "Balance the lender
+reported" row for any difference, so an entry made there is kept but brought
+back to the lender's figure by the next sync on or after its date.
 
 ## Money put in is not a gain
 

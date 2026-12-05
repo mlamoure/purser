@@ -48,7 +48,10 @@ describe("App session (#220)", () => {
       "GET /auth/methods": ok({ password: true, oidc: false }),
     });
     renderWithProviders(<App />, { route: "/users" });
-    expect(await screen.findByRole("link", { name: "Audit log" })).toBeInTheDocument();
+    // A loaded CI runner can take longer than findBy's default 1 s to render
+    // the whole App (seen on #1115 and #1123), so these waits get 5 s and the
+    // test 15 s.
+    expect(await screen.findByRole("link", { name: "Audit log" }, { timeout: 5000 })).toBeInTheDocument();
 
     // The session expires; the next API call 401s and fires the hook.
     mockApi({ "GET /auth/me": fail(401, "not authenticated") });
@@ -56,6 +59,8 @@ describe("App session (#220)", () => {
     await act(async () => {
       hooks.unauthorized?.();
     });
-    expect(await screen.findByRole("heading", { name: "Sign in to Purser" })).toBeInTheDocument();
-  });
+    expect(
+      await screen.findByRole("heading", { name: "Sign in to Purser" }, { timeout: 5000 }),
+    ).toBeInTheDocument();
+  }, 15_000);
 });

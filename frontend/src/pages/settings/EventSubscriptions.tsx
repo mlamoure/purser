@@ -21,8 +21,8 @@ export function parseOrigins(text: string): string[] {
     .filter(Boolean);
 }
 
-/** The allowlist of callback origins (#721, decision 150): webhook delivery
- * is off until an admin names one. Polling needs nothing here. */
+/** The allowlist of callback origins (#721, decision 150): nothing is sent
+ * to an agent's address until an admin names it. */
 function CallbackOrigins() {
   const config = useQuery(configQuery);
   return (
@@ -58,11 +58,9 @@ function OriginsForm({ initial }: { initial: string[] }) {
         }}
       />
       <p className="text-sm text-muted-foreground">
-        The addresses Purser may send event webhooks to: your agent platform's receiver, not
-        Purser's own address. Allowing a request above adds one here; you can also type them:
-        exact https origins (scheme, host and port), one per line. The receiver may be on your
-        home network. With none listed Purser sends no webhooks, and an agent still gets every
-        event by polling.
+        Your agent platform's receiver, not Purser's own address. Allowing a request above adds
+        it here, or type each one: an exact https origin (scheme, host and port) on its own line.
+        The receiver may be on your home network.
       </p>
       <Button
         disabled={save.isPending}
@@ -198,9 +196,8 @@ function CallbackRequests() {
           </h4>
           <p className="max-w-prose text-sm text-muted-foreground">
             An agent asked Purser to send events to an address that is not allowed yet. Allow it
-            only if you recognise the address as your agent platform's: events carry amounts,
-            dates and account paths. Nothing is sent there until you do, and the agent then
-            subscribes again.
+            only if you recognise the address as your agent platform's. Nothing is sent there
+            until you do, and the agent then subscribes again.
           </p>
           <ul className="space-y-2">
             {pending.map((r) => (
@@ -265,10 +262,10 @@ function Unreadable({ subscription: s }: { subscription: Subscription }) {
 }
 
 /** Settings -> Agents & API -> Events: the agents' MCP event subscriptions
- * (#721). An admin sees which token subscribed to which event, where it
- * delivers, and can end one. The card says first that polling works with no
- * setup (#771): the empty list of receivers reads as "events are off"
- * otherwise, and only webhook delivery waits for one. */
+ * (#721). An admin allows the addresses agents asked for, sees which token
+ * subscribed to which event and where it delivers, and can end one. What is
+ * common to this card and Webhooks (events, polling, what a delivery
+ * carries) is the page's introduction (`Events.tsx`, #1052). */
 export default function EventSubscriptions() {
   const qc = useQueryClient();
   const formatTimestamp = useFormatTimestamp();
@@ -299,33 +296,21 @@ export default function EventSubscriptions() {
   return (
     <Card>
       <CardTitle>Event subscriptions</CardTitle>
-      <p className="mb-2 max-w-prose text-sm text-muted-foreground">
-        Agents can watch for events: a late bill, a budget line going over, a bank login that
-        needs attention. There are two ways, and the first needs nothing from you.
+      <p className="mb-4 max-w-prose text-sm text-muted-foreground">
+        Purser sends an agent's events only to an address you have allowed. When your agent asks
+        for a new one, it appears under Waiting for you with an Allow button. A subscription
+        belongs to the token that made it: it ends when that token is revoked, and lapses unless
+        the agent renews it.
       </p>
-      <ul className="mb-4 max-w-prose list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-        <li>
-          <strong className="text-foreground">Polling is on.</strong> Any agent with a token can
-          ask Purser what happened since it last asked. Nothing to set up, nothing listed here.
-        </li>
-        <li>
-          <strong className="text-foreground">Webhooks need a receiver you allow.</strong> Purser
-          sends each event to an address the agent's platform gives it, and only to the addresses
-          listed below. You do not have to find that address: ask your agent to watch for
-          something, and the address it asks for appears here with an Allow button. A webhook
-          subscription belongs to the token that made it, ends when that token is revoked, and
-          lapses unless the agent renews it.
-        </li>
-      </ul>
       <CallbackRequests />
       <div className="mb-6">
         <CallbackOrigins />
       </div>
-      <p className="mb-2 text-sm font-medium">Webhook subscriptions</p>
+      <p className="mb-2 text-sm font-medium">Agents' subscriptions</p>
       <QueryState
         query={subscriptions}
         what="event subscriptions"
-        empty="No agent has a webhook subscription. Agents that poll are not listed."
+        empty="No agent has a subscription."
       >
         {(rows) => (
             <div className="overflow-x-auto">

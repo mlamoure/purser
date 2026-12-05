@@ -7,20 +7,18 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import selectinload
 
 from purser import hand_entries, matching
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Match, Posting, Suggestion, Transaction
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/matching", tags=["matching"])
 
@@ -175,8 +173,8 @@ class ConfirmTransferRequest(BaseModel):
 
 
 class RuleConfirmedOut(BaseModel):
-    """A match a schedule's auto-confirm rule settled (#705, decision 142),
-    from the schedule account's side."""
+    """A match a schedule's amount match settled on its own (#705,
+    decisions 142 and 186), from the schedule account's side."""
 
     match_id: uuid.UUID
     schedule_id: uuid.UUID
@@ -189,7 +187,7 @@ class RuleConfirmedOut(BaseModel):
     posted_amount: Decimal
     posted_description: str | None = Field(description="the bank's text for its row")
     variance: Decimal = Field(description="posted - expected")
-    rule: Literal["within", "any"]
+    rule: Literal["exact", "within", "any"]
     decided_at: datetime
 
 
@@ -302,7 +300,7 @@ def transfer_candidates(
         ),
     ] = None,
 ) -> list[TransferCandidateOut]:
-    """Opposite-amount pairs across accounts with no signal that links them —
+    """Opposite-amount pairs across accounts that nothing linked on its own —
     candidates only, never merged without confirm. A pure read: it emits
     nothing and writes nothing (the matching pass after each import, and the
     daily job, emits `transfer.candidate` and keeps the inbox cards). Pairs
@@ -313,6 +311,70 @@ def transfer_candidates(
     except LedgerError as exc:
         raise _handle(exc) from exc
     return [TransferCandidateOut(**r) for r in rows]
+
+
+class TransferPartnerOut(BaseModel):
+    id: uuid.UUID
+    date: date_type
+    amount: Decimal
+    payee: str | None
+    description: str | None
+    days_apart: int
+
+
+class TransferPartnersOut(BaseModel):
+    window_days: int = Field(
+        description="the household's transfer window (Settings): a row within it is the one "
+        "'Transfer to' merges on its own"
+    )
+    rows: list[TransferPartnerOut]
+
+
+@router.get(
+    "/transfer-partners",
+    dependencies=[
+        disclose(Emits(payee=True, description=("rows[].description",), amount=("rows[].amount",)))
+    ],
+)
+def transfer_partners(
+    token: ReadToken,
+    session: DbSession,
+    transaction_id: Annotated[uuid.UUID, Query(description="the bank row to link")],
+    account: Annotated[str, Query(description="the other account, id or path")],
+) -> TransferPartnersOut:
+    """The rows a person may link `transaction_id` with by hand as a transfer
+    to `account`, whatever their dates: that account's live one-sided bank
+    rows of exactly the opposite amount, nearest date first, at most 5. A
+    pure read; POST /matching/confirm-transfer links the one picked. The
+    register asks this when "Transfer to" finds no row within the window."""
+    from purser import appsettings, transfers
+    from purser import ledger as ledger_service
+
+    try:
+        row = session.get(Transaction, transaction_id)
+        if row is None:
+            raise NotFoundError(f"transaction {transaction_id} not found")
+        target = ledger_service.resolve_account(session, account)
+        if target.is_virtual:
+            raise LedgerError(f"{target.path} is a category: a transfer connects two accounts")
+        found = transfers.transfer_partners(session, row=row, account_id=target.id)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    return TransferPartnersOut(
+        window_days=appsettings.transfer_window_days(),
+        rows=[
+            TransferPartnerOut(
+                id=t.id,
+                date=t.date,
+                amount=Decimal(leg.amount),
+                payee=t.payee.name if t.payee else None,
+                description=t.description,
+                days_apart=abs((t.date - row.date).days),
+            )
+            for t in found
+            if (leg := matching._real_leg(t)) is not None
+        ],
+    )
 
 
 @router.post("/transfer-candidates/reject")
@@ -327,7 +389,8 @@ def reject_transfer_candidate(
     the pair alone; an explicit confirm-transfer can still link it. Repeating
     it changes nothing (`already_rejected`). 422 when the rows no longer
     pair: both must be live one-sided bank rows of exactly opposite amounts
-    on two accounts, inside the transfer window."""
+    on two accounts, at most 14 days apart (the widest reach of any
+    recommendation: the 7-day band, a transfer_link rule's own window)."""
     from purser import suggestions as suggestions_service
 
     try:
@@ -402,7 +465,8 @@ def list_auto_confirmed(
     ] = matching.RULE_CONFIRMED_DAYS,
     account: Annotated[str | None, Query(description="account id or path")] = None,
 ) -> list[RuleConfirmedOut]:
-    """What a schedule's auto-confirm rule settled lately (decision 142),
+    """What a schedule's amount match settled on its own lately (decisions
+    142 and 186),
     newest first: each scheduled amount against what the bank posted, so a
     difference nobody reviewed is still in view. POST
     /matching/{match_id}/review sends one back to review."""

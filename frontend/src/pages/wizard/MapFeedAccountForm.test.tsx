@@ -211,6 +211,51 @@ describe("MapFeedAccountForm", () => {
     expect(onMap).toHaveBeenCalledExactlyOnceWith({ account_id: "a-card" });
   });
 
+  it("proposes importing from the day after an existing account's last row, which the person can change (#1124)", async () => {
+    mockApi({
+      "GET /accounts": ok([
+        accountOut({
+          id: "a-card",
+          name: "Card",
+          path: "liabilities.card",
+          type: "credit_card",
+          proposed_feed_start: "2026-06-21",
+        }),
+        accountOut({
+          id: "a-own",
+          name: "Own start",
+          path: "liabilities.own",
+          type: "credit_card",
+          feed_start: "2026-03-01",
+        }),
+      ]),
+    });
+    const onMap = vi.fn(async () => {});
+    const { user } = renderWithProviders(
+      <MapFeedAccountForm account={card} onMap={onMap} onCancel={vi.fn()} />,
+    );
+
+    await user.click(await screen.findByRole("radio", { name: "An existing account" }));
+    await user.selectOptions(screen.getByLabelText("Purser account"), "a-card");
+    const from = screen.getByLabelText("Import transactions from");
+    expect(from).toHaveValue("2026-06-21");
+    await user.click(screen.getByRole("button", { name: "Map account" }));
+    expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-card", feed_start: "2026-06-21" });
+
+    await user.clear(from);
+    await user.type(from, "2026-07-01");
+    await user.click(screen.getByRole("button", { name: "Map account" }));
+    expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-card", feed_start: "2026-07-01" });
+
+    expect(from).toHaveAccessibleDescription(/^Proposed: .*last posted transaction/);
+    // An account whose own start date is later keeps it: no field, nothing sent.
+    await user.selectOptions(screen.getByLabelText("Purser account"), "a-own");
+    expect(screen.queryByLabelText("Import transactions from")).not.toBeInTheDocument();
+    expect(screen.getByText(/this account's own start date/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Map account" }));
+    expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-own" });
+  });
+
   it("asks for a starting balance from the bank on a new account, unless unticked", async () => {
     mockApi({ "GET /accounts": ok([]) });
     const onMap = vi.fn(async () => {});

@@ -146,6 +146,12 @@ imported history, and what the limit does not reach waits for a later day.
 With 5000 uncategorized transactions and the default limit, that is 200 a
 day for 25 days. Rules and your earlier choices for a payee are not limited.
 
+The limit covers everything Purser sends without you in the web app:
+categorization after a sync, and asks an agent or another app makes with an
+API token (below), dry runs included. They share one count. Transactions you
+send to the model yourself, signed in to the web app, are not limited and
+not counted. With the limit at 0, an API token cannot send anything.
+
 Each transaction is sent once per model. If the model could not place it (no
 usable answer, or one below the confidence floor), Purser does not send it
 again after every sync: the answer would be the same. It is sent again only
@@ -153,7 +159,7 @@ when you change the model or the provider. A failed request is not an answer,
 so it does not count against the limit and the transaction is tried again.
 
 The tab shows where this stands: how many transactions were sent today out of
-the limit, how many are waiting and about how many days that is, and how many
+the limit (by categorization after a sync and by API tokens), how many are waiting and about how many days that is, and how many
 the model could not place. Before you save a hosted provider, it says how many
 transactions saving will send. Over the REST API, `GET /categorize/status`
 answers the same figures (`daily_limit`, `asked_today`, `remaining_today`,
@@ -164,23 +170,32 @@ answers the same figures (`daily_limit`, `asked_today`, `remaining_today`,
 You can also ask the model about particular transactions, including ones that
 already have a category:
 
-- In an account's register, **Ask AI** on a transaction.
+- In an account's register or on the Transactions page, **Send to AI for
+  categorization** on a transaction with no category, or **Recategorize
+  with AI** in the **…** (More actions) menu of one that has a category.
 - On a page of selected transactions (the link an agent gives you with
-  `present`), **Ask AI to categorize** for all of them.
+  `present`), **Send to AI for categorization** for all of them, with or
+  without a category.
 - Over the REST API, `POST /categorize/ask` with
   `{"transaction_ids": ["..."], "dry_run": false}` (1 to 100 ids, write
   scope). An agent uses the `recategorize_with_ai` tool.
 
-The buttons appear only when a provider is set up. The model is asked
-directly: rules and your earlier choices are not consulted, and the daily
-limit does not apply. Its answer is applied only at or above the confidence
+These appear only when a provider is set up. The model is asked
+directly: rules and your earlier choices are not consulted. What you send
+from the web app is not held to the daily limit. An agent's or app's ask with
+an API token is: each transaction it sends counts, and once the day's limit
+is reached the call is refused, or the transactions past it are answered
+`not_asked`, with the answer's `limit` saying how many were left out and when
+the count starts again (midnight in the household time zone). Its answer is applied only at or above the confidence
 floor (85% for a transfer to one of your accounts), the same as after a sync.
 Purser then tells you, for each transaction, what happened: the category
 changed, the model agreed with the category it has, the model was not sure
 enough (with what it suggested), or the transaction is one this cannot apply
 to (a split, a transfer, a securities trade, a balance adjustment or starting
 balance, a transaction on a closed account). `"dry_run": true` asks and shows
-the answers without changing anything.
+the answers without changing any category. The transactions were still sent,
+so each one is recorded in the audit log as a dry run and, for an API token,
+counted toward the limit.
 
 ## Configure it with environment variables
 

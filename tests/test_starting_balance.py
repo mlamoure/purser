@@ -24,11 +24,13 @@ from purser.feed import drift
 from purser.models import (
     Account,
     AccountStartingBalance,
+    ApiToken,
     AuditLog,
     Connection,
     Posting,
     RawFetch,
     Transaction,
+    User,
 )
 from tests import test_feed, test_mcp
 from tests.conftest import now, today
@@ -124,6 +126,31 @@ def _total(session: Session, account: Account, basis: str = drift.PENDING_INCLUS
 def _at(session: Session, account: Account, on: date) -> Decimal:
     return reconciliation.ledger_balance(
         session, account.id, on, reconciliation.BASIS_PENDING_INCLUSIVE
+    )
+
+
+def _write_token(session: Session) -> ApiToken:
+    suffix = uuid.uuid4().hex[:10]
+    user = User(email=f"sb_{suffix}@example.com")
+    session.add(user)
+    session.flush()
+    token = ApiToken(
+        user_id=user.id, name=f"tok_{suffix}", token_hash=uuid.uuid4().hex, scopes=["write"]
+    )
+    session.add(token)
+    session.flush()
+    return token
+
+
+def _reconciled(session: Session, account: Account, figure: str) -> None:
+    """A person's reconcile of ``account`` today (decision 215)."""
+    reconciliation.reconcile(
+        session,
+        account_id=account.id,
+        as_of=today(),
+        statement_balance=Decimal(figure),
+        token=_write_token(session),
+        today=today(),
     )
 
 
@@ -390,6 +417,16 @@ class TestBasis:
         assert outcome.basis == drift.POSTED_ONLY and outcome.amount == Decimal("1040.0000")
 
     def test_a_reconciled_account_keeps_its_basis(self, db_session: Session) -> None:
+        """Decision 215's one exception, with the review's numbers: the bank
+        reports 1,000.00 posted-only; a -40.00 posted and a -15.00 pending
+        row; the starting balance is set at 1,055.00 pending-inclusive, so
+        posted reads 1,015.00. The person reconciles today at 1,000.00
+        (posted), which posts -15.00. When the basis is learned as
+        posted-only, switching would set 1,040.00 and put the balanced
+        account at 985.00: the switch stays off while that reconciliation
+        stands, and runs once its adjustment is voided."""
+        from purser import voids
+
         account, _ = _fed(
             db_session,
             bank_balance="1000.00",
@@ -399,14 +436,37 @@ class TestBasis:
             ],
         )
         starting_balance.set_from_bank(db_session, account_id=account.id, actor_token_id=None)
-        account.reconciled_through = today()
-        db_session.flush()
+        assert _total(db_session, account, drift.POSTED_ONLY) == Decimal("1015.0000")
+        token = _write_token(db_session)
+        done = reconciliation.reconcile(
+            db_session,
+            account_id=account.id,
+            as_of=today(),
+            statement_balance=Decimal("1000.00"),
+            token=token,
+            today=today(),
+        )
+        assert done.adjustment == Decimal("-15.0000")
         _observe(db_session, account, steady=drift.POSTED_ONLY)
 
         outcome = starting_balance.reseat(db_session, account.id, skip_locked=False)
 
         assert outcome is not None and outcome.status == "unchanged"
         assert outcome.basis == drift.PENDING_INCLUSIVE and outcome.amount == Decimal("1055.0000")
+        assert _total(db_session, account, drift.POSTED_ONLY) == Decimal("1000.0000")
+
+        # Voided, the reconciliation no longer stands: the switch runs (the
+        # void reseats the account itself). The amount is not pinned here:
+        # in one test transaction the adjustment shares the starting
+        # balance's creation moment, so the void's own accounting reads it
+        # as counted.
+        assert done.adjustment_tx_id is not None
+        voids.void(
+            db_session, tx_id=done.adjustment_tx_id, token=token, reason="other", note="test"
+        )
+        assert reconciliation.last_reconciled(db_session, [account.id]) == {}
+        switched = starting_balance.get(db_session, account.id)
+        assert switched is not None and switched.basis == drift.POSTED_ONLY
 
 
 class TestRefusals:
@@ -438,13 +498,20 @@ class TestRefusals:
         )
         assert self._refused(db_session, account) == "not_connected"
 
-    def test_a_reconciled_account_that_differs_from_the_bank(self, db_session: Session) -> None:
+    def test_a_reconciled_account_that_differs_from_the_bank_gets_one(
+        self, db_session: Session
+    ) -> None:
+        """Nothing is refused because an account was reconciled (decision
+        215): the starting balance is set, and it moves the reconciled day."""
         account, _ = _fed(
             db_session, bank_balance="900.00", rows=[(2, Decimal("100.00"), core.Status.POSTED)]
         )
-        account.reconciled_through = today()
-        db_session.flush()
-        assert self._refused(db_session, account) == "reconciled"
+        _reconciled(db_session, account, "100.00")
+        outcome = starting_balance.set_from_bank(
+            db_session, account_id=account.id, actor_token_id=None
+        )
+        assert outcome.status == "set" and outcome.amount == Decimal("800.0000")
+        assert _at(db_session, account, today()) == Decimal("900.0000")
 
     def test_a_reconciled_account_that_agrees_gets_one_with_nothing_posted(
         self, db_session: Session
@@ -452,8 +519,7 @@ class TestRefusals:
         account, category = _fed(
             db_session, bank_balance="100.00", rows=[(2, Decimal("100.00"), core.Status.POSTED)]
         )
-        account.reconciled_through = today()
-        db_session.flush()
+        _reconciled(db_session, account, "100.00")
 
         outcome = starting_balance.set_from_bank(
             db_session, account_id=account.id, actor_token_id=None
@@ -809,7 +875,7 @@ class TestMcp:
         ).json()["token"]
         args = {"account": "assets.checking"}
 
-        dry, done, again, balance, removed = test_mcp._mcp_call(
+        dry, done, again, balance, forced, removed = test_mcp._mcp_call(
             live_server.url,
             raw,
             [
@@ -817,9 +883,13 @@ class TestMcp:
                 ("set_starting_balance", args),
                 ("set_starting_balance", args),
                 ("account_balance", args),
+                # `force` is gone (decision 215): an agent that still sends it
+                # is told which argument, and nothing changes.
+                ("set_starting_balance", {**args, "remove": True, "force": True}),
                 ("set_starting_balance", {**args, "remove": True}),
             ],
         )
+        assert "Unexpected keyword argument" in forced["error"] and "force" in forced["error"]
 
         assert dry["status"] == "set" and dry["dry_run"] is True
         assert done["status"] == "set" and Decimal(done["amount"]) == BANK - ROWS_SUM

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { accountOut, budgetDetail, budgetLineOut, budgetStatus, statusLine } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
+import { closeTip, focusTip } from "../../test/tooltip";
 import { LinesTable } from "./LinesTable";
 import type { ApplyFrom, BudgetDetail, BudgetStatus, ViewMode } from "./model";
 
@@ -154,6 +155,19 @@ describe("LinesTable", () => {
     const yearly = screen.getByRole("rowgroup", { name: "Yearly lines" });
     expect(within(yearly).getByText(/Judged on the whole year/)).toBeInTheDocument();
     expect(within(yearly).getByText("Insurance")).toBeInTheDocument();
+  });
+
+  it("explains Left and Year to date in their column headings (#1114)", async () => {
+    renderTable();
+    const left = screen.getByRole("columnheader", { name: "Left" });
+    expect(left).not.toHaveAttribute("title");
+    const tip = await focusTip(within(left).getByText("Left"));
+    expect(tip).toHaveTextContent("LeftBudget less actual and scheduled bills still to come.");
+    await closeTip();
+    const ytd = screen.getByRole("columnheader", { name: "Year to date" });
+    expect(await focusTip(within(ytd).getByText("Year to date"))).toHaveTextContent(
+      "Budget against actual from January 1 to the end of this month.",
+    );
   });
 
   it("hides the year-to-date column and the yearly section in year view", () => {

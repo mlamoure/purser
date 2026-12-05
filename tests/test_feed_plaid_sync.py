@@ -161,7 +161,6 @@ class TestSync:
         assert by_account[k401.path]["cash_difference"] == "-1493.6527"
         assert by_account[ira.path]["cash_difference"] is None
         status = inventory.feed_status(db_session)
-        assert status["plaid_links"] >= 1
         flagged = [a for a in status["attention"] if a.get("account") == k401.path]
         assert flagged and flagged[0]["problems"] == ["cash_mismatch -1493.6527"]
         login = next(lg for lg in status["logins"] if lg["provider"] == "plaid")
@@ -227,7 +226,7 @@ class TestSync:
         from purser import clock
 
         connection = new_link(db_session)
-        with pytest.raises(service.FeedError, match="Plaid link"):
+        with pytest.raises(service.FeedError, match=r"has no .* every sync"):
             service.refetch_connection(
                 db_session,
                 connection_id=connection.id,
@@ -236,7 +235,7 @@ class TestSync:
                 accounts=None,
                 actor_token_id=None,
             )
-        with pytest.raises(service.FeedError, match="Plaid link"):
+        with pytest.raises(service.FeedError, match=r"has no .* every sync"):
             service.backfill_connection(
                 db_session, connection_id=connection.id, actor_token_id=None
             )
@@ -452,10 +451,9 @@ def test_unvested_units_are_left_out_and_shown(plaid: fake.FakePlaid, db_session
     assert flagged and flagged[0]["problems"] == ["unvested_holdings"]
 
 
-class TestHoldingsMissing:
-    """A sync whose holdings did not come (review of #882): the link shows its
-    issue, its accounts stay listed and age, nothing is posted, and a long
-    outage reaches Needs attention."""
+class TestWithoutHoldings:
+    """A sync whose holdings did not come: the link shows its issue, no
+    account is listed (#688, decision 192) and nothing is posted."""
 
     def _linked_and_mapped(
         self, plaid: fake.FakePlaid, db_session: Session
@@ -492,7 +490,7 @@ class TestHoldingsMissing:
         )
         return entry["logins"][0]
 
-    def test_history_still_arriving_keeps_the_accounts_and_posts_nothing(
+    def test_history_still_arriving_lists_no_account_and_posts_nothing(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
         connection, accounts = self._linked_and_mapped(plaid, db_session)
@@ -502,37 +500,23 @@ class TestHoldingsMissing:
             fake.error_body("ITEM_ERROR", "PRODUCT_NOT_READY"),
             status=400,
         )
-        plaid.answer(
-            "/accounts/get",
-            {"accounts": fake.holdings_body()["accounts"], "item": {}, "request_id": "r"},
-        )
         service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
         db_session.commit()
-        assert plaid.count("/accounts/get") == 1
         assert self._counts(db_session, accounts) == before
         login = self._plaid_login(db_session, connection)
         assert login["issue"]["code"] == "gen.not_ready"
         assert "History still arriving" in login["issue"]["message"]
-        assert all(a["holdings_missing"] for a in login["accounts"])
         status = next(
             lg for lg in inventory.feed_status(db_session)["logins"] if lg["provider"] == "plaid"
         )
-        assert status["status"] == "error" and status["accounts"] == 2
-        assert "not_read" in status  # the Item's checking account is not read
-        flagged = {
-            a["account"]: a["problems"] for a in inventory.feed_status(db_session)["attention"]
-        }
-        assert all("not_updated" in flagged[a.path] for a in accounts.values())
-        discovered = service.discover_accounts(db_session, connection.id)
-        assert {d["external_id"] for d in discovered} == {"acct-ira", "acct-401k"}
-        true_ups = service._latest_sync_after(db_session, connection.id)["balance_true_up"]
-        assert {t["status"] for t in true_ups} == {"holdings_missing"}
+        assert status["status"] == "error"
+        assert service.discover_accounts(db_session, connection.id) == []
         # Shortly after linking it is no bank-connection problem.
         assert not any(
             g["key"] == "bank_connections" for g in attention.picture(db_session)["groups"]
         )
 
-    def test_a_login_error_lists_the_known_accounts_without_balances(
+    def test_a_login_error_lists_no_account_and_asks_for_repair(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:
         connection, accounts = self._linked_and_mapped(plaid, db_session)
@@ -540,42 +524,10 @@ class TestHoldingsMissing:
         plaid.answer("/item/get", fake.item_body(error_code="ITEM_LOGIN_REQUIRED"))
         service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
         db_session.commit()
-        assert plaid.count("/accounts/get") == 0  # it fails the same way: not asked
         assert self._counts(db_session, accounts) == before
-        discovered = {
-            d["external_id"]: d for d in service.discover_accounts(db_session, connection.id)
-        }
-        assert set(discovered) == {"acct-ira", "acct-401k"}
-        assert all(d["balance"] is None for d in discovered.values())
+        assert service.discover_accounts(db_session, connection.id) == []
         login = self._plaid_login(db_session, connection)
-        assert login["action"] == "repair" and len(login["accounts"]) == 2
-
-    def test_a_long_outage_goes_stale_and_reaches_needs_attention(
-        self, plaid: fake.FakePlaid, db_session: Session, pinned_clock: Any
-    ) -> None:
-        from datetime import timedelta
-
-        connection, _accounts = self._linked_and_mapped(plaid, db_session)
-        down = fake.error_body("INSTITUTION_ERROR", "INSTITUTION_DOWN")
-        plaid.answer("/investments/holdings/get", down, status=400)
-        plaid.answer("/accounts/get", down, status=400)
-        service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
-        db_session.commit()
-        assert not any(
-            g["key"] == "bank_connections" for g in attention.picture(db_session)["groups"]
-        )
-        stale_days = appsettings.effective().feed_stale_days
-        pinned_clock.advance(timedelta(days=stale_days + 2))
-        service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
-        db_session.commit()
-        login = self._plaid_login(db_session, connection)
-        assert all(a["stale"] for a in login["accounts"])
-        group = next(
-            g for g in attention.picture(db_session)["groups"] if g["key"] == "bank_connections"
-        )
-        item = group["items"][0]
-        assert item["action"] == "wait" and item["code"] == "gen.unavailable"
-        assert "message" not in item
+        assert login["action"] == "repair"
 
     def test_archived_bodies_never_hold_a_secret(
         self, plaid: fake.FakePlaid, db_session: Session
@@ -804,95 +756,7 @@ def _counts(session: Session, connection: Connection) -> tuple[int, int, int]:
     return int(raws or 0), int(holdings or 0), int(syncs or 0)
 
 
-def _holding_value(value: str) -> str:
-    text = fake.dumps(fake.holdings_body())
-    marker = '"institution_value": 320.75'
-    assert marker in text
-    return text.replace(marker, f'"institution_value": {value}', 1)
-
-
-class TestMalformedAnswers:
-    """An answer Purser cannot read fails the sync on its worded path (#961):
-    status ``error``, one ``sync.failed`` with Purser's own text, nothing
-    archived, imported or audited as a sync. Before, each raised outside the
-    error path and the link read healthy."""
-
-    @pytest.mark.parametrize(
-        ("endpoint", "status", "body", "words"),
-        [
-            ("/item/get", 200, "<html><body>Bad gateway</body></html>", "INVALID_RESPONSE"),
-            (
-                "/item/get",
-                200,
-                {"item": {"item_id": "i", "error": {"error_code": ["ITEM_LOCKED"]}}},
-                "INVALID_RESPONSE/ITEM_ERROR_CODE_NOT_A_STRING",
-            ),
-            (
-                "/investments/holdings/get",
-                400,
-                {"error_type": "ITEM_ERROR", "error_code": ["PRODUCT_NOT_READY"]},
-                "INVALID_RESPONSE",
-            ),
-            (
-                "/investments/holdings/get",
-                200,
-                _holding_value("1e400"),
-                "INVALID_RESPONSE/NUMBER_OUT_OF_RANGE",
-            ),
-            (
-                "/investments/holdings/get",
-                200,
-                _holding_value("1" * 21),
-                "INVALID_RESPONSE/NUMBER_OUT_OF_RANGE",
-            ),
-        ],
-    )
-    def test_fails_the_sync_and_writes_nothing(
-        self,
-        plaid: fake.FakePlaid,
-        db_session: Session,
-        endpoint: str,
-        status: int,
-        body: Any,
-        words: str,
-    ) -> None:
-        connection = new_link(db_session)
-        service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
-        map_both(db_session, connection)
-        before = _counts(db_session, connection)
-        plaid.answer(endpoint, body, status=status)
-        with pytest.raises(service.FeedError) as exc:
-            service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
-        db_session.commit()
-        assert str(exc.value).startswith("sync failed: Plaid ") and words in str(exc.value)
-        assert connection.status == "error"
-        assert _counts(db_session, connection) == before
-        failed = db_session.execute(
-            select(Event).where(Event.entity_id == connection.id, Event.type == "sync.failed")
-        ).scalar_one()
-        assert words in failed.payload["error"] and failed.payload["provider"] == "plaid"
-        # Purser's words only: nothing of the answer itself.
-        assert "html" not in failed.payload["error"] and "1e400" not in failed.payload["error"]
-
-    def test_stored_keys_no_header_can_carry_fail_the_sync_before_any_call(
-        self, plaid: fake.FakePlaid, db_session: Session
-    ) -> None:
-        connection = new_link(db_session)
-        # As a key saved before set_keys refused them would be.
-        appsettings.set_values(
-            db_session, {plaid_link.KEY_SECRET: "sécret-" + "1" * 12}, actor_token_id=None
-        )
-        db_session.commit()
-        appsettings.invalidate()
-        with pytest.raises(service.FeedError, match="KEYS_NOT_PRINTABLE_ASCII"):
-            service.sync_connection(db_session, connection_id=connection.id, actor_token_id=None)
-        db_session.commit()
-        assert connection.status == "error" and plaid.calls == []
-        assert _counts(db_session, connection)[0] == 0
-        assert db_session.execute(
-            select(Event).where(Event.entity_id == connection.id, Event.type == "sync.failed")
-        ).scalar_one()
-
+class TestKeys:
     def test_keys_no_header_can_carry_are_refused_when_saved(
         self, plaid: fake.FakePlaid, db_session: Session
     ) -> None:

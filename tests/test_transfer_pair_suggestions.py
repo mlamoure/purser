@@ -91,11 +91,29 @@ def _pair(
     in_status: str = "posted",
 ) -> tuple[str, str]:
     """One-sided bank rows: ``amount`` leaves checking ``out_ago`` days ago
-    and arrives on ``to`` ``in_ago`` days ago."""
+    and arrives on ``to`` ``in_ago`` days ago. Each carries its bank identity
+    (the importer's content hash), so a merge of the two backs both sides of
+    the transfer and no later row is offered to join it (decision 196)."""
     out_id = _imported(
-        client, engine, CHECKING, f"-{amount}", _ago(out_ago), payee=out_text, status=out_status
+        client,
+        engine,
+        CHECKING,
+        f"-{amount}",
+        _ago(out_ago),
+        payee=out_text,
+        status=out_status,
+        content_hash=f"hash-{uuid.uuid4()}",
     )
-    in_id = _imported(client, engine, to, amount, _ago(in_ago), payee=in_text, status=in_status)
+    in_id = _imported(
+        client,
+        engine,
+        to,
+        amount,
+        _ago(in_ago),
+        payee=in_text,
+        status=in_status,
+        content_hash=f"hash-{uuid.uuid4()}",
+    )
     return out_id, in_id
 
 
@@ -613,22 +631,24 @@ class TestTheCard:
     def test_merging_one_of_its_rows_elsewhere_withdraws_the_card(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        """The out-row pairs with the earlier arrival on the card, so that is
-        the candidate; confirming it with the savings arrival instead leaves
-        the card's pair nothing to link."""
+        """The out-row has two exact candidates, the card arrival and the
+        savings one (decision 205): each pair is a card. Confirming the
+        savings pair accepts its card and leaves the card pair nothing to
+        link: withdrawn."""
         out_id = _imported(client, migrated_engine, CHECKING, "-250.00", _ago(3), payee=OUT_TEXT)
         card_in = _imported(client, migrated_engine, CARD, "250.00", _ago(2), payee=IN_TEXT)
         savings_in = _imported(client, migrated_engine, SAVINGS, "250.00", _ago(1), payee=IN_TEXT)
         _pass()
-        card = _only_card(client)
-        assert card["draft"]["incoming_id"] == card_in
+        cards = {c["draft"]["incoming_id"]: c for c in _cards(client)}
+        assert set(cards) == {card_in, savings_in}
 
         resp = client.post(
             "/matching/confirm-transfer", json={"outgoing_id": out_id, "incoming_id": savings_in}
         )
 
         assert resp.status_code == 200, resp.text
-        assert _only_card(client)["status"] == "withdrawn"
+        after = {c["draft"]["incoming_id"]: c["status"] for c in _cards(client)}
+        assert after == {card_in: "withdrawn", savings_in: "accepted"}
         (withdrawn,) = _audit(client, "suggestion.withdraw")
         assert withdrawn["before_after"]["after"]["reason"] == "transfer.confirm"
 
@@ -1624,7 +1644,9 @@ class TestApplyHistoryAfterAnEarlierRow:
         older = bank(CHECKING, "-500.00", 5, OUT_TEXT)
         newer = bank(CHECKING, "-500.00", 3, OUT_TEXT)
         shared = bank(SAVINGS, "500.00", 4, IN_TEXT)
-        rejected = bank(SAVINGS, "500.00", 6, IN_TEXT)
+        # Within the window of the older row only: for the newer one it would
+        # be a second candidate (decision 205), which is not this test's case.
+        rejected = bank(SAVINGS, "500.00", 9, IN_TEXT)
         assert _not_a_transfer(client, older, rejected).status_code == 200
         _categorize_rule(client, "web debit", f"[{SAVINGS}]")
         (rule,) = [r for r in client.get("/rules").json() if r["type"] == "categorize"]
@@ -1636,14 +1658,46 @@ class TestApplyHistoryAfterAnEarlierRow:
             f"/rules/{rule['id']}/apply-history", json={"dry_run": False, "posted": "correct"}
         )
 
+        # The shared arrival fits both checking rows (decision 205): the
+        # rule's answers wait for both, counted as skipped, and the run
+        # completes without merging anything on its own.
         assert dry.status_code == 200, dry.text
-        assert (dry.json()["posted"], dry.json()["skipped_not_a_transfer"]) == (2, 0)
+        assert (dry.json()["posted"], dry.json()["skipped_not_a_transfer"]) == (0, 2)
         assert applied.status_code == 200, applied.text
-        assert (applied.json()["posted"], applied.json()["skipped_not_a_transfer"]) == (1, 1)
-        # Newest first: the newer row merged with the shared arrival.
-        assert _merged_into(migrated_engine, newer) == _merged_into(migrated_engine, shared)
-        assert _head(older) == older
+        assert (applied.json()["posted"], applied.json()["skipped_not_a_transfer"]) == (0, 2)
+        assert _merged_into(migrated_engine, shared) is None
+        assert _head(older) == older and _head(newer) == newer
         assert _merged_into(migrated_engine, rejected) is None
+
+    def test_a_row_refused_as_it_is_applied_is_skipped_and_the_run_completes(
+        self,
+        seeded: dict[str, str],
+        client: TestClient,
+        migrated_engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The check at application stands even when the selection let the
+        rows through (decision 205 now refuses these two up front; the
+        selection is forced open here to reach the application's check):
+        the conversion itself refuses each answer, the row is counted as
+        skipped, nothing is written for it, and the run completes."""
+        from purser import transfers
+
+        older = _imported(client, migrated_engine, CHECKING, "-500.00", _ago(5), payee=OUT_TEXT)
+        newer = _imported(client, migrated_engine, CHECKING, "-500.00", _ago(3), payee=OUT_TEXT)
+        shared = _imported(client, migrated_engine, SAVINGS, "500.00", _ago(4), payee=IN_TEXT)
+        _categorize_rule(client, "web debit", f"[{SAVINGS}]")
+        (rule,) = [r for r in client.get("/rules").json() if r["type"] == "categorize"]
+        monkeypatch.setattr(transfers, "machine_answer_refused", lambda *a, **k: False)
+
+        applied = client.post(
+            f"/rules/{rule['id']}/apply-history", json={"dry_run": False, "posted": "correct"}
+        )
+
+        assert applied.status_code == 200, applied.text
+        assert (applied.json()["posted"], applied.json()["skipped_not_a_transfer"]) == (0, 2)
+        assert _merged_into(migrated_engine, shared) is None
+        assert _head(older) == older and _head(newer) == newer
 
 
 class TestTheMachinePathsCost:
@@ -1839,13 +1893,19 @@ class TestAConvertedRowBacksItsOwnSide:
             client, migrated_engine, SAVINGS, "500.00", _ago(2), payee="TRANSFER FROM EVERYDAY"
         )
 
-        assert _pass()["transfers_absorbed"] == 1
+        # The counterpart fits the converted transfer's open savings side and
+        # the second checking row (decisions 196, 205): nothing on its own;
+        # the open side is offered, and the second row stays its own.
+        assert _pass()["transfers_absorbed"] == 0
 
         assert _tx(client, second)["superseded_by"] is None
-        assert _merged_into(migrated_engine, counterpart) == pending
+        offered = {frozenset((c["outgoing_id"], c["incoming_id"])) for c in _candidates(client)}
+        assert frozenset((pending, counterpart)) in offered
+        assert frozenset((second, counterpart)) in offered
         _rebuild()
         assert _stored_balance(client, seeded[CHECKING]) == Decimal("-1000.00")
-        assert _stored_balance(client, seeded[SAVINGS]) == Decimal("500.00")
+        # Until the card is decided both the open side and the bank row count.
+        assert _stored_balance(client, seeded[SAVINGS]) == Decimal("1000.00")
 
     def test_after_a_pending_conversion_in_place(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -1916,6 +1976,8 @@ class TestPostedRowsOnly:
             "open",
             snoozed.json()["suggestion"]["snooze_until"],
         )
+        # The pending row is read as the posted out-row's own pending (its
+        # successor in waiting, #407): one bank line, so no second candidate.
         assert [(c["outgoing_id"], c["incoming_id"]) for c in _candidates(client)] == [
             (out_id, in_id)
         ]
@@ -1959,9 +2021,10 @@ class TestSuppressionInsideThePairing:
         brokerage_in = _imported(
             client, migrated_engine, BROKERAGE, "500.00", _ago(1), payee="TRANSFER FROM EVERYDAY"
         )
-        # The earlier arrival pairs first: checking -> savings is the candidate.
+        # Two exact candidates (decision 205): both are offered, the nearer first.
         assert [(c["outgoing_id"], c["incoming_id"]) for c in _candidates(client)] == [
-            (out_id, savings_in)
+            (out_id, savings_in),
+            (out_id, brokerage_in),
         ]
         assert _not_a_transfer(client, out_id, savings_in).status_code == 200
 
@@ -1980,7 +2043,15 @@ class TestSuppressionInsideThePairing:
         checking <-> savings projects the out-row's link to its next
         counterpart, and the pass links exactly that."""
         out_id, rejected_in = _pair(client, migrated_engine, "500.00", 3, 2, to=SAVINGS)
-        other_in = _imported(client, migrated_engine, SAVINGS, "500.00", _ago(1), payee=IN_TEXT)
+        other_in = _imported(
+            client,
+            migrated_engine,
+            SAVINGS,
+            "500.00",
+            _ago(1),
+            payee=IN_TEXT,
+            content_hash=f"hash-{uuid.uuid4()}",
+        )
         assert _not_a_transfer(client, out_id, rejected_in).status_code == 200
         rule = client.post(
             "/rules",
@@ -2144,7 +2215,7 @@ class TestARowLockSerializesItsWriters:
                 result["error"] = exc
 
         with purser.db.get_sessionmaker()() as session:
-            matching._merge_transfer_pair(
+            matching._confirm_transfer_pair(
                 session,
                 outgoing=matching._load_tx(session, uuid.UUID(out_id)),
                 incoming=matching._load_tx(session, uuid.UUID(in_id)),
@@ -2266,7 +2337,7 @@ class TestConcurrentCreation:
             out_id = row(CHECKING, f"-{amount}", out_ago)
             in_id = row(CARD, amount, out_ago - 1)
             with purser.db.get_sessionmaker()() as session:
-                merged = matching._merge_transfer_pair(
+                merged = matching._confirm_transfer_pair(
                     session,
                     outgoing=matching._load_tx(session, uuid.UUID(out_id)),
                     incoming=matching._load_tx(session, uuid.UUID(in_id)),

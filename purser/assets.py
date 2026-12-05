@@ -16,6 +16,11 @@ Purser's records, an improvement paid in cash) is an entry against
 ``equity.capital`` instead (#567), so it is never read as a gain. Each asset
 has a kind (a label and an icon), and a loan may say which asset secures it:
 the asset's equity is its value plus those loans.
+
+A loan is a ledger the same way (decision 190): its balance is its postings,
+moved by the same signed changes, reconciles and reversals
+(``VALUE_CHANGE_TYPES``). What an asset is — its kind, what it secures, its
+staleness, its gain, its sale — stays with assets.
 """
 
 import re
@@ -34,6 +39,9 @@ from purser.models import Account, ApiToken, AssetDetails, AssetValueChange, Pos
 # Account types valued by hand through this ledger. The API keeps the name
 # ``property`` (agents and integrations use it); the UI calls it "Asset".
 ASSET_TYPES = frozenset({"property"})
+# Account types whose balance a signed change, a reconcile against
+# equity.revaluation and its reversal move (decision 190): assets and loans.
+VALUE_CHANGE_TYPES = ASSET_TYPES | {"loan"}
 
 # What an asset is: a label and an icon, never behaviour (#567).
 ASSET_KINDS = ("house", "land", "car", "boat", "rv", "jewelry", "art", "equipment", "other")
@@ -45,6 +53,7 @@ REVALUE_AFTER_MAX = 3650
 STALE_EVENT = "asset.stale"
 
 PAYEE = "Asset value change"
+LOAN_PAYEE = "Loan balance change"
 CAPITAL_PAYEE = "Money put in"
 _MAX_ABS = Decimal("1e16")  # NUMERIC(20,4)
 REFERENCE_MAX = 100
@@ -87,15 +96,21 @@ def _validated_reference(reference: str | None) -> str | None:
     return reference
 
 
-def require_asset(account: Account) -> None:
-    """Refuse anything but an open hand-valued asset account."""
+def require_asset(account: Account, types: frozenset[str] = ASSET_TYPES) -> None:
+    """Refuse anything but an open account of ``types`` (by default a
+    hand-valued asset)."""
     if account.is_virtual:
         raise ledger.LedgerError(f"{account.path} is a category, not an asset")
-    if account.type not in ASSET_TYPES:
+    if account.type not in types:
+        if types == ASSET_TYPES:
+            raise ledger.LedgerError(
+                f"{account.path} is a {account.type} account; this applies to hand-valued "
+                "assets (type property)"
+            )
         raise ledger.LedgerError(
             f"{account.path} is a {account.type} account: value changes apply to hand-valued "
-            "assets (type property). A loan's balance is a valuation (record_valuation); "
-            "a bank or card account is reconciled to a statement (reconcile_account)."
+            "assets (type property) and loans. A bank, card or brokerage account is reconciled "
+            "to a statement (reconcile_account)."
         )
     if account.closed_at is not None:
         raise ledger.LedgerError(f"{account.path} is closed (read-only); reopen it first")
@@ -128,8 +143,9 @@ def record_value_change(
     lock: bool = True,
     kind: str = KIND_REVALUATION,
 ) -> ValueChange:
-    """Post a change of ``amount`` (signed: + the asset gained value) on
-    ``as_of`` against equity.revaluation. With a ``reference`` already used on
+    """Post a change of ``amount`` (ledger sign: + an asset gained value or
+    a loan's balance owed fell, - the reverse) on ``as_of`` against
+    equity.revaluation (an asset or a loan, decision 190). With a ``reference`` already used on
     the account, nothing is posted and the first change is returned
     (``created=False``), so a retried call never posts twice. ``lock=False``
     is the importer's alone: it already holds the account in its own lock
@@ -154,7 +170,12 @@ def record_value_change(
     account = locks.lock_account(session, found.id) if lock else found
     if account is None:
         raise ledger.NotFoundError(f"account {account_ref} not found")
-    require_asset(account)
+    require_asset(account, VALUE_CHANGE_TYPES)
+    if kind == KIND_CAPITAL and account.type not in ASSET_TYPES:
+        raise ledger.LedgerError(
+            f"{account.path} is a loan: money put in (kind {KIND_CAPITAL}) applies to "
+            f"hand-valued assets; a loan's balance changes with kind {KIND_REVALUATION}"
+        )
 
     if reference is not None:
         existing = session.execute(
@@ -184,7 +205,13 @@ def record_value_change(
         category_ref=str(other.id),
         amount=amount,
         date=as_of,
-        payee_name=CAPITAL_PAYEE if kind == KIND_CAPITAL else PAYEE,
+        payee_name=(
+            CAPITAL_PAYEE
+            if kind == KIND_CAPITAL
+            else LOAN_PAYEE
+            if account.type == "loan"
+            else PAYEE
+        ),
         description=note.strip() if note and note.strip() else None,
         requested_status=core.Status.POSTED,
         origin=origin,
@@ -225,9 +252,10 @@ def reverse_value_change(
     """Undo a change in an asset's value through the ledger's reversal pair
     (a posted row is corrected, never offset): the replacement keeps both legs
     at zero, so the chain nets to nothing and its live head records that the
-    change was undone. Covers changes posted by a target (reconcile) as well;
-    the reconciliation's own claim then reports the difference on its next
-    read, as for any backdated change."""
+    change was undone. Covers changes posted by a target (reconcile) as well:
+    it is how a property's or a loan's reconciliation is undone (decision
+    215), and that reconciliation then no longer counts for "last
+    reconciled"."""
     tx = ledger.lock_transaction(session, transaction_id)
     if not ledger.is_value_change(tx.postings):
         raise ledger.LedgerError(
@@ -467,13 +495,13 @@ def equities(
 
 # The newest date each asset's value was stated: a live, nonzero value entry
 # (a change, money put in, or a reconcile's difference) or a recorded value on
-# a date (a reconciliation, which posts nothing when the value already
-# matched — the monthly estimate that did not move still refreshes it).
+# a date that still stands (a reconciliation, which posts nothing when the
+# value already matched — the monthly estimate that did not move still
+# refreshes it; one whose value change was reversed no longer counts, the
+# rule of ``reconciliation.last_reconciled``, decision 215).
 _LAST_VALUED = text(
     """
-SELECT a.id,
-       GREATEST(
-         (SELECT max(t.date)
+SELECT a.id, (SELECT max(t.date)
             FROM postings p
             JOIN transactions t ON t.id = p.transaction_id
             JOIN postings sp ON sp.transaction_id = t.id
@@ -481,9 +509,8 @@ SELECT a.id,
            WHERE p.account_id = a.id AND p.amount <> 0
              AND s.is_virtual AND s.path IN ('equity.revaluation', 'equity.capital')
              AND t.status = 'posted'
-             AND NOT EXISTS (SELECT 1 FROM transactions x WHERE x.reverses_id = t.id)),
-         (SELECT max(r.as_of) FROM account_reconciliations r WHERE r.account_id = a.id)
-       ) AS last_valued
+             AND NOT EXISTS (SELECT 1 FROM transactions x WHERE x.reverses_id = t.id))
+         AS last_valued
 FROM accounts a
 WHERE a.id = ANY(CAST(:ids AS uuid[]))
 """
@@ -492,12 +519,16 @@ WHERE a.id = ANY(CAST(:ids AS uuid[]))
 
 def last_valued(session: Session, account_ids: list[uuid.UUID]) -> dict[uuid.UUID, date | None]:
     """When each asset's value was last stated (see ``_LAST_VALUED``)."""
+    from purser import reconciliation
+
     if not account_ids:
         return {}
-    return {
-        account_id: on
-        for account_id, on in session.execute(_LAST_VALUED, {"ids": [str(i) for i in account_ids]})
-    }
+    stated = reconciliation.last_reconciled(session, account_ids)
+    out: dict[uuid.UUID, date | None] = {}
+    for account_id, on in session.execute(_LAST_VALUED, {"ids": [str(i) for i in account_ids]}):
+        dates = [d for d in (on, stated.get(account_id)) if d is not None]
+        out[account_id] = max(dates) if dates else None
+    return out
 
 
 def is_stale(last: date | None, limit: int | None, today: date) -> bool:

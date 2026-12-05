@@ -67,7 +67,7 @@ def test_forbidden_requests_are_logged(admin_client: TestClient, db_session: Ses
 def test_write_call_row_shares_request_id_with_change_rows(
     admin_client: TestClient, db_session: Session
 ) -> None:
-    resp = admin_client.put("/config", json={"transfer_auto_link": False})
+    resp = admin_client.put("/config", json={"auto_match": "recommend"})
     assert resp.status_code == 200
 
     calls = [r for r in _call_rows(db_session, "write") if r.action == "PUT /config"]

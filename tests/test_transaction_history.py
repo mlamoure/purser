@@ -40,6 +40,19 @@ def _bearer(raw: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {raw}"}
 
 
+# What a JSON answer holds that can never carry an amount (#1101): random
+# ids, and dates and timestamps. A substring check for an amount's digits
+# looks only at the rest, so an id that happens to contain them cannot fail it.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)?")
+
+
+def _without_ids(answer: Any) -> str:
+    """The answer's text with every uuid and every date or timestamp taken out."""
+    text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+    return _STAMP.sub("", _UUID.sub("", text))
+
+
 def _history(client: TestClient, tx_id: str, raw: str | None = None, **params: Any) -> Any:
     resp = client.get(
         f"/transactions/{tx_id}/history",
@@ -693,13 +706,27 @@ class TestReleaseFixes1003:
     ``withhold=amount``, the service's own payee branch, and a lineage
     longer than ``lineage``'s walks follow."""
 
+    @pytest.mark.parametrize("ids", ["random", "f1200617"])
     def test_withhold_amount_removes_the_rows_amount_in_every_spelling(
-        self, world: dict[str, Any], admin_client: TestClient
+        self,
+        world: dict[str, Any],
+        admin_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        ids: str,
     ) -> None:
         """Free text quoting the row's amount as a whole number ("Rent 1200"),
         with thousands separators or with cents loses it, as
         ``GET /transactions/{id}?withhold=amount`` does, and the answer and
-        its call row say an amount was withheld."""
+        its call row say an amount was withheld. The answers' ids and
+        timestamps are not looked at (#1101): the second run forces every
+        id Python draws, the request id included, to start ``f1200617``."""
+        if ids != "random":
+            real = uuid.uuid4
+
+            def forced() -> uuid.UUID:
+                return uuid.UUID(ids + real().hex[len(ids) :])
+
+            monkeypatch.setattr(uuid, "uuid4", forced)
         raw = world["tokens"]["my-agent"]
         tx = _create(admin_client, amount="-1200.00", description="Rent 1200 June")
         resp = admin_client.patch(
@@ -717,8 +744,7 @@ class TestReleaseFixes1003:
         detail = admin_client.get(f"/transactions/{head}?withhold=amount", headers=_bearer(raw))
         assert detail.status_code == 200, detail.text
         body = _history(admin_client, head, raw, withhold="amount")
-        dumped = json.dumps(body["changes"], ensure_ascii=False)
-        for answer in (detail.text, dumped):
+        for answer in (_without_ids(detail.text), _without_ids(body["changes"])):
             assert "1200" not in answer and "1,200" not in answer, answer
         voided, edited = body["changes"]
         assert voided["detail"] == "Other: dup of the [withheld] rent"

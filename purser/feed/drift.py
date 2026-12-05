@@ -21,16 +21,16 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from purser import events
+from purser import clock, events
 from purser.feed import envelope
 from purser.logging import get_logger
 from purser.models import Account, AuditLog, Connection, Posting, RawFetch, Transaction
 
 log = get_logger(__name__)
 
-# loans consume the reported balance as valuations, and a feed-mapped asset
-# (property) is moved to it by a value change (importer.
-# _record_balance_valuation, DESIGN §8, decision 113); brokerage balances are market value
+# a feed-mapped asset (property) or loan is moved to the reported balance by a
+# value change (importer._record_reported_balance, DESIGN §8, decisions 113
+# and 190); brokerage balances are market value
 # (holdings-driven, §8). Drift compares postings sums, so cash/card only —
 # plus a brokerage account tracked by hand whose admin said its feed balance
 # is its cash (``accounts.feed_balance_is_cash``, decision 103): a cash sweep
@@ -85,11 +85,11 @@ def parse_balance_date(raw: object) -> date | None:
         return None
     try:
         ts = int(raw)
-    except ValueError:
+        if ts <= 0:
+            return None
+        return datetime.fromtimestamp(ts, tz=UTC).date()
+    except (ValueError, OverflowError, OSError):
         return None
-    if ts <= 0:
-        return None
-    return datetime.fromtimestamp(ts, tz=UTC).date()
 
 
 def _parse_reported(sf_account: dict[str, Any]) -> Decimal | None:
@@ -476,6 +476,19 @@ def _observe(
         return obs
     delta_str = canonical(comp.delta)
     obs["delta"] = delta_str
+    # Split entries waiting for this account's own feed rows (#1042 A3)
+    # count in the ledger before the bank shows them: the observation names
+    # them, and a delta they explain exactly is the lag, never drift.
+    from purser import merges  # function-local: the feed layer stays decoupled
+
+    held, waiting = merges.held_for_waiting(
+        session, account, comp.balance_date or clock.ledger_today()
+    )
+    if waiting:
+        obs["split_entries_waiting"] = {"amount": canonical(held), "count": waiting}
+        if comp.delta + held == 0:
+            obs["explained_by"] = "split_entries_waiting"
+            return obs
 
     prev_delta = prev_obs.get("delta") if prev_obs else None
     prev_emitted = bool(prev_obs.get("emitted")) if prev_obs else False

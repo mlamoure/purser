@@ -312,3 +312,58 @@ def test_the_chart_reports_how_purser_is_reached(args: list[str], reach: str) ->
     env = _api_env(_docs(*_external(), *args))
     public = env.get("PURSER_PUBLIC_URL", "http://localhost:8000")
     assert reach_mode(public, env.get("PURSER_BIND_ADDRESS")) == reach
+
+
+def test_the_forwarded_example_names_no_pod_network() -> None:
+    """The FORWARDED_ALLOW_IPS example is what people copy (#873): it must not
+    trust a range that holds every pod, and it sits beside networkPolicy."""
+    from ipaddress import ip_network
+
+    text = (CHART / "values.yaml").read_text()
+    comment = text.split("# FORWARDED_ALLOW_IPS:", 1)[0].rsplit("\n\n", 1)[-1]
+    example = text.split("# FORWARDED_ALLOW_IPS:", 1)[1].splitlines()[0]
+    for entry in example.split(","):
+        assert ip_network(entry.strip(), strict=False).prefixlen >= 24, entry
+    assert "networkPolicy.enabled" in comment
+
+
+def _upload_limit(env: dict[str, str]) -> int:
+    return int(env["PURSER_QUICKEN_MAX_FILE_BYTES"])
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("tmp", "upload"),
+    [("1Gi", 512 * 2**20), ("64Mi", 32 * 2**20), ("2G", 10**9), ("300000000", 150_000_000)],
+)
+def test_the_upload_limit_is_half_of_tmp(tmp: str, upload: int) -> None:
+    """A Quicken data file upload is on /tmp twice while it is read (#875):
+    the multipart spool and the route's private copy. The chart sizes the
+    upload limit from tmpSizeLimit, so an upload /tmp cannot hold is a 413,
+    not an evicted pod."""
+    docs = _docs(*_external(), "--set", f"tmpSizeLimit={tmp}")
+    for spec in _pod_specs(docs).values():
+        (volume,) = [v for v in spec["volumes"] if v["name"] == "tmp"]
+        assert str(volume["emptyDir"]["sizeLimit"]) == tmp
+    assert _upload_limit(_api_env(docs)) == upload
+
+
+@needs_helm
+def test_the_default_tmp_holds_an_ordinary_data_file() -> None:
+    """A Quicken for Mac data file is typically tens to a few hundred MiB;
+    the default must take one of 200 MiB."""
+    assert _upload_limit(_api_env(_docs(*_external()))) >= 200 * 2**20
+
+
+@needs_helm
+def test_an_upload_limit_in_env_wins() -> None:
+    docs = _docs(*_external(), "--set-string", "env.PURSER_QUICKEN_MAX_FILE_BYTES=1000")
+    env = _api_env(docs)
+    assert _upload_limit(env) == 1000
+
+
+@needs_helm
+def test_a_tmp_size_the_chart_cannot_read_is_refused() -> None:
+    result = _render(*_external(), "--set", "tmpSizeLimit=1.5Gi")
+    assert result.returncode != 0
+    assert "tmpSizeLimit" in result.stderr

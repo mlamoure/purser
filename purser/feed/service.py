@@ -15,10 +15,9 @@ import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, clock, crypto, events
+from purser import appsettings, audit, clock, crypto
 from purser import ledger as ledger_service
 from purser.feed import drift, envelope, health, importer, providers, reconcile, simplefin
-from purser.feed.providers import plaid as plaid_provider
 from purser.feed.providers import simplefin as simplefin_provider
 from purser.logging import get_logger
 from purser.models import (
@@ -62,6 +61,10 @@ class FeedError(Exception):
     pass
 
 
+class FeedConflict(FeedError):
+    """The request clashes with the connection's state (HTTP 409)."""
+
+
 def create_connection(
     session: Session,
     *,
@@ -96,29 +99,14 @@ def get_connection(session: Session, connection_id: uuid.UUID) -> Connection:
 
 
 def _fetches_today(session: Session, connection_id: uuid.UUID) -> int:
-    """The syncs the daily limit counts in the last 24 hours: archived
-    fetches, and for a Plaid link also the syncs that failed (#996): a
-    failed Plaid sync archives nothing, yet it called Plaid (``/item/get`` at
-    least) and wrote a ``sync.failed`` event."""
-    from purser.models import Event
-
+    """The fetches archived in the last 24 hours: what the daily limit
+    counts."""
     since = datetime.now(UTC) - timedelta(days=1)
     count: int = session.execute(
         select(func.count())
         .select_from(RawFetch)
         .where(RawFetch.connection_id == connection_id, RawFetch.fetched_at >= since)
     ).scalar_one()
-    connection = session.get(Connection, connection_id)
-    if connection is not None and connection.provider == plaid_provider.NAME:
-        count += session.execute(
-            select(func.count())
-            .select_from(Event)
-            .where(
-                Event.type == "sync.failed",
-                Event.entity_id == connection_id,
-                Event.at >= since,
-            )
-        ).scalar_one()
     return count
 
 
@@ -154,7 +142,8 @@ def _open_pendings_start(session: Session, connection_id: uuid.UUID, today: date
     accounts, but only pendings on accounts whose balance IS the postings sum
     widen the fetch: checking, savings, cash and card, the set the drift check
     compares (#331, decision 74). A brokerage, loan or property account is
-    valued by holdings or valuations, so its pendings move no balance, and some
+    valued by holdings or moved to its reported balance, so its pendings move no
+    balance that the drift check compares, and some
     feeds list every fund purchase as pending forever. One such account would
     keep every sync at the maximal fetch. Its pendings are still re-checked
     whenever the window covers them. Bounded by what ONE live fetch can serve
@@ -175,6 +164,22 @@ def _open_pendings_start(session: Session, connection_id: uuid.UUID, today: date
             Transaction.date >= floor,
         )
     ).scalar_one()
+    # A pending the user has already linked still awaits its own bank
+    # even though the live transfer now carries its balance.
+    accounts = list(
+        session.scalars(
+            select(Account.id).where(
+                Account.connection_id == connection_id, Account.type.in_(drift.ELIGIBLE_TYPES)
+            )
+        )
+    )
+    linked = reconcile.linked_pendings(session, accounts, window_start=floor)
+    if linked:
+        first_receipt = session.scalar(
+            select(func.min(Transaction.date)).where(Transaction.id.in_(linked))
+        )
+        if first_receipt is not None:
+            oldest = min(oldest, first_receipt) if oldest else first_receipt
     if oldest is None:
         return None
     return max(floor, oldest - timedelta(days=reconcile.PENDING_MATCH_WINDOW_DAYS))
@@ -187,140 +192,41 @@ def sync_connection(
     actor_token_id: uuid.UUID | None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Fetch -> archive verbatim -> import. Respects Bridge limits.
-
-    The window starts at the resync overlap behind ``last_fetch_at``, or
-    further back while an older pending on a cash or card account is still
-    open, so every such pending is re-checked against the bank on every sync
-    (#282). Rows dated before the overlap start were fetched only for that
-    reach: every import this sync makes passes it as ``tail_before``, and the
-    importer skips a re-described copy of a row the ledger holds there (#331).
+    """Fetch -> archive verbatim -> import, then the checks every sync runs
+    (drift, feed health, the true-up, the starting balance) and one
+    ``connection.sync`` audit row. Respects the daily limit.
 
     On failure the error status and sync.failed event are flushed but NOT
     committed — callers own the commit (and must commit to persist them).
+    An exception nothing words propagates: the caller rolls back, so nothing
+    of the sync is kept.
     """
     connection = get_connection(session, connection_id)
-    # One daily limit for every provider, checked before the dispatch (#961):
-    # every sync appends a raw_fetches row no code path may trim, and Plaid
-    # rate-limits /item/get per Item. A Plaid sync archives one fetch, so 24
-    # fetches are 24 syncs.
-    if _fetches_today(session, connection.id) >= simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
-        if connection.provider == plaid_provider.NAME:
-            raise FeedError(
-                f"Plaid sync limit reached ({simplefin.BRIDGE_MAX_FETCHES_PER_DAY} syncs/day "
-                "for this link); try later"
-            )
-        raise FeedError("Bridge rate limit reached (24 fetches/day); try later")
-    if connection.provider == plaid_provider.NAME:
-        # Plaid's sync has its own shape: one bundle, no date window (#688).
-        return _sync_plaid(
-            session, connection=connection, actor_token_id=actor_token_id, client=client
-        )
+    # The provider's own sync (#688): it checks the daily limit every
+    # provider shares (every sync appends raw_fetches rows no code path may
+    # trim), fetches, archives and imports.
+    imported = providers.of_connection(connection).sync(session, connection, client=client)
+    return _finish_sync(session, connection, imported, actor_token_id=actor_token_id)
 
-    # The fetch window lives in the Bridge's frame, not the ledger day
-    # (decision 105): imported rows are dated by their epoch's UTC date and the
-    # Bridge counts its 90-day reach back from now, so the window, its gap
-    # splitting and the pending floor use the UTC date. Staleness below is a
-    # ledger-day judgment and takes clock.ledger_today().
-    today = datetime.now(UTC).date()
-    if connection.last_fetch_at is not None:
-        start = (connection.last_fetch_at - timedelta(days=RESYNC_OVERLAP_DAYS)).date()
-    else:
-        start = today - timedelta(days=FIRST_SYNC_DAYS)
-    overlap_start = start  # where this sync would start with no pending to re-check
-    pending_start = _open_pendings_start(session, connection.id, today)
-    if pending_start is not None and pending_start < start:
-        start = pending_start
 
-    if connection.credential_enc is None:
-        raise FeedError("connection has no access URL to sync")
-    provider = providers.of_connection(connection)
-    access_url = provider.credential(connection)
+def _finish_sync(
+    session: Session,
+    connection: Connection,
+    imported: providers.Synced,
+    *,
+    actor_token_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    """What every sync runs after its import, whatever the provider."""
+    from purser import starting_balance
+    from purser.feed import trueup
 
-    def _fetch(window_start: date, window_end: date | None) -> dict[str, Any]:
-        try:
-            return provider.fetch(access_url, start=window_start, end=window_end, client=client)
-        except provider.error as exc:
-            connection.status = "error"
-            events.emit(
-                session,
-                type_="sync.failed",
-                entity_type="connection",
-                entity_id=connection.id,
-                payload={"error": str(exc)},
-            )
-            session.flush()
-            raise FeedError(f"sync failed: {exc}") from exc
-
-    # A range longer than the Bridge's recommended span (a first sync, a
-    # long-idle connection) is paged (#218, #490): the older portion as capped
-    # gap windows imported with window_start=None — a partial slice must never
-    # reconcile live pendings — then the final ≤45-day window normally so
-    # pending transitions land as usual.
-    # The final window has no end-date, so it runs to "now": keep it to at
-    # most BRIDGE_PAGE_DAYS - 1 whole days so it stays inside the span.
-    span = timedelta(days=simplefin.BRIDGE_PAGE_DAYS)
-    gap_windows: list[tuple[date, date]] = []
-    while (today - start).days > simplefin.BRIDGE_PAGE_DAYS - 1:
-        window_end = start + span
-        gap_windows.append((start, window_end))
-        start = window_end - timedelta(days=BACKFILL_WINDOW_OVERLAP_DAYS)
-    if len(gap_windows) > SYNC_GAP_WINDOWS_MAX:
-        uncovered = gap_windows[:-SYNC_GAP_WINDOWS_MAX]
-        gap_windows = gap_windows[-SYNC_GAP_WINDOWS_MAX:]
-        log.warning(
-            "sync.gap_truncated",
-            connection_id=str(connection.id),
-            uncovered_start=uncovered[0][0].isoformat(),
-            uncovered_end=uncovered[-1][1].isoformat(),
-        )
-    gap_stats: dict[str, int] = {}
-    gap_raw_ids: list[str] = []
-    # Rows the sign-change guard saw on every page (#638): the person hears
-    # of them once per sync, summed per account, after the last page.
-    sign_changes: list[dict[str, str]] = []
-    for gap_start, gap_end in gap_windows:
-        if _fetches_today(session, connection.id) >= simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
-            raise FeedError("Bridge rate limit reached (24 fetches/day); try later")
-        gap_payload = _fetch(gap_start, gap_end)
-        gap_raw = _archive_payload(session, connection.id, gap_payload)
-        gap_raw_ids.append(str(gap_raw.id))
-        # A gap window is overlap territory, never widened: tail_before keeps
-        # the importer's re-description check off it (#331).
-        gap_import = importer.import_fetch(
-            session,
-            gap_raw,
-            window_start=None,
-            tail_before=overlap_start,
-            notify_sign_changes=False,
-        )
-        sign_changes.extend(gap_import["sign_changes"])
-        for key, value in gap_import.items():
-            if isinstance(value, int):
-                gap_stats[key] = gap_stats.get(key, 0) + value
-
-    fetched = _fetch(start, None)
-
-    raw = _archive_payload(session, connection.id, fetched)
-    payload = provider.account_set(fetched)  # what every check below reads (#688)
-
-    stats = importer.import_fetch(
-        session, raw, window_start=start, tail_before=overlap_start, notify_sign_changes=False
-    )
+    raw, payload, stats = imported.raw, imported.payload, imported.stats
     redescribed = stats.pop("redescribed")
-    sign_changes.extend(stats.pop("sign_changes"))
+    sign_changes = stats.pop("sign_changes")
     if sign_changes:
         from purser.feed import sign_changes as sign_change_alerts
 
         sign_change_alerts.notify(session, sign_changes)
-    # The sync's counts cover every page it fetched (#490): a first sync is
-    # paged too, so counting only the final page would report its history as
-    # nothing imported. Per-fetch account counts are not summed.
-    for key, value in gap_stats.items():
-        if key in stats and key not in _PER_FETCH_COUNTS:
-            stats[key] += value
-        elif key == "split_backing_attached" and value:
-            stats[key] = value  # reported only when nonzero (#627)
     # Post-import, pre-audit: the check compares against the just-imported
     # ledger, and the audit lookup inside it must still see the PREVIOUS
     # sync's row (its observation block is the consecutive-sync gate memory).
@@ -336,16 +242,17 @@ def sync_connection(
         raw_fetch=raw,
         today=clock.ledger_today(),
         stale_days=appsettings.effective().feed_stale_days,
-        window_start=start,
+        window_start=imported.window_start,
     )
-    gap_repair = _repair_outages(
-        session, connection, feed_health, access_url=access_url, window_start=start, client=client
-    )
+    gap_repair = imported.repair(feed_health) if imported.repair is not None else None
+    # Rows that arrived before an account's horizon (a gap window, an outage
+    # repair, a backdated entry since the last pass), or a basis the drift
+    # check has learned since: the starting balance follows (decision 123),
+    # before the true-up reads a brokerage account's postings (decision 194).
+    reseated = starting_balance.reseat_all(session, connection_id=connection.id)
     # After every import of this sync (gap repair included), so the postings
     # it compares are complete: a feed-holdings brokerage account's cash is
     # put in step with its broker's balance (decision 119). Never raises.
-    from purser.feed import trueup
-
     true_ups = trueup.run_after_sync(
         session,
         connection=connection,
@@ -353,12 +260,6 @@ def sync_connection(
         raw_fetch=raw,
         stale_days=appsettings.effective().feed_stale_days,
     )
-    # Rows that arrived before an account's horizon (a gap window, an outage
-    # repair, a backdated entry since the last pass), or a basis the drift
-    # check has learned since: the starting balance follows (decision 123).
-    from purser import starting_balance
-
-    reseated = starting_balance.reseat_all(session, connection_id=connection.id)
     connection.last_fetch_at = datetime.now(UTC)
     connection.status = "warning" if envelope.needs_attention(payload) else "active"
     issues = [issue.as_dict() for issue in envelope.issues(payload)]
@@ -372,30 +273,12 @@ def sync_connection(
         entity_id=connection.id,
         after={
             "raw_fetch_id": str(raw.id),
-            # The window the live fetch covered: wider than the resync
-            # overlap while an older pending is still open (#282).
-            "window_start": start.isoformat(),
-            # Where the overlap starts: rows before it were reachable only
-            # through the widening, and re-described copies there were
-            # skipped (#331), one entry each in "redescribed".
-            "overlap_start": overlap_start.isoformat(),
+            **imported.audit,
             **stats,
             **({"redescribed": redescribed} if redescribed else {}),
             # Rows the bank re-sent with the opposite sign (#638), each with
             # its account, date, original_id and whether it was skipped.
             **({"sign_changes": sign_changes} if sign_changes else {}),
-            **(
-                {
-                    "gap_windows": len(gap_windows),
-                    "gap_stats": gap_stats,
-                    # The sync's older pages (#490): the map re-import needs
-                    # them, or a first sync's history beyond its final page
-                    # never reaches an account mapped afterwards.
-                    "gap_raw_fetch_ids": gap_raw_ids,
-                }
-                if gap_windows
-                else {}
-            ),
             "errors": envelope.messages(payload),
             "issues": issues,
             **({"api_messages": api_messages} if api_messages else {}),
@@ -412,10 +295,8 @@ def sync_connection(
         **stats,
         "errors": envelope.messages(payload),
         "issues": issues,
+        **imported.result,
     }
-    if gap_windows:
-        result["gap_windows"] = len(gap_windows)
-        result["gap_stats"] = gap_stats
     if gap_repair:
         result["gap_repair"] = gap_repair
     adjusted = [t for t in true_ups if t["status"] == trueup.ADJUSTED]
@@ -424,255 +305,10 @@ def sync_connection(
     return result
 
 
-def _sync_plaid(
-    session: Session,
-    *,
-    connection: Connection,
-    actor_token_id: uuid.UUID | None,
-    client: httpx.Client | None,
-) -> dict[str, Any]:
-    """One Plaid sync (#688 slice 1b, DESIGN §7.7): fetch one bundle
-    (``/item/get`` once, then the holdings; when they do not come, the
-    accounts from ``/accounts/get`` or from what Purser last knew, so they
-    stay listed and go stale), archive it as ONE raw fetch
-    before anything reads it, import it, then the same post-import checks a
-    SimpleFIN sync runs (drift, feed health, the true-up, the starting
-    balance) and the same ``connection.sync`` audit row.
-
-    Holdings and balances are as of now, so there is no window: the import
-    runs with ``window_start=None`` (nothing to reconcile: a Plaid account set
-    carries no rows in slice 1b), there are no gap pages and no outage
-    repair; the daily limit (24 syncs) is checked before the dispatch, as for
-    SimpleFIN (#961). A refusal that is no answer about the Item fails the
-    sync without archiving anything: rejected keys, unsendable keys, a
-    transport failure or an answer Purser cannot read (a body that is no JSON
-    object, a malformed error, a number out of the columns' range, #961) set
-    the status to ``error``; a rate limit (``/item/get`` is limited per Item)
-    backs off to the next sync and leaves the status alone. Either way
-    ``sync.failed`` is emitted, flushed and not committed, as for SimpleFIN.
-    An exception nothing words while the answer is archived, read or
-    imported fails it the same way, with nothing of it kept
-    (``_plaid_import_failed``)."""
-    from purser import starting_balance
-    from purser.feed import plaid, plaid_link, trueup
-
-    if connection.credential_enc is None or connection.status == "disabled":
-        raise FeedError("this Plaid link was removed; it no longer syncs")
-    from purser.models import PlaidItem
-
-    provider = providers.of_connection(connection)
-    credential = provider.credential(connection)
-    item_row = session.get(PlaidItem, connection.id)
-    try:
-        keys = plaid_link.keys()
-        if keys is None:
-            raise plaid.PlaidError(
-                plaid_provider.ITEM_GET,
-                status=None,
-                error_type="PURSER",
-                error_code="NO_PLAID_KEYS",
-            )
-        fetched_at = datetime.now(UTC)
-        bundle = plaid_provider.fetch_bundle(
-            keys,
-            credential,
-            fetched_at=fetched_at,
-            known=list(item_row.accounts or []) if item_row is not None else None,
-            transactions_window=plaid_transactions_window(item_row, fetched_at),
-            client=client,
-        )
-    except plaid.PlaidError as exc:
-        if not exc.rate_limited:
-            connection.status = "error"
-        events.emit(
-            session,
-            type_="sync.failed",
-            entity_type="connection",
-            entity_id=connection.id,
-            payload={
-                "error": str(exc),
-                "provider": plaid_provider.NAME,
-                **({"deferred": "rate_limited"} if exc.rate_limited else {}),
-            },
-        )
-        session.flush()
-        if exc.rate_limited:
-            raise FeedError(
-                f"Plaid asked Purser to slow down; the next sync tries again ({exc})"
-            ) from None
-        if exc.keys_rejected:
-            raise FeedError(f"Plaid refused the keys in Settings; check them ({exc})") from None
-        raise FeedError(f"sync failed: {exc}") from None
-
-    try:
-        # Archived, read and imported as one: an answer Purser cannot import
-        # leaves nothing half-written (the archive included, as for an
-        # answer it cannot read, #961) and fails the sync on the worded path.
-        with session.begin_nested():
-            raw = _archive_payload(session, connection.id, bundle)
-            payload = provider.account_set(bundle)
-            plaid_link.record_item_facts(session, connection, bundle)
-            # No vanished-pending sweep (window_start=None): Plaid's investment
-            # rows are never pending, and each is identified by Plaid's own id.
-            stats = importer.import_fetch(
-                session, raw, window_start=None, notify_sign_changes=False
-            )
-    except Exception as exc:
-        _plaid_import_failed(session, connection, item_row, bundle, fetched_at, exc)
-        raise FeedError(f"sync failed: {PLAID_IMPORT_FAILED}") from None
-    stats.pop("redescribed")
-    stats.pop("sign_changes")
-    drift_obs = drift.check_after_sync(
-        session, connection=connection, payload=payload, raw_fetch=raw
-    )
-    feed_health = health.check_after_sync(
-        session,
-        connection=connection,
-        payload=payload,
-        raw_fetch=raw,
-        today=clock.ledger_today(),
-        stale_days=appsettings.effective().feed_stale_days,
-        window_start=None,
-    )
-    true_ups = trueup.run_after_sync(
-        session,
-        connection=connection,
-        payload=payload,
-        raw_fetch=raw,
-        stale_days=appsettings.effective().feed_stale_days,
-    )
-    reseated = starting_balance.reseat_all(session, connection_id=connection.id)
-    connection.last_fetch_at = datetime.now(UTC)
-    connection.status = "warning" if envelope.needs_attention(payload) else "active"
-    issues = [issue.as_dict() for issue in envelope.issues(payload)]
-    session.flush()
-    audit.record(
-        session,
-        actor_token_id=actor_token_id,
-        action="connection.sync",
-        entity_type="connection",
-        entity_id=connection.id,
-        after={
-            "raw_fetch_id": str(raw.id),
-            "provider": plaid_provider.NAME,
-            "calls": [call["endpoint"] for call in bundle["calls"]],
-            **stats,
-            "errors": envelope.messages(payload),
-            "issues": issues,
-            "protocol_version": envelope.version(payload),
-            "balance_drift": drift_obs,
-            health.BLOCK_KEY: feed_health,
-            **({"balance_true_up": true_ups} if true_ups else {}),
-            **({"starting_balances": reseated} if reseated else {}),
-        },
-    )
-    result: dict[str, Any] = {
-        "raw_fetch_id": raw.id,
-        **stats,
-        "errors": envelope.messages(payload),
-        "issues": issues,
-    }
-    if plaid_link.history_pending(item_row, stats.get("investment_history")):
-        result["history_pending"] = True
-    adjusted = [t for t in true_ups if t["status"] == trueup.ADJUSTED]
-    if adjusted:
-        result["balance_true_ups"] = adjusted
-    return result
-
-
-# What a sync.failed event and the caller hear when a Plaid answer could not
-# be imported: Purser's own words, never the exception's or Plaid's text.
-PLAID_IMPORT_FAILED = (
-    "Purser could not import Plaid's answer; nothing from it was stored and the "
-    "investment history waits before it is asked again (the server log says why)"
-)
-
-
-def _plaid_import_failed(
-    session: Session,
-    connection: Connection,
-    item_row: Any,
-    bundle: dict[str, Any],
-    fetched_at: datetime,
-    exc: Exception,
-) -> None:
-    """The outer net under a Plaid sync's import (L1 of the 2026.12.0
-    review): an exception nothing words, raised while the answer was
-    archived, read or imported (its savepoint is rolled back). The sync
-    fails as a refused answer does: status ``error``, ``sync.failed`` in
-    Purser's words, the history backed off (the same answer would fail the
-    same way on the next sync while Plaid lists it; the holdings come
-    without it meanwhile). Never silent: the exception and its traceback
-    are logged at error level, and a database integrity error (a constraint
-    Purser's own code should never break) under its own message."""
-    from sqlalchemy.exc import IntegrityError
-
-    from purser.feed import plaid_link
-
-    if isinstance(exc, IntegrityError):
-        log.error(
-            "plaid sync refused by a database constraint (a bug in Purser's import)",
-            connection_id=str(connection.id),
-            error_class=type(exc).__name__,
-            exc_info=exc,
-        )
-    else:
-        log.error(
-            "plaid sync could not import the answer",
-            connection_id=str(connection.id),
-            error_class=type(exc).__name__,
-            exc_info=exc,
-        )
-    connection.status = "error"
-    asked_history = any(
-        call.get("endpoint") == plaid_provider.TRANSACTIONS_GET for call in bundle["calls"]
-    )
-    if item_row is not None and asked_history:
-        plaid_link.back_off_history(item_row, fetched_at)
-    events.emit(
-        session,
-        type_="sync.failed",
-        entity_type="connection",
-        entity_id=connection.id,
-        payload={"error": PLAID_IMPORT_FAILED, "provider": plaid_provider.NAME},
-    )
-    session.flush()
-
-
-def plaid_transactions_window(item_row: Any, fetched_at: datetime) -> tuple[date, date] | None:
-    """The window of investment transactions one Plaid sync asks for (#688
-    slice 2): the whole 24 months while ``history_pull_until`` lasts (seven
-    days after linking, or after an account of the Item is mapped) or until
-    a whole answer has ever come, since Plaid may still be gathering the
-    history and says so only by webhook, which a home install cannot
-    receive; afterwards the overlap behind the last whole answer. A polling
-    policy, never a statement that the history is whole. None while backing
-    off after answers that were not whole (``history_retry_after``)."""
-    end = fetched_at.astimezone(UTC).date()
-    whole = end - timedelta(days=plaid_provider.HISTORY_DAYS)
-    if (
-        item_row is not None
-        and item_row.history_retry_after is not None
-        and fetched_at < item_row.history_retry_after
-    ):
-        # The last answers were not whole: back off (no call this sync).
-        return None
-    if (
-        item_row is None
-        or item_row.transactions_through is None
-        or fetched_at < item_row.history_pull_until
-    ):
-        return whole, end
-    since = item_row.transactions_through.astimezone(UTC).date() - timedelta(
-        days=plaid_provider.OVERLAP_DAYS
-    )
-    return max(whole, since), end
-
-
-def _refuse_plaid(connection: Connection, what: str) -> None:
-    if connection.provider == plaid_provider.NAME:
+def _refuse_without_refetch(connection: Connection, what: str) -> None:
+    if not providers.of_connection(connection).supports_refetch:
         raise FeedError(
-            f"a Plaid link has no {what}: its holdings and balances arrive with every sync"
+            f"this connection has no {what}: its holdings and balances arrive with every sync"
         )
 
 
@@ -711,7 +347,7 @@ def _refetch_window(
     the summed import counts."""
     raws: list[RawFetch] = []
     totals: dict[str, Any] = {}
-    provider = providers.of_connection(connection)
+    provider = simplefin_provider.PROVIDER  # the one provider that supports_refetch
     for page_start, page_end in pages(start, end):
         payload = provider.fetch(
             access_url,
@@ -730,91 +366,6 @@ def _refetch_window(
             if isinstance(value, int):
                 totals[key] = totals.get(key, 0) + value
     return raws, totals
-
-
-def _repair_outages(
-    session: Session,
-    connection: Connection,
-    feed_health: dict[str, Any],
-    *,
-    access_url: str,
-    window_start: date,
-    client: httpx.Client | None,
-) -> dict[str, Any] | None:
-    """Re-fetch what an outage left behind (#481): the accounts whose balance
-    date moved forward from before this sync's window (``feed_health``'s
-    ``repairs``, carried from earlier syncs until done). One focused fetch
-    from the earliest owed date, a day early for overlap, to a day into this
-    sync's window, never further back than the Bridge serves. On a full
-    budget or a transport error the repairs stay owed in the block, so the
-    next sync tries again."""
-    owed: dict[str, str] = dict(feed_health.get("repairs") or {})
-    if not owed:
-        return None
-    # The Bridge's reach counts back from now: the UTC frame, like the sync
-    # window (decision 105).
-    today = datetime.now(UTC).date()
-    floor = today - timedelta(days=simplefin.BRIDGE_MAX_RANGE_DAYS - 1)
-    wanted = min(date.fromisoformat(d) for d in owed.values()) - timedelta(days=1)
-    start = max(wanted, floor)
-    end = window_start + timedelta(days=1)
-    external_ids = sorted(owed)
-    paths = sorted(
-        session.execute(
-            select(Account.path).where(
-                Account.connection_id == connection.id, Account.external_id.in_(external_ids)
-            )
-        ).scalars()
-    )
-    report: dict[str, Any] = {
-        "accounts": [str(p) for p in paths],
-        "start": start.isoformat(),
-        "end": end.isoformat(),
-    }
-    if wanted < floor:
-        # Older than the Bridge reaches: those rows need a manual import.
-        report["unreachable_before"] = floor.isoformat()
-    needed = len(pages(start, end))
-    if _fetches_today(session, connection.id) + needed > simplefin.BRIDGE_MAX_FETCHES_PER_DAY:
-        report["deferred"] = "rate_budget"
-        return report
-    provider = providers.of_connection(connection)
-    try:
-        with session.begin_nested():
-            raws, stats = _refetch_window(
-                session,
-                connection,
-                access_url=access_url,
-                start=start,
-                end=end,
-                external_ids=external_ids,
-                client=client,
-            )
-    except provider.error as exc:
-        log.warning("gap repair fetch failed", connection_id=str(connection.id), error=str(exc))
-        report["deferred"] = "fetch_error"
-        return report
-    feed_health["repairs"] = {}
-    report["raw_fetch_id"] = str(raws[-1].id)
-    report["pages"] = len(raws)
-    report.update(
-        {
-            key: stats[key]
-            for key in (
-                "imported",
-                "skipped",
-                "skipped_before_feed_start",
-                "skipped_masked_duplicate",
-                "skipped_redescribed",
-                "sign_changed",
-                "skipped_sign_changed",
-                "linked_trade_cash",
-            )
-        }
-    )
-    if stats.get("split_backing_attached"):
-        report["split_backing_attached"] = stats["split_backing_attached"]
-    return report
 
 
 def refetch_connection(
@@ -836,7 +387,7 @@ def refetch_connection(
     archive first, idempotent import. Never touches ``last_fetch_at``, the
     status or the backfill cursor."""
     connection = get_connection(session, connection_id)
-    _refuse_plaid(connection, "date-range refetch")
+    _refuse_without_refetch(connection, "date-range refetch")
     if connection.credential_enc is None:
         raise FeedError("connection has no access URL to fetch")
     # The user's dates are ledger days: "today" is the household's (#471).
@@ -874,7 +425,7 @@ def refetch_connection(
             f"Bridge rate limit: this range needs {needed} fetch(es) and the day's "
             f"{simplefin.BRIDGE_MAX_FETCHES_PER_DAY} would be exceeded; try later"
         )
-    provider = providers.of_connection(connection)
+    provider = simplefin_provider.PROVIDER  # the one provider that supports_refetch
     access_url = provider.credential(connection)
     try:
         raws, stats = _refetch_window(
@@ -1011,7 +562,7 @@ def backfill_connection(
     SimpleFinError — partial result, cursor kept, status untouched).
     """
     connection = get_connection(session, connection_id)
-    _refuse_plaid(connection, "older history to backfill in this version")
+    _refuse_without_refetch(connection, "older history to backfill in this version")
 
     if connection.backfill_complete:
         return {
@@ -1058,7 +609,7 @@ def backfill_connection(
         )
     n = min(requested, budget)
 
-    provider = providers.of_connection(connection)
+    provider = simplefin_provider.PROVIDER  # the one provider that supports_refetch
     access_url = provider.credential(connection)
     floor = target_date or date.min
 
@@ -1204,6 +755,14 @@ def sync_all_active() -> None:
             except Exception:
                 session.rollback()
                 log.exception("scheduled sync crashed", connection_id=str(connection_id))
+
+        # The matching pass first (#1079, decision 189): a row a schedule or a
+        # hand entry settles takes its category before categorization asks
+        # about it. Its own session; this one reads afresh after it.
+        from purser.matching import run_matching_job
+
+        run_matching_job()
+        session.expire_all()
 
         # Post-sync categorization (DESIGN §11): deterministic memory first,
         # configured model for misses — posted rows included (system actor).
@@ -1387,11 +946,7 @@ def discover_accounts(session: Session, connection_id: uuid.UUID) -> list[dict[s
                 # apart from the name (Plaid, #961); the route keeps it for an
                 # administrator's own browser sign-in. A SimpleFIN account has
                 # none, and its row is unchanged.
-                **(
-                    {"mask": sf_account[plaid_provider.MASK]}
-                    if sf_account.get(plaid_provider.MASK)
-                    else {}
-                ),
+                **({"mask": sf_account[envelope.MASK]} if sf_account.get(envelope.MASK) else {}),
             }
         )
     return discovered
@@ -1489,6 +1044,123 @@ def set_ignored(
     return True
 
 
+def proposed_feed_starts(session: Session, accounts: list[Account]) -> dict[uuid.UUID, date]:
+    """The feed start to propose when a bank account is mapped onto one of
+    ``accounts`` (decision 207): the day after its newest posted row, so a new
+    connection that names the bank account differently cannot bring that
+    history in twice. Every origin counts: a transfer the auto-linker merged
+    is a system row, and a starting balance is dated before every row. A
+    pending is not a boundary: its posted copy must still come in and replace
+    it. An account whose own feed start is already later keeps it, and an
+    account with no posted row gets none. One query for any number of
+    accounts."""
+    if not accounts:
+        return {}
+    rows = session.execute(
+        select(Posting.account_id, func.max(Transaction.date))
+        .join(Transaction, Posting.transaction_id == Transaction.id)
+        .where(
+            Posting.account_id.in_([a.id for a in accounts]),
+            Transaction.status == "posted",
+        )
+        .group_by(Posting.account_id)
+    ).all()
+    own = {a.id: a.feed_start for a in accounts}
+    out: dict[uuid.UUID, date] = {}
+    for account_id, newest in rows:
+        proposed = newest + timedelta(days=1)
+        current = own[account_id]
+        if current is None or proposed > current:
+            out[account_id] = proposed
+    return out
+
+
+def proposed_feed_start(session: Session, account: Account) -> date | None:
+    """``proposed_feed_starts`` for one account."""
+    return proposed_feed_starts(session, [account]).get(account.id)
+
+
+def remove_connection(
+    session: Session,
+    connection: Connection,
+    *,
+    actor_token_id: uuid.UUID | None,
+    reason: str,
+    facts: dict[str, Any],
+) -> list[str]:
+    """Stop a connection for good, keeping everything it brought (#1124,
+    decision 207; Plaid's removal shares it, decision 179): each of its
+    accounts ends its feed holdings period and is unmapped (``account.unmap``
+    with ``reason``), keeping every row and starting balance; the stored
+    credential is cleared and the connection kept as ``disabled``, since
+    ``raw_fetches`` point at it and every reader skips it. One
+    ``connection.remove`` audit row carries ``facts`` and the unmapped
+    accounts. Returns their paths."""
+    from purser.holdings import service as holdings_service
+
+    unmapped = []
+    for account in session.execute(
+        select(Account).where(Account.connection_id == connection.id).order_by(Account.id)
+    ).scalars():
+        holdings_service.end_period_unmapped(session, account, actor_token_id=actor_token_id)
+        before = {"external_id": account.external_id, "connection_id": str(connection.id)}
+        account.external_id = None
+        account.connection_id = None
+        audit.record(
+            session,
+            actor_token_id=actor_token_id,
+            action="account.unmap",
+            entity_type="account",
+            entity_id=account.id,
+            before=before,
+            after={"external_id": None, "connection_id": None, "reason": reason},
+        )
+        unmapped.append(account.path)
+    connection.credential_enc = None
+    connection.status = "disabled"
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="connection.remove",
+        entity_type="connection",
+        entity_id=connection.id,
+        after={**facts, "unmapped_accounts": unmapped},
+    )
+    return unmapped
+
+
+def remove_simplefin_connection(
+    session: Session,
+    *,
+    connection_id: uuid.UUID,
+    confirm: bool,
+    actor_token_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    """Remove a SimpleFIN connection (#1124, decision 207). SimpleFIN has no
+    call that revokes an access, so nothing goes out: the person revokes it
+    at SimpleFIN Bridge if they want to. A Plaid link is removed on its own
+    route, which tells Plaid first."""
+    if not confirm:
+        raise FeedError(
+            "confirm first: removing stops this connection for good; its accounts keep their "
+            "history and become manual until you map them again"
+        )
+    connection = get_connection(session, connection_id)
+    if connection.status == "disabled":
+        raise FeedConflict("that connection is already removed")
+    if connection.provider != simplefin_provider.NAME:
+        raise FeedConflict("remove a Plaid link on the Plaid page, which tells Plaid first")
+    unmapped = remove_connection(
+        session,
+        connection,
+        actor_token_id=actor_token_id,
+        reason="connection_removed",
+        facts={"provider": connection.provider},
+    )
+    return {"connection_id": connection.id, "unmapped_accounts": unmapped}
+
+
 def map_account(
     session: Session,
     *,
@@ -1497,6 +1169,7 @@ def map_account(
     account_id: uuid.UUID | None = None,
     create: dict[str, str] | None = None,
     starting_balance: bool = False,
+    feed_start: date | None = None,
     actor_token_id: uuid.UUID | None,
 ) -> Account:
     """Map a feed account onto a Purser account (existing or new), then re-import
@@ -1506,8 +1179,17 @@ def map_account(
     reported balance once its rows are in. The mapping form asks for it by
     default; the API does only what it is asked. It is skipped, never an
     error, where it does not apply: an account type whose balance is not its
-    postings, or a bank that reported no usable balance."""
+    postings, or a bank that reported no usable balance.
+
+    ``feed_start`` (decision 207): set the account's feed start (decision 40)
+    before the re-import, so rows dated before it never come in. The mapping
+    form and the agent's plan propose ``proposed_feed_start`` for an existing
+    account; the API does only what it is asked."""
     connection = get_connection(session, connection_id)
+    if connection.status == "disabled":
+        # A removed connection never syncs again (decision 207): an account
+        # mapped to it would stop updating with nothing ever saying so.
+        raise FeedConflict("that connection is removed; map the account to a connection that syncs")
     if (account_id is None) == (create is None):
         raise FeedError("provide exactly one of account_id or create")
 
@@ -1605,13 +1287,15 @@ def map_account(
         before=before,
         after={"external_id": external_id, "connection_id": str(connection.id)},
     )
+    if feed_start is not None and feed_start != account.feed_start:
+        ledger_service.update_account(
+            session,
+            account_id=account.id,
+            feed_start=feed_start,
+            feed_start_set=True,
+            actor_token_id=actor_token_id,
+        )
 
-    if connection.provider == plaid_provider.NAME:
-        # The account's investment history may lie beyond the latest fetch's
-        # window: the next week's syncs ask for the whole of it (#688).
-        from purser.feed import plaid_link
-
-        plaid_link.extend_history_pull(session, connection.id)
     # The latest sync's every page (#490), oldest first: its older pages are
     # gap windows (no pending reconciliation), its final page as before.
     for gap_raw in latest_sync_gap_fetches(session, connection.id):

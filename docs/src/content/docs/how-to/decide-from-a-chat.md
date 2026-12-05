@@ -43,13 +43,17 @@ only when they hold something (`groups` in the answer):
 | `late_bills` | Late bills | `problem` | expected transactions past their date with no bank transaction yet (and none proposed for them) |
 | `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
 | `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
-| `payment_variations` | Payment variations | `decide` | suggestion kinds `match` (a bank transaction the matcher thinks paid a scheduled one), then `price_change` (a fixed bill whose charges agree on a new amount) |
-| `possible_transfers` | Possible transfers | `decide` | suggestion kind `transfer_pair`: two bank transactions that may be one transfer |
+| `bank_connections` | Bank connections | `problem` | a bank login that needs the person: for SimpleFIN, they sign in again at SimpleFIN Bridge; code `con.access` (with `institution` null) means the Bridge refused Purser's own access, which they renew there. Each item carries `institution`, `provider`, the issue's `code` and a `url` to the Needs attention page; no tool signs in for them |
+| `rules_to_closed_accounts` | Rules to closed accounts | `problem` | an active rule whose target account is closed, so it files nothing. Each item carries the rule's condition (`rule`), the `account` and a `message` to show; no actions: the person reopens the account or changes the rule |
+| `payment_variations` | Payment variations | `decide` | suggestion kind `match` (a bank transaction the matcher thinks paid a scheduled one; `draft.reason` `price_changed` when only its amount differs) |
+| `possible_transfers` | Possible transfers | `decide` | suggestion kinds `transfer_pair` (two bank transactions that may be one transfer) and `split_backing` (a bank transaction, or one day's rows from one sync, that may settle a split entry: an account line of a split still waiting for that account's bank row; accepting merges them) |
+| `split_entries` | Split entries to merge | `decide` | one item per account: the split entries waiting for the account's bank row (`entries`) and the rows that could settle them (`bank_rows`), side by side and never paired. Actions **Merge** (`merge_split_entries`; the person picks the entries and rows) and, for an entry waiting more than 21 days, **Keep** (`keep_split_entries`) |
 | `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
 | `agent_proposals` | Agent proposals | `decide` | transactions an agent proposed, pending in their account's register (accounts and counts, no items) |
 | `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
 | `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `transfer_link` (a rule to link transfers like one you confirmed), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
-| `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own in the last 7 days |
+| `uncategorized_other` | Other uncategorized transactions | `recommended` | transactions with no category that need no review, such as imported history: `count` 1, and one item with `rows`, `oldest_date`, `newest_date` and `q` (the `search_transactions` query that lists them); actions **Snooze 30d** and **Don't show this again** (`dismiss_recommendation`) |
+| `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own, and the bank rows merged on their own with the split entry they settle (`kind` `split_backing`), in the last 7 days |
 
 A suggestion kind newer than this table is a type of its own: its `key` is
 the kind, its title the kind in words, its level `decide` (so it counts), and
@@ -131,7 +135,8 @@ the rest, `{tool, arguments}`:
   `account_count` when there are more.
 - **Agent proposals** lists no items: its `accounts` link each account's
   register filtered to the pending rows. **Confirmed automatically** lists
-  what was confirmed, with `variance`, and has nothing to decide.
+  what was confirmed (a schedule's with its `variance`) and has nothing to
+  decide.
 
 An abridged answer with `limit: 1` (two of its eight types shown):
 
@@ -164,8 +169,8 @@ An abridged answer with `limit: 1` (two of its eight types shown):
           ]
         }
       ],
-      "kinds": {"match": 1, "price_change": 1},
-      "more": {"tool": "list_suggestions", "arguments": {"kind": "price_change", "sort": "oldest", "offset": 0}}
+      "kinds": {"match": 2},
+      "more": {"tool": "list_suggestions", "arguments": {"kind": "match", "sort": "oldest", "offset": 1}}
     },
     {
       "key": "uncategorized",

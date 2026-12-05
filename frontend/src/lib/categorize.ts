@@ -15,8 +15,8 @@ export type AskResult = components["schemas"]["AskResult"];
 export const CATEGORIZE_STATUS_KEY = ["categorize-status"] as const;
 
 /** GET /categorize/status (read scope, so every signed-in person can ask it):
- * one key, shared by the settings card and by the pages that offer "Ask AI"
- * only when a provider is configured. */
+ * one key, shared by the settings card and by the pages that offer to send
+ * rows to the AI for categorization only when a provider is configured. */
 export const categorizeStatusQuery = queryOptions({
   queryKey: CATEGORIZE_STATUS_KEY,
   queryFn: async (): Promise<CategorizeStatus> => {

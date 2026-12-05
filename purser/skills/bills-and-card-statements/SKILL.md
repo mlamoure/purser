@@ -26,7 +26,10 @@ Purser never parses email server-side. Read the email yourself and call:
 
 - `create_schedule` for a bill that recurs: it takes `payee` (who is paid) and
   an optional `memo`. Its `name` is derived from them, so rename a bill by
-  editing its payee or memo (`update_schedule`).
+  editing its payee or memo (`update_schedule`). A bill with a last payment
+  takes `ends_on` (a date, inclusive); one that happens once on a known day
+  takes `once=true` and `dtstart` instead of `rrule`. Never write `UNTIL` or
+  `COUNT` into the rule yourself.
 - `create_transaction` with `status="expected"` for a one-off bill you expect
   to see at the bank.
 
@@ -36,32 +39,32 @@ suggestion card for the human to decide.
 
 ## A bill that varies on purpose
 
-Utilities, paychecks, interest and card payments differ a little every time,
-so each match waits for review. When the user says "always accept X" or
-"accept it within 5%", call:
+Utilities, paychecks, interest and card payments differ a little every time.
+A schedule matches only the exact amount by default, so each such match waits
+for review. When the user says "always accept X" or "accept it within 5%",
+call:
 
-- `update_schedule(schedule_id, auto_confirm="within", auto_confirm_percent="5")`
-- or `auto_confirm_amount="10.00"` for an amount tolerance, or
-  `auto_confirm="any"` for any amount;
-- `auto_confirm_days` (0 to 5, default 3) is how far the date may move.
+- `update_schedule(schedule_id, amount_match="within", within_percent="5")`
+- or `within_amount="10.00"` for an amount tolerance, or
+  `amount_match="any"` for any amount;
+- `match_days` (0 to 5, default 3) is how far the date may move.
 
-It confirms the schedule's matching bank rows from then on, and the waiting
-ones at once (`auto_confirmed` counts them). A bank row whose payee differs, or
-one with an equally likely rival, still waits for review. Set a rule only when
-the user asks; `auto_confirm="ask"` turns it off.
+A bank row inside the tolerance is then a certain match: it is confirmed on its
+own, and the waiting ones at once (`auto_confirmed` counts them), unless the
+household's matching option is Recommend (then every match waits). A bank row
+whose payee differs, or one with an equally likely rival, still waits. Set a
+tolerance only when the user asks; `amount_match="exact"` goes back.
 
 ## A fixed bill at a new price
 
-A schedule with a fixed amount (a subscription, say) is matched whatever its
-bank row's amount. When its latest charges agree on a new price ("15.99 to
-17.99"), a `kind='price_change'` suggestion appears
-(`list_suggestions(kind="price_change")`). Tell the user;
-`decide_suggestion(suggestion_id, decision="accept")` sets the schedule's
-amount to the new price, and `decision="reject"` dismisses that price.
-`update_schedule(schedule_id, on_price_change="ask")` (or `"ignore"`, or
-`"alert"`, the default) changes what a new price does for that schedule, only
-when the user asks. A bill whose amount really varies should be `estimated`
-instead (`amount_type`).
+A schedule with a fixed amount (a subscription, say) matches on its own only
+at that amount (`amount_match="exact"`, its default). A charge at another
+amount waits as a `kind='match'` suggestion with `draft.reason` =
+`price_changed`. Tell the user; when they confirm it,
+`decide_suggestion(suggestion_id, decision="accept")` settles the bill, and
+if the price really changed, `update_schedule(schedule_id, amount=...)` makes
+the new amount the schedule's. A bill whose amount really varies should be
+`estimated` instead (`amount_type`), which matches any amount by default.
 
 ## A card statement email
 

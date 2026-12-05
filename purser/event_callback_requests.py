@@ -18,7 +18,7 @@ has read a poisoned memo could otherwise subscribe a receiver elsewhere and
 get a standing feed of amounts, dates and account paths nobody approved.
 
 Bounds, since any ``read`` token reaches this: at most ``MAX_PER_TOKEN`` rows
-per token (more are refused unrecorded), only an ASCII https origin of
+per token, waiting or dismissed (more are refused unrecorded), only an ASCII https origin of
 ordinary length is kept (a lookalike name must not be put in front of a
 person to approve), a row nobody asked for again in ``LAPSE`` is deleted, and
 a dismissed origin stays dismissed however often it is asked for.
@@ -68,12 +68,13 @@ class Noted:
 def recordable(origin: str) -> bool:
     """Whether an origin may be put in front of a person to approve: plain
     ASCII (an internationalized name arrives as ``xn--`` from a real client;
-    raw Unicode can imitate another name), printable, and of ordinary length."""
+    raw Unicode can imitate another name), printable, of ordinary length, and
+    no wildcard, which the allowlist refuses (#871)."""
     return (
         0 < len(origin) <= MAX_ORIGIN_LENGTH
         and origin.isascii()
         and origin.isprintable()
-        and " " not in origin
+        and not any(c in origin for c in " *?")
     )
 
 
@@ -166,8 +167,8 @@ def refusal(noted: Noted) -> dict[str, Any]:
         "approval": "not_recorded",
         "hint": "An admin adds the origin under Settings > Agents & API > Events (event "
         "callback origins) or in PURSER_EVENT_CALLBACK_ORIGINS. This request was not "
-        f"recorded for approval: a token may have at most {MAX_PER_TOKEN} receivers waiting, "
-        "and only a plain https origin is recorded.",
+        f"recorded for approval: a token may have at most {MAX_PER_TOKEN} receivers waiting or "
+        "dismissed, and only a plain https origin is recorded.",
     }
 
 
@@ -223,7 +224,9 @@ def approve(
     """Allow the requested origin: add it to the allowlist (a runtime
     override over whatever is in effect, the environment's list included) and
     delete every request for it, whichever token asked. ``None`` when there is
-    no such request. Commits, then drops the settings cache."""
+    no such request; ``ValueError`` (nothing changed) when the allowlist
+    refuses the origin, a wildcard kept before such requests were refused
+    (#871). Commits, then drops the settings cache."""
     row = session.execute(
         select(EventCallbackRequest).where(EventCallbackRequest.id == request_id).with_for_update()
     ).scalar_one_or_none()

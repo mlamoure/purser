@@ -382,9 +382,8 @@ def _recurring_price_changed(session: Session, event: Event) -> dict[str, Any]:
         "old_estimate": p.get("old_estimate"),
         "new_estimate": p.get("new_estimate"),
         "delta": p.get("delta"),
-        # A fixed amount's new price (#715) carries its price_change card.
+        # A fixed amount updated to a new price (decision 197).
         "fixed": p.get("fixed") is True,
-        "suggestion_id": p.get("suggestion_id"),
     }
 
 
@@ -646,9 +645,10 @@ CATALOG: tuple[EventType, ...] = (
     ),
     EventType(
         name="recurring.price_changed",
-        description="A recurring charge posted at a new amount: an estimated schedule's "
-        "estimate moved (match_id names the match), or a fixed amount's latest charges agree "
-        "on a new price (fixed true; suggestion_id names the price_change card to decide).",
+        description="A recurring charge's amount changed: an estimated schedule's estimate "
+        "moved (match_id names the match), or a fixed schedule's amount was updated to a new "
+        "price, by a person, an agent or an accepted offer after a changed charge (fixed "
+        "true, match_id null).",
         properties={
             "schedule_id": UUID_S,
             "match_id": UUID_N,
@@ -658,7 +658,6 @@ CATALOG: tuple[EventType, ...] = (
             "new_estimate": DEC_S,
             "delta": DEC_S,
             "fixed": {"type": "boolean"},
-            "suggestion_id": UUID_N,
         },
         required=(
             "schedule_id",

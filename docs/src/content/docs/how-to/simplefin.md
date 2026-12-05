@@ -25,6 +25,10 @@ one-time secrets — paste them only into Purser, never into a chat. Purser
 exchanges the token once for an encrypted access URL (stored encrypted at rest;
 it never appears in logs) and discovers the accounts the connection exposes.
 
+**Settings -> Connections** and the wizard's bank step list the bank-data
+providers: SimpleFIN, the one you can connect, and Plaid, shown as **Coming
+soon** with nothing to click.
+
 ## Map feed accounts to ledger accounts
 
 Discovered feed accounts are not ledger accounts until you map them. The setup
@@ -33,7 +37,13 @@ later shows as **not in Purser yet**, first under its bank, in **Settings -> Con
 Select **Map** beside it (admins only) and either create a new Purser account
 (name, type and ledger path; cards and loans default under `liabilities.`) or
 pick an existing open account in the same currency. Picking an account that
-another feed account already feeds moves the feed onto the new one. The
+another feed account already feeds moves the feed onto the new one. An
+existing account that already holds transactions gets **Import transactions
+from**, set to the day after its last posted transaction: a new connection can
+name the bank account differently, so its copy of that history would otherwise
+come in a second time. Move the date earlier only if you know the history is
+missing; an earlier date can bring rows in twice. If the account already has
+its own start date (`feed_start`, below), the later of the two is proposed. The
 already-fetched transactions import as soon as you map. **Start from the
 bank's balance** (ticked for a new account) then adds one starting entry so
 the account matches the balance the bank reports:
@@ -194,10 +204,22 @@ code and, where it applies, the bank login or account it concerns:
 | `act.failed`, `act.missingdata` | One account's data could not be fetched completely | Usually clears on a later sync |
 | `gen.auth` | SimpleFIN rejected Purser's access | Reconnect with a new setup token |
 | `gen.api` | A note for developers, such as a request window longer than the Bridge recommends | Nothing |
+| `con.access` | Purser's own: SimpleFIN Bridge refused Purser's access (HTTP 401, 402 or 403), so every sync fails; its Needs attention item has no institution | Renew Purser's access at SimpleFIN Bridge |
+
+If SimpleFIN Bridge refuses Purser's own access (you revoked it at the Bridge,
+or the Bridge subscription lapsed), every sync fails until you renew Purser's
+access at SimpleFIN Bridge. **Needs attention -> Bank connections**,
+`feed_status`, the Connections page and the digest's `feed` section say so,
+and the warning clears by itself at the next sync that completes. No
+`feed.auth_required` event fires for it; a webhook subscriber sees each
+failed sync's `sync.failed` with `access_refused`. If the access was revoked
+for good, connect again with a new setup token, map its accounts onto the
+same Purser accounts, then [remove the old connection](#remove-a-connection).
 
 A sync whose fetch carries a `con.*` or `act.*` error, or `gen.auth`, sets the
 connection's status to `warning`; the next clean fetch sets it back to
-`active`. `GET /connections` lists the latest fetch's errors as `last_issues`
+`active`. A refusal of Purser's access (`con.access`) is no fetch at all: it
+leaves the status at `error` until a sync completes. `GET /connections` lists the latest fetch's errors as `last_issues`
 (`code`, `msg`, `conn_id`, `account_id`) beside the plain messages in
 `last_errors`, and a sync result carries the same `issues`. A server that still
 answers in version 1 sends messages without codes; they read as code `gen.`,
@@ -325,14 +347,35 @@ cash or credit card account against the bank, not only the last week's: the
 fetch reaches back to the oldest such pending (and a week before it), up to
 44 days (one request within the Bridge's recommended 45 days). Pendings on brokerage, loan and property (asset) accounts
 never stretch the fetch: some investment feeds list every purchase as pending
-indefinitely, and those accounts are valued by holdings, valuations or the
+indefinitely, and those accounts are valued by holdings or moved to the
 reported balance anyway.
 They are still settled whenever the fetch covers their dates.
 
 - When the bank posts it, the posted row replaces the pending, whether it
-  arrives with a new description or date or with the very same ones.
+  arrives with a new description or date or with the very same ones. The
+  posted row keeps a category you or the AI gave the pending, ahead of your
+  rules and payee memory. To keep the category a rule or payee memory suggested,
+  open the pending row’s **More actions** menu and choose **Confirm category**.
+  Editing the description leaves the suggestion open. A
+  pending matched to a bill or to an entry you typed in is settled through
+  that match instead.
+- If you set a pending withdrawal or deposit to **Transfer** and choose the
+  other account, an unambiguous posting for the same amount keeps that
+  transfer. The bank's posted date and description appear in the register,
+  and each account counts its side once. When the posted amount differs, several
+  rows fit, or the posted row already has your category or a match, ask your
+  agent for **what’s new**. A pending transfer needing review names its former
+  destination. Check that account and the posted bank row before assigning the
+  transfer. If another bank row already backs the transfer, Purser keeps it and
+  imports the new bank rows. Both can count in the register until you decide.
+  **What's new** gives the bank account and the retained transfer ID. Compare
+  the rows with your statements. To undo the link, reopen a closed account
+  from its register if needed, then choose **Unlink transfer** on the transfer’s
+  register row. This restores the original bank rows for you to reconcile.
+  A transfer you entered yourself can also receive its bank row.
 - When a pending disappears, Purser first looks for its posted row: same
-  account, same amount, dated within 7 days either way.
+  account, same amount, dated within 7 days either way. A posted row for
+  another amount (a tip added) is a new row, categorized as any new row is.
 - A pending the bank dropped with no posted row is voided and emits a
   `pending.vanished` event. The `whats_new` digest counts these and lists the
   ones above its materiality threshold. A dropped refund is worth chasing.
@@ -378,6 +421,32 @@ meets manually imported rows; identical rows still dedup by content hash. You
 can scope a backfill to specific accounts so onboarding one need not re-fetch
 the rest.
 
+## Remove a connection
+
+An admin removes a connection under **Settings -> Connections -> Maintenance
+and schedule -> Remove this SimpleFIN connection** (or `POST
+/connections/{id}/remove` with `{"confirm": true}`, admin scope). It stops
+syncing for good. Its accounts keep every transaction and starting balance and
+become manual until you map them to another connection; the answer lists them.
+Purser forgets the stored access but cannot revoke it: SimpleFIN Bridge has no
+call for that, so revoke the access there if you want it stopped. A removed
+connection leaves the inventory, `feed_status`, Needs attention and the
+digest at once; **Settings -> Connections** keeps its card, marked removed,
+with nothing left to map or sync. A Plaid link is removed on the Plaid card
+instead, which tells Plaid first. If a sync was fetching at the moment you
+removed the connection, its card can come back with a warning: select
+**Remove** again.
+
+When you map the accounts again onto a new connection, Purser proposes
+importing from the day after each account's last posted transaction (above).
+Under a new connection the bank's account ids may differ, and a row's identity
+includes that id, so a date you move earlier can bring rows in twice. A
+pending transaction the old connection left open is replaced by its posted
+copy when the bank posts it on or after that date. If the bank dates the
+posted copy earlier, the copy is skipped and the pending stays pending
+(Purser never voids as vanished a pending dated before an account's start
+date): void it or match it by hand.
+
 ## Scope an account with feed_start
 
 `accounts.feed_start` is a per-account date: the importer skips feed rows dated
@@ -386,8 +455,14 @@ to partition an account's history cleanly — manual import owns everything befo
 the boundary, the feed owns everything on or after it. It is import-time only:
 setting it never deletes rows already in the ledger, and skips are counted as
 `skipped_before_feed_start`. Set it via `PATCH /accounts/{id}` (an explicit null
-clears it). The typical rollout is to set it at the manual/feed boundary when
-you first map the account.
+clears it), or with the mapping (`feed_start` on `POST /connections/{id}/map`
+and on a `map_accounts` line, which a write token may send; a line onto an
+existing account that already has rows takes the later of its own
+`feed_start` and the day after its last posted row unless it gives a date).
+A pending dated before an account's `feed_start` is never voided as vanished
+(it is not the feed's), though a posted copy the feed brings still replaces
+it. The typical rollout is to set it at
+the manual/feed boundary when you first map the account.
 
 ## Fix a sign-inverted feed with feed_invert
 
@@ -466,19 +541,18 @@ exactly what rows imported with the wrong sign would leave, the adjustment
 still posts, and its `account.balance_adjusted` event names those rows in
 `suspect_sign`, which `whats_new` lists as `suspect_true_ups`.
 
-## Loan balances come from valuations
+## Loan balances follow the lender
 
 A loan or mortgage feed often reports a balance but few or no transactions.
-Purser records each reported balance for a `loan` account as a
-row in that account's **valuations** series, and every balance surface — the
-accounts list, the account page headline, `GET /accounts/{id}/balance`, and
-the agent tools — reports the latest valuation as the account's balance
-(`balance_method: "valuation"`, with `balance_as_of` naming the valuation
-date). When the feed does deliver transactions they stay visible in the
-register as ordinary postings history, and the postings sum rides along as
-`postings_balance`. An account with no valuation yet falls back to the
-postings sum. Net worth uses the same rule, so the account page and
-`net_worth` always agree.
+A `loan` account is a ledger like any other: its balance is its register.
+After a sync, a mapped loan's balance is the lender's figure, as an asset's is
+its bank's: when the lender's figure differs from the register on the sync's
+day, Purser posts the difference as one row labelled "Balance the lender
+reported" (origin `import`). Rows the feed delivers import as usual and the row
+covers whatever they leave out. An entry you make on the loan is kept, but the
+row of the next sync on or after the entry's date brings the balance back to the
+lender's figure (an entry dated in the future counts until then). A loan is never part
+of the balance-drift check. See [Loans](../../explanation/balances/#loans).
 
 An account mapped as `property` is a ledger instead: when its reported
 balance differs from its balance on the sync's day, Purser posts a value
@@ -495,14 +569,14 @@ value of the latest holdings snapshot at or before the date you asked about
 (`balance_method: "postings+holdings"`, with `balance_as_of` naming the
 snapshot date). The cash-only figure rides along as `postings_balance`.
 
-The difference from a loan is that a valuation *replaces* the postings sum
-while a market value *adds* to it — a brokerage account's cash is real money
-the feed already told you about, so dropping it would understate the account.
+A market value *adds* to the postings sum: a brokerage account's cash is real
+money the feed already told you about, so dropping it would understate the
+account.
 
 An account with no snapshot yet reports the postings sum alone, and a closed
 account keeps its postings answer so a stale snapshot cannot resurrect it.
 Net worth uses the same rule, so the account page and `net_worth` agree here
-too. See [Balances](../../explanation/balances/) for all three methods and the two
+too. See [Balances](../../explanation/balances/) for both methods and the two
 bases they are applied to.
 
 ### When the feed sends no holdings

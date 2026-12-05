@@ -129,13 +129,14 @@ feed, and it never fires on data it cannot trust:
   the next day's first sync;
 - the account is closed, its holdings are entered in Purser, or the switch is
   off;
-- a bank row on the account waits in Needs attention as the possible other
-  side of a split's line (a `split_backing` card): attaching it changes the
-  account's cash, so that row's amount is held back until you answer, while
-  any other difference is still adjusted (when nothing else is left the sync
-  records `split_card_open`). Attach it and the account is in step; say
-  **Not this one** and the next sync adjusts its amount once (see
-  [Split a transaction](../../how-to/split-transactions/#when-the-other-accounts-row-arrives));
+- a paycheck's split line to the account is still waiting for the
+  account's own row (a split entry): it counts in the account's cash now and
+  the broker shows the money only once its row arrives, so the waiting
+  entries' amount is held back, while any other difference is still adjusted
+  (when nothing else is left the sync records `split_entries_waiting`). When
+  the row settles the entry the account is in step; **Keep** an entry whose
+  row will never come and the next sync adjusts it (see
+  [Split a transaction](../../how-to/split-transactions/#settle-an-account-line));
 - the same sync already adjusted the account.
 
 Each adjustment is audited (`account.balance_true_up`), emits an

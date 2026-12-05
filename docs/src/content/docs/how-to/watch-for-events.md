@@ -1,6 +1,6 @@
 ---
 title: Have your agent watch for events
-description: Let your agent hear when a bill is late, a budget line goes over or a bank login needs you, by polling or by signed webhooks to your agent gateway, without anyone at the keyboard.
+description: Let your agent hear when a bill is late, a budget line goes over or a bank login needs you, by polling or by an event subscription delivered to your agent gateway, without anyone at the keyboard.
 ---
 
 Purser never notifies you itself: your agent does. Through the MCP Events
@@ -10,16 +10,18 @@ extension, an agent runtime subscribes to the things you ask it to watch
 event as it happens. The runtime can then start a turn with nobody at the
 keyboard.
 
-There are two ways to receive events. **Polling** works out of the box.
-**Webhooks** need one setting from an admin first.
+There are two ways for an agent to receive events. **Polling** works out of
+the box. An **event subscription**, where Purser sends each event to the
+agent's gateway, needs you to allow the gateway's address first.
 
-This page is about agents subscribing for themselves. To have Purser post
-events to a place you choose, without an agent asking (your OpenClaw gateway,
-or a receiver you run), add an admin webhook instead: see
-[Send events to OpenClaw](../openclaw-webhooks/). An admin webhook can
-filter by account, category, amount, money in or out and words in the payee
-or description, carries the payee and the bank's description, and skips the
-corrections an edit writes unless asked for them.
+This page is about agents subscribing for themselves: the **Event
+subscriptions** card on **Settings -> Agents & API -> Events**. To have
+Purser post events to a place you choose, without an agent asking (your
+OpenClaw gateway, or a receiver you run), add a webhook under **Webhooks** on
+the same tab instead: see [Send events to OpenClaw](../openclaw-webhooks/). A
+webhook can filter by account, category, amount, money in or out and words in
+the payee or description, carries the payee and the bank's description, and
+skips the corrections an edit writes unless asked for them.
 
 ## What you can watch
 
@@ -60,13 +62,13 @@ poll, and Purser answers with what happened since, plus a suggested wait
 that was off for a while just polls again with its cursor and catches up
 (at most 30 days back, or less if it asks with `maxAgeMs`).
 
-## Webhooks to your agent gateway
+## Delivery to your agent gateway
 
-With webhooks, Purser POSTs each event to an address your agent platform
-gives it, signed so the platform knows it came from this subscription. This
-suits a runtime that cannot keep polling.
+With an event subscription, Purser POSTs each event to an address your agent
+platform gives it, signed so the platform knows it came from this
+subscription. This suits a runtime that cannot keep polling.
 
-Purser sends event webhooks only to addresses you allowed, and the list
+Purser sends an agent's events only to addresses you allowed, and the list
 starts empty. You do not have to find or type the address: your agent asks
 for it and you allow it.
 
@@ -106,18 +108,19 @@ one that also serves its admin pages or another API.
   gets names the request's id. An agent with a `read` or `write` token cannot
   allow its own request.
 
-A request you neither allow nor dismiss lapses 30 days after the agent last
-asked. A token can have at most five addresses waiting, and Purser records
-only a plain `https` address: one written with look-alike characters is
-refused without being shown to you.
+A request you allow leaves the list. One you dismiss, or neither allow nor
+dismiss, lapses 30 days after the agent last asked. A token can have at most
+five addresses waiting or dismissed at a time, and Purser records only a
+plain `https` address: one written with look-alike characters, or with a
+wildcard (`*`), is refused without being shown to you.
 
-Webhooks need HTTPS with a certificate the Purser server trusts. Purser
-never follows a redirect.
+The gateway's address needs HTTPS with a certificate the Purser server
+trusts. Purser never follows a redirect.
 
 ## See and end subscriptions
 
-**Settings -> Agents & API -> Events** lists each webhook
-subscription: the event and its filters, the token that made it, where it
+**Settings -> Agents & API -> Events** lists each agent's subscription under
+**Event subscriptions**: the event and its filters, the token that made it, where it
 delivers, when it must be renewed by and how delivery is going. **End**
 stops it at once and tells the gateway.
 
@@ -144,7 +147,7 @@ its token.
 
 ## When events arrive
 
-Webhooks go out every two minutes. Events from the daily checks arrive
+Subscriptions are delivered every two minutes. Events from the daily checks arrive
 after those checks run: the forecast at 07:15 UTC, stale assets at 07:20,
 budgets at 07:25. Feed events follow each bank sync, and `bill.late` is
 checked with each delivery run. A gateway that is down gets each event

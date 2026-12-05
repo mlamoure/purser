@@ -337,6 +337,10 @@ has a command that finds the address and the names and writes the three lines.
 with the address agents connect to, and warns when you have the web UI open at
 an address agents cannot use.
 
+To go back to this machine only, remove the `PURSER_BIND_ADDRESS`,
+`PURSER_PUBLIC_URL` and `PURSER_ALLOWED_HOSTS` lines from `.env`, then run
+`docker compose up -d`.
+
 ### Beyond your home network
 
 Purser is not designed to face the internet by itself, and that setup is not
@@ -413,7 +417,8 @@ Both containers have health checks, and `docker compose ps` shows their state:
   process is serving and the database answers, nothing more. It also says
   which build answers: `version`, `commit` and `built_at` (the commit the
   image was built from and when; `unknown` for an image built without them)
-  and `schema_revision` (the database's migration). Compare `commit` with the
+  and `schema_revision` (the database's migration), and `inert` (whether it
+  was started with `PURSER_INERT`). Compare `commit` with the
   image you meant to deploy, or run `docker compose exec purser purser
   --version`.
 - `postgres` runs `pg_isready` every 10 seconds.

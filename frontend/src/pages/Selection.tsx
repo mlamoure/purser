@@ -14,6 +14,7 @@ import {
 import { formatMoney, moneySign } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import type { PathName } from "../lib/names";
+import { Hint } from "../components/Tooltip";
 import { Button, Card, ErrorText, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "../components/PageHeader";
 import { QueryState } from "../components/QueryState";
@@ -24,8 +25,9 @@ const byPath: PathName = (path) => path || "—";
 /** The rows an agent showed you with MCP `present` (#437): the link carries
  * only transaction ids and a note, and the details load here, in your
  * signed-in session, without passing through the agent's model. With an AI
- * provider set up, "Ask AI to categorize" asks Purser's own model about the
- * whole selection (#776). */
+ * provider set up, "Send to AI for categorization" asks Purser's own model
+ * about the whole selection, whether or not its rows have a category (#776,
+ * #1046). */
 export default function Selection() {
   const [params, setParams] = useSearchParams();
   const ids = params.getAll("id");
@@ -48,7 +50,8 @@ export default function Selection() {
       return data;
     },
   });
-  // "Ask AI to categorize" is offered only when a provider is configured.
+  // "Send to AI for categorization" is offered only when a provider is
+  // configured.
   const aiStatus = useQuery(categorizeStatusQuery);
 
   const ask = useMutation({
@@ -85,17 +88,14 @@ export default function Selection() {
         )}
         {aiStatus.data?.configured && ids.length > 0 && (
           <div className="mb-4 space-y-1">
-            <Button
-              variant="outline"
-              disabled={ask.isPending || !rows.data}
-              title="Ask the AI model you set up to categorize these transactions, whether or not they have a category. The payee, description and amount of each are sent to it."
-              onClick={() => ask.mutate()}
-            >
-              {ask.isPending ? "Asking…" : "Ask AI to categorize"}
-            </Button>
+            <Hint text="Send these transactions to the AI model you set up to choose their categories, whether or not they have one. The payee, description and amount of each are sent to it.">
+              <Button variant="outline" disabled={ask.isPending || !rows.data} onClick={() => ask.mutate()}>
+                {ask.isPending ? "Sending…" : "Send to AI for categorization"}
+              </Button>
+            </Hint>
             {ids.length > ASK_MAX && (
               <p className="text-xs text-muted-foreground">
-                The AI is asked about the first {ASK_MAX} of these {ids.length} transactions.
+                The first {ASK_MAX} of these {ids.length} transactions are sent to the AI.
               </p>
             )}
             {answers && (

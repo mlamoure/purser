@@ -39,9 +39,13 @@ transaction**, as in Quicken: the bank's leg keeps its exact amount, and each
 line is a category or another account (`[assets.retirement]`) whose amounts
 add up to it. A category line books its share to the category; an account
 line books it as a leg on that account. The row still sums to zero, and it is
-never a transfer, whatever its legs look like. An account line can be backed
-by that account's own downloaded row, which merges into the split so the
-money is counted once. The flat view shows a split with no single
+never a transfer, whatever its legs look like. An account line is a **split
+entry**: it counts on that account at once, until the account's own
+downloaded row settles it. Then the row is the record there, on the bank's
+date, and the line's leg moves to a system clearing account that holds the
+money only between the two dates (net worth counts it, so history never
+dips), so the money is counted once. One row may settle several lines (a
+paycheck and a bonus check paid the same day) when you merge them. The flat view shows a split with no single
 `category_path`, a `split_lines` count and `split_account_path`; the detail
 lists its lines. See [Split a transaction](../../how-to/split-transactions/).
 

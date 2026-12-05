@@ -406,7 +406,15 @@ class TestMergedOriginals:
         self._assert_skipped(harness, migrated_engine, sync, transfer)
         assert _balance(harness, SAVINGS) == Decimal("275.00")
 
-    def test_a_split_backing_row(self, harness: FeedHarness, migrated_engine: Engine) -> None:
+    def _merge_record(self, plan_id: str) -> str:
+        """The row that carries the plan row's bank line now: the record of
+        the merge that settles the split line (#1042), corrected from it."""
+        with db.get_sessionmaker()() as session:
+            from purser import lineage
+
+            return str(lineage.current_rows(session, [uuid.UUID(plan_id)])[uuid.UUID(plan_id)])
+
+    def test_a_merged_row(self, harness: FeedHarness, migrated_engine: Engine) -> None:
         for name, type_, path in (
             ("Salary", "category_income", "income.salary"),
             ("Taxes", "category_expense", "expenses.taxes"),
@@ -428,18 +436,22 @@ class TestMergedOriginals:
             },
         )
         assert resp.status_code == 200, resp.text
-        split = resp.json()["transaction_id"]
-        assert _superseded_by(plan_id) == split
+        record = self._merge_record(plan_id)
+        assert record != plan_id  # its category moved to the merge by a correction
 
+        # A posted original keeps its identity through its corrections: the
+        # copy is reported against it.
         sync = _resync(harness, connection_id, [pay], [_flipped(plan, "k2")])
-        self._assert_skipped(harness, migrated_engine, sync, split)
+        self._assert_skipped(harness, migrated_engine, sync, plan_id)
         assert _balance(harness, SAVINGS) == Decimal("600.00")
 
-    def test_a_merge_corrected_since_is_followed_to_its_head(
+    def test_a_merge_redone_since_is_followed_to_its_head(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
-        """A person re-split the row since: the lineage leads through the
-        correction to the split that stands now."""
+        """The merge was undone and made again since (the same lines, the row
+        left out and named again): the bank line's lineage leads through each
+        correction to the record that stands now, and the copy is reported
+        against the original that holds the identity."""
         for name, type_, path in (
             ("Salary", "category_income", "income.salary"),
             ("Taxes", "category_expense", "expenses.taxes"),
@@ -451,30 +463,33 @@ class TestMergedOriginals:
         pay_id = _feed_row_id(migrated_engine, PATH, "2500.00")
         plan_id = _feed_row_id(migrated_engine, SAVINGS, "600.00")
 
-        def split(on: str, taxes: str, gross: str) -> str:
+        def split(on: str, backing: list[str]) -> str:
             resp = harness.client.put(
                 f"/transactions/{on}/split",
                 json={
                     "lines": [
-                        {"category": "income.salary", "amount": gross},
-                        {"category": "expenses.taxes", "amount": taxes},
-                        {"category": f"[{SAVINGS}]", "amount": "-600.00", "backing_ids": [plan_id]},
+                        {"category": "income.salary", "amount": "4000.00"},
+                        {"category": "expenses.taxes", "amount": "-900.00"},
+                        {"category": f"[{SAVINGS}]", "amount": "-600.00", "backing_ids": backing},
                     ]
                 },
             )
             assert resp.status_code == 200, resp.text
             return str(resp.json()["transaction_id"])
 
-        first = split(pay_id, "-900.00", "4000.00")
-        second = split(first, "-1000.00", "4100.00")
-        assert second != first
+        first = split(pay_id, [plan_id])
+        first_record = self._merge_record(plan_id)
+        second = split(split(first, []), [self._merge_record(plan_id)])
+        assert second != first and self._merge_record(plan_id) != first_record
         with db.get_sessionmaker()() as session:
             from purser.schedules import chain_heads
 
-            assert str(chain_heads(session, [uuid.UUID(plan_id)])[uuid.UUID(plan_id)]) == second
+            assert str(chain_heads(session, [uuid.UUID(plan_id)])[uuid.UUID(plan_id)]) == (
+                self._merge_record(plan_id)
+            )
 
         sync = _resync(harness, connection_id, [pay], [_flipped(plan, "k2")])
-        self._assert_skipped(harness, migrated_engine, sync, second)
+        self._assert_skipped(harness, migrated_engine, sync, plan_id)
 
     def test_a_merge_voided_since_is_no_evidence(
         self, harness: FeedHarness, migrated_engine: Engine

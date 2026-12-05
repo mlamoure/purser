@@ -1,13 +1,14 @@
-"""Plaid: keys, Hosted Link sessions, repair, removal, token rotation
-(#688 slice 1b, DESIGN §7.7 and §9).
+"""Plaid: keys, Hosted Link sessions, repair, removal (#688 slice 1b,
+DESIGN §7.7 and §9).
 
-Every route but the status read needs an **administrator's own browser
-sign-in**, never an API token of any scope (the rule of decision 164 for
-account-sensitive settings, #785/#809): the keys reach a person's bank data,
-a new link can use one of a Trial plan's Items for good, and a hosted link
-URL is a bearer value shown only to the person who started it. An agent reads
-how links stand through ``feed_status`` and Needs attention, and tells the
-person; it never links, repairs or removes.
+The status read and the keys (set, test, remove) take admin scope, from an
+administrator's sign-in or an admin API token (decision 206): an
+administrator may script them. Every link route (start, read, poll, remove)
+needs an **administrator's own browser sign-in**, never an API token of any
+scope: a new link can use one of a Trial plan's Items for good, and a hosted
+link URL is a bearer value shown only to the person who started it. An agent
+reads how links stand through ``feed_status`` and Needs attention, and tells
+the person; it never links, repairs or removes.
 
 Nothing here ever returns the client id, the secret, an access token, a
 public token or a link token. A session's hosted URL is returned only to the
@@ -16,21 +17,18 @@ sign-in that started it, while it waits.
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
 
 from purser import appsettings, networth
 from purser.admin.auth import AdminSessionToken, AdminToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.config import get_settings
 from purser.crypto import EncryptionKeyMissing
-from purser.db import get_session
+from purser.db import DbSession
 from purser.feed import plaid_link
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 UNAVAILABLE = "Plaid is not available in this version of Purser."
 
@@ -165,11 +163,10 @@ def plaid_status(token: AdminToken, session: DbSession) -> PlaidStatusOut:
 
 
 @router.put("/keys")
-def set_plaid_keys(
-    body: PlaidKeysIn, token: AdminSessionToken, session: DbSession
-) -> PlaidStatusOut:
-    """Store the Plaid client id, secret and environment (an administrator's
-    browser sign-in; audited as `config.update` with the secrets masked). The
+def set_plaid_keys(body: PlaidKeysIn, token: AdminToken, session: DbSession) -> PlaidStatusOut:
+    """Store the Plaid client id, secret and environment (admin scope: an
+    administrator's sign-in or an admin API token; audited as `config.update`
+    with the secrets masked). The
     environment cannot change while a Plaid link exists (409)."""
     try:
         plaid_link.set_keys(
@@ -187,8 +184,8 @@ def set_plaid_keys(
 
 
 @router.delete("/keys")
-def clear_plaid_keys(token: AdminSessionToken, session: DbSession) -> PlaidStatusOut:
-    """Remove the stored keys (refused while a Plaid link exists)."""
+def clear_plaid_keys(token: AdminToken, session: DbSession) -> PlaidStatusOut:
+    """Remove the stored keys (admin scope; refused while a Plaid link exists)."""
     try:
         plaid_link.clear_keys(session, actor_token_id=token.id)
     except plaid_link.PlaidLinkError as exc:
@@ -199,9 +196,9 @@ def clear_plaid_keys(token: AdminSessionToken, session: DbSession) -> PlaidStatu
 
 
 @router.post("/keys/test")
-def test_plaid_keys(token: AdminSessionToken, session: DbSession) -> PlaidTestOut:
-    """One free call with the stored keys: whether Plaid accepts them. Plaid
-    answers rejected keys with one generic code for both."""
+def test_plaid_keys(token: AdminToken, session: DbSession) -> PlaidTestOut:
+    """One free call with the stored keys (admin scope): whether Plaid accepts
+    them. Plaid answers rejected keys with one generic code for both."""
     try:
         return PlaidTestOut(**plaid_link.test_keys())
     except plaid_link.PlaidLinkError as exc:
@@ -278,21 +275,3 @@ def remove_plaid_link(
         raise _error(exc) from exc
     session.commit()
     return PlaidRemoveOut(**result)
-
-
-@router.post("/connections/{connection_id}/rotate-token")
-def rotate_plaid_token(
-    connection_id: uuid.UUID, token: AdminSessionToken, session: DbSession
-) -> PlaidItemOut:
-    """Have Plaid issue a new access token for this link and invalidate the
-    old one at once (after a suspected leak of the database)."""
-    try:
-        plaid_link.rotate_token(session, connection_id=connection_id, actor_token_id=token.id)
-    except (plaid_link.PlaidLinkError, EncryptionKeyMissing) as exc:
-        raise _error(exc) from exc
-    session.commit()
-    from purser.models import PlaidItem
-
-    item = session.get(PlaidItem, connection_id)
-    assert item is not None
-    return PlaidItemOut.model_validate(plaid_link.item_view(session, item))

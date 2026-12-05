@@ -400,11 +400,17 @@ export default function AuditLog() {
   const [anchor, setAnchor] = useState(() => new Date().toISOString());
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // A link to one request opens on every view over all time (#990): its rows
+  // may be UI changes, or older than a week. Its own view or window wins.
+  const oneRequest = !!params.get("request_id");
   const view =
-    VIEWS.find(([key]) => key === params.get("view"))?.[0] ?? "sharing";
+    VIEWS.find(([key]) => key === params.get("view"))?.[0] ??
+    (oneRequest ? "technical" : "sharing");
   const since =
     params.get("since") ??
-    new Date(new Date(anchor).getTime() - 7 * 86_400_000).toISOString();
+    (oneRequest
+      ? undefined
+      : new Date(new Date(anchor).getTime() - 7 * 86_400_000).toISOString());
   const until = params.get("until") ?? anchor;
   const filters: Filters = {
     view,
@@ -430,7 +436,7 @@ export default function AuditLog() {
   };
   const update = (key: string, value: string) => {
     const next = new URLSearchParams(params);
-    next.set("since", since);
+    if (since) next.set("since", since);
     next.set("until", until);
     value ? next.set(key, value) : next.delete(key);
     setParams(next);
@@ -592,7 +598,7 @@ export default function AuditLog() {
             <span>From (local time)</span>
             <Input
               type="datetime-local"
-              value={localInput(since)}
+              value={since ? localInput(since) : ""}
               onChange={(e) => {
                 if (e.target.value)
                   update("since", new Date(e.target.value).toISOString());

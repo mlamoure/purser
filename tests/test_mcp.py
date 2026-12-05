@@ -3,6 +3,7 @@ token-budgeted responses."""
 
 import asyncio
 import json
+import re
 import socket
 import threading
 import time
@@ -18,7 +19,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
-from tests.conftest import today
+from tests.conftest import MCP_HTTP_TIMEOUT, today
 
 # A fixed past day for rows whose date only orders them (#262: never let a
 # seed depend on where today falls in the month).
@@ -62,6 +63,7 @@ EXPECTED_TOOLS = {
     "save_budget",
     # tools_attention (#719)
     "needs_attention",
+    "dismiss_recommendation",
     "attention_details",
     # tools_assets (#566)
     "record_value_change",
@@ -91,6 +93,7 @@ EXPECTED_TOOLS = {
     "review_batch",
     "accept_reconciliation_adjustment",
     "recategorize_with_ai",
+    "categorize_transactions",
     # tools_rules
     "list_rules",
     "preview_rule",
@@ -115,10 +118,12 @@ EXPECTED_TOOLS = {
     "confirm_transfer",
     "split_transaction",
     "unsplit_transaction",
+    "merge_split_entries",
+    "unmerge",
+    "keep_split_entries",
     "void_transaction",
     "reconcile_account",
     "set_starting_balance",
-    "record_valuation",
     "update_account",
     "map_feed_accounts",
     "trigger_sync",
@@ -228,7 +233,9 @@ def _mcp_call(url: str, token: str, calls: list[tuple[str, dict[str, Any]]]) -> 
 
         results = []
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -252,7 +259,9 @@ def _mcp_list_tools(url: str, token: str) -> list[str]:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -303,7 +312,9 @@ def _mcp_raw_call(url: str, token: str, tool: str, args: dict[str, Any]) -> Any:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):
@@ -467,30 +478,24 @@ class TestMcpServer:
         computed = ("as_of", "basis", "target_balance", "ledger_balance", "adjustment", "category")
         assert {k: dry[k] for k in computed} == {k: done[k] for k in computed}
         assert dry["dry_run"] is True and dry["reconciliation_id"] is None
-        assert done["created"] is True and done["adjustment"] == "5.0000"
-        assert done["ledger_balance"] == "40.0000"
-        assert retry == {**done, "created": False}
+        assert done["adjustment"] == "5.0000" and done["adjustment_tx_id"]
+        assert done["ledger_balance"] == "40.0000" and done["balance_today"] == "45.0000"
+        assert done["last_reconciled_on"] == statement.isoformat()
+        assert "created" not in done and "reconciled_through" not in done
+        # A retry posts nothing (decision 215).
+        assert retry["adjustment"] == "0.0000" and retry["adjustment_tx_id"] is None
         wallet = next(a for a in listing["result"] if a["path"] == "assets.wallet")
-        assert wallet["reconciliation"] == {
-            "as_of": statement.isoformat(),
-            "basis": "posted",
-            "component": "balance",
-            "in_balance": True,
-            "difference": "0.0000",
-        }
+        assert wallet["last_reconciled_on"] == statement.isoformat()
+        assert "reconciliation" not in wallet
         checking = next(a for a in listing["result"] if a["path"] == "assets.checking")
-        assert "reconciliation" not in checking  # absent, not null (token budget)
+        assert "last_reconciled_on" not in checking  # absent, not null (token budget)
 
+        # A backdated row: the same statement again posts what that takes.
         post("2.00", (statement - timedelta(days=1)).isoformat())
-        moved, relisted = _mcp_call(
-            live_server.url,
-            seeded_tokens["operator"],
-            [("reconcile_account", args), ("list_accounts", {"include_balances": False})],
+        (moved,) = _mcp_call(
+            live_server.url, seeded_tokens["operator"], [("reconcile_account", args)]
         )
-        assert "error" in moved and "2.0000" in moved["error"]
-        wallet = next(a for a in relisted["result"] if a["path"] == "assets.wallet")
-        assert wallet["reconciliation"]["in_balance"] is False
-        assert wallet["reconciliation"]["difference"] == "2.0000"
+        assert "error" not in moved and moved["adjustment"] == "-2.0000"
 
     def test_reconcile_account_requires_write_scope(
         self, seeded_tokens: dict[str, str], live_server: LiveServer
@@ -504,140 +509,6 @@ class TestMcpServer:
         for profile in ("reader",):
             (denied,) = _mcp_call(
                 live_server.url, seeded_tokens[profile], [("reconcile_account", args)]
-            )
-            assert "error" in denied and "requires scope: write" in denied["error"], denied
-
-    def test_record_valuation_stores_a_statement_figure_in_ledger_sign(
-        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
-    ) -> None:
-        """#323: the reconcile how-to sends an agent to record a loan's
-        valuation, and MCP can now do it. A loan's amount owed entered as the
-        statement prints it, positive with convention='statement', is stored
-        negative: the ledger sign every reader of valuations assumes
-        (decision 71)."""
-        resp = client.post(
-            "/accounts", json={"name": "Mortgage", "type": "loan", "path": "liabilities.mortgage"}
-        )
-        assert resp.status_code == 201, resp.text
-        loan_id = resp.json()["id"]
-        as_of = (today() - timedelta(days=3)).isoformat()
-        loan = {"account": "liabilities.mortgage", "as_of": as_of}
-
-        refused, recorded = _mcp_call(
-            live_server.url,
-            seeded_tokens["operator"],
-            [
-                ("reconcile_account", {**loan, "statement_balance": "250000.00"}),
-                ("record_valuation", {**loan, "value": "250000.00", "convention": "statement"}),
-            ],
-        )
-        # The refusal names the tool that does what the agent was trying to.
-        assert "record_valuation" in refused["error"], refused
-        assert "error" not in recorded, recorded
-        assert recorded == {
-            "id": recorded["id"],
-            "account": "liabilities.mortgage",
-            "as_of": as_of,
-            "value": "-250000.0000",
-            "source": "manual",
-        }
-        (stored,) = client.get(f"/accounts/{loan_id}/valuations").json()
-        assert (stored["id"], Decimal(stored["value"])) == (recorded["id"], Decimal("-250000"))
-        account = client.get(f"/accounts/{loan_id}").json()
-        assert account["balance_method"] == "valuation"
-        assert Decimal(account["balance"]) == Decimal("-250000")
-        (event,) = client.get("/events", params={"type": "valuation.recorded"}).json()
-        assert event["payload"] == {"as_of": as_of, "value": "-250000.0000", "source": "manual"}
-        # Audited twice, like every MCP write: the change row and the call row.
-        (change,) = client.get("/audit", params={"action": "valuation.create"}).json()["items"]
-        assert change["before_after"]["after"]["value"] == "-250000.0000"
-        (call,) = client.get("/audit", params={"action": "mcp.record_valuation"}).json()["items"]
-        assert call["request_id"] == change["request_id"]
-
-    def test_record_valuation_refuses_a_positive_loan_figure_as_rest_does(
-        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
-    ) -> None:
-        """The ledger convention's refusal (decision 71) reaches the agent with
-        REST's 422 message word for word, and nothing is stored."""
-        resp = client.post(
-            "/accounts", json={"name": "Mortgage", "type": "loan", "path": "liabilities.mortgage"}
-        )
-        assert resp.status_code == 201, resp.text
-        loan_id = resp.json()["id"]
-        as_of = (today() - timedelta(days=3)).isoformat()
-        rest = client.post(
-            f"/accounts/{loan_id}/valuations", json={"as_of": as_of, "value": "250000.00"}
-        )
-        assert rest.status_code == 422
-        args = {"account": "liabilities.mortgage", "as_of": as_of, "value": "250000.00"}
-        refusals = _mcp_call(
-            live_server.url,
-            seeded_tokens["operator"],
-            [
-                ("record_valuation", args),
-                ("record_valuation", {**args, "value": "-1.00001"}),
-                ("record_valuation", {**args, "value": "a lot"}),
-                ("record_valuation", {**args, "convention": "bank"}),
-            ],
-        )
-        prefix = "Error calling tool 'record_valuation': "
-        assert [refused["error"].removeprefix(prefix) for refused in refusals] == [
-            rest.json()["detail"],
-            "value has more than 4 decimal places",
-            "value must be a decimal string",
-            "convention must be one of: ledger, statement",
-        ]
-        assert client.get(f"/accounts/{loan_id}/valuations").json() == []
-
-    def test_record_valuation_refuses_a_non_valuation_account_as_rest_does(
-        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
-    ) -> None:
-        """#343 (decision 81, 113): only loan accounts are read by
-        their valuations, so a checking or brokerage valuation is refused with
-        REST's 422 message word for word, and nothing is stored."""
-        resp = client.post(
-            "/accounts",
-            json={"name": "Brokerage", "type": "brokerage", "path": "assets.brokerage"},
-        )
-        assert resp.status_code == 201, resp.text
-        as_of = (today() - timedelta(days=3)).isoformat()
-        listed = {a["path"]: a["id"] for a in client.get("/accounts").json()}
-        paths = ("assets.checking", "assets.brokerage")
-        rest = [
-            client.post(
-                f"/accounts/{listed[path]}/valuations", json={"as_of": as_of, "value": "100.00"}
-            )
-            for path in paths
-        ]
-        assert [r.status_code for r in rest] == [422, 422]
-        refusals = _mcp_call(
-            live_server.url,
-            seeded_tokens["operator"],
-            [
-                ("record_valuation", {"account": p, "as_of": as_of, "value": "100.00"})
-                for p in paths
-            ],
-        )
-        prefix = "Error calling tool 'record_valuation': "
-        assert [refused["error"].removeprefix(prefix) for refused in refusals] == [
-            r.json()["detail"] for r in rest
-        ]
-        assert "valuations apply only to loan accounts" in rest[0].json()["detail"]
-        for path in paths:
-            assert client.get(f"/accounts/{listed[path]}/valuations").json() == []
-        assert client.get("/events", params={"type": "valuation.recorded"}).json() == []
-
-    def test_record_valuation_requires_write_scope(
-        self, seeded_tokens: dict[str, str], live_server: LiveServer
-    ) -> None:
-        args = {
-            "account": "assets.checking",
-            "as_of": (today() - timedelta(days=1)).isoformat(),
-            "value": "1.00",
-        }
-        for profile in ("reader",):
-            (denied,) = _mcp_call(
-                live_server.url, seeded_tokens[profile], [("record_valuation", args)]
             )
             assert "error" in denied and "requires scope: write" in denied["error"], denied
 
@@ -1759,6 +1630,19 @@ def test_tool_schemas_unchanged_by_audit_wrapper() -> None:
 SNAPSHOT_KEYS = ("name", "title", "description", "annotations", "inputSchema")
 
 
+def test_no_tool_description_reads_as_an_html_event_handler() -> None:
+    """A gateway that screens tool text for script patterns (ContextForge
+    does) refuses a tool whose description holds the shape of an HTML event
+    handler, ``on<word>=``. "once=true" was one: the gateway dropped the
+    schedule tools at its next refresh. Such an argument is written
+    "once: true"."""
+    from pathlib import Path
+
+    snapshot = json.loads((Path(__file__).parent / "fixtures/mcp_tools_snapshot.json").read_text())
+    handler = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
+    assert [t["name"] for t in snapshot if handler.search(t["description"] or "")] == []
+
+
 def test_search_docs_tool(
     live_server: LiveServer, seeded_tokens: dict[str, str], migrated_engine: Engine
 ) -> None:
@@ -1855,7 +1739,9 @@ def _mcp_raw(url: str, token: str, tool: str, args: dict[str, Any]) -> Any:
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+            httpx2.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, timeout=MCP_HTTP_TIMEOUT
+            ) as http,
             streamable_http_client(f"{url}/mcp", http_client=http) as (read, write),
             ClientSession(read, write) as session,
         ):

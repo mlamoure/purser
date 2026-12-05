@@ -90,20 +90,13 @@ export const AMOUNT_BASIS_LABELS: Record<string, string> = {
 export const amountBasisLabel = (basis: string | null | undefined) =>
   basis ? (AMOUNT_BASIS_LABELS[basis] ?? humanize(basis).toLowerCase()) : "—";
 
-/** What happens when a scheduled transaction posts (schedules.auto_confirm,
- * #705). The stored autopost_policy is not enacted, so it is not offered. */
-/** What a fixed amount posting at a new price does (schedules.on_price_change,
- * #715). */
-export const PRICE_CHANGE_LABELS: Record<"alert" | "ask" | "ignore", string> = {
-  alert: "Alert me",
-  ask: "Ask me before confirming",
-  ignore: "Don't tell me",
-};
-
-export const AUTO_CONFIRM_LABELS: Record<"ask" | "within" | "any", string> = {
-  ask: "Ask me to confirm",
-  within: "Confirm if the amount is close",
-  any: "Confirm at any amount",
+/** How far a bank row's amount may differ from a scheduled one for the
+ * match to be certain (schedules.amount_match, #705, #1047). Whether a
+ * certain match settles on its own is the household option's. */
+export const AMOUNT_MATCH_LABELS: Record<"exact" | "within" | "any", string> = {
+  exact: "Exact amount",
+  within: "Within an amount or percent",
+  any: "Any amount",
 };
 
 /** The last label of an ltree path, as words: the fallback name for a path

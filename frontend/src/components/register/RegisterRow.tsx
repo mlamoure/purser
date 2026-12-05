@@ -15,22 +15,29 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { MoreHorizontal } from "lucide-react";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
+import { invalidateBalanceChart } from "../../lib/accountChart";
 import { askAi, askResultText, type AskResult } from "../../lib/categorize";
 import { formatDate } from "../../lib/dates";
 import { formatMoney, moneyEditText, moneySign } from "../../lib/money";
 import { categoryValueLabel, usePathNames } from "../../lib/names";
+import { splitCard, splitSummary } from "../../lib/splits";
 import { cn, overrideBody } from "../../lib/utils";
 import CategorySelect, { SECURITIES_TRADE_VALUE } from "../CategorySelect";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
 import PaidPicker from "../PaidPicker";
+import { SplitCardBody } from "../SplitCard";
 import SplitEditor from "../SplitEditor";
+import { DetailCard, Explainer, Hint } from "../Tooltip";
 import { Badge, Button, ErrorText, Input, Td } from "../ui";
+import { MergeRecordCell, SPLIT_ENTRY_STATES } from "./Merge";
 import { RowHistoryButton } from "./RowHistory";
+import { SplitCardPanel } from "./SplitCardPanel";
 import { VoidForm, canVoid, voidReasonLabel } from "./VoidForm";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 type MatchOut = components["schemas"]["MatchOut"];
 type TransferCandidateOut = components["schemas"]["TransferCandidateOut"];
+type TransferPartnersOut = components["schemas"]["TransferPartnersOut"];
 
 /** The table's columns: Date, Payee, Category, Amount, Balance or Account,
  * and the menu. Panels under a row span them all. */
@@ -52,47 +59,72 @@ function DecisionButton({
   );
 }
 
-/** A split transaction's cell (issues #274 and #590, decisions 87 and 118):
- * "Split (n)" — n category and account lines — opens the split editor. Seen
- * from the register of an account one of its lines books to, the row reads
- * "Split from <account>": the split belongs to that other account's row. */
+/** A split transaction's cell (issues #274 and #590, decisions 87 and 118;
+ * #1080): the row's main line and the count of its other lines ("Salary &
+ * wages +6"), every line listed for screen readers; it opens the split
+ * editor. Hovering or focusing it shows the split card (#1114, decision
+ * 210). Seen from the register of an account one of its lines books to, the
+ * row reads "Split from <account>": the split belongs to that other
+ * account's row, and the card marks this account's line. */
 export function SplitCell({
   t,
   accountPath,
+  currency,
   open,
   onToggle,
 }: {
   t: TransactionOut;
   accountPath: string;
+  currency?: string | null;
   open: boolean;
   onToggle: () => void;
 }) {
   const pathName = usePathNames();
-  const elsewhere = t.split_account_path && t.split_account_path !== accountPath;
+  const elsewhere = !!t.split_account_path && t.split_account_path !== accountPath;
+  const summary = splitSummary(t, pathName, currency);
+  const card = splitCard(t, pathName, elsewhere ? accountPath : null);
   const button = (
-    <Button
-      size="sm"
-      variant="outline"
-      className="h-7 px-2.5"
-      title="A split row: one bank amount across categories and accounts. Open to edit its lines."
-      aria-expanded={open}
-      onClick={onToggle}
-    >
-      {elsewhere ? `Split from ${pathName(t.split_account_path)}` : `Split (${t.split_lines})`}
+    <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={open} onClick={onToggle}>
+      {elsewhere ? `Split from ${pathName(t.split_account_path)}` : summary.label}
+      {summary.lines && <span className="sr-only">. Split: {summary.lines}</span>}
     </Button>
+  );
+  const cell = card ? (
+    <DetailCard
+      card={
+        elsewhere ? (
+          <SplitCardBody
+            card={card}
+            currency={currency}
+            title={`One line of a split on ${pathName(t.split_account_path)}`}
+            sub={[t.payee || t.description, formatDate(t.date), `${card.count} lines`].filter(Boolean).join(" · ")}
+            hint="Click to open the split"
+          />
+        ) : (
+          <SplitCardBody card={card} currency={currency} hint="Click to edit the lines" />
+        )
+      }
+    >
+      {button}
+    </DetailCard>
+  ) : (
+    // A row whose lines did not come with it ("Split (n)").
+    <Hint text="A split row: one bank amount across categories and accounts. Open to edit its lines.">{button}</Hint>
   );
   // An account line whose bank row has not arrived a week after the split
   // (#627, decision 180): the line's leg is still Purser's own.
-  if (!t.split_unbacked) return button;
+  // Seen from the destination, the row says its split entry's state instead
+  // (a tag under the payee, #1042).
+  if (!t.split_unbacked || t.split_entry) return cell;
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
-      {button}
-      <Badge
+      {cell}
+      <ExplainedTag
         variant="amber"
-        title="An account line of this split has no bank row backing it yet. When the row arrives Purser attaches it, or offers it in Needs attention; you can also back the line in the split editor."
-      >
-        no matching row yet
-      </Badge>
+        label="no matching row yet"
+        why="An account line of this split is a split entry still waiting for its account's bank row."
+        action="When the row arrives Purser matches it, or offers it in Needs attention; several entries for one row are merged in that account's register."
+      />
     </span>
   );
 }
@@ -115,6 +147,7 @@ function ValueChangeCell({ t }: { t: TransactionOut }) {
       qc.invalidateQueries({ queryKey: ["accounts"] });
       qc.invalidateQueries({ queryKey: ["account"] });
       qc.invalidateQueries({ queryKey: ["networth"] });
+      invalidateBalanceChart(qc);
     },
     onError: (e) => setError(e.message),
   });
@@ -122,15 +155,25 @@ function ValueChangeCell({ t }: { t: TransactionOut }) {
   return (
     <span className="flex flex-col">
       <span className="flex items-center gap-2 text-sm text-muted-foreground">
-        <span
-          title={
-            t.money_put_in
-              ? "Money put into this asset that no tracked account paid. To correct it, undo it and record the right figure."
-              : "A change in this asset's value. To correct it, undo it (an agent's reverse_value_change, or the REST API) and record the right figure."
-          }
-        >
-          {t.money_put_in ? "Money put in" : "Value change"}
-        </span>
+        {t.money_put_in ? (
+          <Explainer
+            focusable
+            name="Money put in"
+            body="Money put into this asset that no tracked account paid."
+            action="To correct it, undo it and record the right figure."
+          >
+            <span>Money put in</span>
+          </Explainer>
+        ) : (
+          <Explainer
+            focusable
+            name="Value change"
+            body="A change in this asset's value."
+            action="To correct it, undo it (an agent's reverse_value_change, or the REST API) and record the right figure."
+          >
+            <span>Value change</span>
+          </Explainer>
+        )}
         {live && (
           <button
             type="button"
@@ -172,14 +215,49 @@ export function isHandEntry(t: Pick<TransactionOut, "status" | "schedule_id" | "
   return t.status === "expected" && !t.schedule_id && (t.origin === "human" || t.origin === "agent");
 }
 
-/** A quiet tag whose meaning is its tooltip and, for a screen reader, part
- * of its name (as "Needs review" carries its reason). */
-function ExplainedTag({ label, why, className }: { label: string; why: string; className?: string }) {
-  return (
-    <Badge className={className} title={why}>
+/** A quiet tag whose meaning is its tooltip (an Explainer: `name`, which
+ * defaults to the label, `why` and the optional `action`; a Hint with
+ * `hint`) and, for a screen reader, part of its name (as "Needs review"
+ * carries its reason). Tab reaches it, so a keyboard opens the tooltip. */
+function ExplainedTag({
+  label,
+  why,
+  name,
+  action,
+  hint = false,
+  variant,
+  className,
+}: {
+  label: string;
+  why: string;
+  name?: string;
+  action?: string;
+  hint?: boolean;
+  variant?: "amber";
+  className?: string;
+}) {
+  const badge = (
+    <Badge variant={variant} className={className}>
       {label}
-      <span className="sr-only">: {why}</span>
+      <span className="sr-only">: {action ? `${why} ${action}` : why}</span>
     </Badge>
+  );
+  if (hint)
+    return (
+      <Hint focusable announced text={why}>
+        {badge}
+      </Hint>
+    );
+  return (
+    <Explainer
+      focusable
+      announced
+      name={name ?? label.charAt(0).toUpperCase() + label.slice(1)}
+      body={why}
+      action={action}
+    >
+      {badge}
+    </Explainer>
   );
 }
 
@@ -188,6 +266,7 @@ function ExplainedTag({ label, why, className }: { label: string; why: string; c
 export function canSplit(t: TransactionOut): boolean {
   return (
     t.split_lines === 0 &&
+    !t.merge &&
     !t.is_transfer &&
     !t.securities_trade &&
     !t.value_change &&
@@ -198,47 +277,66 @@ export function canSplit(t: TransactionOut): boolean {
   );
 }
 
-const REVIEW_REASONS: Record<NonNullable<TransactionOut["review_reason"]>, { label: string; help: string }> = {
+const REVIEW_REASONS: Record<
+  NonNullable<TransactionOut["review_reason"]>,
+  { label: string; what: string; action: string }
+> = {
   uncategorized: {
     label: "no category",
-    help: "A bank-sync row with no category. Give it one and it no longer needs review.",
+    what: "A bank-sync row with no category.",
+    action: "Give it one and it no longer needs review.",
   },
   reconciliation_adjustment: {
     label: "reconciliation adjustment",
-    help: "The difference a reconcile posted. Change its category or split it to explain it, or accept it as it is.",
+    what: "The difference a reconcile posted.",
+    action: "Change its category or split it to explain it, or accept it as it is.",
   },
 };
 
-/** "Needs review", its reason the tooltip (decision 141) and, for a screen
- * reader, part of its name. */
+/** "Needs review", its reason the tooltip (decision 141, an Explainer) and,
+ * for a screen reader, part of its name. */
 export function ReviewTag({ reason }: { reason?: TransactionOut["review_reason"] }) {
   const why = reason ? REVIEW_REASONS[reason] : null;
+  if (!why) return <Badge variant="amber">Needs review</Badge>;
   return (
-    <Badge variant="amber" title={why ? `Needs review: ${why.label}. ${why.help}` : undefined}>
-      Needs review
-      {why && <span className="sr-only">: {why.label}</span>}
-    </Badge>
+    <Explainer focusable announced name={`Needs review: ${why.label}`} body={why.what} action={why.action}>
+      <Badge variant="amber">
+        Needs review
+        <span className="sr-only">
+          : {why.label}. {why.what} {why.action}
+        </span>
+      </Badge>
+    </Explainer>
   );
 }
 
-/** Where a category came from (the audit trail's provenance), as a quiet tag. */
+/** Where a category came from (the audit trail's provenance), as a quiet
+ * tag with an Explainer: `name` its title, `why` what it means, `action`
+ * where to look further. */
 // A manual entry's category and one chosen on the pending row read alike,
 // "manual" (#981): a person or an API token chose it either way, and the
 // row's history says who and when.
 const MANUAL_CATEGORY = {
   label: "manual",
-  title:
-    "A person or an API token chose this category: on a manual entry this row settled, or on the pending row before it posted.",
+  name: "Manual category",
+  why: "A person or an API token chose this category: on a manual entry this row settled, or on the pending row before it posted.",
 };
-const PROVENANCE: Record<string, { label: string; title: string }> = {
-  rule: { label: "by a rule", title: "A categorization rule set this category." },
-  ai: { label: "by AI", title: "The AI model you set up chose this category." },
+const PROVENANCE: Record<string, { label: string; name: string; why: string; action?: string }> = {
+  rule: { label: "by a rule", name: "Category from a rule", why: "A categorization rule set this category." },
+  ai: { label: "by AI", name: "Category chosen by AI", why: "The AI model you set up chose this category." },
   deterministic: {
     label: "automatic",
-    title: "Purser set this category from the payee's history or the bank's own category.",
+    name: "Automatic category",
+    why: "Purser set this category from the payee's history or the bank's own category.",
   },
   hand_entry: MANUAL_CATEGORY,
   person: MANUAL_CATEGORY,
+  schedule: {
+    label: "schedule",
+    name: "Category from a schedule",
+    why: "This row settled a scheduled transaction and took the schedule's category.",
+    action: "The row's history names the schedule.",
+  },
 };
 
 export type RegisterRowProps = {
@@ -261,7 +359,8 @@ export type RegisterRowProps = {
   onCorrected?: (id: string, previous: string) => void;
   /** The correction on this row was undone. */
   onUndone?: (id: string) => void;
-  /** An AI provider is configured, so the row offers "Ask AI" (#776). */
+  /** An AI provider is configured, so the row can be sent to the AI for
+   * categorization (#776, #1046). */
   aiConfigured?: boolean;
   /** What the AI answered about this row, when the register asked. */
   aiResult?: AskResult;
@@ -273,7 +372,7 @@ export type RegisterRowProps = {
   fifth?: ReactNode;
 };
 
-type Panel = "split" | "void" | "override" | "paid" | "accept" | "edit" | null;
+type Panel = "split" | "split-card" | "void" | "override" | "paid" | "accept" | "edit" | "partners" | null;
 
 export function RegisterRow({
   t,
@@ -356,6 +455,49 @@ export function RegisterRow({
     },
     onError: (e) => setError(e.message),
   });
+  // "Transfer to X" past the window (#798, decision 195): the server merges
+  // with X's row only within the household's transfer window. When X has no
+  // such row but has exactly opposite rows farther away, the person picks one
+  // (linked by an explicit confirm, whatever the dates) or none.
+  const [partners, setPartners] = useState<(TransferPartnersOut & { target: string }) | null>(null);
+  const linkable =
+    (t.status === "posted" || t.status === "pending") && !t.is_transfer && t.split_lines === 0;
+  const chooseCategory = useMutation({
+    mutationFn: async (next: string) => {
+      const target = /^\[(.+)\]$/.exec(next)?.[1];
+      if (target && linkable) {
+        // A row the server cannot link by hand (not a bank row, say) answers
+        // with an error: the conversion then goes ahead as before.
+        const { data } = await api.GET("/matching/transfer-partners", {
+          params: { query: { transaction_id: t.id, account: target } },
+        });
+        const nearest = data?.rows[0];
+        if (data && nearest && nearest.days_apart > data.window_days) {
+          setPartners({ ...data, target });
+          open("partners");
+          return;
+        }
+      }
+      recategorize.mutate(next);
+    },
+    onError: (e) => setError(e.message),
+  });
+  const linkPartner = useMutation({
+    mutationFn: async (otherId: string) => {
+      const pair = credit
+        ? { outgoing_id: otherId, incoming_id: t.id }
+        : { outgoing_id: t.id, incoming_id: otherId };
+      const { error: err } = await api.POST("/matching/confirm-transfer", { body: pair });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      close();
+      setPartners(null);
+      refresh();
+    },
+    onError: (e) => setError(e.message),
+  });
+
   // Undo puts the previous category back the only way a posted row allows:
   // one more correction (reversal + replacement), through the same PATCH.
   // The ledger keeps both corrections; the register shows the row as it was.
@@ -502,18 +644,26 @@ export function RegisterRow({
     onError: (e) => setError(e.message),
   });
 
-  // Ask AI (#776): the model's answer for this one row, whether or not it
-  // has a category. Only rows with one account and one category can take
-  // one; the server skips the others, so they are not offered it.
-  const canAskAi =
-    aiConfigured &&
-    (t.status === "pending" || t.status === "posted") &&
+  // The model's answer for this one row (#776). Only rows with one account
+  // and one category can take one; the server skips the others, so they are
+  // not offered it. A row with no category offers "Send to AI for
+  // categorization" beside its decisions; a row that has one offers
+  // "Recategorize with AI" in its More actions menu instead (#1046), so a
+  // filed row is not crowded with a button it rarely needs.
+  const hasOrdinaryCategory =
     t.split_lines === 0 &&
+    !t.merge &&
     !t.is_transfer &&
     !t.securities_trade &&
     !t.value_change &&
     !t.starting_balance &&
     !t.balance_adjustment;
+  const canAskAi = aiConfigured && hasOrdinaryCategory && (t.status === "pending" || t.status === "posted");
+  const offerConfirmCategory =
+    hasOrdinaryCategory && !uncategorized && t.status === "pending" && t.origin === "import" &&
+    (t.category_source === "ai" || t.category_source === "rule" || t.category_source === "deterministic");
+  const offerSendToAi = canAskAi && uncategorized;
+  const offerRecategorizeWithAi = canAskAi && !uncategorized;
   const [asked, setAsked] = useState<AskResult | null>(null);
   const askModel = useMutation({
     mutationFn: () => askAi([t.id]),
@@ -542,15 +692,39 @@ export function RegisterRow({
     t.is_transfer && t.remainder_amount != null && t.category_path
       ? { amount: t.remainder_amount, category: t.category_path }
       : null;
-  const provenance = t.category_source ? PROVENANCE[t.category_source] : null;
+  // A merge's record is booked to the merge, not a category it was given.
+  const provenance = t.category_source && !t.merge ? PROVENANCE[t.category_source] : null;
   const agentPending = t.origin === "agent" && t.status === "pending";
 
   // The "more actions" menu: everything that is not a decision the row is
   // waiting for.
-  const actions: { key: string; label: string; onSelect: () => void; destructive?: boolean; disabled?: boolean }[] =
-    [];
+  const actions: {
+    key: string;
+    label: string;
+    onSelect: () => void;
+    destructive?: boolean;
+    disabled?: boolean;
+    /** A Hint beside the item: what choosing it does. */
+    hint?: string;
+  }[] = [];
   if (canSplit(t) && panel !== "split")
     actions.push({ key: "split", label: "Split…", onSelect: () => open("split") });
+  if (offerConfirmCategory)
+    actions.push({
+      key: "confirm-category",
+      label: "Confirm category",
+      hint: "Keep this category when the bank posts the transaction.",
+      disabled: recategorize.isPending,
+      onSelect: () => recategorize.mutate(categoryValue),
+    });
+  if (offerRecategorizeWithAi)
+    actions.push({
+      key: "recategorize-ai",
+      label: "Recategorize with AI",
+      hint: "Send this transaction to the AI model you set up to choose its category again. Its payee, description and amount are sent to it.",
+      disabled: askModel.isPending,
+      onSelect: () => askModel.mutate(),
+    });
   // A bank row that should not count is voided (#637, decision 174).
   if (canVoid(t) && panel !== "void")
     actions.push({ key: "void", label: "Void…", onSelect: () => open("void") });
@@ -610,9 +784,13 @@ export function RegisterRow({
   if (t.status === "void" && !voided) tags.push(<Badge key="void">Void</Badge>);
   if (voided)
     tags.push(
-      <Badge key="voided" title="Voided: it counts zero, and no sync brings it back. Restore undoes it.">
-        VOID
-      </Badge>,
+      <ExplainedTag
+        key="voided"
+        label="VOID"
+        name="Voided"
+        why="It counts zero, and no sync brings it back."
+        action="Restore undoes it."
+      />,
     );
   if (isInstance)
     tags.push(
@@ -626,17 +804,41 @@ export function RegisterRow({
     );
   // Who made a row, and when, is in its history (the History button, #981),
   // not a tag: a token is not known to be an agent.
-  if (autoLinked) tags.push(<Badge key="linked" title="Purser linked the two bank rows of this transfer">auto-linked</Badge>);
+  if (autoLinked)
+    tags.push(<ExplainedTag key="linked" hint label="auto-linked" why="Purser linked the two bank rows of this transfer" />);
   if (t.schedule_pinned)
     tags.push(
-      <Badge key="pinned" title="You edited this occurrence; the rule leaves it alone">
-        pinned
-      </Badge>,
+      <ExplainedTag key="pinned" hint label="pinned" why="You edited this occurrence; the rule leaves it alone" />,
     );
   // Whether a row needs review, and why, is the server's call (decision
   // 141): the same predicate as ?needs_review=true and the Overview's counts.
   // It clears when the reason is gone.
   if (t.needs_review) tags.push(<ReviewTag key="review" reason={t.review_reason} />);
+  // A split row seen from an account its [Account] line books to (#1042):
+  // what that split entry waits for, or why it waits for nothing.
+  const entryState = t.split_entry ? SPLIT_ENTRY_STATES[t.split_entry] : null;
+  if (entryState)
+    tags.push(<ExplainedTag key="split-entry" label={entryState.label} why={entryState.why} />);
+  // A waiting "Split like last time?" card for this row (#1080): the tag
+  // opens it here, as the suggestions inbox shows it.
+  if (t.split_card_id)
+    tags.push(
+      <Explainer
+        key="split-card"
+        name="Split like last time?"
+        body="Purser has a split ready for this row, copied from this payee's split closest in amount."
+        action="Open it to accept, edit or reject it."
+      >
+        <button
+          type="button"
+          className="rounded-full border border-dashed border-border px-2 text-xs text-muted-foreground hover:border-foreground hover:text-foreground"
+          aria-expanded={panel === "split-card"}
+          onClick={() => (panel === "split-card" ? close() : open("split-card"))}
+        >
+          Split like last time?
+        </button>
+      </Explainer>,
+    );
 
   const secondLine = t.payee ? t.description : null;
   let category: ReactNode;
@@ -648,6 +850,11 @@ export function RegisterRow({
         {t.void?.note ? `: ${t.void.note}` : ""}
       </span>
     );
+  } else if (t.merge) {
+    // A merge's record (#1042): the bank row that settles split entries.
+    // Its category is equity.split_clearing, which is never shown: it reads
+    // as the merge, with what it covers and Unmerge.
+    category = <MergeRecordCell record={t.merge} currency={currency} name={name} />;
   } else if (t.value_change) {
     // An entry in a hand-valued asset's value (#566, #567): a change in value
     // (equity.revaluation) or money put in (equity.capital), corrected by
@@ -658,64 +865,61 @@ export function RegisterRow({
     // equity.opening_balances, like a starting balance, so it is neither
     // income nor spending and has no category to pick.
     category = (
-      <span
-        className="text-sm text-muted-foreground"
-        title="What the account held when the imported file began, as the file states it. It is neither spending nor income. To correct the account's balance, reconcile it to a statement."
+      <Explainer
+        focusable
+        name="Opening balance"
+        body="What the account held when the imported file began, as the file states it. It is neither spending nor income."
+        action="To correct the account's balance, reconcile it to a statement."
       >
-        Opening balance
-      </span>
-    );
-  } else if (t.opening_cash) {
-    // A brokerage account's opening cash (#688 slice 2): booked to
-    // equity.opening_balances and kept in step by Purser as the account's
-    // transactions arrive, so it has no category to pick.
-    category = (
-      <span
-        className="text-sm text-muted-foreground"
-        title="The cash the account held before its first transaction: the broker's balance less its holdings, less the transactions Purser received. It is neither spending nor income. Purser moves it by itself when older transactions arrive, so the account's balance today does not change."
-      >
-        Opening cash
-      </span>
+        <span className="text-sm text-muted-foreground">Opening balance</span>
+      </Explainer>
     );
   } else if (t.starting_balance) {
     // The account's starting balance from the bank (#585, decision 123):
     // booked to the system account equity.opening_balances and kept in step
     // by Purser, so it has no category to pick.
     category = (
-      <span
-        className="text-sm text-muted-foreground"
-        title="What the account held before its first transaction, taken from the balance the bank reported. It is neither spending nor income. Purser lowers it by itself when older history is imported; to correct the account's balance, reconcile it to a statement."
+      <Explainer
+        focusable
+        name="Starting balance"
+        body="What the account held before its first transaction, taken from the balance the bank reported. It is neither spending nor income. Purser lowers it by itself when older history is imported."
+        action="To correct the account's balance, reconcile it to a statement."
       >
-        Starting balance
-      </span>
+        <span className="text-sm text-muted-foreground">Starting balance</span>
+      </Explainer>
     );
   } else if (t.balance_adjustment) {
     // Purser's post-sync balance true-up (#591, decision 119): cash put in
     // step with the broker's balance less its holdings.
     category = (
-      <span
-        className="text-sm text-muted-foreground"
-        title="Purser posted this after a sync so the account's cash plus its holdings equal the balance the broker reported (for example a buy the broker never sent as a row). It is neither spending nor income. Turn the balance true-up off in the account's settings to stop future ones."
+      <Explainer
+        focusable
+        name="Balance adjustment"
+        body="Purser posted this after a sync so the account's cash plus its holdings equal the balance the broker reported (for example a buy the broker never sent as a row). It is neither spending nor income."
+        action="Turn the balance true-up off in the account's settings to stop future ones."
       >
-        Balance adjustment (invested cash)
-      </span>
+        <span className="text-sm text-muted-foreground">Balance adjustment (invested cash)</span>
+      </Explainer>
     );
   } else if (t.securities_trade && t.securities_trade_locked) {
     // A recorded trade's cash (#390, decision 103): booked to the system
     // account equity.securities, it moves only with its trade.
     category = (
-      <span
-        className="text-sm text-muted-foreground"
-        title="The cash of a securities trade. It moves with the trade: to correct it, reverse the trade's position event (an agent's reverse_position_event, or the REST API) instead of editing this row."
+      <Explainer
+        focusable
+        name="Securities trade"
+        body="The cash of a securities trade. It moves with the trade."
+        action="To correct it, reverse the trade's position event (an agent's reverse_position_event, or the REST API) instead of editing this row."
       >
-        Securities trade
-      </span>
+        <span className="text-sm text-muted-foreground">Securities trade</span>
+      </Explainer>
     );
   } else if (t.split_lines > 0) {
     category = (
       <SplitCell
         t={t}
         accountPath={accountPath}
+        currency={currency}
         open={panel === "split"}
         onToggle={() => (panel === "split" ? close() : open("split"))}
       />
@@ -727,8 +931,8 @@ export function RegisterRow({
         currentAccountPath={accountPath}
         direction={direction}
         securitiesTrade={(brokerageFeed && !t.is_transfer) || t.securities_trade}
-        onChange={(next) => recategorize.mutate(next)}
-        disabled={recategorize.isPending || undoCorrection.isPending}
+        onChange={(next) => chooseCategory.mutate(next)}
+        disabled={recategorize.isPending || chooseCategory.isPending || undoCorrection.isPending}
         aria-label={`Category for ${name}`}
         // Reads as text until hovered or focused; a row with no category
         // keeps its outline so it stands out.
@@ -761,13 +965,11 @@ export function RegisterRow({
                 {secondLine}
                 {secondLine && t.schedule_id && " · "}
                 {t.schedule_id && (
-                  <Link
-                    to="/schedules"
-                    className="text-primary hover:underline"
-                    title="Expected from a scheduled transaction"
-                  >
-                    scheduled
-                  </Link>
+                  <Hint text="Expected from a scheduled transaction">
+                    <Link to="/schedules" className="text-primary hover:underline">
+                      scheduled
+                    </Link>
+                  </Hint>
                 )}
               </span>
             )}
@@ -778,17 +980,19 @@ export function RegisterRow({
           <div className="flex min-w-0 flex-col items-start gap-1.5">
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {category}
-              {provenance && <ExplainedTag className="px-2 text-[11px]" label={provenance.label} why={provenance.title} />}
+              {provenance && <ExplainedTag className="px-2 text-[11px]" {...provenance} />}
             </div>
 
             {candidate && (
               <div className="flex flex-col items-start gap-1">
-                <span
-                  className="text-xs text-muted-foreground"
-                  title={`A ${formatMoney(candidate.amount, { currency })} row on another account, ${candidate.date_gap_days} day(s) apart`}
+                <Hint
+                  focusable
+                  text={`A ${formatMoney(candidate.amount, { currency })} row on another account, ${candidate.date_gap_days} day(s) apart`}
                 >
-                  Looks like a transfer{otherDescription ? `: ${otherDescription}` : ""}
-                </span>
+                  <span className="text-xs text-muted-foreground">
+                    Looks like a transfer{otherDescription ? `: ${otherDescription}` : ""}
+                  </span>
+                </Hint>
                 <span className="flex flex-wrap gap-1.5">
                   <DecisionButton
                     primary
@@ -802,13 +1006,11 @@ export function RegisterRow({
                   >
                     Link transfer
                   </DecisionButton>
-                  <DecisionButton
-                    title="These two rows are never linked automatically"
-                    disabled={notATransfer.isPending}
-                    onClick={() => notATransfer.mutate(candidate)}
-                  >
-                    Not a transfer
-                  </DecisionButton>
+                  <Hint text="These two rows are never linked automatically">
+                    <DecisionButton disabled={notATransfer.isPending} onClick={() => notATransfer.mutate(candidate)}>
+                      Not a transfer
+                    </DecisionButton>
+                  </Hint>
                 </span>
               </div>
             )}
@@ -831,26 +1033,24 @@ export function RegisterRow({
             )}
 
             {(t.review_reason === "reconciliation_adjustment" && panel !== "accept") ||
-            canAskAi ||
+            offerSendToAi ||
             agentPending ? (
               <span className="flex flex-wrap gap-1.5">
                 {t.review_reason === "reconciliation_adjustment" && panel !== "accept" && (
-                  <DecisionButton
-                    title="The difference is right as it is: accept it, and it no longer needs review. To explain it instead, change its category or split it."
-                    onClick={() => open("accept")}
-                  >
-                    Accept…
-                  </DecisionButton>
+                  <Hint text="The difference is right as it is: accept it, and it no longer needs review. To explain it instead, change its category or split it.">
+                    <DecisionButton onClick={() => open("accept")}>Accept…</DecisionButton>
+                  </Hint>
                 )}
-                {canAskAi && (
-                  <DecisionButton
-                    title="Ask the AI model you set up to categorize this transaction. Its payee, description and amount are sent to it."
-                    aria-label={`Ask AI to categorize ${name}`}
-                    disabled={askModel.isPending}
-                    onClick={() => askModel.mutate()}
-                  >
-                    {askModel.isPending ? "Asking…" : "Ask AI"}
-                  </DecisionButton>
+                {offerSendToAi && (
+                  <Hint text="Send this transaction to the AI model you set up to choose its category. Its payee, description and amount are sent to it.">
+                    <DecisionButton
+                      aria-label={`Send ${name} to AI for categorization`}
+                      disabled={askModel.isPending}
+                      onClick={() => askModel.mutate()}
+                    >
+                      {askModel.isPending ? "Sending…" : "Send to AI for categorization"}
+                    </DecisionButton>
+                  </Hint>
                 )}
                 {agentPending && (
                   <>
@@ -871,9 +1071,9 @@ export function RegisterRow({
 
             {correctedFrom && (
               <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                <span title="A posted row is never edited: Purser recorded a reversal and this corrected copy.">
-                  Changed from {categoryValueLabel(correctedFrom, pathName, direction)}
-                </span>
+                <Hint focusable text="A posted row is never edited: Purser recorded a reversal and this corrected copy.">
+                  <span>Changed from {categoryValueLabel(correctedFrom, pathName, direction)}</span>
+                </Hint>
                 ·
                 <button
                   type="button"
@@ -886,10 +1086,18 @@ export function RegisterRow({
                 </button>
               </span>
             )}
-            {shownAiResult && (
+            {askModel.isPending && !offerSendToAi ? (
+              // Chosen from the menu, which has closed: the row says it is
+              // waiting, as the inline button's label does.
               <span role="status" className="block text-xs text-muted-foreground">
-                {askResultText(shownAiResult, pathName, direction)}
+                Asking the AI…
               </span>
+            ) : (
+              shownAiResult && (
+                <span role="status" className="block text-xs text-muted-foreground">
+                  {askResultText(shownAiResult, pathName, direction)}
+                </span>
+              )
             )}
             {ruleProposed && (
               <span className="block text-xs text-muted-foreground">
@@ -901,14 +1109,17 @@ export function RegisterRow({
               </span>
             )}
             {splitRemainder && (
-              <span
-                className="flex items-center gap-1 text-xs text-muted-foreground"
-                title="Split loan payment: both bank legs stay exact; this interest/fee remainder books to the category"
+              <Explainer
+                focusable
+                name="Split loan payment"
+                body="Both bank legs stay exact; this interest/fee remainder books to the category."
               >
-                <Badge>split</Badge>
-                <span>{formatMoney(splitRemainder.amount, { currency })}</span>
-                <span className="max-w-40 truncate">{pathName(splitRemainder.category)}</span>
-              </span>
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                  <Badge>split</Badge>
+                  <span>{formatMoney(splitRemainder.amount, { currency })}</span>
+                  <span className="max-w-40 truncate">{pathName(splitRemainder.category)}</span>
+                </span>
+              </Explainer>
             )}
           </div>
         </Td>
@@ -941,9 +1152,18 @@ export function RegisterRow({
                   {actions.map((a, i) => (
                     <Fragment key={a.key}>
                       {a.destructive && i > 0 && !actions[i - 1].destructive && <MenuSeparator />}
-                      <MenuItem destructive={a.destructive} disabled={a.disabled} onSelect={a.onSelect}>
-                        {a.label}
-                      </MenuItem>
+                      {a.hint ? (
+                        // Beside the item, so it never covers the next one.
+                        <Hint side="left" text={a.hint}>
+                          <MenuItem destructive={a.destructive} disabled={a.disabled} onSelect={a.onSelect}>
+                            {a.label}
+                          </MenuItem>
+                        </Hint>
+                      ) : (
+                        <MenuItem destructive={a.destructive} disabled={a.disabled} onSelect={a.onSelect}>
+                          {a.label}
+                        </MenuItem>
+                      )}
                     </Fragment>
                   ))}
                 </MenuContent>
@@ -1037,6 +1257,17 @@ export function RegisterRow({
           <EditHandEntry t={t} accountPath={accountPath} onDone={() => { close(); refresh(); }} onCancel={close} />
         </PanelRow>
       )}
+      {panel === "split-card" && t.split_card_id && (
+        <PanelRow>
+          <SplitCardPanel
+            cardId={t.split_card_id}
+            onDecided={() => {
+              close();
+              refresh();
+            }}
+          />
+        </PanelRow>
+      )}
       {panel === "split" && (
         <PanelRow>
           {/* #804 adds each saved account line's state (waiting, backed,
@@ -1051,6 +1282,22 @@ export function RegisterRow({
             currency={currency}
             onClose={close}
             onDone={refresh}
+          />
+        </PanelRow>
+      )}
+      {panel === "partners" && partners && (
+        <PanelRow>
+          <TransferPartners
+            accountName={pathName(partners.target)}
+            currency={currency}
+            found={partners}
+            busy={linkPartner.isPending || recategorize.isPending}
+            onLink={(id) => linkPartner.mutate(id)}
+            onNone={() => {
+              close();
+              recategorize.mutate(`[${partners.target}]`);
+            }}
+            onCancel={close}
           />
         </PanelRow>
       )}
@@ -1073,6 +1320,57 @@ export function RegisterRow({
         </tr>
       )}
     </>
+  );
+}
+
+/** "Transfer to X" when X has no row within the transfer window (#798): X's
+ * exactly opposite rows, nearest first, to link this one with by hand. */
+function TransferPartners({
+  accountName,
+  currency,
+  found,
+  busy,
+  onLink,
+  onNone,
+  onCancel,
+}: {
+  accountName: string;
+  currency?: string | null;
+  found: TransferPartnersOut;
+  busy: boolean;
+  onLink: (id: string) => void;
+  onNone: () => void;
+  onCancel: () => void;
+}) {
+  const days = (n: number) => (n === 1 ? "1 day" : `${n} days`);
+  return (
+    <div className="space-y-2 text-sm">
+      <p>
+        No row on {accountName} within {days(found.window_days)}. Link this to one of{" "}
+        {accountName}&apos;s rows of the same amount?
+      </p>
+      <ul className="space-y-1">
+        {found.rows.map((row) => (
+          <li key={row.id} className="flex flex-wrap items-center gap-2">
+            <span>
+              {formatDate(row.date)} · {row.payee || row.description || "no description"} ·{" "}
+              {formatMoney(row.amount, { currency })} · {days(row.days_apart)} apart
+            </span>
+            <Button size="sm" disabled={busy} onClick={() => onLink(row.id)}>
+              Link
+            </Button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={onNone}>
+          None, record a transfer to {accountName}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+    </div>
   );
 }
 

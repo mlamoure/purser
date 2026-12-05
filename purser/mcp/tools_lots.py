@@ -718,9 +718,10 @@ async def upsert_awards(
     yet delivered}]. Same contract as upsert_lots: dry_run=true by default,
     commit with expect_hash, exact retries are no-ops, conflicts are never
     applied. Awards never touch holdings or net worth: a vest becomes shares
-    only through record_vest. A re-estimated scheduled quantity, new vests,
-    more cancelled units and a new reported vested count are applied; a
-    changed grant size, fewer cancelled units, or (complete) a scheduled
+    only through record_vest. More granted units (dividend units), a
+    re-estimated scheduled quantity, new vests, more cancelled units and a
+    new reported vested count are applied; fewer granted units, fewer
+    cancelled units, or (complete) a scheduled
     future vest the broker no longer lists is a conflict — forfeit it with
     update_award_vest if it is gone. A scheduled vest on or before as_of
     that the broker no longer lists is counted as due: record it."""
@@ -778,6 +779,7 @@ async def upsert_awards(
                 "kind": c.kind,
                 "row": c.award,
                 "quantity": _plain(c.quantity) if c.quantity is not None else None,
+                "before": _plain(c.before) if c.before is not None else None,
             }
             for c in preview.plan.changes
         ]
@@ -823,7 +825,6 @@ async def record_vest(
     fmv: str | None = None,
     lot: str | None = None,
     lot_ref: str | None = None,
-    force_new_lot: bool = False,
     ordinal: int | None = None,
     note: str | None = None,
     dry_run: bool = False,
@@ -840,9 +841,10 @@ async def record_vest(
     list was already captured, the vest's lot is already there: pass lot
     (its lot_id or reference) to LINK it instead — no shares are added;
     the lot must be acquired on vest_date with the net shares (fewer if
-    some were sold before the capture) and fmv as its basis. With an
-    unlinked lot acquired that day and neither lot nor force_new_lot, the
-    call is refused (possible_duplicate) so a vest is never counted twice.
+    some were sold before the capture) and fmv as its basis. Unlinked, a
+    vest the captured list already shows is refused (coverage) when a
+    complete capture dated later already counts its shares, and otherwise
+    adds them again.
     Recording the same vest again with the same figures is a no-op
     (already_recorded); with other figures it is refused — reverse the vest
     event (reverse_position_event) first. dry_run=true writes nothing."""
@@ -863,7 +865,6 @@ async def record_vest(
                 fmv=_decimal(fmv, "fmv"),
                 lot=lot,
                 lot_ref=lot_ref,
-                force_new_lot=force_new_lot,
                 note=note,
                 token=_token_row(session, principal),
                 dry_run=dry_run,

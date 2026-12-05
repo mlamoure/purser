@@ -29,12 +29,12 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, balances, clock, events
+from purser import appsettings, audit, balances, clock, events, inert, scheduler
 from purser.core import holdings as core
 from purser.holdings import overlay, projection
 from purser.holdings.providers import (
@@ -551,6 +551,8 @@ def probe_provider(
         closes = provider.closes(provider.probe_symbol, today - timedelta(days=PROBE_DAYS), today)
     except PriceFetchError as exc:
         return ProbeResult(False, name, exc.status, exc.reason)
+    except inert.InertError:
+        raise  # an inert copy's refusal is no failed probe (decision 200)
     except Exception as exc:  # never the message: it could carry request data
         return ProbeResult(False, name, None, type(exc).__name__)
     if not closes:
@@ -667,6 +669,92 @@ def set_symbol_settings(
     )
     session.flush()
     return result
+
+
+@dataclass(frozen=True)
+class ProviderClosesDropped:
+    symbol: str
+    dropped: int
+    first: date | None
+    last: date | None
+    accounts: int  # manual accounts re-projected
+    feed_accounts: int  # accounts whose zero-valued feed rows are valued anew
+    skip_providers: bool
+
+
+def drop_provider_closes(
+    session: Session, *, symbol: str, token: ApiToken | None, today: date | None = None
+) -> ProviderClosesDropped:
+    """Delete every close the price providers stored for ``symbol`` (#1017),
+    say the closes of a listed security that shares the ticker of a holding
+    priced by hand. Manual closes stay. What the providers answered for the
+    symbol is forgotten too (``price_answered``), so the next fetch asks
+    again unless the symbol is priced by hand (``set_symbol_settings``):
+    nothing is lost that a fetch cannot bring back. Every manual account
+    holding it is re-projected from the first dropped date, and net worth
+    heals from there. Audited ``price.drop_provider_closes``."""
+    today = today or clock.ledger_today()
+    normalized = symbol_of(symbol)
+    # The symbol, then its holders, as record_price (#415).
+    projection.lock_symbol(session, normalized)
+    accounts = projection.lock_accounts(
+        session, projection.manual_accounts_holding(session, normalized)
+    )
+    rows = session.execute(
+        delete(SecurityPrice)
+        .where(SecurityPrice.symbol == normalized, SecurityPrice.source != core.SOURCE_MANUAL)
+        .returning(SecurityPrice.price_date, SecurityPrice.source)
+    ).all()
+    session.execute(
+        text("DELETE FROM price_answered WHERE symbol = :symbol"), {"symbol": normalized}
+    )
+    dates = sorted(row.price_date for row in rows)
+    sources: dict[str, int] = {}
+    for row in rows:
+        sources[row.source] = sources.get(row.source, 0) + 1
+    first, last = (dates[0], dates[-1]) if dates else (None, None)
+    audit.record(
+        session,
+        actor_token_id=token.id if token else None,
+        action="price.drop_provider_closes",
+        entity_type="price",
+        before={
+            "symbol": normalized,
+            "closes": len(dates),
+            "first": first.isoformat() if first else None,
+            "last": last.isoformat() if last else None,
+            "sources": sources,
+        },
+        after=None,
+    )
+    feed_accounts: list[uuid.UUID] = []
+    if first is not None:
+        feed_accounts = overlay.accounts_valued_from(session, normalized, first)
+        books = projection.price_books(
+            session,
+            projection.symbols_of(session, [a.id for a in accounts]),
+            upper=today,
+            start=first,
+        )
+        changed = [first] if feed_accounts else []
+        for account in accounts:
+            result = projection.project_account(
+                session, account, from_date=first, today=today, books=books, mark_dirty=False
+            )
+            if result.changed_from is not None:
+                changed.append(result.changed_from)
+        if changed:
+            balances.mark_dirty(session, min(changed), networth_only=True)
+    setting = session.get(SecuritySetting, normalized)
+    return ProviderClosesDropped(
+        symbol=normalized,
+        dropped=len(dates),
+        first=first,
+        last=last,
+        accounts=len(accounts) if first is not None else 0,
+        feed_accounts=len(feed_accounts),
+        skip_providers=setting is not None and setting.price_by_hand,
+    )
 
 
 # Rows per INSERT: a backfill of years is a few statements, well inside
@@ -860,6 +948,8 @@ def _ask(
         try:
             closes = provider.closes(symbol, start, end, ticker=ticker)
             answers.append(_Answer(start, end, closes, None))
+        except inert.InertError:
+            raise  # an inert copy's refusal is no failed window (decision 200)
         except Exception as exc:  # isolation is per window (decision 89)
             failure = (
                 exc
@@ -995,7 +1085,17 @@ def _commit_symbol(
     the watermark is held for one statement and never across a provider
     call — net worth marked dirty from its earliest new close where a feed
     row valued from stored closes holds it (decision 92,
-    ``overlay.first_revalued``)."""
+    ``overlay.first_revalued``).
+
+    The symbol is locked first, as ``record_price`` and
+    ``drop_provider_closes`` lock it, and one marked priced by hand since the
+    run read its needs stores nothing (#1017): its provider closes may just
+    have been dropped, and nothing would remove them again."""
+    projection.lock_symbol(session, symbol)
+    setting = session.get(SecuritySetting, symbol)
+    if setting is not None and setting.price_by_hand:
+        session.rollback()
+        return []
     inserted: list[date] = []
     for store in stores:
         mine = _store_symbol(
@@ -1303,7 +1403,8 @@ def next_run_at(now: datetime) -> datetime:
 def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
     """What Settings, Market data shows: the provider, the newest provider
     fetch, the last and next run of the daily job, each open symbol's close
-    in effect today, and the last failure."""
+    in effect today, and the last failure. The next run is null in a process
+    that runs no scheduler (#814): nothing here will fire it."""
     today = today or clock.ledger_today()
     settings = appsettings.effective()
     books = watched_books(session, today=today)
@@ -1337,7 +1438,7 @@ def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
         "stale_days": settings.price_stale_days,
         "last_fetched_at": last_fetched,
         "last_run_at": last_run,
-        "next_run_at": next_run_at(clock.ledger_now()),
+        "next_run_at": next_run_at(clock.ledger_now()) if scheduler.is_live() else None,
         "symbols": rows,
         "last_failure": (
             {

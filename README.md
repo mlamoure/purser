@@ -150,7 +150,7 @@ How it works, with examples:
 
 - [Bank sync](https://mlamoure.github.io/purser/how-to/simplefin/) for checking, savings, credit cards and brokerage accounts.
 - [QIF and CSV imports](https://mlamoure.github.io/purser/how-to/import-qif-csv/) with a preview and duplicate detection.
-- [A whole Quicken for Mac file](https://mlamoure.github.io/purser/how-to/move-from-quicken-mac/), read from its data file: every account, split and transfer, with a report that compares each balance to Quicken's.
+- [Quicken for Mac import](https://mlamoure.github.io/purser/how-to/move-from-quicken-mac/) that reads the data file directly and brings over every account, split and transfer, with a report that compares each balance to Quicken's.
 - [Investments](https://mlamoure.github.io/purser/how-to/manual-holdings/) priced daily and counted in net worth, with [tax lots and equity awards](https://mlamoure.github.io/purser/how-to/lots-and-awards/).
 - [Property, loans and other assets](https://mlamoure.github.io/purser/how-to/hand-valued-assets/) you value yourself.
 
@@ -202,15 +202,17 @@ first, then decisions, then optional recommendations. The number on its link
 counts only what needs you.
 
 <p align="center">
-  <img src="docs/public/screenshots/account.png" width="720" alt="A brokerage account: its balance history over the past year with a range switch, then its holdings: the securities, unrealized gain and cash, each holding's share of the account, and a table of shares, price, value, gain and weight with the total">
+  <img src="docs/public/screenshots/account.png" width="720" alt="A brokerage account: its balance history over the past year with a History range switch and a Forecast switch, then its holdings: the securities, unrealized gain and cash, each holding's share of the account, and a table of shares, price, value, gain and weight with the total">
 </p>
 
-**Accounts over time:** each account opens with a chart of its balance. A
-brokerage account also lists its holdings, with unrealized gains and each
-holding's share of the account.
+**Accounts over time:** each account opens with a chart of its balance and,
+for checking, savings, cash and card accounts, its forecast: the history up to
+today, then the bills and paychecks ahead as a dashed line. A brokerage
+account also lists its holdings, with unrealized gains and each holding's
+share of the account.
 
 <details>
-<summary>More screenshots: transactions, spending, bills and forecast, budgets, the register and agent access</summary>
+<summary>More screenshots: transactions, spending, bills and income, budgets, the register and agent access</summary>
 
 <br>
 
@@ -224,17 +226,17 @@ each row editable where it is.
 **Spending:** where the month's money went, by category or by payee, against
 the months before.
 
-![Bills and forecast: the checking account's projected balance over the next 30 days with its low point, above that account's scheduled transactions with payee, memo, category, how often each repeats, amount, next due date and status](docs/public/screenshots/schedules.png)
+![Bills and income: the checking account's scheduled transactions with payee, memo, category, how often each repeats, amount, next due date and status, and a link to that account's forecast](docs/public/screenshots/schedules.png)
 
-**Bills & forecast:** the bills, paychecks and transfers behind the
-forecast, with the projected balance for each account.
+**Bills & income:** the bills, paychecks and transfers behind each account's
+forecast, each account linking to its forecast.
 
 ![Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red and a yearly line judged on the year to date, above the lines table with a sub-allocation, its everything-else row and the year to date](docs/public/screenshots/budgets.png)
 
 **Budgets:** targets on your categories against what you actually spent and
 received, with the lines that went over.
 
-![The checking account's register: its balance over the past year above its transactions, with search, filters, Needs review, Show voided and Add transaction; the newest row, entered by hand and tagged Manual entry, has its More actions menu open with Edit, Mark paid and Delete, and the next is a reconciliation adjustment marked Needs review with Accept](docs/public/screenshots/register.png)
+![The checking account's register: its balance over the past three months and its forecast for the next 30 days above its transactions, with search, filters, Needs review, Show voided and Add transaction; the newest row, entered by hand and tagged Manual entry, has its More actions menu open with Edit, Mark paid and Delete, and the next is a reconciliation adjustment marked Needs review with Accept](docs/public/screenshots/register.png)
 
 **Record inspection:** transactions, balances and transfer links.
 

@@ -6,7 +6,7 @@ Decimal everywhere (guardrail 1).
 """
 
 import uuid
-from datetime import date, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -626,7 +626,11 @@ class TestTheBankRowTakesTheEntrysCategory:
         assert resp.status_code == 422, resp.text
         assert first in resp.json()["detail"]
 
-    def test_undoing_the_match_leaves_the_category(self, seeded: None, client: TestClient) -> None:
+    def test_undoing_the_match_gives_the_earlier_category_back(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        """Decision 189 (amending 177): the undo returns the bank row to the
+        category it had before the match gave it the entry's."""
         entry = _entry(client)
         bank = _feed(status="pending")
         _settle(client, "auto", entry, bank)
@@ -637,7 +641,7 @@ class TestTheBankRowTakesTheEntrysCategory:
             ).scalar_one()
         resp = client.post(f"/matching/{match_id}/unmatch")
         assert resp.status_code == 200, resp.text
-        assert _detail(client, bank)["category_path"] == UTILITIES
+        assert _detail(client, bank)["category_path"] == UNCATEGORIZED
         reopened = _detail(client, resp.json()["recreated_expected_id"])
         assert reopened["status"] == "expected" and reopened["origin"] == "human"
 
@@ -665,30 +669,6 @@ class TestTheBankRowTakesTheEntrysCategory:
         assert row["category_source"] == "hand_entry"
         assert row["needs_review"] is False
         assert _balances(client)[CHECKING] == Decimal("-42.00")
-
-    def test_a_schedule_instance_settles_as_before(self, seeded: None, client: TestClient) -> None:
-        resp = client.post(
-            "/schedules",
-            json={
-                "name": "City Power Co",
-                "account": CHECKING,
-                "category": UTILITIES,
-                "rrule": "FREQ=MONTHLY",
-                "amount": "-42.00",
-                "payee": "City Power Co",
-            },
-        )
-        assert resp.status_code == 201, resp.text
-        instance = client.get(f"/schedules/{resp.json()['id']}").json()["instances"][0]
-        on = instance["date"]
-        bank = _feed(days_ago=(today() - date.fromisoformat(on)).days)
-        resp = client.post(
-            "/matching/match",
-            json={"expected_id": instance["transaction_id"], "posted_id": bank},
-        )
-        assert resp.status_code == 200, resp.text
-        assert _head_of(client, bank)["id"] == bank
-        assert _detail(client, bank)["category_path"] == UNCATEGORIZED
 
     def test_an_entry_with_no_category_of_its_own_gives_none(
         self, seeded: None, client: TestClient
@@ -1120,16 +1100,15 @@ class TestTheUndoneMatchsCopyKeepsItsAge:
             textcache.reset()
 
 
-class TestAnUndoneSettlementStaysAPersonsRow:
-    """Item 6 pin: a bank row a categorized hand entry settled is corrected
-    with a person's origin (decision 177), so after the match is undone it
-    carries a person's category and stays out of the transfer pool, as a row
-    a person recategorized does."""
+class TestAnUndoneSettlementIsAutomationsRowAgain:
+    """Decision 189 (amending 177's item 6 pin): a bank row a categorized
+    hand entry settled is corrected with a person's origin, so while the
+    match stands it carries a person's category. Undoing the match gives the
+    row its earlier category back by a correction of automation's origin, so
+    the line's live row is back in the transfer pool, as the bank row it was."""
 
-    def test_the_replacement_stays_out_of_the_transfer_pool(
-        self, seeded: None, client: TestClient
-    ) -> None:
-        from purser import matching
+    def test_the_line_is_back_in_the_transfer_pool(self, seeded: None, client: TestClient) -> None:
+        from purser import lineage, matching
 
         entry = _entry(client)
         bank = _feed()
@@ -1143,22 +1122,14 @@ class TestAnUndoneSettlementStaysAPersonsRow:
             ).scalar_one()
         assert client.post(f"/matching/{match_id}/unmatch").status_code == 200
         with _session() as session:
-            rows, holds = matching.transfer_pool(session, only=[uuid.UUID(head["id"])])
-        assert rows == [] and holds == {}
-        # The same bank row settled by an entry with no category of its own
-        # is automation's again after the undo, back in the pool.
-        plain = _feed(amount="-17.00")
-        other = _entry(client, amount="-17.00", category=UNCATEGORIZED)
-        _settle(client, "manual", other, plain)
-        with _session() as session:
-            match_id = session.execute(
-                text("SELECT id FROM matches WHERE expected_id = :e AND state = 'confirmed'"),
-                {"e": other},
-            ).scalar_one()
-        assert client.post(f"/matching/{match_id}/unmatch").status_code == 200
-        with _session() as session:
-            rows, _ = matching.transfer_pool(session, only=[uuid.UUID(plain)])
-        assert [str(r.id) for r in rows] == [plain]
+            root = uuid.UUID(bank)
+            live = lineage.current_rows(session, [root])[root]
+            assert str(live) != head["id"]
+            rows, _ = matching.transfer_pool(session, only=[live])
+            automatic, _ = matching.transfer_pool(session, only=[live], automatic=True)
+        assert [r.id for r in rows] == [r.id for r in automatic] == [live]
+        restored = _detail(client, str(live))
+        assert restored["origin"] == "rule" and restored["category_path"] == UNCATEGORIZED
 
 
 class TestTheLatestCategorizationInOneTransaction:
@@ -1332,7 +1303,8 @@ class TestASettledBankRowVoidedAndRestored:
         assert head["category_path"] == UTILITIES
 
         # The settled row is not voided while the match stands (#803's
-        # refusal names the remedy); undoing the match leaves the category.
+        # refusal names the remedy); undoing the match gives the earlier
+        # category back, by a correction (decision 189).
         resp = client.post(f"/transactions/{head['id']}/void", json={"reason": "information_only"})
         assert resp.status_code == 422, resp.text
         assert "unmatch match" in resp.json()["detail"]
@@ -1344,9 +1316,15 @@ class TestASettledBankRowVoidedAndRestored:
         resp = client.post(f"/matching/{match_id}/unmatch")
         assert resp.status_code == 200, resp.text
         copy = resp.json()["recreated_expected_id"]
-        assert _head_of(client, bank)["category_path"] == UTILITIES
+        from purser import lineage
 
-        resp = client.post(f"/transactions/{head['id']}/void", json={"reason": "information_only"})
+        with _session() as session:
+            root = uuid.UUID(bank)
+            live = str(lineage.current_rows(session, [root])[root])
+        assert live != head["id"]
+        assert _detail(client, live)["category_path"] == UNCATEGORIZED
+
+        resp = client.post(f"/transactions/{live}/void", json={"reason": "information_only"})
         assert resp.status_code == 200, resp.text
         zero = resp.json()["voided_id"]
         assert _balances(client)[CHECKING] == Decimal("0.00")
@@ -1385,15 +1363,18 @@ class TestASettledBankRowVoidedAndRestored:
         ).json()["items"]
         assert [r["id"] for r in hidden] == [copy]
 
-        # Restore: the row counts again with the entry's category, and the
-        # copy settles against it — one bill on the whole chain.
+        # Restore: the row counts again with the category it had, and the
+        # copy settles against it, giving it the entry's category again —
+        # one bill on the whole chain.
         resp = client.post(f"/transactions/{zero}/restore")
         assert resp.status_code == 200, resp.text
-        restored = _head_of(client, bank)
-        assert restored["category_path"] == UTILITIES
         assert _balances(client)[CHECKING] == Decimal("-42.00")
         stats = client.post("/matching/run").json()
         assert stats["auto_matched"] == 1, stats
+        with _session() as session:
+            root = uuid.UUID(bank)
+            live = str(lineage.current_rows(session, [root])[root])
+        assert _detail(client, live)["category_path"] == UTILITIES
         chain = self._chain(bank)
         assert self._live_matches_on(chain) == [(copy, "confirmed")]
 

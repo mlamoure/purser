@@ -238,7 +238,8 @@ class TestRefusals:
         for _ in range(3):
             _mark(admin_client, _post(admin_client, BROKER, "-20.00", payee="YOU BOUGHT")["id"])
         payee = ledger.resolve_payee(db_session, "YOU BOUGHT")
-        assert categorize.payee_memory(db_session, payee.id) is None
+        account = ledger.account_by_path(db_session, BROKER)
+        assert categorize.payee_memory(db_session, payee.id, account=account, inflow=False) is None
 
     def test_a_marked_row_cannot_become_a_transfer_until_changed_back(
         self, broker: dict[str, str], admin_client: TestClient

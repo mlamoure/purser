@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Button, Label } from "../../components/ui";
 import { OPTIONAL_COLUMNS, REQUIRED_COLUMNS, selectClass, type ColumnField } from "./model";
 
@@ -26,13 +26,15 @@ export function ColumnMapForm({
     scheduled: initial?.scheduled ?? "",
   }));
   const ready = REQUIRED_COLUMNS.every((f) => sel[f]);
+  const formId = useId();
   const columnSelect = (field: ColumnField, required: boolean) => (
     <div key={field} className="space-y-1">
-      <Label className="text-xs">
+      <Label className="text-xs" htmlFor={`${formId}-${field}`}>
         {field}
         {required ? " *" : ""}
       </Label>
       <select
+        id={`${formId}-${field}`}
         className={selectClass}
         value={sel[field]}
         onChange={(e) => setSel((s) => ({ ...s, [field]: e.target.value }))}

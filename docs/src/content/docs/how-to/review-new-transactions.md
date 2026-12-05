@@ -34,7 +34,10 @@ uncategorized.
 The flag follows the bank line, not the row id. If you edit a posted bank row
 (its description, say) without giving it a category, the corrected row still
 needs review; once the bank posts a pending row, the pending row drops out and
-the posted row is the one that counts.
+the posted row is the one that counts. When the bank posts the charge for the
+same amount, the posted row keeps the category you or the AI gave the pending
+row, so a charge you categorized while it was pending does not come back for
+review; a charge posted for a different amount is a new row.
 
 When you file the same payee over and over, write a rule so it never comes
 back: see [Write deterministic rules](../../how-to/rules/).
@@ -51,19 +54,44 @@ as a percentage). A guess below the floor is not applied: the row stays
 uncategorized, so it needs review. See
 [Configuration](../../reference/configuration/).
 
+### Imported rows with no category
+
+Rows with no category that did not come from the bank feed (a QIF, CSV or
+Quicken history, rows you or an agent entered) never need review one by one,
+but they leave your spending and income reports for those years under
+"Uncategorized". Purser counts them so you can see them: **Needs attention**
+lists them as one recommendation, **Other uncategorized transactions**, with
+how many there are and their first and last dates, and **Show them** opens
+**Transactions** searched to them (`category:uncategorized
+-is:needs-review status:pending,posted`). With the `review_uncategorized` setting off, bank rows
+with no category are counted there too. Over REST the count is
+`uncategorized_other` in `GET /transactions/review-summary`; an agent finds it
+in `describe` and `needs_attention`.
+
+If you mean to leave that history as it is, **Snooze 30d** hides the
+recommendation for 30 days and **Don't show this again** hides it for good.
+Only the recommendation goes: the count stays in
+`GET /transactions/review-summary`. The page then says what it did, with
+**Undo** beside it. Once you have left the page, the web app has no button to
+bring it back: `POST /attention/dismiss` with
+`{"kind": "uncategorized_other", "decision": "restore"}` (write scope) does,
+or ask your agent (`dismiss_recommendation` with `decision` `restore`).
+
 The AI categorizer is sent at most a set number of transactions a day (200
 by default, **Daily limit** on the same tab), newest first, and each
 transaction once per model. So after importing years of history, older rows
 with no category wait their turn, and a row the model could not place stays
 uncategorized until you file it. To get the model's answer for a particular
-row, with or without a category, use **Ask AI** on the row in its register.
+row, use **Send to AI for categorization** on a row with no category, or
+**Recategorize with AI** in the **…** (More actions) menu of a row that has
+one, in its register or on the Transactions page.
 See [Use a local model](../../how-to/local-model/#how-many-transactions-are-sent).
 
 ## Reconciliation adjustments
 
 When a reconcile posts an adjustment to
 `expenses.reconciliation_adjustments`, that row needs review until you deal
-with it in one of two ways:
+with it in one of these ways:
 
 - **Explain it.** If you find what the difference was (a fee, a missed
   deposit), recategorize the row, or split it into what it really was. Once
@@ -75,6 +103,10 @@ with it in one of two ways:
   and in the audit log (`reconciliation.adjustment_accepted`), with your note
   if you give one. The row's history shows the acceptance and the note to
   everyone who can read the row.
+- **Void it.** If you have since recorded the rows it stood for (the missed
+  deposit itself, say), or the reconciliation was a mistake, void the
+  adjustment like any row: that is how a reconciliation is undone. A voided
+  adjustment no longer needs review.
 
 A change in a hand-valued asset's value (a reconcile of a property account) is
 never flagged.
@@ -112,11 +144,24 @@ Over the REST API:
 | --- | --- |
 | Is this row flagged, and why | `needs_review` and `review_reason` (`uncategorized` or `reconciliation_adjustment`, else null) on every row from `GET /transactions` and `GET /transactions/{id}` |
 | Only the flagged rows | `GET /transactions?needs_review=true` (`false` is every other row) |
-| The same in a search | `is:needs-review` (see [Transactions and search](../../how-to/search-transactions/)) |
+| The same in a search | `is:needs-review` (`-is:needs-review` is every other row; see [Transactions and search](../../how-to/search-transactions/)) |
 | Counts by reason and account | `GET /transactions/review-summary` |
 | The rows with what it takes to fix them | `GET /transactions/review-batch`, newest first, at most 25 a call: `reason` keeps one reason, `offset` pages on, and `remaining` counts the rows after this page |
 | Accept an adjustment | `POST /transactions/{id}/accept-adjustment`, optionally with `{"note": "..."}` (write scope; repeating it changes nothing) |
-| Ask the AI categorizer about chosen rows | `POST /categorize/ask` with `{"transaction_ids": ["..."]}` (write scope; 1 to 100 ids; `"dry_run": true` changes nothing). Needs a provider set up. |
+| Categorize many rows at once | `POST /transactions/categorize` with `{"rows": [{"transaction_id": "...", "category": "expenses.dining"}]}`, or `{"transaction_ids": ["..."], "category": "expenses.dining"}` (write scope; 1 to 500 rows; `"dry_run": true` changes nothing). Each row answers `changed` (with the id that carries the category now), `unchanged` or `refused` with the reason; a refused row never stops the others. An agent uses `categorize_transactions`. See [Categorize many at once](#categorize-many-at-once) |
+| Ask the AI categorizer about chosen rows | `POST /categorize/ask` with `{"transaction_ids": ["..."]}` (write scope; 1 to 100 ids; `"dry_run": true` changes no category). With an API token each transaction sent counts toward the AI daily limit. Needs a provider set up. |
+
+### Categorize many at once
+
+`POST /transactions/categorize` changes every row it is sent inside one
+call, and every row it is sent stays locked until the call ends, whether
+it was changed or not. A bank sync
+that touches one of those rows at the same moment can collide with it:
+the database stops one side, the call answers 409, and sending it again
+works. On a slow host, send smaller batches. If the answer is lost and you
+send the same rows again, the posted rows the first call changed come back
+`refused` ("a later row replaced this one"), not `changed`: their category
+is already set, on the row that replaced them.
 
 Read `needs_review` rather than working it out yourself: the server applies the
 one rule above, and every count uses the same rule.
@@ -127,7 +172,7 @@ A reconciliation adjustment is a problem: it counts toward the number beside
 **Needs attention** in the navigation for as long as it waits. A transaction
 with no category is a decision, and it counts only while it is recent: its
 transaction date is within the look-back window, the last 90 days unless an
-admin changes it under **Settings -> Advanced**. Older ones still need review and
+admin changes it under **Settings -> General**. Older ones still need review and
 stay listed under **Uncategorized transactions**, which shows how many there
 are in all; they just do not add to the number. That keeps the number about
 what is new after a first sync brings in years of history. See
@@ -164,8 +209,9 @@ Void only a row that should not exist. A real row in the wrong category is
 recategorized, and a balance that differs from the bank with no wrong row is
 a reconciliation (see [Reconcile an account](../../how-to/reconcile-an-account/)),
 never a void. A transfer, a split, a securities trade's cash and Purser's own
-entries (a starting balance, a balance true-up, a reconciliation adjustment)
-are not voided; the refusal says what to do instead.
+entries (a starting balance, a balance true-up) are not voided; the refusal
+says what to do instead. A reconciliation adjustment is voided like any row
+(see [Reconcile an account](../../how-to/reconcile-an-account/#undo-a-reconciliation)).
 
 A voided pending is listed with **Show voided** on too, and can be restored
 while the bank has not posted it. Voiding a pending never holds back the

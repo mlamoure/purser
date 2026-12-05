@@ -118,6 +118,41 @@ def _contribution(client: TestClient, engine: Engine, amount: str = "600.00", **
     )
 
 
+def _head(tx_id: str) -> str:
+    """The row a bank line stands on now (a merge corrects a posted row's
+    category, #1042)."""
+    from purser import lineage
+
+    with purser.db.get_sessionmaker()() as session:
+        found = lineage.current_rows(session, [uuid.UUID(tx_id)])
+    return str(found[uuid.UUID(tx_id)])
+
+
+def _unmerge_all(client: TestClient, head: str) -> None:
+    """Undo every merge that settles a line of split ``head``."""
+    detail = client.get(f"/transactions/{head}").json()
+    for merge_id in {line.get("merge_id") for line in detail["split"]["lines"]} - {None}:
+        assert client.delete(f"/merges/{merge_id}").status_code == 200
+
+
+def _clearing(engine: Engine) -> Decimal:
+    with engine.connect() as conn:
+        total = conn.execute(
+            text(
+                "SELECT COALESCE(SUM(p.amount), 0) FROM postings p JOIN accounts a "
+                "ON a.id = p.account_id JOIN transactions t ON t.id = p.transaction_id "
+                "WHERE a.path = 'equity.split_clearing' AND t.status IN ('pending', 'posted')"
+            )
+        ).scalar()
+    return D(total)
+
+
+def core_quantize(value: Decimal) -> Decimal:
+    from purser.core import ledger as core
+
+    return core.quantize(value)
+
+
 def _events(engine: Engine, type_: str) -> int:
     with engine.connect() as conn:
         return int(
@@ -261,17 +296,23 @@ class TestBacking:
     def test_a_backed_line_counts_the_money_once(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
+        """backing_ids is the merge's alias (#1042): the line and the row
+        are merged, the row stays the record on its account."""
         tx_id = _paycheck(client, migrated_engine)
         backer = _contribution(client, migrated_engine, content_hash="h-401k")
-        assert _balances(client)[RETIREMENT] == D("600.00")
+        assert _balances(client)[RETIREMENT] == D("600.00")  # the row
         lines = [*PAYCHECK_LINES[:2], {**PAYCHECK_LINES[2], "backing_ids": [backer]}]
         head = _ok(_split(client, tx_id, lines))["transaction_id"]
-        assert _balances(client)[RETIREMENT] == D("600.00")  # not 1200
-        merged = _row(migrated_engine, backer)
-        assert merged["status"] == "void" and str(merged["superseded_by"]) == head
+        assert _balances(client)[RETIREMENT] == D("600.00")  # once
+        record = _head(backer)
+        assert record != backer and _row(migrated_engine, backer)["content_hash"] == "h-401k"
+        assert ("equity.split_clearing", D("-600.00")) in _postings(migrated_engine, record)
         detail = client.get(f"/transactions/{head}").json()
-        assert detail["split"]["lines"][2]["backing_ids"] == [backer]
+        line = detail["split"]["lines"][2]
+        assert line["backing_ids"] == [record] and line["merge_kind"] == "feed_rows"
+        assert line["target"] == f"[{RETIREMENT}]" and D(line["amount"]) == D("-600.00")
         assert detail["has_linked_originals"] is False
+        assert _clearing(migrated_engine) == 0
 
     def test_several_pending_rows_back_one_line(
         self, seeded: None, client: TestClient, migrated_engine: Engine
@@ -284,15 +325,20 @@ class TestBacking:
         lines = [*PAYCHECK_LINES[:2], {**PAYCHECK_LINES[2], "backing_ids": funds}]
         head = _ok(_split(client, tx_id, lines))["transaction_id"]
         assert _balances(client)[RETIREMENT] == D("600.00")
-        assert all(_row(migrated_engine, f)["status"] == "void" for f in funds)
-        body = _ok(client.delete(f"/transactions/{head}/split"))
-        clones = body["restored_ids"]
-        assert len(clones) == 2
+        # A pending record is re-pointed in place: still pending, same id.
+        assert all(_row(migrated_engine, f)["status"] == "pending" for f in funds)
+        assert all(_head(f) == f for f in funds)
+        # Un-split is refused while a merge settles a line (#1042 A8).
+        refused = client.delete(f"/transactions/{head}/split")
+        assert refused.status_code == 422 and "unmerge it first" in refused.json()["detail"]
+        _unmerge_all(client, head)
         restored = sorted(
-            (_row(migrated_engine, c)["status"], _row(migrated_engine, c)["content_hash"])
-            for c in clones
+            (_row(migrated_engine, f)["status"], _row(migrated_engine, f)["content_hash"])
+            for f in funds
         )
         assert restored == [("pending", "h-fund-250.00"), ("pending", "h-fund-350.00")]
+        body = _ok(client.delete(f"/transactions/{_head(head)}/split"))
+        assert body["restored_ids"] == []
         assert _balances(client)[RETIREMENT] == D("600.00")
 
     def test_candidates_list_exact_rows_near_the_date(
@@ -540,13 +586,16 @@ class TestRefusals:
         body = _ok(_split(client, manual, lines))
         assert body["transaction_id"] == manual and body["replaces_id"] is None  # in place
         resp = client.post(f"/transactions/{manual}/void")
-        assert resp.status_code == 422 and "remove the split first" in resp.json()["detail"]
+        assert resp.status_code == 422 and "unmerge it first" in resp.json()["detail"]
 
 
 class TestReplaceAndUnsplit:
-    def test_replace_restores_dropped_backers_and_keeps_named_ones(
+    def test_a_merged_split_keeps_its_lines_until_unmerged(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
+        """A lines-changing re-split of a split a merge settles is refused,
+        naming Unmerge (#1042 A8); undone, the re-split takes the rows it
+        names again."""
         tx_id = _paycheck(client, migrated_engine)
         keep = _contribution(client, migrated_engine, "400.00", content_hash="h-keep")
         drop = _contribution(client, migrated_engine, "200.00", content_hash="h-drop")
@@ -555,42 +604,45 @@ class TestReplaceAndUnsplit:
         second_lines = [
             {"category": SALARY, "amount": "4000.00"},
             {"category": TAXES, "amount": "-1100.00"},
-            {"category": f"[{RETIREMENT}]", "amount": "-400.00", "backing_ids": [keep]},
+            {"category": f"[{RETIREMENT}]", "amount": "-400.00", "backing_ids": [_head(keep)]},
         ]
-        body = _ok(_split(client, first, second_lines))
+        refused = _split(client, first, second_lines)
+        assert refused.status_code == 422 and "unmerge it first" in refused.json()["detail"]
+        _unmerge_all(client, first)
+        assert _balances(client)[RETIREMENT] == D("1200.00")  # the entry and both rows
+        body = _ok(_split(client, _head(first), second_lines))
         second = body["transaction_id"]
-        assert body["replaces_id"] == first and body["backing_restored"] == [drop]
-        (clone,) = body["restored_ids"]
-        assert _row(migrated_engine, clone)["content_hash"] == "h-drop"
-        assert _row(migrated_engine, clone)["status"] == "posted"
-        assert str(_row(migrated_engine, keep)["superseded_by"]) == second
-        assert _balances(client)[RETIREMENT] == D("600.00")  # 400 in the split + 200 back
-        assert client.get(f"/transactions/{second}").json()["split"]["lines"][2]["backing_ids"] == [
-            keep
-        ]
+        assert _balances(client)[RETIREMENT] == D("600.00")  # 400 settled + 200 on its own
+        line = client.get(f"/transactions/{second}").json()["split"]["lines"][2]
+        assert line["backing_ids"] == [_head(keep)]
+        assert _row(migrated_engine, _head(drop))["status"] == "posted"
 
-    def test_unsplit_restores_the_row_and_its_backing_rows(
+    def test_unsplit_restores_the_row_once_unmerged(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         tx_id = _paycheck(client, migrated_engine, content_hash="h-pay")
         before = _postings(migrated_engine, tx_id)
         backer = _contribution(client, migrated_engine, content_hash="h-401k")
+        backer_before = _postings(migrated_engine, backer)
         lines = [*PAYCHECK_LINES[:2], {**PAYCHECK_LINES[2], "backing_ids": [backer]}]
         head = _ok(_split(client, tx_id, lines))["transaction_id"]
+        _unmerge_all(client, head)
+        # The record got its category back; the identity stayed on the original.
+        assert _postings(migrated_engine, _head(backer)) == backer_before
+        assert _row(migrated_engine, backer)["content_hash"] == "h-401k"
         body = _ok(
             client.delete(
-                f"/transactions/{head}/split", params={"category": "expenses.uncategorized"}
+                f"/transactions/{_head(head)}/split", params={"category": "expenses.uncategorized"}
             )
         )
         flat = body["transaction_id"]
         assert _postings(migrated_engine, flat) == before
         assert _row(migrated_engine, flat)["split_account_id"] is None
-        (clone,) = body["restored_ids"]
-        assert _postings(migrated_engine, clone) == _postings(migrated_engine, backer)
-        assert _row(migrated_engine, clone)["content_hash"] == "h-401k"
+        assert body["restored_ids"] == []
         assert _balances(client)[RETIREMENT] == D("600.00")
         assert _audit(migrated_engine, "transaction.unsplit") == 1
         assert _events(migrated_engine, "transaction.unsplit") == 1
+        assert _clearing(migrated_engine) == 0
         # The placeholder by sign when no category is given.
         head2 = _ok(_split(client, flat, PAYCHECK_LINES))["transaction_id"]
         flat2 = _ok(client.delete(f"/transactions/{head2}/split"))
@@ -677,6 +729,34 @@ class TestMatcherThroughTheSplit:
 
 
 class TestGuardsUnchanged:
+    @pytest.mark.parametrize("split_outgoing", [True, False], ids=["outgoing", "incoming"])
+    def test_confirm_transfer_preserves_a_split_on_either_side(
+        self, seeded: None, client: TestClient, migrated_engine: Engine, split_outgoing: bool
+    ) -> None:
+        outgoing = _imported(client, migrated_engine, CHECKING, "-100.00", ON)
+        incoming = _imported(client, migrated_engine, SAVINGS, "100.00", ON)
+        original = outgoing if split_outgoing else incoming
+        sign = "-" if split_outgoing else ""
+        lines = [
+            {"category": GROCERIES, "amount": f"{sign}75.00"},
+            {"category": HOUSEHOLD, "amount": f"{sign}25.00"},
+        ]
+        head = _ok(_split(client, original, lines))["transaction_id"]
+        other = incoming if split_outgoing else outgoing
+        postings = _postings(migrated_engine, head)
+        balances = _balances(client)
+        resp = client.post(
+            "/matching/confirm-transfer",
+            json={"outgoing_id": outgoing, "incoming_id": incoming},
+        )
+        assert resp.status_code == 422
+        assert "split transaction" in resp.json()["detail"]
+        for tx_id in (head, other):
+            row = _row(migrated_engine, tx_id)
+            assert row["status"] == "posted" and row["superseded_by"] is None
+        assert _postings(migrated_engine, head) == postings
+        assert _balances(client) == balances
+
     def test_categorize_pass_and_transfer_pool_skip_user_splits(
         self, seeded: None, client: TestClient, migrated_engine: Engine, db_session: Session
     ) -> None:
@@ -801,24 +881,36 @@ class TestProperties:
             assert sum((D(p.amount) for p in tx.postings), D(0)) == 0
             assert transfers.transfer_shape(tx) is None and not transfers.is_transfer(tx)
             assert splits.own_leg(tx) is not None
+            # The lines read as written, merged or not.
+            described = splits.describe_lines(session, tx)
+            assert [(line["target"], line["amount"]) for line in described] == [
+                (target, core_quantize(share)) for target, share in lines
+            ]
+        # Each merged row is the record now: its category leg moved to
+        # clearing, which nets to zero (every date has passed).
         for b in backers:
-            assert _row(migrated_engine, b)["status"] == "void"
+            assert any(
+                path == "equity.split_clearing" for path, _ in _postings(migrated_engine, _head(b))
+            )
+        assert _clearing(migrated_engine) == 0
+        if backers:
+            _unmerge_all(client, head)
         body = _ok(
             client.delete(
-                f"/transactions/{head}/split", params={"category": "expenses.uncategorized"}
+                f"/transactions/{_head(head)}/split", params={"category": "expenses.uncategorized"}
             )
         )
         assert _postings(migrated_engine, body["transaction_id"]) == original
-        clones = body["restored_ids"]
-        assert len(clones) == len(backers)
+        assert body["restored_ids"] == []
         restored = sorted(
-            (_postings(migrated_engine, c), _row(migrated_engine, c)["content_hash"])
-            for c in clones
+            (_postings(migrated_engine, _head(b)), _row(migrated_engine, b)["content_hash"])
+            for b in backers
         )
         expected = sorted((p, r["content_hash"]) for p, r in snapshot.values())
         assert restored == expected
-        for c in clones:
-            assert _row(migrated_engine, c)["status"] == "posted"
+        for b in backers:
+            assert _row(migrated_engine, _head(b))["status"] == "posted"
+        assert _clearing(migrated_engine) == 0
 
 
 class TestAccountPurge:
@@ -849,4 +941,7 @@ class TestAccountPurge:
         # reversal stands beside it): the account still sums to the bank's.
         assert _balances(client)[CHECKING] == D("2500.00")
         assert any(D(i["amount"]) == D("2500.00") and not i["split_lines"] for i in items)
-        assert all(not i["split_lines"] for i in items)
+        # The bank line stands as a flat row (a merge's and its unmerge's
+        # corrections of the split stay behind it, never its head).
+        heads = [i for i in items if i["id"] == _head(tx_id)]
+        assert all(not i["split_lines"] for i in heads)

@@ -29,12 +29,12 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import Select, func, or_, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
-from purser import audit, crypto, voids
+from purser import appsettings, audit, crypto, voids
 from purser.core import ledger as core_ledger
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
 from purser.logging import get_logger
-from purser.models import ApiToken, Payee, Posting, Rule, Transaction
+from purser.models import Account, ApiToken, Payee, Posting, Rule, Transaction
 
 if TYPE_CHECKING:
     from purser.transfers import PlannedAbsorb, PlannedMerge
@@ -74,6 +74,10 @@ class LoadedRule:
     # transfer_link only (decision 67): the scope payee's alias group, resolved
     # at load time; None = the whole pair.
     payee_scope: frozenset[uuid.UUID] | None = None
+    # categorize only: the target is a real account (the ``[account]``
+    # transfer sugar), which the categorize pass converts; import-time
+    # shaping leaves the row uncategorized for it (#1091).
+    category_is_account: bool = False
 
 
 def payee_scope_group(session: Session, payee_id: uuid.UUID | None) -> frozenset[uuid.UUID] | None:
@@ -118,6 +122,16 @@ def load_active(session: Session) -> list[LoadedRule]:
             .order_by(Rule.priority, Rule.created_at, Rule.id)
         ).scalars()
     )
+    targets = {row.category_id for row in rows if row.category_id is not None}
+    real_targets = (
+        set(
+            session.execute(
+                select(Account.id).where(Account.id.in_(targets), Account.is_virtual.is_(False))
+            ).scalars()
+        )
+        if targets
+        else set()
+    )
     loaded: list[LoadedRule] = []
     for row in rows:
         pair: frozenset[uuid.UUID] | None = None
@@ -136,6 +150,7 @@ def load_active(session: Session) -> list[LoadedRule]:
                 effective_from=row.effective_from,
                 window_days=row.window_days,
                 payee_scope=payee_scope_group(session, row.payee_scope_id),
+                category_is_account=row.category_id in real_targets,
             )
         )
     return loaded
@@ -178,8 +193,8 @@ class DeclaredPair:
 
 def effective_window_days(window_days: int | None) -> int:
     """A transfer_link rule's date window: its own ``window_days``, or the
-    global ±TRANSFER_WINDOW_DAYS when it sets none (decision 66)."""
-    return core_matching.TRANSFER_WINDOW_DAYS if window_days is None else window_days
+    household's transfer window when it sets none (decisions 66, 195)."""
+    return appsettings.transfer_window_days() if window_days is None else window_days
 
 
 def validate_window_days(window_days: object, *, rule_type: str | None) -> None:
@@ -299,6 +314,9 @@ class Shaped:
     category_id: uuid.UUID | None
     applied: list[uuid.UUID]
     categorize_rule_id: uuid.UUID | None = None  # the categorize rule among ``applied``
+    # An ``[account]`` rule claimed the row: it is born uncategorized for the
+    # categorize pass, payee memory left out (#1091).
+    for_the_pass: bool = False
 
 
 def shape_new_row(
@@ -314,9 +332,16 @@ def shape_new_row(
 
     Order is load-bearing in both directions. Rename runs FIRST so the
     friendly payee is what ``category_for_new_row`` looks memory up on —
-    several raw descriptors renamed onto one payee make that payee's memory
-    stronger, since ``payee_memory`` counts posted rows per ``payee_id``. And
+    several raw descriptors renamed onto one payee share one memory, since
+    ``payee_memory`` reads the rows of the payee's alias group. And
     the whole pass runs after hashing, so identity is untouched.
+
+    A categorize rule whose target is a real account does not shape the row
+    (#1091): a new row is born flat, and turning it into a transfer is the
+    categorize pass's job after the sync (``categorize._apply_category``),
+    which also knows when such an answer must wait (decision 186). The row is
+    born uncategorized for the pass (``for_the_pass``): payee memory does not
+    answer for it, since a rule beats memory (§11).
     """
     applied: list[uuid.UUID] = []
     candidate = core_rules.Candidate(
@@ -345,7 +370,11 @@ def shape_new_row(
     category_id: uuid.UUID | None = None
     categorize_rule_id: uuid.UUID | None = None
     categorize = first_match(rules, TYPE_CATEGORIZE, candidate)
-    if categorize is not None and categorize.category_id is not None:
+    if (
+        categorize is not None
+        and categorize.category_id is not None
+        and not categorize.category_is_account
+    ):
         category_id = categorize.category_id
         categorize_rule_id = categorize.id
         applied.append(categorize.id)
@@ -355,7 +384,32 @@ def shape_new_row(
         category_id=category_id,
         applied=applied,
         categorize_rule_id=categorize_rule_id,
+        for_the_pass=categorize is not None and categorize.category_is_account,
     )
+
+
+def closed_target_rules(
+    session: Session, *, account_id: uuid.UUID | None = None
+) -> list[tuple[Rule, Account]]:
+    """The active categorize rules whose target account is closed, with that
+    account, in evaluation order (#1105, decision 201). A closed account is
+    read-only, so the categorize pass gives such a rule no row
+    (``categorize.fits``); Needs attention lists each one until the account
+    is reopened or the rule changed or paused. ``account_id`` keeps the
+    rules that target that account."""
+    query = (
+        select(Rule, Account)
+        .join(Account, Account.id == Rule.category_id)
+        .where(
+            Rule.state == STATE_ACTIVE,
+            Rule.type == TYPE_CATEGORIZE,
+            Account.closed_at.is_not(None),
+        )
+        .order_by(Rule.priority, Rule.created_at, Rule.id)
+    )
+    if account_id is not None:
+        query = query.where(Account.id == account_id)
+    return [(rule, account) for rule, account in session.execute(query)]
 
 
 def mark_applied(session: Session, rule_ids: list[uuid.UUID]) -> None:
@@ -403,9 +457,9 @@ def alias_group(session: Session, payee_id: uuid.UUID) -> list[uuid.UUID]:
 
     ``alias_payee`` always points at the RESOLVED target, so chains stay one
     hop deep and "the target plus everything pointing directly at it" is
-    complete. This is what makes a retroactive rename strengthen payee memory:
-    the aggregate counts posted rows across the whole group, not just the
-    friendly payee's own rows.
+    complete. This is what makes a retroactive rename reach payee memory: it
+    reads posted rows across the whole group, not just the friendly payee's
+    own rows.
     """
     target = resolve_payee_id(session, payee_id)
     if target is None:
@@ -760,7 +814,9 @@ def update(
     if rule.state == STATE_ACTIVE and TYPE_TRANSFER_LINK in (rule.type, new_type):
 
         def scope(key: str, value: object) -> object:
-            # An explicit 3 and an unset window are the same window.
+            # An explicit window equal to the household's and an unset one are
+            # the same window today (an explicit one then stops following the
+            # setting, decision 195).
             if key == "window_days" and (value is None or isinstance(value, int)):
                 return effective_window_days(value)
             return value
@@ -1204,12 +1260,14 @@ def apply_history(
     is read-only and left out the same way, reported as ``skipped_splits``.
 
     An ``[account]`` rule leaves out a row whose only counterpart there is the
-    other side of a pair a person said is not a transfer
-    (``skipped_not_a_transfer``). That is checked on every row before any is
-    applied, and once more as each is applied: when an earlier row of the
-    same run takes the counterpart a later row passed the check with, the
-    later row is skipped then, and the commit's counts differ from its dry
-    run's by that row — the one place they can (#386 review).
+    other side of a pair a person said is not a transfer, or whose pair is not
+    the only candidate of both its sides (decisions 196, 205), or that
+    "Recommend" holds for a card (``skipped_not_a_transfer``). That is checked
+    on every row before any is applied, and once more as each is applied: when
+    an earlier row of the same run takes the counterpart a later row passed
+    the check with, the later row is skipped then, and the commit's counts
+    differ from its dry run's by that row — the one place they can (#386
+    review).
 
     ``transfer_link`` needs no apply-history: ``auto_link_pass`` already
     sweeps all live one-sided posted history nightly, so activating the rule

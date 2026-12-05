@@ -7,19 +7,16 @@ The items themselves are read where they live (``/suggestions``,
 for an agent, through MCP ``needs_attention``.
 """
 
-from typing import Annotated, Literal
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 
 from purser import attention
-from purser.admin.auth import ReadToken
+from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 # Not a path the web app uses as a page: a browser loading a REST path
 # directly reaches the route, not the app (the page is /needs-attention).
@@ -65,8 +62,8 @@ class AttentionTypeOut(BaseModel):
     )
     legacy_keys: list[str] = Field(
         description="the keys of links issued by earlier answers (/?attention=<old key>, "
-        "before Needs attention had types) that open this type: e.g. match and "
-        "price_change for payment_variations, auto_confirmed for "
+        "before Needs attention had types) that open this type: e.g. match for "
+        "payment_variations, auto_confirmed for "
         "confirmed_automatically. review is no type's: it showed both review reasons "
         "and the agent proposals, so attention=review opens the page unfiltered (with "
         "an account it forwards to that register)."
@@ -107,3 +104,39 @@ def attention_summary(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except LedgerError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+class DismissIn(BaseModel):
+    kind: Literal["uncategorized_other"] = Field(
+        description="the recommendation: Other uncategorized transactions (a suggestion is "
+        "snoozed or rejected with POST /suggestions/{id}/decide)"
+    )
+    decision: Literal["snooze", "never", "restore"] = Field(
+        description="snooze: hide it for 30 days · never: do not show it again · restore: "
+        "show it again"
+    )
+
+
+class DismissOut(BaseModel):
+    kind: str
+    hidden: bool
+    until: str | None = Field(description="snooze: the day it shows again; null otherwise")
+
+
+@router.post("/dismiss")
+def dismiss(body: DismissIn, token: WriteToken, session: DbSession) -> DismissOut:
+    """Hide the Other uncategorized transactions recommendation (#796) for
+    30 days or for good, or show it again (write scope). Only the
+    recommendation goes: the count stays in GET /transactions/review-summary
+    (`uncategorized_other`)."""
+    from purser import appsettings
+
+    try:
+        out = attention.dismiss(
+            session, type_key=body.kind, decision=body.decision, actor_token_id=token.id
+        )
+    except LedgerError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    session.commit()
+    appsettings.invalidate()
+    return DismissOut(**out)

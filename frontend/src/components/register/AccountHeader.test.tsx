@@ -1,7 +1,8 @@
-import { screen, waitFor } from "@testing-library/react";
+import { cleanup, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { apiMock, mockApi, ok } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
+import { meQuery } from "../../lib/me";
 import { renderWithProviders } from "../../test/render";
 import { AccountHeader } from "./AccountHeader";
 
@@ -133,6 +134,25 @@ describe("AccountHeader (#824)", () => {
     );
   });
 
+  it("closes a loan with its leftover as a change in its balance, no category asked (#815)", async () => {
+    mockApi({ "POST /accounts/{account_id}/close": ok(accountOut()) });
+    const { user } = renderWithProviders(
+      <AccountHeader
+        account={accountOut({ type: "loan", path: "liabilities.car", balance: "-250.0000" })}
+      />,
+    );
+    await choose(user, "Close…");
+    expect(screen.getByText(/posts this as a change in its balance/)).toBeInTheDocument();
+    expect(screen.queryByText("Balancing category")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Confirm close" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/close", {
+        params: { path: { account_id: "a-1" } },
+        body: {},
+      }),
+    );
+  });
+
   it("moves focus into the Close panel, and back to Account options when it closes", async () => {
     mockApi({ "GET /categories": ok([]) });
     const { user } = renderWithProviders(
@@ -156,6 +176,32 @@ describe("AccountHeader (#824)", () => {
     );
     await user.click(screen.getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Account options" })).toHaveFocus());
+  });
+
+  it("explains each Holdings switch in visible help text that describes it (#1114)", async () => {
+    const { user } = renderWithProviders(
+      <AccountHeader account={accountOut({ type: "brokerage", holdings_source: "feed", balance_true_up: true })} />,
+    );
+    await choose(user, "Holdings…");
+    const trueUp = screen.getByRole("checkbox", { name: "Keep cash in step with the broker's balance" });
+    const help = screen.getByText(/^After each sync, Purser compares the balance the broker reported/);
+    expect(help).toBeVisible();
+    expect(help).toHaveTextContent("Turning this off stops future adjustments; past ones stay.");
+    expect(trueUp).toHaveAttribute("aria-describedby", help.id);
+    expect(trueUp.closest("label")).not.toHaveAttribute("title");
+    cleanup();
+
+    // An admin's manual-holdings account: the cash switch, explained the same way.
+    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const admin = renderWithProviders(
+      <AccountHeader account={accountOut({ type: "brokerage", holdings_source: "manual" })} />,
+    );
+    admin.queryClient.setQueryData(meQuery.queryKey, session);
+    await choose(admin.user, "Holdings…");
+    const cash = await screen.findByRole("checkbox", { name: "Feed balance is cash" });
+    expect(cash).toHaveAccessibleDescription(
+      "The feed's balance for this account is its cash (a cash sweep), not the account's total value. When on, each sync compares that balance with the account's transactions and reports drift, like a checking account's.",
+    );
   });
 
   it("returns focus to Account options after a rename is saved", async () => {

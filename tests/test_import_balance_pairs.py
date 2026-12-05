@@ -37,7 +37,6 @@ from hypothesis import strategies as st
 from purser import ledger as ledger_service
 from purser import matching, qif_import, transfers
 from purser.core import import_overrides as core_overrides
-from purser.core import matching as core_matching
 from purser.core import qif as core_qif
 from purser.core.nearest import NearestByDay
 from purser.ledger import LedgerError
@@ -221,6 +220,7 @@ def _oracle_plan_named_merges(
     suppressed: matching.LineagePairs,
     *,
     holds: dict[uuid.UUID, matching.TransferHold],
+    days: int,
 ) -> tuple[list[PlannedMerge], set[uuid.UUID]]:
     """The one-leg rows a file import booked for transfers its file links to
     an account whose side the feed brings (#985), each with the opposite row
@@ -252,7 +252,7 @@ def _oracle_plan_named_merges(
             and other.id != row.id
             and Decimal(legs[other.id].amount) == -amount
             and legs[other.id].currency.strip() == leg.currency.strip()
-            and abs((other.date - row.date).days) <= core_matching.TRANSFER_WINDOW_DAYS
+            and abs((other.date - row.date).days) <= days
             and (row.id, other.id) not in suppressed
         ]
         if not candidates:
@@ -557,8 +557,8 @@ class TestTheSameNamedMerges:
             else _Suppressed(set())
         )
         holds: dict[Any, Any] = dict.fromkeys(held)
-        expected = _oracle_plan_named_merges(pool, named, suppressed, holds=holds)  # type: ignore[arg-type]
-        actual = transfers._plan_named_merges(pool, named, suppressed, holds=holds)  # type: ignore[arg-type]
+        expected = _oracle_plan_named_merges(pool, named, suppressed, holds=holds, days=3)  # type: ignore[arg-type]
+        actual = transfers._plan_named_merges(pool, named, suppressed, holds=holds, days=3)  # type: ignore[arg-type]
         assert actual == expected
 
 
@@ -707,6 +707,7 @@ class TestBounded:
                 named,
                 matching.NO_PAIRS,
                 holds={},  # type: ignore[arg-type]
+                days=5,
             )
             return len(planned)
 

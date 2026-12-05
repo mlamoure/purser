@@ -3,24 +3,20 @@ own routes are in ``purser.api.plaid``)."""
 
 import uuid
 from datetime import date, datetime
-from datetime import date as date_type
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 
 from purser import networth
 from purser.admin import security
 from purser.admin.auth import AdminToken, ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.crypto import EncryptionKeyMissing
-from purser.db import get_session
+from purser.db import DbSession
 from purser.feed import service
 from purser.feed.simplefin import SimpleFinError
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/connections", tags=["connections"])
 
@@ -57,6 +53,9 @@ class HealthOut(ConnectionOut):
     # SimpleFIN protocol version of the latest fetch (None before the first).
     protocol_version: int | None = None
     fetches_today: int
+    # Whether a date-range refetch and a backfill apply (#688: a Plaid link
+    # brings its holdings and balances with every sync, and has neither).
+    supports_refetch: bool = True
     # Historical backfill progress (issue #126): how far back we've fetched and
     # whether the institution's history is exhausted.
     backfill_cursor: date | None
@@ -121,7 +120,7 @@ class DiscoveredOut(BaseModel):
     # Live reported-vs-ledger drift (DESIGN §7.3), mapped cash/card accounts
     # only, plus a hand-tracked brokerage account whose feed_balance_is_cash
     # is on (decision 103). Tri-state: both None = not applicable (unmapped /
-    # valuation- or holdings-driven type); ledger_balance set + drift None =
+    # moved-to-the-balance or holdings-driven type); ledger_balance set + drift None =
     # clean (either basis matched); both set = drifting, drift is the signed
     # delta string.
     ledger_balance: str | None = None
@@ -173,28 +172,6 @@ class InventoryAccountOut(BaseModel):
     # holdings are stored at their vested figures (decision 107), so the
     # account reads below the broker's balance, and no cash adjustment was made.
     unvested: bool = False
-    # The latest sync listed the account without its holdings (Plaid could
-    # not deliver them): not updated, nothing imported from it.
-    holdings_missing: bool = False
-    # Plaid (#688 slice 2): the account's investment transactions waited at
-    # the latest sync, and why (no opening cash could be set from that fetch:
-    # `cash_mismatch`, `holdings_mismatch`, `reconciled`, ...). Null otherwise.
-    history_waiting: str | None = None
-    # Share movements a person should look at, counted by reason
-    # (`unresolved_cancel`, `type_missing`, `type_unknown`, `no_security`).
-    movements_to_review: dict[str, int] | None = None
-    # Held share movements a person resolved already (each may be changed).
-    movements_resolved: int | None = None
-    # Plaid cash rows in another currency the latest sync did not book as
-    # this account's (their shares still moved).
-    cash_other_currency: int | None = None
-    # Plaid investment transactions the latest sync skipped one by one for a
-    # field Purser cannot read (over-long text, a wrong type, a number out of
-    # range); the rest of the history imported.
-    rows_unreadable: int | None = None
-    # The latest sync's opening-cash reseat moved the balance on the
-    # account's reconciled-through day: that reconciliation reads stale.
-    reconciliation_affected: bool = False
     ambiguous: bool = False
     # Not connected by choice (#560): an admin ignored it.
     ignored: bool = False
@@ -211,20 +188,10 @@ class InventoryLoginOut(BaseModel):
     # `simplefin_bridge` (sign in again at SimpleFIN Bridge), `repair` (a
     # Plaid link: Repair in Settings -> Connections) or `link_again` (Plaid no
     # longer has the link). Null when nothing is asked.
-    # `check_history` (#688 slice 2): a healthy Plaid link whose investment
-    # history needs a look: an account's rows wait (`history_waiting`), a
-    # share movement needs review (`movements_to_review`), or the history has
-    # not come whole or could not be imported 3 times in a row (#1013).
-    action: Literal["simplefin_bridge", "repair", "link_again", "wait", "check_history"] | None = (
-        None
-    )
+    action: Literal["simplefin_bridge", "repair", "link_again"] | None = None
     # A Plaid link: how many of the Item's accounts are bank or card
     # accounts, which this version does not read (only investment accounts).
     other_accounts: int = 0
-    # A Plaid link whose investment history may still be arriving (#688
-    # slice 2): Plaid's latest answer was not whole, or Purser still asks for
-    # the whole 24-month window. Never a claim that the history is complete.
-    history_pending: bool = False
     accounts: list[InventoryAccountOut]
 
 
@@ -238,6 +205,9 @@ class InventoryConnectionOut(BaseModel):
     protocol_version: int | None = None
     stale_days: int
     logins: list[InventoryLoginOut]
+    # The service refused Purser's own access since the latest completed sync
+    # (#1098): what to tell the person. It clears at the next completed sync.
+    access_refused: str | None = None
 
 
 class MapRequest(BaseModel):
@@ -247,6 +217,10 @@ class MapRequest(BaseModel):
     # Start the account from the bank's reported balance once its rows are
     # in (decision 123). The mapping form sends true unless it is unticked.
     starting_balance: bool = False
+    # Import only rows dated on or after this day (the account's feed start,
+    # decision 40). The form proposes the day after an existing account's
+    # last posted row (decision 207); omitted, the feed start is left as it is.
+    feed_start: date | None = None
 
 
 class IgnoreRequest(BaseModel):
@@ -285,8 +259,8 @@ class GapRepairOut(BaseModel):
     skipped_sign_changed: int = 0
     # Rows that took over a hand-tracked trade's cash (#408, decision 103).
     linked_trade_cash: int = 0
-    # Rows attached to a split's unbacked [Account] line as its other side
-    # (an exact, unique match; #627, decision 180).
+    # Split entries a bank row settled at import as a certain one-to-one
+    # match (#1042; decision 180's name for the count, kept).
     split_backing_attached: int = 0
 
 
@@ -301,37 +275,6 @@ class TrueUpOut(BaseModel):
     transaction_id: uuid.UUID
 
 
-class HistoryWaitingOut(BaseModel):
-    """An account whose cash rows waited at this sync (#688 slice 2): no
-    opening cash could be set from the fetch, so none of its cash rows was
-    imported (its share movements were recorded). ``reason`` is the
-    true-up's skip reason (``cash_mismatch``, ``holdings_mismatch``,
-    ``stale_balance``, ``unvested_holdings``, ...), ``reconciled``,
-    ``currency`` or ``busy``; ``standing`` when only the institution can
-    change it (a note on the account, not a Needs attention item)."""
-
-    account_id: uuid.UUID
-    reason: str
-    rows: int
-    standing: bool = False
-
-
-class OpeningCashOut(BaseModel):
-    """An opening cash this sync set or moved (#688 slice 2). ``anchor``:
-    ``broker`` (the broker's trusted cash) or ``ledger`` (Purser's own cash
-    before the rows landed); ``archived_rows``: rows that landed from earlier
-    archived fetches; ``reconciliation_affected``: the move changed the
-    balance on the account's reconciled-through day."""
-
-    account_id: uuid.UUID
-    anchor: str | None = None
-    archived_rows: int = 0
-    reconciliation_affected: bool = False
-    amount: Decimal = Field(description="The entry's amount now, ledger sign.")
-    date: date_type | None = Field(default=None, description="The entry's date.")
-    true_ups_reversed: int = 0
-
-
 class InvestmentHistoryOut(BaseModel):
     """What a Plaid sync's investment-transactions call answered and what the
     import did with it (#688 slice 2). ``status``: ``listed`` (every page
@@ -340,29 +283,13 @@ class InvestmentHistoryOut(BaseModel):
     ``partial`` (the paging stopped early: nothing imported) or ``failed``."""
 
     status: str
-    start: date_type | None = None
-    end: date_type | None = None
-    total: int | None = None
-    pages: int = 0
     rows_imported: int = 0
     movements: int = 0
-    movements_to_review: int = 0
     cancels: int = 0
-    cancels_unresolved: int = 0
-    rows_waiting: int = 0
-    # Cancellation cash rows held until the cancellation is resolved.
-    cash_held: int = 0
-    # Per account id: cash rows in another currency that were not booked.
-    other_currency: dict[str, int] = {}
     # Rows that became neither a cash row nor a share movement, by reason
     # (`no_id`, `no_date`, `nothing_to_record`, `other_currency`), and rows
     # whose shares did not map (`trade_without_shares`): their cash imported.
     skipped: dict[str, int] = {}
-    # Accounts that took their rows plainly, without an opening cash, by
-    # why (`manual_holdings`, `true_up_off`, `no_cash_rows`).
-    plain: dict[str, int] = {}
-    waiting: list[HistoryWaitingOut] = []
-    opening_cash: list[OpeningCashOut] = []
 
 
 class SyncOut(BaseModel):
@@ -417,9 +344,14 @@ class SyncOut(BaseModel):
     # row under that identity is never held back: it imports, and the void
     # closes as posted (decision 174).
     skipped_voided: int = 0
-    # Rows attached to a split's unbacked [Account] line as its other side
-    # (an exact, unique match; #627, decision 180).
+    # Split entries a bank row settled at import as a certain one-to-one
+    # match (#1042; decision 180's name for the count, kept).
     split_backing_attached: int = 0
+    # Merges whose pending record the bank posted (the posted row took its
+    # place), and those undone because it posted for another amount or
+    # vanished (#1042 A4).
+    merges_carried: int = 0
+    merges_undone: int = 0
     errors: list[str]
     issues: list[IssueOut] = []
     # Long-idle catch-up (#218): backfill-style windows fetched ahead of the
@@ -433,11 +365,8 @@ class SyncOut(BaseModel):
     # Feed-holdings brokerage accounts whose cash this sync put in step with
     # the broker's balance (#591, decision 119). Skips are on the audit row.
     balance_true_ups: list[TrueUpOut] = []
-    # A Plaid sync (#688 slice 2): its investment transactions, and whether
-    # the link's history may still be arriving (Plaid's answer was not whole,
-    # or Purser still asks for the whole 24-month window).
+    # A Plaid sync (#688 slice 2): its investment transactions.
     investment_history: InvestmentHistoryOut | None = None
-    history_pending: bool = False
 
 
 class RefetchRequest(BaseModel):
@@ -465,8 +394,8 @@ class RefetchOut(BaseModel):
     skipped_sign_changed: int = 0
     # Rows that took over a hand-tracked trade's cash (#408, decision 103).
     linked_trade_cash: int = 0
-    # Rows attached to a split's unbacked [Account] line as its other side
-    # (an exact, unique match; #627, decision 180).
+    # Split entries a bank row settled at import as a certain one-to-one
+    # match (#1042; decision 180's name for the count, kept).
     split_backing_attached: int = 0
 
 
@@ -500,8 +429,8 @@ class BackfillOut(BaseModel):
     skipped_sign_changed: int = 0
     # Rows that took over a hand-tracked trade's cash (#408, decision 103).
     linked_trade_cash: int = 0
-    # Rows attached to a split's unbacked [Account] line as its other side
-    # (an exact, unique match; #627, decision 180).
+    # Split entries a bank row settled at import as a certain one-to-one
+    # match (#1042; decision 180's name for the count, kept).
     split_backing_attached: int = 0
     empty_windows: int
     backfill_complete: bool
@@ -557,7 +486,12 @@ def feed_inventory(token: ReadToken, session: DbSession) -> list[InventoryConnec
 
 @router.get("", dependencies=[disclose(NOTHING)])
 def list_connections(token: ReadToken, session: DbSession) -> list[HealthOut]:
-    return [HealthOut(**h) for h in service.connection_health(session)]
+    from purser.feed import providers
+
+    return [
+        HealthOut(**h, supports_refetch=providers.get(h["provider"]).supports_refetch)
+        for h in service.connection_health(session)
+    ]
 
 
 @router.post("/{connection_id}/sync")
@@ -660,6 +594,7 @@ def map_account(
             account_id=body.account_id,
             create=body.create,
             starting_balance=body.starting_balance,
+            feed_start=body.feed_start,
             actor_token_id=token.id,
         )
     except service.FeedError as exc:
@@ -707,6 +642,14 @@ class MapAccountItem(BaseModel):
         description="With `account`: map onto it although it already takes another bank "
         "account's feed, which then waits to be mapped again (decision 134). Admin scope only; "
         "without it a line onto an account that has a feed is refused, naming that feed.",
+    )
+    feed_start: date | None = Field(
+        default=None,
+        description="Import only this bank account's rows dated on or after this day (the "
+        "account's feed start). Left out on a line onto an existing account that already has "
+        "rows: the later of its own feed start and the day after its last posted row, so a "
+        "bank account that comes back under a new id cannot bring that history in twice "
+        "(decision 207).",
     )
 
 
@@ -773,6 +716,38 @@ def map_accounts(body: MapAccountsRequest, token: WriteToken, session: DbSession
     if not body.dry_run:
         session.commit()
     return MapAccountsOut(results=results, dry_run=body.dry_run)
+
+
+class RemoveConnectionIn(BaseModel):
+    confirm: bool = False
+
+
+class RemoveConnectionOut(BaseModel):
+    connection_id: uuid.UUID
+    # The accounts that took this connection's feed: they keep every row
+    # and are manual until mapped again.
+    unmapped_accounts: list[str]
+
+
+@router.post("/{connection_id}/remove")
+def remove_connection(
+    connection_id: uuid.UUID, body: RemoveConnectionIn, token: AdminToken, session: DbSession
+) -> RemoveConnectionOut:
+    """Remove a SimpleFIN connection for good (``confirm`` required; #1124,
+    decision 207). Its accounts keep their history and become manual until
+    mapped again; the stored access is cleared. Nothing reaches SimpleFIN
+    Bridge, which has no revoke call: revoke the access there if you want
+    to. A Plaid link is removed on its own route (409 here)."""
+    try:
+        result = service.remove_simplefin_connection(
+            session, connection_id=connection_id, confirm=body.confirm, actor_token_id=token.id
+        )
+    except service.FeedConflict as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except service.FeedError as exc:
+        raise _wrap(exc) from exc
+    session.commit()
+    return RemoveConnectionOut(**result)
 
 
 @router.post("/{connection_id}/ignore")

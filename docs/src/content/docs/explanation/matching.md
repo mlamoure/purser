@@ -50,9 +50,22 @@ an agent) changed its category before it posted, the posted row takes that
 choice instead, tagged **manual** too: either way a person or an API token
 chose it, and the row's history says who and when. A posted bank row is never edited: the
 change is a correction (a reversal and a replacement), exactly as when you
-recategorize it yourself. Undoing the match later leaves the bank row's
-category as it is. A split entry or a transfer entry settles without moving
-any category.
+recategorize it yourself. A split entry or a transfer entry settles without
+moving any category.
+
+A [schedule](../../how-to/schedules-and-bills/)'s occurrence works the same
+way: when it settles, the bank's row takes the occurrence's category (the one
+you edited on that occurrence, if you did), tagged **schedule**, and the
+row's history says "Category from its schedule". From then on rules, the
+payee's history and the AI model leave it alone, as they leave a category you
+chose. An occurrence with no category and a transfer schedule move no
+category.
+
+**Undoing the match** puts the bank's row back as the bank sent it: it gets
+the category it had before the match gave it one (a rule's, the AI model's, or
+uncategorized again), and the expected row is open again. If you or an agent
+changed the row's category after the match, that category stays. This holds
+for your own entries and for a schedule's occurrences alike.
 
 A transfer waits for the bank only when both accounts have a feed: each bank
 reports its side, the two rows are linked into one transfer, and the matcher
@@ -70,7 +83,7 @@ is not a late bill as soon as its date passes: a bank usually posts a
 purchase a day or more after it was made. The entry waits the matcher's date
 window (5 days) plus 2 more days before it counts as late, because a bank row
 dated at the window's edge can still settle it but reaches the feed after its
-own date, and matching runs once a day. An entry dated after the day you
+own date, and matching runs only after each scheduled sync and once a day. An entry dated after the day you
 enter it, such as a bill you record ahead, is late from the day after its
 date, like a schedule's instance.
 
@@ -103,15 +116,37 @@ The score sorts each expectation into one of three outcomes:
   [suggestions inbox](../../how-to/suggestions/), and in the account register.
   Rejecting it is remembered: the matcher never proposes — or matches on its
   own — that bank row for that bill again, nor the posted row that replaces
-  it. You can still mark the bill paid with it by hand.
+  it. You can still mark the bill paid with it by hand. A proposal does not
+  hold its bill against a clearly better row that arrives later: when the
+  pass's best row for the bill scores clearly higher than every other row
+  (the proposal's included) and no other bill is as likely to own it, the
+  matcher withdraws its proposal (the old row is free again, and nothing
+  is remembered against it) and proposes the better row, or matches it on its
+  own when it is certain. A row only slightly better, or contested, changes
+  nothing. A proposal you sent back to review or put back by undoing a
+  rejection is yours and is never replaced; a snooze is not a decision.
+  Two bills can want the same bank row, say a gas bill and a streaming bill
+  due the same day when only the streaming charge has posted. The row goes
+  to the bill that matches it best (between occurrences of one schedule, to
+  the earlier occurrence); the other bill takes nothing and stays due until
+  its own row arrives. Rarely, with three bills from one payee, a payment
+  stays unmatched until you mark the right bill paid with it, or until the
+  other bill's own payment arrives and Purser offers it as a card.
 - **unmatched** — a low score leaves both rows standing.
 
-A schedule can settle its own estimated occurrences without review: its
-**auto-confirm rule** (`auto_confirm`) confirms a proposal-tier pair when the
-difference is within the rule (`within` an amount or a percent, or `any`
-amount) and the dates are within its days. It never confirms when another
-candidate is as likely or when the payee doesn't agree. See
-[When it posts](../../how-to/schedules-and-bills/#when-it-posts).
+A schedule's **amount match** (`amount_match`) makes a proposal-tier pair
+certain too, an estimated occurrence's included, when the amount differs by no
+more than it allows (`exact`, the default; `within` an amount or a percent;
+`any` amount) and the dates are within its days. It never makes a pair certain
+when another candidate is as likely or when the payee doesn't agree.
+
+Whether a certain match settles on its own is one household option for every
+kind of match (the other side of a transfer, a scheduled bill, a hand entry, a
+split entry): **Match on its own when certain** (the default) or **Recommend
+(needs approval)**, where every match waits for you, with the reason "A certain
+match. Waiting for your approval because matching is set to Recommend." Every
+match made on its own can be undone. See
+[How much the amount may differ](../../how-to/schedules-and-bills/#how-much-the-amount-may-differ).
 
 ## Posted amount wins, and supersede
 
@@ -124,7 +159,12 @@ discarded — it sharpens future schedule estimates and, past a threshold, emits
 
 A match can name a pending row, and pending rows are not final. When the feed
 replaces a pending with its posted row, a confirmed match moves to the posted
-row and a proposal is decided again (if something else is changing that posted
+row and a proposal is decided again, except one you sent back to review or put
+back by undoing a rejection: that card moves to the posted row and stays yours
+to decide, whatever amount posted. The same holds when the row is merged into a
+transfer: your card moves to the transfer. If the posted row or the transfer
+already has another match, nothing moves and the next pass decides the bill as
+any other (if something else is changing that posted
 row at that moment, the match is released and the next matching pass settles
 the bill against the posted row, as you decided). When
 the bank drops the pending, the match is released and the expectation comes
@@ -182,7 +222,7 @@ accounting entry, not a bank payment, and cannot settle an expected bill.
 
 Amount and date estimates are tracked independently. An estimated dimension
 cannot make a plausible candidate certain: estimated occurrences require review,
-unless the schedule's auto-confirm rule covers the difference.
+unless the schedule's amount match covers the difference.
 Two candidates within 0.10 of the best score, or competing recurrence slots for
 the same movement, also require review. Account, direction, currency and
 counterparty compatibility are checked even for manual confirmation.

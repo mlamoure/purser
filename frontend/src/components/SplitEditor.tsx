@@ -1,12 +1,14 @@
 /** The split editor (issue #590, decision 118): one bank row spread over
  * category lines and Quicken-style `[Account]` lines that add up to the
  * row's amount. The row keeps the bank's amount; the editor shows how much
- * is left to assign and saves only when nothing is. An account line can be
- * backed by that account's own bank rows (checkboxes), which the server
- * merges into the split so the money is counted once. Each saved account
- * line says whether it is waiting for a row, backed by rows you chose, or
- * backed automatically when its row arrived (#627, decision 180), with
- * Detach for that one.
+ * is left to assign and saves only when nothing is. An account line is a
+ * split entry (#1042): it counts on that account at once, until that
+ * account's own bank row settles it. The rows can be chosen here
+ * (checkboxes: the split's `backing_ids`, the same merge the register's
+ * Merge… makes), so the money is counted once. Each saved account line says
+ * whether it is waiting for its bank row, settled by a bank row (Unmerge),
+ * matched automatically when its row arrived (#627, decision 180, with
+ * Detach), or kept (its row never comes).
  *
  * Money stays a decimal string throughout: sums are exact integer
  * arithmetic on ten-thousandths (NUMERIC(20,4)), never a float. */
@@ -14,12 +16,14 @@
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { components } from "../api/schema";
+import { invalidateBalanceChart } from "../lib/accountChart";
 import { api, errorDetail } from "../lib/api";
 import { formatDate } from "../lib/dates";
 import { formatMoney, moneyEditText, negateMoney } from "../lib/money";
 import { usePathNames } from "../lib/names";
 import CategorySelect from "./CategorySelect";
 import { Link } from "react-router-dom";
+import { Hint } from "./Tooltip";
 import { Button, ErrorText, Input } from "./ui";
 
 type SplitLineIn = components["schemas"]["SplitLineIn"];
@@ -99,14 +103,14 @@ function BackingCandidates({
   return (
     <fieldset className="mt-1 rounded-md border border-border p-2 text-xs">
       <legend className="px-1 text-muted-foreground">
-        Bank rows on this account that back the line (counted once)
+        Bank rows on this account that settle this split entry (counted once)
       </legend>
       {candidates.isPending && <p role="status">Loading bank rows…</p>}
       {candidates.error && <ErrorText>{candidates.error.message}</ErrorText>}
       {candidates.isSuccess && !rows.length && (
         <p className="text-muted-foreground">
-          No bank row on this account near the date. Left unbacked, the line is Purser's own
-          entry there.
+          No bank row on this account near the date. Until its row arrives, the line is a split
+          entry there, waiting for its bank row.
         </p>
       )}
       <ul className="space-y-1">
@@ -125,7 +129,7 @@ function BackingCandidates({
               <span>{formatDate(c.date)}</span>
               <span>{formatMoney(c.amount, { currency })}</span>
               <span className="max-w-48 truncate">{c.payee ?? c.description ?? ""}</span>
-              <span className="text-muted-foreground">{c.backing ? "backing" : c.status}</span>
+              <span className="text-muted-foreground">{c.backing ? "settling it" : c.status}</span>
             </label>
           </li>
         ))}
@@ -134,10 +138,15 @@ function BackingCandidates({
   );
 }
 
-/** What a saved account line's state is (#627, decision 180): waiting for
- * the other account's row, backed by rows you chose, or backed
- * automatically when the row arrived — with Detach, which brings the row
- * back as it was and is remembered. Shown only while the line is as saved. */
+/** What a saved account line's state is (#627, decision 180; #1042): a
+ * split entry waiting for its bank row; settled by bank rows (a merge, with
+ * Unmerge, which puts the entry back waiting); matched automatically when
+ * its row arrived, with Detach, which brings the row back as it was and is
+ * remembered; or kept, its row never coming (Unmerge takes that back). A
+ * kept line that still lists bank rows was kept by the upgrade to merges
+ * (decision 221): its rows were folded into the split before merges, so it
+ * counts once and waits for nothing; a person's Keep has no rows. Shown
+ * only while the line is as saved. */
 export function LineState({
   saved,
   account,
@@ -163,38 +172,87 @@ export function LineState({
     },
     onError: (e: Error) => setError(e.message),
   });
+  const unmerge = useMutation({
+    mutationFn: async () => {
+      const { error: err } = await api.DELETE("/merges/{merge_id}", {
+        params: { path: { merge_id: saved.merge_id! } },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      setError(null);
+      onDetached();
+    },
+    onError: (e: Error) => setError(e.message),
+  });
   const count = saved.backing_ids?.length ?? 0;
+  const keptAtUpgrade = saved.merge_kind === "kept" && count > 0;
+  const unmergeHint = keptAtUpgrade
+    ? `Undo keep ${saved.merge_id}: the line goes back to how the upgrade found it, and Purser keeps or converts it again at its next start`
+    : `Undo merge ${saved.merge_id}: the split entry is back on ${pathName(account)}, waiting for its bank row`;
+  const unmergeConfirm = keptAtUpgrade
+    ? "Unmerge? The line goes back to how the upgrade found it; Purser keeps or converts it again at its next start."
+    : "Unmerge? The split entry is back on its account, waiting for its bank row.";
+  const unmergeButton = saved.merge_id && (
+    <Hint text={unmergeHint}>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={unmerge.isPending}
+        onClick={() => {
+          if (window.confirm(unmergeConfirm)) unmerge.mutate();
+        }}
+      >
+        Unmerge
+      </Button>
+    </Hint>
+  );
   return (
     <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-      {saved.unbacked ? (
+      {keptAtUpgrade ? (
         <>
-          <span>Waiting for a row on {pathName(account)}.</span>
+          <span>
+            Kept as it was at the upgrade: its bank {count === 1 ? "row is" : "rows are"} folded into this
+            split, so the money on {pathName(account)} counts once and the entry waits for nothing. Unchecking{" "}
+            {count === 1 ? "it" : "them"} brings {count === 1 ? "it" : "them"} back, and the entry then waits.
+          </span>
+          {unmergeButton}
+        </>
+      ) : saved.merge_kind === "kept" ? (
+        <>
+          <span>Kept: a split entry on {pathName(account)} whose bank row will not come.</span>
+          {unmergeButton}
+        </>
+      ) : saved.unbacked ? (
+        <>
+          <span>A split entry on {pathName(account)}, waiting for its bank row.</span>
           {saved.suggestion_id && (
             <Link
               className="underline"
               to={`/needs-attention?type=possible_transfers&card=${saved.suggestion_id}`}
             >
-              A row may be its other side
+              A row may settle it
             </Link>
           )}
         </>
       ) : auto ? (
         <>
-          <span>Backed automatically on {formatDate(auto.at.slice(0, 10))}.</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={detach.isPending}
-            title="The row comes back as it was and is never attached to this line again automatically"
-            onClick={() => detach.mutate()}
-          >
-            Detach
-          </Button>
+          <span>Settled by a bank row on {pathName(account)}, matched automatically on {formatDate(auto.at.slice(0, 10))}.</span>
+          <Hint text="The row comes back as it was and is never matched to this entry again automatically">
+            <Button size="sm" variant="ghost" disabled={detach.isPending} onClick={() => detach.mutate()}>
+              Detach
+            </Button>
+          </Hint>
         </>
       ) : (
-        <span>
-          Backed by {count} bank row{count === 1 ? "" : "s"} on {pathName(account)}.
-        </span>
+        <>
+          <Hint focusable text={saved.merge_id && `Merge ${saved.merge_id}`}>
+            <span>
+              Settled by {count <= 1 ? "a bank row" : `${count} bank rows`} on {pathName(account)}.
+            </span>
+          </Hint>
+          {unmergeButton}
+        </>
       )}
       {error && <ErrorText>{error}</ErrorText>}
     </p>
@@ -334,6 +392,7 @@ export default function SplitEditor({
     qc.invalidateQueries({ queryKey: ["accounts"] });
     qc.invalidateQueries({ queryKey: ["account"] });
     qc.invalidateQueries({ queryKey: ["suggestions"] });
+    invalidateBalanceChart(qc);
     onDone?.();
     onClose();
   };
@@ -421,6 +480,7 @@ export default function SplitEditor({
                 onDetached={() => {
                   for (const key of ["transaction", "register", "accounts", "account", "auto-confirmed", "suggestions"])
                     qc.invalidateQueries({ queryKey: [key] });
+                  invalidateBalanceChart(qc);
                   update(l.key, { backing: [] });
                 }}
               />
@@ -458,7 +518,7 @@ export default function SplitEditor({
         <Button
           size="sm"
           disabled={!canSave || save.isPending}
-          title={canSave ? undefined : "The lines must add up to the row's amount (two or more)"}
+          disabledReason={canSave ? null : "The lines must add up to the row's amount (two or more)"}
           onClick={() => save.mutate()}
         >
           Save split
@@ -467,15 +527,16 @@ export default function SplitEditor({
           Cancel
         </Button>
         {isSplit && !onSave && !confirmingRemove && (
-          <Button
-            size="sm"
-            variant="destructive"
-            autoFocus={refocusRemove}
-            title="Back to one category; the bank rows that backed account lines come back"
-            onClick={() => setConfirmingRemove(true)}
-          >
-            Remove split
-          </Button>
+          <Hint text="Back to one category; the bank rows that backed account lines come back">
+            <Button
+              size="sm"
+              variant="destructive"
+              autoFocus={refocusRemove}
+              onClick={() => setConfirmingRemove(true)}
+            >
+              Remove split
+            </Button>
+          </Hint>
         )}
       </div>
       {isSplit && !onSave && confirmingRemove && (

@@ -96,7 +96,7 @@ Docker already works, and it stops with instructions if Docker Desktop or
 OrbStack is installed but not running:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/scripts/install-docker-macos.sh
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.1/scripts/install-docker-macos.sh
 bash install-docker-macos.sh
 ```
 
@@ -129,17 +129,17 @@ into it:
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/docker-compose.yml
-grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.0' docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.1/docker-compose.yml
+grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.1' docker-compose.yml
 ```
 
 If `mkdir` reports that `purser` already exists, stop and ask the human: it may
 hold an earlier installation and its key. The last command must print `1`.
 Every later command runs in this `purser` directory.
 
-This page installs the latest release, 2026.12.0. Each release has its own
+This page installs the latest release, 2026.12.1. Each release has its own
 compose file at the same address under its own tag (`vYYYY.M.PATCH`), and that
-file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.0`,
+file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.1`,
 published for linux/amd64 and linux/arm64.
 
 ## 3. Pull the images
@@ -222,7 +222,7 @@ have.
 
 Only the human can create the administrator, record the key and create your
 token. How the token then reaches you is their choice: offer both ways in step
-5 and do not steer.
+6 and do not steer.
 
 First read the setup code. While no admin account exists, Purser prints a
 one-time code to its log every time it starts, and the wizard's first step
@@ -253,8 +253,8 @@ below, and your own client's name in step 6):
 >    cannot decrypt your data without this key, and I never see it. It is the
 >    same key I saved, unread, in the file `.env` in the `purser` folder, which
 >    Docker needs in order to restart Purser.
-> 3. **Connect SimpleFIN** (optional, for live bank data): paste a setup token
->    from your SimpleFIN Bridge account. Paste the token only into Purser,
+> 3. **Connect bank feed** (optional, for live bank data): paste a SimpleFIN
+>    setup token from your SimpleFIN Bridge account. Paste the token only into Purser,
 >    never into this chat. You can also skip this step entirely.
 > 4. **Map accounts** (only when you connected SimpleFIN): Purser lists the
 >    bank accounts it found. You can map them there (check the type Purser
@@ -685,4 +685,4 @@ Read the application log with `docker compose logs purser --tail 50`.
 | The address works on the Docker host but not from another machine | Purser still listens on `127.0.0.1` only, or a firewall blocks the port. | Follow the home-network section; then ask the human to allow the port in the host's firewall. |
 | `curl` to `/mcp` returns 307 | The bare path redirects to `/mcp/`. | Use `/mcp/` with `curl`; MCP clients follow the redirect. |
 | A write tool is refused for scope | The token lacks `write`. | Ask the human for a `read + write` token. |
-| In step 9 `set_starting_balance` is refused | The bank's balance is stale (`stale_balance`), the bank reported no balance Purser can use for the account, or the account is reconciled and differs from the bank (`reconciled`). The message names which. | Tell the human the account and the reason. A stale balance needs a sync first; do not work a starting balance out yourself or use `reconcile_account` for it. |
+| In step 9 `set_starting_balance` is refused | The bank's balance is stale (`stale_balance`), or the bank reported no balance Purser can use for the account. The message names which. | Tell the human the account and the reason. A stale balance needs a sync first; do not work a starting balance out yourself or use `reconcile_account` for it. |

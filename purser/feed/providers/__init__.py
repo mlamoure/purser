@@ -23,27 +23,43 @@ value). ``envelope.load`` is the one way to read an archived fetch: it
 decrypts it and asks the fetch's provider for its account set.
 
 Row identity. A row's identity is the content recipe over what the bank sent
-(``simplefin.row_identities``, DESIGN §7.1, decisions 36 and 68). Three row
-keys are reserved for a provider that states more than SimpleFIN does, and
-nothing reads them yet (#688 slices 2 and 4): ``identity`` (a provider-stable
-row id, in place of the content recipe), ``supersedes`` (the pending row a
-posted row replaces) and ``movement`` (a share movement). SimpleFIN rows never
-carry them. The importer asks the fetch's own provider for row identities
-(``row_identities``), so one provider's rows never take another's recipe;
-Plaid (slice 1b, holdings only) delivers no rows and refuses any.
+(``simplefin.row_identities``, DESIGN §7.1, decisions 36 and 68), or the id a
+provider states (the reserved ``identity`` key; ``supersedes`` and
+``movement`` are reserved too). The importer asks the fetch's own provider
+(``row_identities``), so one provider's rows never take another's recipe.
 
-The sync schedule around a fetch (45-day pages, the daily fetch budget, the
-outage repair, backfill) is written against SimpleFIN's Bridge limits in
-``purser.feed.service``; a provider with another sync shape enters there.
-Plaid does (``service._sync_plaid``): one bundle per sync, no date window.
+A sync is the provider's (``Provider.sync``: SimpleFIN pages a window and
+repairs outages, Plaid fetches one bundle); ``service.sync_connection`` then
+runs the steps every sync shares. The account set's extension keys are named
+once, in ``purser.feed.envelope``.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
 from purser.models import Connection, RawFetch
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
+
+
+@dataclass
+class Synced:
+    """What a provider's sync archived and imported, before the steps every
+    sync shares (``service._finish_sync``)."""
+
+    raw: RawFetch
+    payload: dict[str, Any]  # the account set every check reads
+    stats: dict[str, Any]
+    window_start: date | None
+    audit: dict[str, Any] = field(default_factory=dict)  # provider facts for the audit row
+    result: dict[str, Any] = field(default_factory=dict)  # and for the caller
+    # An outage repair (SimpleFIN's, #481), given the sync's feed health.
+    repair: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
 
 
 class Provider(Protocol):
@@ -54,30 +70,24 @@ class Provider(Protocol):
         """``connections.provider`` and ``raw_fetches.source`` for it."""
         ...
 
-    @property
-    def error(self) -> type[Exception]:
-        """What ``fetch`` raises when the service fails or refuses. Its
-        message never carries the credential."""
+    # Where a person fixes a login that needs them (``bridge``: at the
+    # service; ``repair``: from Purser), whether a date-range refetch and a
+    # backfill apply, and whether a connection is one bank login.
+    login_fix: str
+    supports_refetch: bool
+    one_login: bool
+
+    def sync(
+        self, session: "Session", connection: Connection, *, client: httpx.Client | None
+    ) -> Synced:
+        """Fetch what one sync asks for under the daily limit, archive it
+        verbatim and import it; a refusal emits ``sync.failed`` (flushed, not
+        committed) and raises ``FeedError``."""
         ...
 
     def credential(self, connection: Connection) -> str:
         """The connection's credential, decrypted for the moment of a call.
         Never logged, echoed or archived."""
-        ...
-
-    def fetch(
-        self,
-        credential: str,
-        *,
-        start: date | None,
-        end: date | None,
-        include_pending: bool = True,
-        accounts: list[str] | None = None,
-        client: httpx.Client | None = None,
-    ) -> dict[str, Any]:
-        """One fetch: the payload to archive verbatim, before anything
-        interprets it. ``end`` is exclusive; ``accounts`` narrows by external
-        id and is advisory."""
         ...
 
     def account_set(self, payload: dict[str, Any]) -> dict[str, Any]:

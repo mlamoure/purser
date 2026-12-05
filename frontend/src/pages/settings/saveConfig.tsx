@@ -29,7 +29,7 @@ export function useSaveConfig(onError: (message: string) => void) {
       if (body.review_uncategorized !== undefined)
         for (const key of ["needs-review", "register", "search"])
           qc.invalidateQueries({ queryKey: [key] });
-      // Whether "Ask AI" is offered, and the daily limit's figures, follow
+      // Whether rows can be sent to the AI, and the daily limit's figures, follow
       // the provider, the model and the limit (#776).
       if (
         body.ai_provider !== undefined ||

@@ -19,6 +19,7 @@ import { absMoney, formatMoney, moneyEditText, moneySign } from "../../lib/money
 import type { PathName } from "../../lib/names";
 import { cn } from "../../lib/utils";
 import CategorySelect from "../../components/CategorySelect";
+import { Explainer, Hint } from "../../components/Tooltip";
 import { Badge, Button, ErrorText, Input, Table, Td, Th } from "../../components/ui";
 import { selectClass } from "../schedules/cadence";
 import {
@@ -342,20 +343,21 @@ export function LinesTable({
           )}
           <Td className="w-10 px-1 text-right sm:px-3">
             {editable && (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="px-1.5 sm:px-2"
-                aria-label={`Options for ${label}`}
-                title={own.period === "monthly" ? "Seasonal amounts, remove" : "Remove"}
-                aria-expanded={expanded === line.category}
-                onClick={() => setExpanded(expanded === line.category ? null : line.category)}
-              >
-                <ChevronDown
-                  aria-hidden="true"
-                  className={cn("h-4 w-4 transition-transform", expanded === line.category && "rotate-180")}
-                />
-              </Button>
+              <Hint text={own.period === "monthly" ? "Seasonal amounts, remove" : "Remove"}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="px-1.5 sm:px-2"
+                  aria-label={`Options for ${label}`}
+                  aria-expanded={expanded === line.category}
+                  onClick={() => setExpanded(expanded === line.category ? null : line.category)}
+                >
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={cn("h-4 w-4 transition-transform", expanded === line.category && "rotate-180")}
+                  />
+                </Button>
+              </Hint>
             )}
           </Td>
         </tr>
@@ -477,12 +479,20 @@ export function LinesTable({
             <Th className={PERIOD_COL}>Period</Th>
             <Th className="px-2 text-right sm:px-3">Budget</Th>
             <Th className={cn("text-right", WIDE)}>Actual</Th>
-            <Th className="px-2 text-right sm:px-3" title="Budget less actual and scheduled bills still to come">
-              Left
+            <Th className="px-2 text-right sm:px-3">
+              <Explainer focusable name="Left" body="Budget less actual and scheduled bills still to come.">
+                <span className="rounded-sm">Left</span>
+              </Explainer>
             </Th>
             {ytdShown && (
-              <Th className={cn("text-right", WIDE)} title="Budget against actual from January 1 to the end of this month">
-                Year to date
+              <Th className={cn("text-right", WIDE)}>
+                <Explainer
+                  focusable
+                  name="Year to date"
+                  body="Budget against actual from January 1 to the end of this month."
+                >
+                  <span className="rounded-sm">Year to date</span>
+                </Explainer>
               </Th>
             )}
             <Th>

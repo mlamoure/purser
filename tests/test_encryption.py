@@ -2,7 +2,10 @@
 key↔database canary, and MultiFernet rotation readiness."""
 
 import os
+import subprocess
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet, InvalidToken
@@ -51,6 +54,28 @@ class TestStartupEnforcement:
         result = CliRunner().invoke(app, ["keygen"])
         assert result.exit_code == 0
         Fernet(result.output.strip().encode())  # must parse as a Fernet key
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="prctl is Linux's")
+    def test_a_process_that_holds_the_key_is_not_dumpable(self) -> None:
+        """Every command that loads the key (``serve``, ``worker``,
+        ``import-quicken``, ...) marks itself non-dumpable: the kernel writes
+        no core file of it, whatever the host's core handler, and other
+        processes of its user cannot read its memory or environment, the key
+        included (#1081 review). In a fresh process."""
+        program = (
+            "import ctypes; from purser import cli; cli._require_encryption_key(); "
+            "print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))"  # PR_GET_DUMPABLE
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", program],
+            capture_output=True,
+            text=True,
+            cwd=Path(crypto.__file__).resolve().parents[1],
+            env={**os.environ, "PURSER_ENCRYPTION_KEY": TEST_ENCRYPTION_KEY},
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert done.stdout.strip() == "0"
 
 
 class TestCanary:

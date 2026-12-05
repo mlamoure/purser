@@ -1,4 +1,4 @@
-"""Net worth engine: postings + snapshots + valuations, consistent at any T."""
+"""Net worth engine: postings + snapshots, consistent at any T."""
 
 import base64
 from datetime import date, timedelta
@@ -61,7 +61,7 @@ class TestNetWorthEngine:
         # Re-query: identical (deterministic, no drift).
         assert nw(today() - timedelta(days=7)) == Decimal("1000.00")
 
-    def test_property_valuation_and_loan_shape_net_worth(
+    def test_property_and_loan_ledgers_shape_net_worth(
         self, seeded: dict[str, str], client: TestClient
     ) -> None:
         _income(client, "1000.00", today() - timedelta(days=10))
@@ -78,17 +78,22 @@ class TestNetWorthEngine:
         )
         assert r.status_code == 200, r.text
         assert r.json()["category"] == "equity.revaluation"
-        client.post(
-            f"/accounts/{mortgage}/valuations",
-            json={"as_of": (today() - timedelta(days=30)).isoformat(), "value": "-250000.00"},
+        # So is a loan (decision 190): the lender's figure, owed positive.
+        r = client.post(
+            f"/accounts/{mortgage}/reconcile",
+            json={
+                "as_of": (today() - timedelta(days=30)).isoformat(),
+                "statement_balance": "250000.00",
+            },
         )
+        assert r.status_code == 200, r.text
         result = client.get("/networth").json()
         assert Decimal(result["net_worth"]) == Decimal("151000.00")
         assert Decimal(result["assets"]) == Decimal("401000.00")
         assert Decimal(result["liabilities"]) == Decimal("250000.00")
         methods = {b["path"]: b["method"] for b in result["breakdown"]}
         assert methods["assets.house"] == "postings"
-        assert methods["liabilities.mortgage"] == "valuation"
+        assert methods["liabilities.mortgage"] == "postings"
 
         # A change in value moves the series from its date forward only.
         r = client.post(
@@ -136,112 +141,6 @@ class TestNetWorthEngine:
             ).json()["days_materialized"]
             == 5
         )
-
-
-def _valuation(
-    client: TestClient, account_id: str, value: str, *, days_ago: int = 3, **extra: str
-) -> httpx.Response:
-    return client.post(
-        f"/accounts/{account_id}/valuations",
-        json={"as_of": (today() - timedelta(days=days_ago)).isoformat(), "value": value, **extra},
-    )
-
-
-class TestValuationSign:
-    """Issue #276 (decision 71): valuations are stored in ledger sign, where a
-    liability is negative while owed. A positive figure on a liability is
-    refused unless the caller says it is the statement's figure, which is then
-    converted exactly as a reconciliation's statement balance is."""
-
-    def test_liability_positive_is_rejected_with_a_hint(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        mortgage = seeded["liabilities.mortgage"]
-        resp = _valuation(client, mortgage, "250000.00")
-        assert resp.status_code == 422
-        hint = resp.json()["detail"]
-        assert "liabilities.mortgage is a loan account" in hint
-        assert "Send -250000.00" in hint
-        assert "convention 'statement'" in hint
-        assert client.get(f"/accounts/{mortgage}/valuations").json() == []
-        assert client.get("/networth").json()["breakdown"] == []
-
-    def test_liability_negative_is_accepted_as_owed(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        resp = _valuation(client, seeded["liabilities.mortgage"], "-250000.00")
-        assert resp.status_code == 201, resp.text
-        assert Decimal(resp.json()["value"]) == Decimal("-250000.00")
-        result = client.get("/networth").json()
-        assert Decimal(result["assets"]) == Decimal("0")
-        assert Decimal(result["liabilities"]) == Decimal("250000.00")
-
-    def test_liability_statement_figure_is_converted_to_ledger_sign(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        mortgage = seeded["liabilities.mortgage"]
-        resp = _valuation(client, mortgage, "250000.00", convention="statement")
-        assert resp.status_code == 201, resp.text
-        assert Decimal(resp.json()["value"]) == Decimal("-250000.00")
-        (stored,) = client.get(f"/accounts/{mortgage}/valuations").json()
-        assert Decimal(stored["value"]) == Decimal("-250000.00")
-        result = client.get("/networth").json()
-        assert Decimal(result["liabilities"]) == Decimal("250000.00")
-        assert Decimal(result["net_worth"]) == Decimal("-250000.00")
-        account = client.get(f"/accounts/{mortgage}").json()
-        assert account["balance_method"] == "valuation"
-        assert Decimal(account["balance"]) == Decimal("-250000.00")
-
-    def test_an_unknown_convention_is_rejected(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        resp = _valuation(client, seeded["liabilities.mortgage"], "-1.00", convention="bank")
-        assert resp.status_code == 422
-
-
-class TestValuationAccountTypes:
-    """Issue #343 (decision 81; property left in decision 113): every reader
-    of valuations reads loan accounts only, so a valuation on any other type was stored,
-    audited and announced, and then never read. It is refused instead, and the
-    refusal says where that account's balance comes from."""
-
-    @pytest.mark.parametrize("type_", ["checking", "savings", "cash", "credit_card", "brokerage"])
-    def test_a_non_valuation_account_is_refused_and_nothing_lands(
-        self, seeded: dict[str, str], client: TestClient, type_: str
-    ) -> None:
-        path = f"assets.other_{type_}"
-        resp = client.post("/accounts", json={"name": type_, "type": type_, "path": path})
-        assert resp.status_code == 201, resp.text
-        account = resp.json()["id"]
-        # Neither convention gets past the type check, whatever the sign.
-        for value, extra in (
-            ("425.00", {}),
-            ("-425.00", {}),
-            ("425.00", {"convention": "statement"}),
-        ):
-            refused = _valuation(client, account, value, **extra)
-            assert refused.status_code == 422, refused.text
-            detail = refused.json()["detail"]
-            assert f"{path} is a {type_} account" in detail
-            assert "valuations apply only to loan accounts" in detail
-            if type_ == "brokerage":
-                assert "holdings snapshot" in detail
-            else:
-                assert "reconcile_account" in detail
-        assert client.get(f"/accounts/{account}/valuations").json() == []
-        assert client.get("/audit", params={"action": "valuation.create"}).json()["items"] == []
-        assert client.get("/events", params={"type": "valuation.recorded"}).json() == []
-
-    def test_a_loan_still_takes_valuations_and_a_property_is_pointed_at_its_ledger(
-        self, seeded: dict[str, str], client: TestClient
-    ) -> None:
-        refused = _valuation(client, seeded["assets.house"], "400000.00")
-        assert refused.status_code == 422, refused.text
-        assert "hand-valued asset" in refused.json()["detail"]
-        assert "record_value_change" in refused.json()["detail"]
-        assert _valuation(client, seeded["liabilities.mortgage"], "-250000.00").status_code == 201
-        methods = {b["path"]: b["method"] for b in client.get("/networth").json()["breakdown"]}
-        assert methods == {"liabilities.mortgage": "valuation"}
 
 
 class TestHoldingsViaFeed:
@@ -339,10 +238,10 @@ from hypothesis import strategies as st  # noqa: E402
 from sqlalchemy import select, text  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
-from purser import assets, ledger, networth, reconciliation  # noqa: E402
+from purser import assets, ledger, networth  # noqa: E402
 from purser.core import ledger as core  # noqa: E402
 from purser.db import get_sessionmaker  # noqa: E402
-from purser.models import Account, ApiToken, NetWorthDaily, User  # noqa: E402
+from purser.models import ApiToken, NetWorthDaily, User  # noqa: E402
 from tests.conftest import reset_db  # noqa: E402
 
 
@@ -434,7 +333,7 @@ class TestWatermarkRecompute:
             category_row = ledger.account_by_path(session, "income.nw_seed")
             for _ in range(data.draw(st.integers(min_value=1, max_value=4), label="n_ops")):
                 op = data.draw(
-                    st.sampled_from(["flat", "valuation", "value_change", "correct"]), label="op"
+                    st.sampled_from(["flat", "loan_change", "value_change", "correct"]), label="op"
                 )
                 days = data.draw(st.integers(min_value=0, max_value=44), label="days")
                 if op == "flat":
@@ -450,13 +349,13 @@ class TestWatermarkRecompute:
                         token=token,
                     )
                     posted.append(tx.id)
-                elif op == "valuation":
-                    networth.record_valuation(
+                elif op == "loan_change":
+                    assets.record_value_change(
                         session,
                         account_ref=str(loan_row.id),
                         as_of=today() - timedelta(days=days),
-                        value=Decimal("-300000.00") + days,
-                        actor_token_id=token.id,
+                        amount=Decimal("-300.00") - days,
+                        token=token,
                     )
                 elif op == "value_change":
                     assets.record_value_change(
@@ -573,207 +472,6 @@ class TestWatermarkRecompute:
                 select(NetWorthDaily).where(NetWorthDaily.as_of == d_hist)
             ).scalar_one()
             assert Decimal(stored.net_worth) == Decimal("123.45")
-
-
-class TestValuationSignForEveryCaller:
-    def test_the_rule_lives_in_the_one_write_path(
-        self, seeded: dict[str, str], db_session: Session
-    ) -> None:
-        """record_valuation is the only write path for manual valuations (REST
-        and MCP record_valuation), so no surface can skip the rule."""
-        on = today() - timedelta(days=3)
-        with pytest.raises(ledger.LedgerError, match="a positive valuation would make it an asset"):
-            networth.record_valuation(
-                db_session,
-                account_ref="liabilities.mortgage",
-                as_of=on,
-                value=Decimal("250000.00"),
-                actor_token_id=None,
-            )
-        with pytest.raises(ledger.LedgerError, match="convention must be one of"):
-            networth.record_valuation(
-                db_session,
-                account_ref="liabilities.mortgage",
-                as_of=on,
-                value=Decimal("-250000.00"),
-                convention="bank",
-                actor_token_id=None,
-            )
-        converted = networth.record_valuation(
-            db_session,
-            account_ref="liabilities.mortgage",
-            as_of=on,
-            value=Decimal("250000.00"),
-            convention=networth.CONVENTION_STATEMENT,
-            actor_token_id=None,
-        )
-        assert converted.value == Decimal("-250000.00")
-
-    def test_a_figure_the_column_would_round_is_refused(
-        self, seeded: dict[str, str], db_session: Session
-    ) -> None:
-        """REST's request model refuses these before the service; MCP hands its
-        decimal string straight through, so the one write path refuses what
-        NUMERIC(20,4) would round away or overflow (decision 73)."""
-        on = today() - timedelta(days=3)
-        for figure, reason in (
-            ("-400000.00001", "more than 4 decimal places"),
-            ("-1e16", "out of range"),
-            ("NaN", "out of range"),
-        ):
-            with pytest.raises(ledger.LedgerError, match=reason):
-                networth.record_valuation(
-                    db_session,
-                    account_ref="liabilities.mortgage",
-                    as_of=on,
-                    value=Decimal(figure),
-                    actor_token_id=None,
-                )
-        assert networth.list_valuations(db_session, uuid.UUID(seeded["assets.house"])) == []
-
-
-_ACCOUNT_TYPES = ("checking", "savings", "cash", "credit_card", "brokerage", "property", "loan")
-
-
-class TestValuationSignProperty:
-    @settings(max_examples=300, deadline=None)
-    @given(
-        type_=st.sampled_from(_ACCOUNT_TYPES),
-        value=st.decimals(
-            min_value=Decimal("-1000000000000"),
-            max_value=Decimal("1000000000000"),
-            places=4,
-            allow_nan=False,
-            allow_infinity=False,
-        ),
-        convention=st.sampled_from(networth.CONVENTIONS),
-    )
-    def test_a_liability_never_becomes_an_asset_by_accident(
-        self, type_: str, value: Decimal, convention: str
-    ) -> None:
-        """Whatever the type, figure and convention: a liability figure in
-        ledger convention is never positive, a statement figure is converted
-        by reconciliation's own rule, and anything else is stored as given —
-        so a liability is stored positive only when the caller explicitly gave
-        a statement credit balance."""
-        account = Account(type=type_, path="assets.synthetic")
-        liability = type_ in reconciliation.LIABILITY_TYPES
-        if convention == networth.CONVENTION_LEDGER and liability and value > 0:
-            with pytest.raises(ledger.LedgerError):
-                networth.ledger_signed_value(account, value, convention)
-            return
-        stored = networth.ledger_signed_value(account, value, convention)
-        if convention == networth.CONVENTION_STATEMENT:
-            assert stored == reconciliation.to_ledger_sign(type_, value)
-        assert stored == (-value if liability and convention == "statement" else value)
-        if liability and stored > 0:
-            assert convention == networth.CONVENTION_STATEMENT and value < 0
-
-
-class TestValuationTypeRuleForEveryCaller:
-    def test_the_type_rule_lives_in_the_one_write_path_before_the_sign_rule(
-        self, seeded: dict[str, str], db_session: Session
-    ) -> None:
-        """Decision 81 sits in record_valuation, so REST and MCP refuse alike,
-        and it runs before decision 71's sign rule: a positive figure on a
-        credit card is refused for its type, not given a sign hint."""
-        on = today() - timedelta(days=3)
-        for account_ref, type_ in (
-            ("assets.checking", "checking"),
-            ("assets.brokerage", "brokerage"),
-        ):
-            with pytest.raises(ledger.LedgerError, match=f"is a {type_} account: valuations apply"):
-                networth.record_valuation(
-                    db_session,
-                    account_ref=account_ref,
-                    as_of=on,
-                    value=Decimal("1.00"),
-                    actor_token_id=None,
-                )
-        card = ledger.create_account(
-            db_session,
-            name="Card",
-            type_="credit_card",
-            path="liabilities.card",
-            actor_token_id=None,
-        )
-        with pytest.raises(ledger.LedgerError) as refused:
-            networth.record_valuation(
-                db_session,
-                account_ref=str(card.id),
-                as_of=on,
-                value=Decimal("425.00"),
-                actor_token_id=None,
-            )
-        assert "valuations apply only to loan accounts" in str(refused.value)
-        assert "positive valuation" not in str(refused.value)
-        assert networth.list_valuations(db_session, card.id) == []
-
-
-class TestValuationTypeProperty:
-    @settings(max_examples=60, deadline=None)
-    @given(
-        type_=st.sampled_from(_ACCOUNT_TYPES),
-        value=st.decimals(
-            min_value=Decimal("-1000000000"),
-            max_value=Decimal("1000000000"),
-            places=2,
-            allow_nan=False,
-            allow_infinity=False,
-        ),
-        convention=st.sampled_from(networth.CONVENTIONS),
-        days_ago=st.integers(min_value=0, max_value=30),
-    )
-    def test_a_recorded_valuation_is_always_read(
-        self,
-        migrated_engine: Engine,
-        type_: str,
-        value: Decimal,
-        convention: str,
-        days_ago: int,
-    ) -> None:
-        """Decision 81's promise: whenever record_valuation accepts a figure,
-        net worth reads that account by its valuation, at the stored figure.
-        Every other type is refused, whatever the figure and convention."""
-        with get_sessionmaker()() as session:
-            try:
-                account = ledger.create_account(
-                    session,
-                    name=f"Synthetic {type_}",
-                    type_=type_,
-                    path=f"assets.prop_{uuid.uuid4().hex[:10]}",
-                    actor_token_id=None,
-                )
-                try:
-                    stored = networth.record_valuation(
-                        session,
-                        account_ref=str(account.id),
-                        as_of=today() - timedelta(days=days_ago),
-                        value=value,
-                        convention=convention,
-                        actor_token_id=None,
-                    )
-                except ledger.LedgerError:
-                    assert type_ not in networth.VALUATION_TYPES or (
-                        type_ == "loan" and convention == networth.CONVENTION_LEDGER and value > 0
-                    )
-                    assert networth.list_valuations(session, account.id) == []
-                    return
-                assert type_ in networth.VALUATION_TYPES
-                (entry,) = [
-                    b
-                    for b in networth.net_worth_at(session, today())["breakdown"]
-                    if b["account_id"] == account.id
-                ]
-                assert entry["method"] == "valuation"
-                assert entry["value"] == stored.value
-            finally:
-                session.rollback()
-
-
-# --------------------------------------------------------------------------
-# Issue #390 / decisions 88-89: manually tracked holdings in net worth
-# --------------------------------------------------------------------------
 
 
 class TestManualHoldings:
@@ -911,14 +609,3 @@ class TestManualHoldings:
         )
         assert Decimal(broker_value["value"]) == Decimal("100.00")  # -100 + 4 x 50
         assert stored[today()] == Decimal(admin_client.get("/networth").json()["net_worth"])
-
-    def test_mcp_record_valuation_still_refuses_brokerage(
-        self, broker: dict[str, str], admin_client: TestClient
-    ) -> None:
-        """Decision 81 is unchanged: a manual brokerage account is valued by
-        its positions, never by a valuation row."""
-        resp = admin_client.post(
-            f"/accounts/{broker['account']}/valuations",
-            json={"as_of": today().isoformat(), "value": "1.00"},
-        )
-        assert resp.status_code == 422

@@ -596,6 +596,9 @@ class TestSchedulesApi:
                 "amount": "-100.00",
                 "estimate_basis": "last",
                 "payee": "City Utilities",
+                # On exact, so the -214 row waits for this test's confirm (an
+                # estimated schedule starts at any, decision 197).
+                "amount_match": "exact",
             },
         )
         schedule = resp.json()
@@ -2283,19 +2286,19 @@ class TestProposedMatchSettlement:
         forecast = self._forecast(client, "assets.checking")
         assert [e["transaction_id"] for e in self._events(forecast)] == [expected_id]
 
-    def test_valuation_account_keeps_the_instance(
+    def test_a_loan_bill_settles_like_any_account(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
-        """A valuation replaces the postings basis (decision 42): the bank row
-        moves nothing the forecast starts from, so the instance stays."""
+        """A loan is a ledger (decision 190): the bank row is in its balance,
+        so the forecast leaves the settled instance out, as on any account."""
         loan = client.post(
             "/accounts", json={"name": "Mortgage", "type": "loan", "path": "liabilities.mortgage"}
         ).json()
-        valued = client.post(
-            f"/accounts/{loan['id']}/valuations",
-            json={"as_of": (today() - timedelta(days=1)).isoformat(), "value": "-90000.00"},
+        opened = client.post(
+            f"/accounts/{loan['id']}/value-changes",
+            json={"as_of": (today() - timedelta(days=5)).isoformat(), "amount": "-90000.00"},
         )
-        assert valued.status_code == 201, valued.text
+        assert opened.status_code == 201, opened.text
         expected_id = self._expected(
             client, "-400.00", today() - timedelta(days=1), account="liabilities.mortgage"
         )
@@ -2309,9 +2312,9 @@ class TestProposedMatchSettlement:
         )
         _propose(migrated_engine, expected_id, posted_id)
         forecast = self._forecast(client, "liabilities.mortgage")
-        assert Decimal(str(forecast["start_balance"])) == Decimal("-90000.00")
-        assert [e["transaction_id"] for e in self._events(forecast)] == [expected_id]
-        assert forecast["coverage"]["matches_pending"] == 0  # type: ignore[index]
+        assert Decimal(str(forecast["start_balance"])) == Decimal("-90400.00")
+        assert expected_id not in [e["transaction_id"] for e in self._events(forecast)]
+        assert forecast["coverage"]["matches_pending"] == 1  # type: ignore[index]
 
     def test_shortfall_scan_ignores_a_dip_made_only_by_the_double_count(
         self, seeded: None, client: TestClient, migrated_engine: Engine

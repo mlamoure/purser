@@ -16,11 +16,12 @@ how-tos cost nothing in a conversation that does not use them.
 | Skill | What it covers |
 | --- | --- |
 | `weekly-review` | What changed since the last check-in (`whats_new`), then what needs your attention (`needs_attention`): problems such as late bills first, then what is yours to decide, decided one at a time, with recommendations offered as optional |
+| `watch-for-events` | "Tell me when X happens": picking the event and its filters, a payment from one payer although events carry no payee, how the event reaches the agent (an automation, a scheduled poll, an admin webhook), allowing a callback address, ending a one-time watch. See [Have your agent watch for events](../watch-for-events/) |
 | `budgets` | Set a budget up from your own history (`suggest_budget`, `save_budget`), check in on the month or the year (`budget_status`), what-if scenarios, over-budget alerts. See [Set and track a budget](../budgets/) |
 | `bills-and-card-statements` | Bill emails, bills that vary on purpose (confirm within a tolerance), card statement emails, low-balance warnings |
 | `brokerage-holdings` | Reading holdings, pricing a fund the feed sends with no value, marking buy and sell rows, and holdings entered in Purser: positions, purchases, sales, stock splits, tax lots, equity awards |
 | `hand-valued-assets` | A house or a car: value changes, setting a value from an appraisal, money put in, linked loans, a sale or write-off |
-| `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, backing an account line with that account's bank row, "split like last time" |
+| `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, settling an account line with that account's bank row, merging one row with several paychecks' lines, "split like last time" |
 
 What every session needs whatever the task (write or propose, privacy per
 call, amounts as decimal strings, never adding rows up yourself, the bank

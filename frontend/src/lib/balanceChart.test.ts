@@ -2,7 +2,18 @@
  * pixel output is numeric. */
 
 import { describe, expect, it } from "vitest";
-import { chartGeometry, dayNumber, isLiabilityType, monotonePath, nearestIndex, shownValue } from "./balanceChart";
+import {
+  areaPath,
+  chartGeometry,
+  dayNumber,
+  isLiabilityType,
+  monotonePath,
+  monthTicks,
+  nearestIndex,
+  shownValue,
+  stepBandPath,
+  stepPath,
+} from "./balanceChart";
 
 const box = { width: 400, height: 200, pad: { t: 10, r: 10, b: 10, l: 10 } };
 
@@ -89,5 +100,76 @@ describe("helpers", () => {
     expect(isLiabilityType("checking")).toBe(false);
     expect(shownValue("-380.0000", true)).toBe("380.0000");
     expect(shownValue("-380.0000", false)).toBe("-380.0000");
+  });
+});
+
+describe("stepPath (#1143)", () => {
+  it("holds each balance level until the next day's x, then moves straight to it", () => {
+    expect(stepPath([])).toBe("");
+    expect(stepPath([[10, 50]])).toBe("M10,50");
+    expect(
+      stepPath([
+        [10, 50],
+        [20, 80],
+        [30, 80],
+        [40, 20.04],
+      ]),
+    ).toBe("M10,50H20V80H30H40V20");
+  });
+
+  it("closes a line down to the baseline for the fill", () => {
+    expect(areaPath("M10,50L40,20", [[10, 50], [40, 20]], 100)).toBe("M10,50L40,20L40.0,100L10.0,100Z");
+    expect(areaPath("", [[10, 50]], 100)).toBe("");
+  });
+
+  it("places an ISO date on the x scale", () => {
+    const g = chartGeometry(
+      [
+        { date: "2026-01-01", balance: "1" },
+        { date: "2026-01-11", balance: "2" },
+      ],
+      box,
+    );
+    expect(g.x("2026-01-01")).toBe(10);
+    expect(g.x("2026-01-06")).toBe(200);
+    expect(g.x("2026-01-11")).toBe(390);
+  });
+});
+
+describe("monthTicks (#1143)", () => {
+  const labels = (first: string, last: string, width: number) => monthTicks(first, last, width).map((t) => t.label);
+
+  it("a 30-day window holds one month start; seven days none", () => {
+    expect(monthTicks("2026-12-05", "2027-01-04", 870)).toEqual([{ date: "2027-01-01", label: "Jan 2027" }]);
+    expect(labels("2026-11-01", "2026-11-30", 870)).toEqual(["Nov"]);
+    expect(labels("2026-12-05", "2026-12-12", 870)).toEqual([]);
+  });
+
+  it("a year ticks every month when there is room, every third month when not", () => {
+    expect(labels("2025-12-05", "2026-12-05", 870)).toEqual([
+      "Jan 2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]);
+    expect(labels("2025-12-05", "2026-12-05", 360)).toEqual(["Jan 2026", "Apr", "Jul", "Oct"]);
+  });
+
+  it("a five-year window ticks the years, fewer when even those would touch", () => {
+    expect(labels("2021-12-05", "2026-12-05", 870)).toEqual(["2022", "2023", "2024", "2025", "2026"]);
+    expect(labels("2016-12-05", "2026-12-05", 300)).toEqual(["2018", "2020", "2022", "2024", "2026"]);
+  });
+});
+
+describe("two points on one day (#1144)", () => {
+  it("nearestIndex reads the later of two points at one x", () => {
+    const xy: [number, number][] = [[0, 0], [10, 5], [10, 8], [20, 1]];
+    expect(nearestIndex(xy, 9)).toBe(2);
+    expect(nearestIndex(xy, 10)).toBe(2);
+    expect(nearestIndex(xy, 11)).toBe(2);
+    expect(nearestIndex(xy, 19)).toBe(3);
+  });
+
+  it("stepBandPath steps both edges on the line's days and closes", () => {
+    const top: [number, number][] = [[0, 10], [10, 4], [20, 4]];
+    const bottom: [number, number][] = [[0, 10], [10, 8], [20, 6]];
+    expect(stepBandPath(top, bottom)).toBe("M0,10H10V4H20L20,6V8H10V10H0Z");
   });
 });

@@ -75,6 +75,10 @@ TOOLS: dict[str, ToolMeta] = {
     "card_statement_cycle": read("Card statement cycle", open_world=False),
     # tools_attention.py
     "needs_attention": read("Needs attention", open_world=False),
+    # Not idempotent: a later snooze moves the day it shows again.
+    "dismiss_recommendation": write(
+        "Hide a recommendation", destructive=False, idempotent=False, open_world=False
+    ),
     "attention_details": read("Needs attention details", open_world=False),
     # tools_analytics.py
     "spending_summary": read("Spending summary", open_world=False),
@@ -178,6 +182,12 @@ TOOLS: dict[str, ToolMeta] = {
     "recategorize_with_ai": write(
         "Ask the AI to categorize", destructive=True, idempotent=False, open_world=True
     ),
+    # destructive: a changed category replaces the one the row had (a posted row
+    # by a reversal and a replacement). idempotent: a repeat writes nothing more
+    # (a pending row answers unchanged, a corrected posted row is refused).
+    "categorize_transactions": write(
+        "Categorize many transactions", destructive=True, idempotent=True, open_world=False
+    ),
     # tools_rules.py
     "list_rules": read("List rules", open_world=False),
     "preview_rule": read("Preview a rule", open_world=False),
@@ -216,6 +226,18 @@ TOOLS: dict[str, ToolMeta] = {
     # idempotent: a repeat is refused (no longer a split).
     "unsplit_transaction": write(
         "Remove a split", destructive=True, idempotent=True, open_world=False
+    ),
+    # destructive: the splits' legs and the rows' categories are re-pointed
+    # (posted rows by reversal and replacement). Not idempotent: a repeat is
+    # refused (the entries are settled).
+    "merge_split_entries": write(
+        "Merge split entries with bank rows", destructive=True, idempotent=False, open_world=False
+    ),
+    # destructive: the merge's record goes; the rows get their categories back.
+    "unmerge": write("Undo a merge", destructive=True, idempotent=True, open_world=False),
+    # no ledger change; a repeat is refused (the entries are kept).
+    "keep_split_entries": write(
+        "Keep split entries", destructive=False, idempotent=True, open_world=False
     ),
     "create_schedule": write(
         "Create a schedule", destructive=False, idempotent=False, open_world=False
@@ -260,17 +282,16 @@ TOOLS: dict[str, ToolMeta] = {
     "update_account": write(
         "Update an account", destructive=True, idempotent=True, open_world=False
     ),
-    # idempotent: retrying the same date and balance answers created=false.
+    # Not idempotent: a repeat of the same date and figure posts nothing, but
+    # it records the reconciliation and emits account.reconciled again
+    # (decision 215).
     "reconcile_account": write(
-        "Reconcile an account", destructive=False, idempotent=True, open_world=False
+        "Reconcile an account", destructive=False, idempotent=False, open_world=False
     ),
     # destructive: remove=true takes the starting balance out. idempotent: a repeat
     # answers unchanged.
     "set_starting_balance": write(
         "Set a starting balance", destructive=True, idempotent=True, open_world=False
-    ),
-    "record_valuation": write(
-        "Record a loan valuation", destructive=False, idempotent=False, open_world=False
     ),
     # destructive: replace_feed (admin token) moves a feed off an account and brings
     # another bank's rows into it. idempotent: a mapped account is no longer waiting,

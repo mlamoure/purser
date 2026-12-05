@@ -355,12 +355,11 @@ def test_brokerage_cash_reconciliation_mcp(live_server: LiveServer, tokens: dict
     )
     assert "error" in bad and "cash" in bad["error"]
     assert dry["component"] == "cash" and dry["reconciliation_id"] is None
-    assert done["component"] == "cash" and done["created"]
+    assert done["component"] == "cash" and done["reconciliation_id"]
     assert done["adjustment"] == "25.0000"
-    assert retry == {**done, "created": False}
+    assert retry["adjustment"] == "0.0000" and retry["adjustment_tx_id"] is None
     plan = next(a for a in listing["result"] if a["path"] == "assets.plan")
-    assert plan["reconciliation"]["component"] == "cash"
-    assert plan["reconciliation"]["in_balance"]
+    assert plan["last_reconciled_on"] == today().isoformat()
 
 
 def test_vest_requires_explicit_withholding(
@@ -425,7 +424,9 @@ def test_record_buy_links_the_captured_lot(live_server: LiveServer, tokens: dict
             ("record_buy", buy),
         ],
     )
-    assert "possible_duplicate" in beside["error"] and real["lot"]["lot_id"] in beside["error"]
+    # Unlinked, the purchase the capture already counted would put more
+    # shares in lots than the position holds (decision 191: no other guard).
+    assert "lots never hold more than the position" in beside["error"]
     assert dry["dry_run"] and dry["event_id"] is None and dry["already_recorded"] is None
     assert dry["lot"] == real["lot"]
     assert real["lot"]["linked"] and not real["lot"]["opened"] and real["lot"]["basis_filled"]
@@ -463,3 +464,32 @@ def test_record_buy_links_the_captured_lot(live_server: LiveServer, tokens: dict
     )
     assert "start_lot_tracking" in refused["error"]
     assert started["lot"]["opened"] and started["lot"]["started_tracking"]
+
+
+def test_force_new_lot_is_an_unknown_argument(
+    live_server: LiveServer, tokens: dict[str, str]
+) -> None:
+    """Retired by #911 (decision 191): no alias, the ordinary refusal."""
+    buy = {
+        "account": "assets.plan",
+        "symbol": "SYNF",
+        "quantity": "1",
+        "price": "10",
+        "trade_date": today().isoformat(),
+        "force_new_lot": True,
+        "dry_run": True,
+    }
+    vest = {
+        "account": "assets.plan",
+        "award": "missing",
+        "vest_date": today().isoformat(),
+        "gross_quantity": "10",
+        "withheld_quantity": "0",
+        "force_new_lot": True,
+    }
+    answers = _mcp_call(
+        live_server.url, tokens["agent"], [("record_buy", buy), ("record_vest", vest)]
+    )
+    for answer in answers:
+        assert "force_new_lot" in answer["error"], answer
+        assert "Unexpected keyword argument" in answer["error"], answer

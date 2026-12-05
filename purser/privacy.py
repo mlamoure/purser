@@ -302,9 +302,6 @@ _SUGGESTION_AMOUNT_KEYS = (
     "posted_amount",
     "variance",
     "amount_exact",
-    # A price_change card's old and new price (#715).
-    "from_amount",
-    "to_amount",
 )
 _SUGGESTION_NAME_KEYS = ("name", "label", "memo")
 

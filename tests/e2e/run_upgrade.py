@@ -2,7 +2,7 @@
 
 Run via:
   uv run --group e2e python tests/e2e/run_upgrade.py \
-      --old-image ghcr.io/mlamoure/purser:v2026.11.8 --new-image purser:dev
+      --old-image ghcr.io/mlamoure/purser:v2026.12.0 --new-image purser:dev --backed-splits
 
 For a pre-write-scope image, add --legacy-scopes to exercise conversion from
 the retired propose scope. Current-release upgrades preserve read/write scopes.
@@ -15,6 +15,12 @@ the retired propose scope. Current-release upgrades preserve read/write scopes.
    database: startup migrations must run once, and both must come up healthy.
 4. The upgraded data must answer exactly as before (balances, rows, decrypted
    narrative); the old agent token keeps working with read/write scopes.
+   From 2026.12.0 on (``--backed-splits``, #1042) the old image also holds
+   split backing (decisions 118/180): a posted backer, two pending backers
+   of one line, an automatic attach and a rejected card. The upgrade turns
+   each backed line into a merge: every account's and every category's total
+   must be identical, and the conversion must have made exactly those
+   merges.
 5. Rollback rehearsal: the pre-upgrade backup restores into a fresh database
    and the OLD image serves it, with the same key, exactly as before.
 
@@ -133,6 +139,91 @@ def seed(url: str, code: str | None, *, legacy_scopes: bool = False) -> str:
     return str(minted["token"])
 
 
+# Split backing in the old image (#1042's upgrade): written by the old
+# image's own code, run inside its container. Synthetic names only.
+BACKED_SPLITS_SEED = """
+import uuid
+from datetime import timedelta
+from decimal import Decimal as D
+
+from purser import appsettings, clock, ledger, split_backing, splits, suggestions
+from purser.core import ledger as core
+from purser.db import get_sessionmaker
+from purser.models import ApiToken, Suggestion
+
+S = get_sessionmaker()()
+token = S.query(ApiToken).filter(ApiToken.name == "upgrade-agent").one()
+today = clock.ledger_today()
+pay_acct = ledger.create_account(
+    S, name="Upgrade Pay", type_="checking", path="assets.upgrade_pay", actor_token_id=None
+)
+plan = ledger.create_account(
+    S, name="Upgrade Plan", type_="savings", path="assets.upgrade_plan", actor_token_id=None
+)
+salary = ledger.ensure_category_path(S, "income.upgrade_salary", actor_token_id=None)
+misc = ledger.ensure_category_path(S, "income.uncategorized", actor_token_id=None)
+
+
+def row(account, amount, days, status="posted"):
+    return ledger.create_flat_transaction(
+        S, account_ref=str(account.id), category_ref=str(misc.id if D(amount) > 0 else salary.id),
+        amount=D(amount), date=today - timedelta(days=days), payee_name="Example Payroll",
+        requested_status=core.Status(status), origin=core.Origin.IMPORT, token=None,
+        content_hash=uuid.uuid4().hex,
+    )
+
+
+def split(pay, amount, line, backing=()):
+    return splits.split_transaction(
+        S, tx_id=pay.id, token=token,
+        lines=[
+            splits.LineInput("income.upgrade_salary", D(amount) - D(line)),
+            splits.LineInput("[assets.upgrade_plan]", D(line), backing_ids=tuple(backing)),
+        ],
+    )
+
+
+# A posted backer, and a line backed by two pending rows (one per fund).
+posted = row(plan, "100.00", 15)
+split(row(pay_acct, "700.00", 20), "700.00", "-100.00", [posted.id])
+fund_a, fund_b = row(plan, "30.00", 18, "pending"), row(plan, "20.00", 18, "pending")
+split(row(pay_acct, "950.00", 19), "950.00", "-50.00", [fund_a.id, fund_b.id])
+# A card the person rejected: the line stays unbacked beside its row.
+split(row(pay_acct, "500.00", 5), "500.00", "-40.00")
+row(plan, "40.00", 4)
+split_backing.sync_cards(S)
+card = S.query(Suggestion).filter(Suggestion.kind == "split_backing").one()
+suggestions.decide(S, suggestion_id=card.id, decision="reject", token=token)
+# An automatic attach.
+split(row(pay_acct, "640.00", 6), "640.00", "-60.00")
+row(plan, "60.00", 3)
+appsettings.set_values(S, {"split_backing_auto_attach": True}, actor_token_id=None)
+S.commit()
+appsettings.invalidate()
+attached = split_backing.attach_arrivals(S)
+assert attached == 1, attached
+S.commit()
+print("seeded backed splits")
+"""
+
+
+def seed_backed_splits(container: str) -> None:
+    """The old image's split backing, written by its own code (#1042)."""
+    out = docker(
+        "exec", "-i", container, "/app/.venv/bin/python", "-", data=BACKED_SPLITS_SEED.encode()
+    )
+    if b"seeded backed splits" not in out:
+        raise RuntimeError(f"seeding the backed splits failed: {out!r}")
+
+
+TOTALS = (
+    "SELECT a.path::text || '=' || COALESCE(SUM(p.amount) FILTER (WHERE t.id IS NOT NULL), 0) "
+    "FROM accounts a LEFT JOIN postings p ON p.account_id = a.id "
+    "LEFT JOIN transactions t ON t.id = p.transaction_id AND t.status IN ('pending', 'posted') "
+    "WHERE a.path::text <> 'equity.split_clearing' GROUP BY a.path ORDER BY a.path"
+)
+
+
 def observe(url: str) -> dict[str, Any]:
     """What a user sees: balances, rows (with decrypted narrative), schedules."""
     admin = Client(url)
@@ -150,6 +241,17 @@ def observe(url: str) -> dict[str, Any]:
     }
 
 
+def _plain(rows: list[Any]) -> list[Any]:
+    """The drill's own rows: not the backed splits' payroll and plan rows,
+    nor the reversals of their corrections (a conversion writes a correction
+    pair per split and per record, by design)."""
+    return [
+        r
+        for r in rows
+        if r[4] != "Example Payroll" and not str(r[3] or "").startswith("Reversal of ")
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old-image", required=True)
@@ -159,6 +261,12 @@ def main() -> int:
         "--legacy-scopes",
         action="store_true",
         help="The old image predates write scope; require scope conversion during migration",
+    )
+    parser.add_argument(
+        "--backed-splits",
+        action="store_true",
+        help="The old image has split backing (2026.12.0 or later): seed backed splits and "
+        "check that the upgrade converts them to merges with identical totals (#1042)",
     )
     parser.add_argument(
         "--port",
@@ -229,7 +337,10 @@ def main() -> int:
             start(prefix + "-old", args.old_image, publish=True)
             wait_app(url)
             agent_token = seed(url, setup_code(prefix + "-old"), legacy_scopes=args.legacy_scopes)
+            if args.backed_splits:
+                seed_backed_splits(prefix + "-old")
             before = observe(url)
+            totals_before = sql(db, TOTALS)
             old_revision = sql(db, "SELECT version_num FROM alembic_version")
             stop(prefix + "-old")
 
@@ -264,7 +375,33 @@ def main() -> int:
 
             # 4. The same answers, and the old agent token still works.
             after = observe(url)
-            assert after == before, f"upgraded data differs:\n{before}\n{after}"
+            if args.backed_splits:
+                # Every account's and category's total is identical; the
+                # rows of a converted line differ by design (each backer is
+                # a live record row again, each split re-pointed by a
+                # correction pair), so they are checked by the merges made.
+                assert sql(db, TOTALS) == totals_before, "a total moved in the conversion"
+                made = sql(
+                    db,
+                    "SELECT count(*) || ':' || count(*) FILTER (WHERE automatic) "
+                    "FROM merges WHERE converted AND unmerged_at IS NULL",
+                )
+                assert made == "3:1", f"converted merges (all:automatic) {made}"
+                kept = sql(
+                    db,
+                    "SELECT count(*) FROM suggestions WHERE kind = 'split_backing' "
+                    "AND status = 'rejected'",
+                )
+                assert kept == "1", "the rejected card's memory was lost"
+                setting = sql(
+                    db, "SELECT count(*) FROM app_settings WHERE key = 'split_backing_auto_attach'"
+                )
+                assert setting == "0", "the retired setting's row survived"
+                expected = {**before, "rows": _plain(before["rows"])}
+                after = {**after, "rows": _plain(after["rows"])}
+            else:
+                expected = before
+            assert after == expected, f"upgraded data differs:\n{expected}\n{after}"
             agent = Client(url, agent_token)
             me = agent.ok("GET", "/auth/me")
             assert sorted(me["scopes"]) == ["read", "write"], me["scopes"]
@@ -320,6 +457,11 @@ def main() -> int:
                             else "read+write preserved, posts a row"
                         ),
                         "rollback": "pre-upgrade backup + old image + same key: identical",
+                        **(
+                            {"backed_splits": "3 lines converted to merges, totals identical"}
+                            if args.backed_splits
+                            else {}
+                        ),
                     }
                 )
             )

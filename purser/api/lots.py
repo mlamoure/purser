@@ -16,8 +16,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,14 +25,12 @@ from purser import ledger, networth
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
-from purser.db import get_session
+from purser.db import DbSession
 from purser.holdings import awards as award_service
 from purser.holdings import captures, lots
 from purser.models import ApiToken, Award, AwardVest, HoldingsCapture, Lot, LotDisposition
 
 from .positions import Acquisition, _handle
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(tags=["lots"])
 
@@ -875,6 +873,8 @@ def update_award_vest(
 
 
 class VestRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     vest_date: date_type
     ordinal: int | None = Field(default=None, ge=1)
     gross_quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
@@ -899,7 +899,6 @@ class VestRecord(BaseModel):
     )
     lot_ref: str | None = Field(default=None, max_length=200)
     plan: str | None = Field(default=None, max_length=200)
-    force_new_lot: bool = False
     note: str | None = Field(default=None, max_length=500)
     source_note: str | None = Field(default=None, max_length=500)
     dry_run: bool = False
@@ -923,8 +922,8 @@ class VestResultOut(BaseModel):
     "/awards/{award_id}/vests",
     responses={
         409: {
-            "description": "`vest_conflict`: recorded differently, forfeited, or a "
-            "possible duplicate lot."
+            "description": "`vest_conflict`: recorded differently, forfeited, or the "
+            "linked lot is taken."
         }
     },
 )
@@ -951,7 +950,6 @@ def record_vest(
             lot=body.lot,
             lot_ref=body.lot_ref,
             plan=body.plan,
-            force_new_lot=body.force_new_lot,
             note=body.note,
             source_note=body.source_note,
             token=token,
@@ -1043,6 +1041,12 @@ class AwardPlanItemOut(BaseModel):
     vest_id: uuid.UUID | None = None
     vest_date: date_type | None = None
     quantity: Decimal | None = None
+    before: Decimal | None = Field(
+        default=None,
+        description="a change's figure before it (the granted units a grant_increase "
+        "replaces, the units a reschedule re-estimates, the cancelled or reported vested "
+        "count it updates)",
+    )
     message: str | None = None
 
 
@@ -1087,6 +1091,7 @@ def _award_plan_out(
                 vest_id=c.vest_id,
                 vest_date=c.vest_date,
                 quantity=c.quantity,
+                before=c.before,
             )
             for c in plan.changes
         ],

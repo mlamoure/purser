@@ -14,8 +14,27 @@ function renderWith(body: Record<string, unknown>, origin = "http://localhost:80
   return renderWithProviders(<Reachability origin={origin} />);
 }
 
-/** One of the three arrangements in the list, by its title. */
-const way = (title: string) => screen.getByText(title, { selector: "strong" }).closest("li")!;
+/** The info box on changing it (#1065): set where Purser is installed, two
+ * docs links in a new tab, and none of the .env lines the docs give. */
+function expectToChange() {
+  const note = within(screen.getByRole("note", { name: "To change this" }));
+  expect(note.getByText("It is set where Purser is installed, not on this page.")).toBeInTheDocument();
+  const guide = note.getByRole("link", { name: "Reach Purser from other machines" });
+  expect(guide).toHaveAttribute("href", GUIDE);
+  expect(guide).toHaveAttribute("target", "_blank");
+  const proxy = note.getByRole("link", { name: "Put Purser behind a reverse proxy" });
+  expect(proxy).toHaveAttribute("href", PROXY_GUIDE);
+  expect(proxy).toHaveAttribute("target", "_blank");
+  // No arrangement list: no title, no badge, no disclosure, no lines to copy
+  // outside a warning's own fix.
+  expect(screen.queryByText("The three ways to reach Purser")).not.toBeInTheDocument();
+  expect(screen.queryByText("in use")).not.toBeInTheDocument();
+  expect(screen.queryByText(/How to switch/)).not.toBeInTheDocument();
+  for (const lines of document.querySelectorAll("pre")) {
+    expect(lines.closest('[role="alert"]')).not.toBeNull();
+  }
+  expect(screen.queryByText(/<this machine's address>|<the name the proxy serves>/)).not.toBeInTheDocument();
+}
 
 const HOME = {
   reach: "home_network",
@@ -36,43 +55,18 @@ const PROXY = {
 } as const;
 
 describe("Settings, General: how Purser is reached (#632, #771)", () => {
-  it("says this machine only, the agent address, and that the page cannot change it", async () => {
+  it("says this machine only, the agent address, and where to change it (#1065)", async () => {
     renderWith(networkOut());
 
     expect(await screen.findByText("this machine only")).toBeInTheDocument();
     expect(screen.getByText("http://localhost:8000/mcp")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
-    // Why nothing here is a field: it is set where Purser is installed.
-    expect(screen.getByText(/This page cannot change it/)).toBeInTheDocument();
+    expectToChange();
+    expect(screen.queryByText(/travel unencrypted/)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("lists the three arrangements, marks the one in use and gives the lines for the others", async () => {
-    renderWith(networkOut());
-    await screen.findByText("this machine only");
-
-    expect(within(way("This machine only")).getByText("in use")).toBeInTheDocument();
-    expect(within(way("This machine only")).queryByText(/How to switch/)).not.toBeInTheDocument();
-
-    const home = within(way("Your home network"));
-    expect(home.queryByText("in use")).not.toBeInTheDocument();
-    expect(home.getByText("How to switch to your home network")).toBeInTheDocument();
-    expect(home.getByText(/PURSER_BIND_ADDRESS=0\.0\.0\.0/)).toBeInTheDocument();
-    expect(home.getByText(/PURSER_PUBLIC_URL=http:\/\/<this machine's address>:8000/)).toBeInTheDocument();
-    expect(home.getByRole("link", { name: "the setup guide" })).toHaveAttribute("href", GUIDE);
-    expect(home.getByText(/travel unencrypted \(plain HTTP\)/)).toBeInTheDocument();
-    // The lines scroll sideways at phone width: the keyboard must reach them.
-    expect(home.getByText(/PURSER_BIND_ADDRESS=0\.0\.0\.0/)).toHaveAttribute("tabindex", "0");
-
-    const proxy = within(way("A reverse proxy"));
-    expect(proxy.getByText("How to switch to a reverse proxy")).toBeInTheDocument();
-    expect(proxy.getByText(/PURSER_PUBLIC_URL=https:\/\/<the name the proxy serves>/)).toBeInTheDocument();
-    expect(proxy.getByRole("link", { name: "the reverse proxy guide" })).toHaveAttribute("href", PROXY_GUIDE);
-    expect(proxy.getByText(/Purser does not test or support internet-facing setups/)).toBeInTheDocument();
-    expect(proxy.getByText(/Then open this page through the proxy/)).toBeInTheDocument();
-  });
-
-  it("says home network at the public address, the other names, and how to go back", async () => {
+  it("says home network at the public address, the other names, and that it is plain HTTP", async () => {
     renderWith(
       networkOut({
         ...HOME,
@@ -86,14 +80,13 @@ describe("Settings, General: how Purser is reached (#632, #771)", () => {
     expect(screen.getByText("http://192.0.2.10:8000")).toBeInTheDocument();
     expect(screen.getByText("http://192.0.2.10:8000/mcp")).toBeInTheDocument();
     expect(screen.getByText(/Also accepted by name: 192\.0\.2\.10, homeserver, homeserver\.local/)).toBeInTheDocument();
-    expect(within(way("Your home network")).getByText("in use")).toBeInTheDocument();
-    expect(within(way("This machine only")).getByText(/Remove the/)).toBeInTheDocument();
-    // In use, so the plain-HTTP trade-off is said outright, not behind a disclosure.
-    expect(screen.getByText(/travel unencrypted/)).toBeInTheDocument();
+    // A fact about the mode in use, said once beside it, not as a warning.
+    expect(screen.getAllByText(/travel unencrypted \(plain HTTP\)/)).toHaveLength(1);
+    expectToChange();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("says when the mode is not reported, shows only the agent address, and guesses nothing", async () => {
+  it("says when the mode is not reported, and points at the docs like every other state", async () => {
     renderWith(
       networkOut({ ...HOME, reach: "unknown", bind_address: null, port_reach: "unknown" }),
       "http://192.0.2.10:8000",
@@ -103,11 +96,8 @@ describe("Settings, General: how Purser is reached (#632, #771)", () => {
     expect(screen.getByText("http://192.0.2.10:8000/mcp")).toBeInTheDocument();
     expect(screen.queryByText("this machine only")).not.toBeInTheDocument();
     expect(screen.queryByText("your home network")).not.toBeInTheDocument();
-    // The Compose steps do not fit a deployment that reports nothing: the guides do.
-    expect(screen.queryByText("The three ways to reach Purser")).not.toBeInTheDocument();
-    expect(screen.queryByText(/PURSER_BIND_ADDRESS=0\.0\.0\.0/)).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "the setup guide" })).toHaveAttribute("href", GUIDE);
-    expect(screen.getByRole("link", { name: "the reverse proxy guide" })).toHaveAttribute("href", PROXY_GUIDE);
+    expectToChange();
+    expect(screen.queryByRole("link", { name: "the setup guide" })).not.toBeInTheDocument();
   });
 
   it("warns when the page is open at an address agents cannot use, and says how to fix it", async () => {
@@ -171,6 +161,8 @@ describe("Settings, General: a reverse proxy in front (#771)", () => {
     expect(forwarded).toHaveTextContent("FORWARDED_ALLOW_IPS: 172.30.80.1");
     // One remedy, not two: the allowed-names advice would contradict it.
     expect(screen.queryByText(/an address agents cannot use/)).not.toBeInTheDocument();
+    // The lines to copy here are the warnings' own fixes; the box stays.
+    expectToChange();
   });
 
   it("reports a finished setup: the port private and the proxy's headers trusted", async () => {
@@ -181,9 +173,9 @@ describe("Settings, General: a reverse proxy in front (#771)", () => {
 
     expect(await screen.findByText("a reverse proxy")).toBeInTheDocument();
     expect(screen.getByText("https://purser.example.com/mcp")).toBeInTheDocument();
-    expect(within(way("A reverse proxy")).getByText("in use")).toBeInTheDocument();
     expect(screen.getByText(/published on this machine only: everything else comes through the proxy/)).toBeInTheDocument();
     expect(screen.getByText(/Purser trusts this proxy's forwarded headers/)).toBeInTheDocument();
+    expectToChange();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 

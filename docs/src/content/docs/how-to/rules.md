@@ -107,6 +107,15 @@ category such as `expenses.utilities`, or a real account such as
 `liabilities.auto_loan`; a real target uses the same bracket-transfer
 conversion as an inline edit.
 
+A rule to a real account acts in the categorize pass after each sync: the
+row arrives uncategorized and then becomes the transfer (with matching set to
+Recommend, a target account with its own feed waits instead, and the pair is
+offered as a card when that account's row arrives). When that account is
+closed, the rule files nothing (a closed account takes no new entry): the
+rows it matches stay as if no rule matched, and Needs attention lists the rule
+under **Rules to closed accounts** until you reopen the account or change or
+pause the rule.
+
 Rules are the only automatic mapping from payee text that you configure, and
 they come first. Payee memory and the AI classifier (next section) only fill in
 rows no rule matched, and neither is a mapping you can edit. Nothing in the
@@ -132,10 +141,20 @@ For categorization the order is:
 
 **rule, then payee memory, then the AI classifier, then uncategorized**
 
-A rule sits above the payee-to-category memory learned from your accepted
-history, so a rule can correct a memory that has gone wrong. If you find
-yourself fixing the same categorization repeatedly, that is the signal to
-graduate it into a rule.
+A rule sits above payee memory (the category you last chose for the payee on
+the row's account, for money going the same way), so a rule decides wherever
+it matches. Memory already follows your latest change on each account; a rule
+is how you make one answer hold on every account and for past rows. The last
+choice is whoever made it: a rule limited by amount, or the AI classifier's
+answer on a payee's first row, becomes what memory gives that payee's other
+rows on the account until you change one of them, and again after the rule's
+next match.
+
+One row comes before all of these: when the bank posts a charge that was
+pending, for the same amount, the posted row keeps the category you or the AI
+chose on the pending row; a category a rule or memory gave it is asked again.
+A rule you add while a charge is pending applies to new rows, not to a charge
+you or the AI already categorized.
 
 ## Renaming consolidates history, not just new rows
 
@@ -145,14 +164,33 @@ them.
 
 Applying a rename to history does not rewrite your transactions. It aliases
 the payee itself, pointing the raw payees at the friendly one. Nothing about
-any posted row changes, and because payee memory counts rows across the whole
-alias group, consolidating several descriptors onto one payee makes that
-payee's memory stronger for everything that already happened. A
+any posted row changes, and because payee memory reads rows across the whole
+alias group, a category you chose under any of the old descriptors is that
+payee's memory from then on. A
 [split like last time](../../how-to/split-transactions/#split-like-last-time)
 card reads the same group, so a split made under one descriptor is offered
 for rows under the others.
 
 Clearing the alias undoes it.
+
+### One merchant under several payee names
+
+Banks often send one merchant under several payee names: a reference that
+changes with every charge (`Example Tips Ab`, `Example Tips Cd`), a wallet or
+processor word in front on one card only (`Aplpay Example Hotel` next to
+`Example Hotel`), a place name cut short. Each name is its own payee, so a
+category you choose under one name is not remembered for the next, and a
+`payee equals` rule misses the other names. Purser does not guess which names are one merchant: that is your
+call, or your agent's when it reviews uncategorized rows with you.
+
+When you see it, write one `rename` rule with a `prefix` or `contains`
+predicate on the shared part (`payee prefix "example tips"` renamed to
+`Example Tips`), preview it, activate it and apply it to history. New rows
+then arrive under the one name, so a rule written for that name catches them
+from then on. Applying it to history points the old names at the one payee,
+so payee memory reads them together, but the past rows keep their own names:
+to categorize them, give the categorize rule the same `prefix` or `contains`
+predicate as the rename (and apply that rule to history).
 
 ## Declaring a transfer pair
 
@@ -170,10 +208,11 @@ unlinked.
 
 ### The pair's date window
 
-By default the two sides of a declared pair must post within 3 days of each
-other — the same window every other pair uses. Some transfers take longer: a
-card autopay that leaves checking on the 1st and lands on the card on the 5th
-is 4 days apart, and would stay unlinked. Set `window_days` on the rule to
+By default the two sides of a declared pair must post within the household's
+transfer window of each other (5 days unless changed under Settings ->
+General) — the same window every other pair uses. Some transfers take longer:
+a card autopay that leaves checking on the 1st and lands on the card on the
+10th is 9 days apart, and would only be recommended. Set `window_days` on the rule to
 give **that pair, and only that pair**, its own window:
 
 ```bash
@@ -181,22 +220,23 @@ curl -sX POST https://purser.example.com/rules \
   -H "Authorization: Bearer $PURSER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"type": "transfer_link", "pair_account_a": "CHECKING_ID",
-       "pair_account_b": "CARD_ID", "amount_exact": "184.50", "window_days": 5}'
+       "pair_account_b": "CARD_ID", "amount_exact": "184.50", "window_days": 9}'
 ```
 
 - `window_days` is a whole number of days from `0` (same day only) to `14`.
-  Leave it out for the standard 3 days. A value outside that range, a
+  Leave it out for the household's window. A value outside that range, a
   fraction, or a `window_days` on any other kind of rule is refused with a 422.
 - It combines with `amount_exact` and `effective_from`, which narrow the pair
   as before.
-- A window below 3 narrows the pair: the rule vouches only for legs that
-  post that close together. A name-signal pair still links within the
-  standard 3 days, as it would without the rule.
+- A window below the household's narrows the pair: the rule vouches only for
+  legs that post that close together. A name-signal pair still links within
+  the household's window, as it would without the rule.
 - A wider window never takes a row from a closer pair already in your
-  ledger. Each pass first links everything inside the standard 3 days exactly
-  as it would without the rule, and only then pairs the declared accounts
-  farther apart, among the rows still without a partner. Every pair you did
-  not declare keeps the 3-day window.
+  ledger. Each pass first links everything inside the household's window
+  exactly as it would without the rule, and only then pairs the declared
+  accounts farther apart, among the rows still without a partner. Every pair
+  you did not declare keeps the household's window. Under **Recommend** a
+  declared pair inside the rule's window is offered as a card instead.
 
 Keep the window as narrow as the bank's real delay. Exact opposite amounts are
 the only other evidence a declared pair needs, and a wide window gives a stray
@@ -236,7 +276,7 @@ curl -sX POST https://purser.example.com/rules/preview \
   -H "Authorization: Bearer $PURSER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"pair_account_a": "CHECKING_ID", "pair_account_b": "CARD_ID",
-       "window_days": 5}'
+       "window_days": 9}'
 ```
 
 The answer's `links` is how many historical pairs such a rule would link, and
@@ -322,8 +362,12 @@ bank amount across several categories and accounts; see
 [Split a transaction](../../how-to/split-transactions/)) keep their lines and
 are left out the same way, reported as `skipped_splits`. A rule whose category
 is an `[account]` leaves out a row whose only counterpart in that account is
-the other side of a pair you said is not a transfer, reported as
-`skipped_not_a_transfer`. That is the one count where the real run can
+the other side of a pair you said is not a transfer, a row whose pair is not
+the only candidate of both its sides (the row, or its counterpart or waiting
+transfer, has another candidate inside the transfer window: the pairs wait as
+cards), or, while matching is set to **Recommend**, a row it would link with
+another bank row or join to a transfer, or one whose `[account]` has its own
+bank feed (that pair waits as its card), reported as `skipped_not_a_transfer`. That is the one count where the real run can
 differ from its dry run: when an earlier row of the same run takes the
 counterpart a later row would have paired with, the later row is skipped as
 it is applied and counted there instead.
@@ -333,8 +377,9 @@ retroactive application.
 
 ## From an agent
 
-Three MCP tools mirror this: `list_rules` shows the active set in evaluation
-order, `preview_rule` dry-runs a predicate, and `propose_rule` creates one: a draft,
+Three MCP tools mirror this: `list_rules` shows the rules in evaluation
+order (every rule, drafts and disabled ones too, unless you pass
+`state="active"`), `preview_rule` dry-runs a predicate, and `propose_rule` creates one: a draft,
 or an active rule with `activate=true` when you asked the agent for it. There
 is no MCP tool to activate a draft later; that happens on the Rules page or
 over REST. `propose_rule(securities_trade=true, account=...)` writes a rule

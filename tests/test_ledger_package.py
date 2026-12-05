@@ -44,6 +44,11 @@ PUBLIC = {
     "get_account",
     "get_transaction",
     "has_system_leg",
+    # The account a merge re-points settled split entries to (#1042).
+    "SPLIT_CLEARING_PATH",
+    "has_clearing_leg",
+    "is_split_clearing",
+    "split_clearing_account",
     "held_by_trade",
     "in_system_subtree",
     "is_category",
@@ -72,12 +77,10 @@ PUBLIC = {
     "CAPITAL_PATH",
     "capital_account",
     "is_capital",
-    # The starting balance from the bank (#585, decision 123), and a
-    # brokerage account's opening cash (#688 slice 2).
-    "OPENING_CASH_REFUSAL",
+    # The starting balance (#585, decision 123; a brokerage account's when
+    # its history lands, decision 194).
     "OPENING_PATH",
     "opening_balances_account",
-    "is_opening_cash",
     "is_starting_balance",
     "REVALUATION_PATH",
     "is_securities_trade",

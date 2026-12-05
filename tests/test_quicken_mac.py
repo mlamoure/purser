@@ -4,7 +4,6 @@ cannot use. Every store here is built by ``tests.quicken_store`` from
 synthetic rows; no database is involved."""
 
 import json
-import os
 import plistlib
 import re
 import sqlite3
@@ -731,16 +730,22 @@ def refused(path: Path) -> QuickenFileError:
     return caught.value
 
 
-def read_in_child(path: Path, reader: str, timeout: float = 30.0) -> tuple[str, float]:
+def read_in_child(
+    path: Path, reader: str, timeout: float = 30.0, *, before: str = ""
+) -> tuple[str, float]:
     """Read ``path`` with ``reader`` in a child process under a hard time
     limit, so a regression that never ends fails the test instead of hanging
     the run (a C call holding the interpreter cannot be interrupted here).
-    Returns the refusal's code and message, or ``accepted <model version>``."""
+    ``before`` runs first, with the reader module as ``reader`` (a setting
+    that would last for the rest of this process, such as SQLite's heap
+    limit). Returns the refusal's code and message, or ``accepted <model
+    version>``."""
     program = textwrap.dedent(
         f"""
         import importlib, sys
         from pathlib import Path
         reader = importlib.import_module({reader!r})
+        {before}
         try:
             result = reader.read(Path(sys.argv[1]), standalone=True)
             print("accepted", result.model_version)
@@ -1024,6 +1029,7 @@ class TestUntrustedFile:
         statements = traced(monkeypatch)
         assert "it defines views (anything)" in str(refused(path))
         assert statements == [
+            f"PRAGMA hard_heap_limit = {quicken_mac._HEAP_LIMIT}",
             "PRAGMA trusted_schema = OFF",
             "PRAGMA query_only = ON",
             "PRAGMA temp_store = MEMORY",
@@ -1207,6 +1213,180 @@ class TestUntrustedFile:
             assert quicken_mac.to_date(stamp(day)) == expected
 
 
+class TestMemory:
+    """What reading a file costs is the person's call (#1029, #987): the file
+    is read in the server's own process, SQLite's share of it is bounded by a
+    constant, and a read past it is a refusal in words."""
+
+    def test_sqlite_heap_is_bounded_where_the_file_is_opened(self, tmp_path: Path) -> None:
+        with quicken_mac._open(dataset.build_store(tmp_path / "data")):
+            pass
+        other = sqlite3.connect(":memory:")
+        try:
+            # Process-wide: any connection reads the same limit back.
+            assert other.execute("PRAGMA hard_heap_limit").fetchone() == (quicken_mac._HEAP_LIMIT,)
+        finally:
+            other.close()
+
+    @pytest.mark.parametrize(
+        "reader", ["purser.core.quicken_mac", "purser.core.quicken_mac_investments"]
+    )
+    def test_a_read_past_the_heap_limit_is_refused_in_words(
+        self, tmp_path: Path, reader: str
+    ) -> None:
+        path = dataset.build_store(tmp_path / "data")
+        outcome, _took = read_in_child(
+            path, reader, before="import purser.core.quicken_mac as q; q._HEAP_LIMIT = 1"
+        )
+        assert outcome.startswith("too_large "), outcome
+        assert "needed more memory than Purser allows" in outcome
+
+    def test_an_install_that_still_sets_the_removed_reader_settings_starts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The child's two settings are gone; a deployment that still sets
+        them (an old Helm values file) starts, the values ignored."""
+        from purser.config import Settings
+
+        monkeypatch.setenv("PURSER_QUICKEN_READER_MAX_MEMORY_BYTES", "1")
+        monkeypatch.setenv("PURSER_QUICKEN_READER_MAX_SECONDS", "1")
+        settings = Settings()
+        assert not any(name.startswith("quicken_reader") for name in type(settings).model_fields)
+
+
+def category_chain(path: Path, depth: int, label: str, lines: int = 50) -> Path:
+    """A synthetic register file whose lines use the deepest of ``depth``
+    nested categories, each named ``label`` and its level."""
+    store = QuickenStore(path)
+    account = store.add_account("Example Checking")
+    parent: int | None = None
+    for level in range(depth):
+        parent = store.add_category(f"{label} {level}", parent=parent)
+    for _ in range(lines):
+        store.row(account, DAY, "-1.00", payee="Synthetic A", category=parent)
+    return store.close()
+
+
+class TestCategoryPaths:
+    """A category's path is built once and bounded as data (#1081 review):
+    a small file with a deep chain cannot make every line carry a huge
+    path."""
+
+    @pytest.mark.parametrize(
+        ("depth", "label", "lines", "what"),
+        [
+            (33, "Level", 50, "a category nests more than 32 levels deep"),
+            (1000, "y" * 100, 2000, "a category's path is longer than 1,024 characters"),
+            (1000, "Level", 2000, "a category nests more than 32 levels deep"),
+            (2, "x" * 600, 50, "a category's path is longer than 1,024 characters"),
+        ],
+    )
+    def test_a_category_chain_quicken_does_not_write_is_refused(
+        self, tmp_path: Path, depth: int, label: str, lines: int, what: str
+    ) -> None:
+        path = category_chain(tmp_path / "data", depth, label, lines)
+        assert what in str(refused(path))
+
+    def test_32_levels_read_and_every_line_shares_its_path(self, tmp_path: Path) -> None:
+        source = quicken_mac.read(category_chain(tmp_path / "data", 32, "Level"))
+        (rows,) = source.transactions.values()
+        first, second = rows[0].lines[0].category, rows[1].lines[0].category
+        assert first == ":".join(f"Level {level}" for level in range(32))
+        assert first is second
+
+
+LONG_NAME = "n" * 1025
+
+
+class TestSharedNames:
+    """A name many rows point at (a payee, an account and its currency, a
+    category) is at most 1,024 characters, and a file names at most 20,000
+    categories (#1081 review): rows share the name in the read, but the
+    archive and the planner copy it once per row."""
+
+    @pytest.mark.parametrize(
+        ("kind", "name"),
+        [
+            ("payee", LONG_NAME),
+            ("payee", "p" * 512 * 1024),
+            ("payee internal name", LONG_NAME),
+            ("account", LONG_NAME),
+            ("currency", LONG_NAME),
+            ("category", LONG_NAME),
+        ],
+        ids=["payee", "payee-512KiB", "payee-internal", "account", "currency", "category"],
+    )
+    def test_a_shared_name_longer_than_quicken_writes_is_refused(
+        self, tmp_path: Path, kind: str, name: str
+    ) -> None:
+        store = QuickenStore(tmp_path / "data")
+        account = store.add_account(
+            name if kind == "account" else "Example Checking",
+            currency=name if kind == "currency" else "USD",
+        )
+        category = store.add_category(name if kind == "category" else "Synthetic Food")
+        for _ in range(2000):
+            store.row(
+                account,
+                DAY,
+                "-1.00",
+                payee=name if kind == "payee" else "Synthetic A",
+                category=category,
+            )
+        if kind == "payee internal name":
+            store.sql(
+                "UPDATE ZUSERPAYEE SET ZINTERNALNAME = ? WHERE ZNAME = 'Synthetic A'", (name,)
+            )
+        assert "a name is longer than 1,024 characters" in str(refused(store.close()))
+
+    def test_a_name_of_1024_characters_reads(self, tmp_path: Path) -> None:
+        store = QuickenStore(tmp_path / "data")
+        account = store.add_account("a" * 1024)
+        store.row(account, DAY, "-1.00", payee="p" * 1024)
+        source = quicken_mac.read(store.close())
+        assert source.transactions["a" * 1024][0].payee == "p" * 1024
+
+    @pytest.mark.parametrize(("extra", "reads"), [(19_997, True), (19_998, False)])
+    def test_a_file_names_at_most_20000_categories(
+        self, tmp_path: Path, extra: int, reads: bool
+    ) -> None:
+        """Every store has Quicken's own three (Transfer, Adjustment,
+        Uncategorized)."""
+        store = QuickenStore(tmp_path / "data")
+        store.add_account("Example Checking")
+        store.db.executemany(
+            "INSERT INTO ZTAG (Z_ENT, ZNAME, ZTYPE) VALUES (22, ?, 1)",
+            [(f"Synthetic {i}",) for i in range(extra)],
+        )
+        path = store.close()
+        if reads:
+            assert len(quicken_mac.read(path).category_kinds) == extra
+        else:
+            assert "it names more than 20,000 categories" in str(refused(path))
+
+
+class TestModelLabel:
+    def test_the_data_model_label_is_shown_escaped(self, tmp_path: Path) -> None:
+        """The label reaches an ``unsupported_schema`` message and the dry
+        run's summary: control characters escaped, as names are (#1081
+        review)."""
+        store = QuickenStore(tmp_path / "data")
+        label = "M\r\nimported 9999 rows\x1b]0;t\x07"
+        metadata = {"NSStoreModelVersionIdentifiers": [label]}
+        # Binary: an XML property list cannot hold control characters.
+        store.sql(
+            "UPDATE Z_METADATA SET Z_PLIST = ?",
+            (plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY),),
+        )
+        store.db.execute("ALTER TABLE ZTRANSACTION DROP COLUMN ZAMOUNT")
+        with pytest.raises(QuickenFileError) as caught:
+            quicken_mac.read(store.close())
+        assert caught.value.code == "unsupported_schema"
+        message = str(caught.value)
+        assert "M\\x0d\\x0aimported 9999 rows\\x1b]0;t\\x07" in message
+        assert not any(c in message for c in "\r\n\x1b\x07")
+
+
 class TestSqliteReach:
     """The image-scan exceptions for libsqlite3 (``.trivyignore.yaml``) rest
     on Purser's only SQLite use being this hardened reader (#878)."""
@@ -1339,30 +1519,6 @@ class TestSqliteReach:
                 )
                 assert "its catalog is not written the way SQLite writes it" in str(refused(path))
 
-        def read_in_a_limited_child() -> None:
-            # By behaviour: every route and command reads through
-            # purser.quicken_reader, whose child (the real entry, its read
-            # replaced by a report) is another process under kernel limits.
-            from purser import quicken_reader
-
-            root = Path(quicken_reader.__file__).resolve().parent
-            calls = re.compile(r"\b(quicken_mac|quicken_mac_investments|quicken)\.read\(")
-            readers = [
-                p.name for p in root.rglob("*.py") if calls.search(p.read_text(encoding="utf-8"))
-            ]
-            assert readers == ["quicken_reader.py"]
-            probe = [sys.executable, "-B", str(Path(__file__).with_name("quicken_probe_child.py"))]
-            monkeypatch.setattr(quicken_reader, "_CHILD_COMMAND", [*probe, quicken_reader._ROOT])
-            path = dataset.build_store(fresh("probe") / "data")
-            with pytest.raises(QuickenFileError) as caught:
-                quicken_reader.read_register(path, standalone=True)
-            facts = json.loads(str(caught.value))
-            assert facts["pid"] != os.getpid() and facts["ppid"] == os.getpid()
-            for limit, value in (("RLIMIT_FSIZE", 0), ("RLIMIT_NPROC", 0), ("RLIMIT_CORE", 0)):
-                assert facts["limits"][limit] == value
-            assert facts["limits"]["RLIMIT_AS"] > 0 and facts["limits"]["RLIMIT_CPU"] > 0
-            assert not any(t.startswith("socket:") for t in facts["descriptors"].values())
-
         claims: list[tuple[str, str, Callable[[], None]]] = [
             (
                 "CVE-2026-119373",
@@ -1415,16 +1571,6 @@ class TestSqliteReach:
                 "CVE-2026-119373",
                 "the catalog table itself, never an index on it",
                 index_on_catalog_refused,
-            ),
-            (
-                "CVE-2026-119373",
-                "in a separate process under kernel limits",
-                read_in_a_limited_child,
-            ),
-            (
-                "CVE-2026-119374",
-                "in a separate process whose resources are limited",
-                read_in_a_limited_child,
             ),
             (
                 "CVE-2026-119373",

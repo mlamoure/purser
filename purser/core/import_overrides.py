@@ -23,7 +23,7 @@ from datetime import date as date_type
 from decimal import Decimal
 
 from purser.core.ledger import normalize_payee
-from purser.core.matching import TRANSFER_WINDOW_DAYS, TRANSFER_WINDOW_MAX_DAYS
+from purser.core.matching import TRANSFER_WINDOW_DEFAULT_DAYS, TRANSFER_WINDOW_MAX_DAYS
 from purser.core.rules import Candidate, Direction, MatchMode, Predicate, matches
 
 # The most overrides one request takes. A list is explained by pointing at one
@@ -31,10 +31,11 @@ from purser.core.rules import Candidate, Direction, MatchMode, Predicate, matche
 MAX_OVERRIDES = 2000
 
 # How many days apart the two sides of an unlinked transfer an ``[Account]``
-# entry sends may be dated and still pair (issue #893): the window the
-# auto-link pass and a ``transfer_link`` rule without its own use (decision
-# 66), and at most the widest one such a rule may set.
-DEFAULT_WITHIN_DAYS = TRANSFER_WINDOW_DAYS
+# entry sends may be dated and still pair (issue #893): the household transfer
+# window's default (decision 195; a file import is pure, so it takes the
+# default, not a changed setting: an entry's ``within_days`` says otherwise),
+# and at most the widest window a ``transfer_link`` rule may set.
+DEFAULT_WITHIN_DAYS = TRANSFER_WINDOW_DEFAULT_DAYS
 MAX_WITHIN_DAYS = TRANSFER_WINDOW_MAX_DAYS
 
 # How many payees' text results a Matcher remembers at once. Each holds the

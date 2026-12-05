@@ -364,7 +364,7 @@ class TestAccept:
         assert rule["payee_scope"] == OUT_TEXT
         assert f'a leg\'s payee is "{OUT_TEXT}" or an alias' in rule["predicate"]
         assert rule["action"] == f"link {CHECKING} <-> {SAVINGS}"
-        assert rule["window_days"] == 3
+        assert rule["window_days"] == 5  # the household window (decision 195)
         # Inside the scope: the same payee's pair. Not the other payee's.
         assert body["projected_links"] == 1
         suggestion = body["suggestion"]

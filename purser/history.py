@@ -93,7 +93,7 @@ HistoryAction = Literal[
     "adjustment_accepted",
     "other",
 ]
-CategorySource = Literal["rule", "ai", "deterministic", "hand_entry", "person"]
+CategorySource = Literal["rule", "ai", "deterministic", "hand_entry", "person", "schedule"]
 PurserKind = Literal[
     "reconciliation_adjustment",
     "schedule_instance",
@@ -752,7 +752,7 @@ _BOOKKEEPING = frozenset({"transaction.create", "match.propose", "match.rescind"
 _CREATION_ACTIONS = frozenset({"transfer.confirm", "transfer.auto_link"})
 _RECONCILE_ACCEPT = "reconciliation.adjustment_accepted"
 
-_Key = tuple[datetime, int, str]
+_Key = tuple[int, datetime, str]
 
 
 @dataclass(frozen=True)
@@ -767,13 +767,14 @@ class _Entry:
 
     @property
     def key(self) -> _Key:
-        """Newest first is descending by this key: ``at``, then ``seq`` (rows
-        from before it existed sort as the older of a tie), then id."""
-        return (self.at, self.seq if self.seq is not None else -1, str(self.id))
+        """Newest first is descending by this key, as ``audit.latest_first``
+        orders: ``seq`` (rows from before it existed sort older), then ``at``,
+        then id."""
+        return (self.seq if self.seq is not None else -1, self.at, str(self.id))
 
 
 def _encode_cursor(key: _Key) -> str:
-    at, seq, row_id = key
+    seq, at, row_id = key
     return base64.urlsafe_b64encode(f"{at.isoformat()}|{seq}|{row_id}".encode()).decode()
 
 
@@ -784,7 +785,7 @@ def _decode_cursor(cursor: str) -> _Key:
         uuid.UUID(row_id)
         if at.tzinfo is None:
             raise ValueError("naive")
-        return (at, int(seq_text), row_id)
+        return (int(seq_text), at, row_id)
     except (ValueError, binascii.Error, UnicodeDecodeError):
         raise BadCursor("invalid cursor: pass the next_cursor a previous page returned") from None
 
@@ -906,7 +907,7 @@ def _creation_group(session: Session, original_id: uuid.UUID) -> Any:
 # --------------------------------------------------------------------------
 
 _UNCATEGORIZED = frozenset({"expenses.uncategorized", "income.uncategorized"})
-_CATEGORY_SOURCES = frozenset({"rule", "ai", "deterministic", "hand_entry", "person"})
+_CATEGORY_SOURCES = frozenset({"rule", "ai", "deterministic", "hand_entry", "person", "schedule"})
 _VOID_REASONS = {
     "duplicate": "Duplicate",
     "information_only": "Information only",
@@ -923,6 +924,12 @@ _FIXED: dict[str, tuple[HistoryAction, str]] = {
     "transaction.unsplit": ("unsplit", "Split removed"),
     "transaction.split_attach": ("other", "Bank row attached to a split line"),
     "transaction.split_detach": ("other", "Bank row detached from a split line"),
+    # A merge (#1042): the split's account line settled by the account's
+    # bank row, the row becoming the record, and both undone.
+    "merge.split_entry": ("other", "Account line settled by a bank row"),
+    "merge.split_entry_back": ("other", "Account line waiting again (merge undone)"),
+    "merge.record": ("other", "Settles a split's account line (merged)"),
+    "merge.record_back": ("other", "Merge undone: category given back"),
     "transaction.relink": ("other", "Moved to another account"),
     "transaction.import_override": ("edited", "Changed by an import's override"),
     "transfer.confirm": ("transfer_linked", "Linked as a transfer"),
@@ -1173,7 +1180,21 @@ def _describe(
     if action == "transaction.split":
         old, new = _sides(look, row, before, after)
         lines = len(new.postings) - 1 if new is not None else None
-        return "split", "Split", f"{lines} lines" if lines and lines > 1 else None, None
+        detail = f"{lines} lines" if lines and lines > 1 else None
+        if after.get("source") == "schedule":
+            # Its schedule's lines (decision 189), and the difference a line
+            # took when the bank amount differed.
+            took = after.get("difference_target")
+            if took and after.get("difference"):
+                name = look.path_name(str(took))
+                added = ctx.text(
+                    "amount",
+                    f"{_amount_text(str(after['difference']))} added to {name}",
+                    f"the difference added to {name}",
+                )
+                detail = f"{detail}; {added}" if detail else added
+            return "split", "Split by its schedule", detail, "schedule"
+        return "split", "Split", detail, None
     if action == "transaction.unsplit":
         old, new = _sides(look, row, before, after)
         detail = None
@@ -1290,6 +1311,26 @@ def _categorized(
     source: str | None,
 ) -> tuple[HistoryAction, str, str | None, str | None]:
     new_path = after.get("category")
+    if source == "schedule" or after.get("restored"):
+        # Where it came from is the news (decision 189): the schedule the
+        # settled occurrence belongs to, or the undone match giving back the
+        # row's earlier category.
+        label = (
+            "Category from its schedule"
+            if source == "schedule"
+            else "Match undone: category given back"
+        )
+        name = look.path_name(new_path) if isinstance(new_path, str) else None
+        return "category_set", label, name, source
+    if after.get("pending_id") and isinstance(new_path, str) and not new_path.startswith("["):
+        # The bank posted a pending row and this row took its category
+        # (decision 219; a matched pending's person choice, #824 round 3).
+        return (
+            "category_set",
+            "Category kept from the pending row",
+            look.path_name(new_path),
+            source,
+        )
     if isinstance(new_path, str) and new_path.startswith("["):
         return (
             "converted_to_transfer",

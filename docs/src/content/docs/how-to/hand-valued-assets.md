@@ -95,15 +95,19 @@ Purser compares the figure with the asset's value on that date and posts the
 difference against `equity.revaluation` (`category` in the answer), dated
 `as_of`. It follows the [reconciliation rules](../reconcile-an-account/):
 
-- **One value per date.** Sending the same figure for a recorded date again
-  answers `created: false` and posts nothing, which makes a scheduled job safe
-  to retry. A different figure for that date is `409 reconciliation_conflict`.
-- **Only forward.** A date before the asset's latest recorded value is
-  `409 reconciliation_out_of_order`. To change history, record a backdated
-  change instead.
-- **Never stale silently.** A later backdated change, or a reversal, moves the
-  value on a recorded date. That value then reads out of balance, with the
-  difference, on `GET /accounts/{id}/reconciliations` and in `list_accounts`.
+- **Any date, any number of times.** Sending a figure for a date posts the
+  difference between it and the value on that date. Sending the same figure
+  again posts nothing, which makes a scheduled job safe to retry; a different
+  figure posts the difference from the first.
+- **Oldest first.** A value dated on a day moves every later day too. Enter a
+  history of values oldest first: entered newest first, each earlier value
+  shifts the later ones, and today's value ends up off by the earlier
+  differences. The answer's `balance_today` is the value today, so a caller
+  sees the effect at once.
+- **Undo with Undo.** To take a value back, reverse its change (**Undo**,
+  `reverse_value_change`); voiding refuses a change in value. Nothing
+  re-checks a value later: a backdated change moves the days after it, like
+  any transaction.
 
 From an agent, use `reconcile_account` with the value as `statement_balance`.
 
@@ -211,8 +215,12 @@ Purser posts a value change for the difference (origin `import`, note
 "Balance the bank reported"). Such an asset is never part of the
 balance-drift check.
 
-## Loans are different
+## Loans work the same way
 
-A loan's balance is still its latest valuation (`record_valuation`), because a
-mortgage feed reports a balance and nothing else. See
-[Recording a valuation](../../explanation/balances/#recording-a-valuation).
+A loan is a ledger too: record a change in its balance or reconcile it to the
+lender's figure. A loan with a lender feed follows the lender at every sync,
+with a row labelled "Balance the lender reported" for any difference, as an
+asset with a bank feed does: an entry you make is kept, and the next sync on or
+after its date brings the balance back to the lender's figure. Closing a loan
+posts what is left the same way, and money put in (`kind: "capital"`) is for
+assets only. See [Loans](../../explanation/balances/#loans).

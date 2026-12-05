@@ -1,13 +1,13 @@
 [project]
 name = "purser"
-version = "2026.12.0"
+version = "2026.12.1"
 description = "The privately hosted finance back-end, designed for use by your personal AI Agent"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.121",  # Depends(scope=...) (#941)
     "uvicorn[standard]>=0.30",
     "sqlalchemy>=2.1",
     "psycopg[binary]>=3.2",

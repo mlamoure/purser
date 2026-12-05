@@ -42,21 +42,9 @@ secrets:
 # the database URL): those belong in secrets.extra or existingSecret.
 env:
   PURSER_LOG_LEVEL: INFO
-  # A Quicken for Mac file is read in a separate process whose memory counts
-  # against the API pod's limit (api.resources.limits.memory, 1Gi), beside
-  # the server's own (about 250 MiB at start) and, once the child has
-  # answered, the server's copy of the result (0.9 to 1.6 times the child's).
-  # 448 MiB is enough to READ (preview) a dense file of about 14 MiB (the
-  # worst case, all rows; one real file of 58.8 MiB was read with the child
-  # peaking at 75 MiB), with the pod
-  # at about 885 to 965 MiB. IMPORTING a file (the commit) needs more memory
-  # in the server than reading it, outside this setting (#930): the commit
-  # of a dense 14 MiB file exceeds a 1Gi pod, as it does without the
-  # separate process. To import a file of that size, raise
-  # api.resources.limits.memory well above 1Gi (a 12 MiB file's commit
-  # already peaked near 960 MiB); raise this setting with it only to read
-  # larger files.
-  PURSER_QUICKEN_READER_MAX_MEMORY_BYTES: "469762048"
+  # Reading a Quicken for Mac data file uses the API pod's memory
+  # (api.resources.limits.memory): see "What reading the file costs" in the
+  # docs' Move from Quicken for Mac.
   # External URL of the instance: secure cookies (https), the OIDC redirect
   # URI, and the MCP endpoint's Host/Origin allowlist (/mcp answers 421 to any
   # other host). With ingress.enabled the chart derives
@@ -72,9 +60,14 @@ env:
   # or NodePort Service on your home network, set:
   # PURSER_BIND_ADDRESS: 0.0.0.0
   # Behind an ingress, trust the controller's forwarded client address so
-  # sign-in throttling counts real clients. Unset, Purser trusts no proxy's
-  # X-Forwarded-For (not even one in the pod on 127.0.0.1):
-  # FORWARDED_ALLOW_IPS: 10.0.0.0/8
+  # sign-in throttling counts real clients and the audit log records them.
+  # Unset, Purser trusts no proxy's X-Forwarded-For (not even one in the pod
+  # on 127.0.0.1). List the ingress controller's own pod addresses (or its
+  # namespace's range), not the cluster's pod network: any pod on a listed
+  # address that can reach Purser chooses the client address Purser sees.
+  # Pair it with networkPolicy.enabled and the controller's namespace in
+  # networkPolicy.apiIngressFrom, so only the controller reaches the API port:
+  # FORWARDED_ALLOW_IPS: 10.244.1.17,10.244.2.9
 
 serviceAccount:
   create: true
@@ -99,11 +92,18 @@ containerSecurityContext:
   capabilities:
     drop: ["ALL"]
 
-tmpSizeLimit: 64Mi
+# The size of /tmp, the only writable path. It also sets the largest Quicken
+# for Mac data file the API accepts (PURSER_QUICKEN_MAX_FILE_BYTES): half of
+# this, because an upload is on /tmp twice while it is read. A data file is
+# typically tens to a few hundred MiB; raise this for a larger one. A file
+# copied in for `purser import-quicken` goes here too. Kubernetes quantity:
+# a whole number with Ki, Mi, Gi or Ti (or k, M, G, T).
+tmpSizeLimit: 512Mi
 
 # Sized from measurements: an idle API process holds about 155 MiB and an idle
 # worker about 95 MiB. Request bodies are capped at 32 MiB
-# (PURSER_MAX_REQUEST_BYTES), which bounds an import's peak.
+# (PURSER_MAX_REQUEST_BYTES), except a Quicken data file's upload (see
+# tmpSizeLimit), whose read needs memory of its own (see env above).
 api:
   # Must stay 1 unless worker.enabled: every API pod without a worker runs
   # the scheduler. Sign-in throttle counts are per pod.

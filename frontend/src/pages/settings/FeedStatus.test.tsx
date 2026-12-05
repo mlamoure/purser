@@ -124,6 +124,21 @@ describe("Banks and accounts (issues #489, #561)", () => {
     });
     expect(await screen.findByText("All 1 bank connected")).toBeInTheDocument();
   });
+
+  it("never says every bank is connected while the Bridge refuses Purser's access (#1098)", async () => {
+    const refused = "SimpleFIN Bridge refused Purser's access: renew Purser's access at SimpleFIN Bridge";
+    setup({
+      "GET /connections/inventory": ok([
+        {
+          ...INVENTORY[0],
+          access_refused: refused,
+          logins: [{ ...INVENTORY[0].logins[0], accounts: [account({})] }],
+        },
+      ]),
+    });
+    expect(await screen.findByText(refused)).toBeInTheDocument();
+    expect(screen.queryByText("All 1 bank connected")).not.toBeInTheDocument();
+  });
 });
 
 describe("Re-fetch a date range (issue #489)", () => {

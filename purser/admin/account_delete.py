@@ -40,7 +40,6 @@ from purser.models import (
     ShareMovement,
     Suggestion,
     Transaction,
-    Valuation,
 )
 
 # Triggers guarding posted immutability; disabled only inside the delete
@@ -147,9 +146,6 @@ def preflight(session: Session, account: Account) -> dict[str, Any]:
         "lineage_pointers": lineage,
         "schedules": session.execute(
             select(func.count()).select_from(Schedule).where(Schedule.account_id == account.id)
-        ).scalar_one(),
-        "valuations": session.execute(
-            select(func.count()).select_from(Valuation).where(Valuation.account_id == account.id)
         ).scalar_one(),
         "holdings": session.execute(
             select(func.count())
@@ -331,7 +327,7 @@ def execute_delete(
     # the order every account writer keeps.
     locks.lock_account(session, account.id)
     # Capture the dirty horizon BEFORE anything is unlinked or deleted: the
-    # earliest transaction/valuation/holdings date this account touches
+    # earliest transaction/holdings date this account touches
     # (decision 38). Balance rows follow the doomed transactions via FK
     # CASCADE; the commit hook recomputes every other account from here.
     horizon_candidates = [
@@ -339,9 +335,6 @@ def execute_delete(
             select(func.min(Transaction.date))
             .join(Posting, Posting.transaction_id == Transaction.id)
             .where(Posting.account_id == account.id)
-        ).scalar_one_or_none(),
-        session.execute(
-            select(func.min(Valuation.as_of)).where(Valuation.account_id == account.id)
         ).scalar_one_or_none(),
         session.execute(
             select(func.min(HoldingsSnapshot.as_of)).where(
@@ -367,6 +360,11 @@ def execute_delete(
     # 0. Remove live splits touching the account (decision 118): the split's
     # own bank line comes back as a flat row and every backing row comes back
     # on its account, so neither is deleted with this account's footprint.
+    # Merges on the account, or settling a split that lives on it, are
+    # undone first (#1042 A8): the split entries and the bank rows survive.
+    from purser import merges
+
+    merges.unmerge_for_purge(session, account_ids={account.id})
     splits_removed = 0
     for t in splits.splits_touching(session, account.id):
         splits.unsplit_transaction(session, tx_id=t.id, token=None)
@@ -446,12 +444,9 @@ def execute_delete(
 
     voids.delete_for_account(session, account.id)
 
-    # 5. Schedules targeting the account; valuations for it.
+    # 5. Schedules targeting the account.
     schedules_deleted = _rowcount(
         session.execute(delete(Schedule).where(Schedule.account_id == account.id))
-    )
-    valuations_deleted = _rowcount(
-        session.execute(delete(Valuation).where(Valuation.account_id == account.id))
     )
     # A loan this asset secured keeps its own history; only the link goes
     # (#567). asset_details and asset_value_changes cascade with their rows.
@@ -475,7 +470,6 @@ def execute_delete(
         "splits_removed": splits_removed,
         **deleted,
         "schedules_deleted": schedules_deleted,
-        "valuations_deleted": valuations_deleted,
         "loans_unsecured": loans_unsecured,
         "holdings_deleted": holdings_deleted,
         "reconciliations_deleted": reconciliations_deleted,
@@ -526,7 +520,6 @@ def _print_report(plan: dict[str, Any], *, execute: bool) -> None:
     typer.echo(f"  matches to delete: {plan['matches']}")
     typer.echo(f"  lineage pointers to NULL on survivors: {plan['lineage_pointers']}")
     typer.echo(f"  schedules to delete: {plan['schedules']}")
-    typer.echo(f"  valuations to delete: {plan['valuations']}")
     typer.echo(f"  holdings snapshots to delete: {plan['holdings']}")
     typer.echo(f"  reconciliations to delete: {plan['reconciliations']}")
     typer.echo(

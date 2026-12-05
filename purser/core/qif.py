@@ -137,6 +137,10 @@ class QifFile:
     # ``!Type:Invst`` section, and those an ``!Account`` block declares with an
     # investment type. The planner leaves one out when the request doesn't map it.
     investment_accounts: set[str] = field(default_factory=set)
+    # The type the file gives a category, ``income`` or ``expense``: a QIF
+    # ``!Type:Cat`` list marks each ``I`` or ``E``, a Quicken data file tags
+    # each. The planner roots an unmapped category by it (#821).
+    category_kinds: dict[str, str] = field(default_factory=dict)
 
 
 _TYPE_MAP = {
@@ -275,6 +279,8 @@ def parse(
     in_account_block = False
     in_transactions = False
     in_investment = False  # inside a !Type:Invst section (issue #274)
+    in_categories = False  # inside a !Type:Cat list (#821)
+    category: dict[str, str] = {}
     pending_account_name: str | None = None
     pending_account_type = "checking"
     pending_investment = False
@@ -381,6 +387,7 @@ def parse(
             header = line[1:].strip()
             if header.lower() == "account":
                 flush_record()
+                in_categories = False
                 in_account_block = True
                 in_transactions = False
                 in_investment = False
@@ -390,6 +397,8 @@ def parse(
             elif header.lower().startswith("type:"):
                 flush_record()
                 type_name = header.split(":", 1)[1]
+                in_categories = type_name.strip() == "Cat"
+                category = {}
                 if type_name in ("Cat", "Class", "Memorized", "Prices", "Security"):
                     in_transactions = False
                     in_account_block = False
@@ -425,6 +434,20 @@ def parse(
                 if pending_investment:
                     result.investment_accounts.add(pending_account_name)
                 pending_investment = False
+            continue
+        if in_categories:
+            # A category list record: N names it, I or E gives its type.
+            code, value = line[0], line[1:]
+            if code == "^":
+                name = category.get("N", "").strip()
+                if name and category.get("kind"):
+                    categories_named.add(name)
+                    result.category_kinds[name] = category["kind"]
+                category = {}
+            elif code == "N":
+                category["N"] = value
+            elif code in ("I", "E"):
+                category["kind"] = "income" if code == "I" else "expense"
             continue
         if in_transactions:
             code, value = line[0], line[1:]

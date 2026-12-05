@@ -4,24 +4,22 @@ import uuid
 from datetime import date as date_value_type
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import occurrences
+from purser import occurrences, schedule_lines
 from purser import schedules as service
 from purser import suggestions as suggestions_service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import forecasting as core_forecasting
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
-from purser.models import Schedule, Suggestion
-
-DbSession = Annotated[Session, Depends(get_session)]
+from purser.models import Schedule, ScheduleLine, Suggestion
 
 router = APIRouter(prefix="/schedules", tags=["schedules"])
 forecast_router = APIRouter(prefix="/forecast", tags=["forecast"])
@@ -65,24 +63,52 @@ _LATER_ESTIMATE_DESCRIPTION = (
     "statement a year earlier, else the average) or fixed (the schedule's amount)"
 )
 AutopostLiteral = Literal["auto_post", "wait_for_match", "reminder_only"]
-AutoConfirmLiteral = Literal["ask", "within", "any"]
+AmountMatchLiteral = Literal["exact", "within", "any"]
 _AUTOPOST_DESCRIPTION = (
-    "stored, not enacted; the auto_confirm rule decides what happens when it posts"
+    "stored, not enacted; amount_match and the household's auto_match decide what happens"
 )
-PriceChangeLiteral = Literal["alert", "ask", "ignore"]
-_PRICE_CHANGE_DESCRIPTION = (
-    "a fixed amount that posts at a new price (decision 146): alert = match it, and once "
-    "the latest charges agree on the new price a price_change suggestion offers to update "
-    "the amount; ask = propose the match for review instead of confirming it; ignore = "
-    "match it silently. Thresholds: GET /config price_change_*"
+_AMOUNT_MATCH_DESCRIPTION = (
+    "how far a bank row's amount may differ from an occurrence's for the match to be certain "
+    "(decisions 186, 197): exact = the same amount; within = at most within_amount or "
+    "within_percent of the scheduled amount; any = any amount. The payee must agree too, no "
+    "other bank row may be as likely, and the dates must be within match_days. A certain "
+    "match settles on its own unless the household's auto_match is recommend; a differing "
+    "amount the option does not allow is a card saying the amount changed. Default: exact "
+    "for a fixed amount, any for an estimated one (a card payment sized from its statement "
+    "is estimated)"
 )
-_AUTO_CONFIRM_DESCRIPTION = (
-    "when a bank row arrives for an occurrence whose amount or date is an estimate "
-    "(decision 142): ask = propose it for review; within = confirm it when the difference "
-    "is at most auto_confirm_amount or auto_confirm_percent of the scheduled amount; any = "
-    "confirm it whatever the amount. Either way the payee must agree, no other bank row may "
-    "be as likely, and the dates must be within auto_confirm_days"
+
+
+_ON_DIFFERENCE_DESCRIPTION = (
+    "when a settled bank row's amount differs from the lines' total: line = add the "
+    "difference to one line (difference_target, else the largest line in the row's "
+    "direction), category = one extra line to the category difference_target names, ask = "
+    "split nothing on its own and offer a split card with the difference placed as line would"
 )
+
+
+class ScheduleLineIn(BaseModel):
+    """One split line of a schedule, written as a split's line is."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: str = Field(
+        description="category path or id, or '[account path or id]' for an account line"
+    )
+    amount: Decimal = Field(
+        decimal_places=4,
+        max_digits=20,
+        description="the line's share in the schedule amount's sign (negative = money out)",
+    )
+    memo: str | None = Field(default=None, max_length=500)
+
+
+class ScheduleLineOut(BaseModel):
+    category: str | None = Field(
+        description="its target, as a split line writes it; null once that account was deleted"
+    )
+    amount: Decimal
+    memo: str | None = None
 
 
 class ScheduleOut(BaseModel):
@@ -100,6 +126,13 @@ class ScheduleOut(BaseModel):
     category_path: str | None = Field(default=None, description="posting template (flat schedules)")
     rrule: str
     dtstart: date_value_type
+    once: bool = Field(
+        default=False, description="a one-time schedule: one occurrence, on dtstart (COUNT=1)"
+    )
+    ends_on: date_value_type | None = Field(
+        default=None,
+        description="the last day an occurrence can fall on (the rule's UNTIL); null = no end",
+    )
     date_type: Literal["fixed", "estimated"] = "fixed"
     amount_type: str
     amount: Decimal | None
@@ -116,26 +149,37 @@ class ScheduleOut(BaseModel):
     currency: str
     next_due: date_value_type | None
     autopost_policy: str = Field(description=_AUTOPOST_DESCRIPTION)
-    auto_confirm: AutoConfirmLiteral = Field(default="ask", description=_AUTO_CONFIRM_DESCRIPTION)
-    auto_confirm_amount: Decimal | None = Field(
+    amount_match: AmountMatchLiteral = Field(description=_AMOUNT_MATCH_DESCRIPTION)
+    within_amount: Decimal | None = Field(
         default=None, description="within: the largest difference confirmed, in money"
     )
-    auto_confirm_percent: Decimal | None = Field(
+    within_percent: Decimal | None = Field(
         default=None, description="within: the largest difference confirmed, in percent"
     )
-    auto_confirm_days: int = Field(
+    match_days: int = Field(
         default=3, description="the largest date difference a rule confirms (0 to 5)"
-    )
-    on_price_change: PriceChangeLiteral = Field(
-        default="alert", description=_PRICE_CHANGE_DESCRIPTION
     )
     source: str
     status: str
     ended_at: datetime | None
+    lines: list[ScheduleLineOut] = Field(
+        default_factory=list,
+        description="split lines (#1079): the bank row a settled occurrence is split into; "
+        "empty = none",
+    )
+    on_difference: Literal["line", "category", "ask"] = Field(
+        default="line", description=_ON_DIFFERENCE_DESCRIPTION
+    )
+    difference_target: str | None = Field(
+        default=None,
+        description="line: the target of the line that takes the difference (null = the "
+        "largest line in the row's direction); category: the category of its own line",
+    )
 
     @classmethod
     def from_model(cls, s: Schedule) -> "ScheduleOut":
         return cls(
+            **schedule_lines.describe(s),
             id=s.id,
             name=s.name,
             payee=s.payee.name if s.payee is not None else None,
@@ -145,6 +189,8 @@ class ScheduleOut(BaseModel):
             category_path=str(s.category_path) if s.category_path else None,
             rrule=s.rrule,
             dtstart=s.dtstart,
+            once=core_forecasting.is_once(s.rrule),
+            ends_on=core_forecasting.rule_until(s.rrule),
             date_type=s.date_type,
             amount_type=s.amount_type,
             amount=s.amount,
@@ -155,11 +201,10 @@ class ScheduleOut(BaseModel):
             currency=s.currency.strip(),
             next_due=s.next_due,
             autopost_policy=s.autopost_policy,
-            auto_confirm=s.auto_confirm,
-            auto_confirm_amount=s.auto_confirm_amount,
-            auto_confirm_percent=s.auto_confirm_percent,
-            auto_confirm_days=s.auto_confirm_days,
-            on_price_change=s.on_price_change,
+            amount_match=s.amount_match,
+            within_amount=s.within_amount,
+            within_percent=s.within_percent,
+            match_days=s.match_days,
             source=s.source,
             status=s.status,
             ended_at=s.ended_at,
@@ -223,17 +268,51 @@ class ScheduleDetail(ScheduleOut):
     )
 
 
+_ENDS_ON_DESCRIPTION = (
+    "the last day an occurrence can fall on, inclusive (stored as the rule's UNTIL, replacing a "
+    "COUNT; the rest of the rule stays): expected occurrences after it are dropped, earlier "
+    "ones stay"
+)
+_LINES_DESCRIPTION = (
+    "split lines (#1079, decision 189): two or more {category, amount, memo}, as "
+    "split_transaction's lines; a settled occurrence's posted bank row is split into them. "
+    "On a fixed-amount schedule sent without amount, the amount becomes their total. "
+    "[] clears them; a transfer schedule takes none"
+)
+_LINES_FROM_DESCRIPTION = (
+    "a split transaction on the schedule's account whose current lines become the "
+    "schedule's lines (instead of lines)"
+)
+
+
 class ScheduleCreate(BaseModel):
+    # A field the API does not know is refused, not ignored: a client still
+    # sending a retired name (auto_confirm*, #1047) must not believe it set
+    # a tolerance.
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(
         default=None,
         description="deprecated (#534): send payee and memo. Without a memo it is split: "
         "a transfer's memo, a flat schedule's payee when none is sent, else its memo",
     )
     account: str = Field(description="account id or path")
-    rrule: str = Field(description="RFC 5545 RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=19")
+    rrule: str | None = Field(
+        default=None,
+        description="RFC 5545 RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=19; omitted with once=true",
+    )
     dtstart: date_value_type | None = Field(
         default=None,
-        description="RRULE anchor (first occurrence for anchor-sensitive rules); default today",
+        description="RRULE anchor (first occurrence for anchor-sensitive rules); default today. "
+        "With once=true: the day it happens (required)",
+    )
+    once: bool = Field(
+        default=False,
+        description="a one-time schedule: one occurrence on dtstart, no rrule, no ends_on",
+    )
+    ends_on: date_value_type | None = Field(
+        default=None,
+        description=_ENDS_ON_DESCRIPTION,
     )
     date_type: Literal["fixed", "estimated"] = "fixed"
     amount_type: Literal["fixed", "estimated"] = "fixed"
@@ -260,18 +339,16 @@ class ScheduleCreate(BaseModel):
     autopost_policy: AutopostLiteral = Field(
         default="wait_for_match", description=_AUTOPOST_DESCRIPTION
     )
-    auto_confirm: AutoConfirmLiteral = Field(default="ask", description=_AUTO_CONFIRM_DESCRIPTION)
-    auto_confirm_amount: Decimal | None = Field(
+    amount_match: AmountMatchLiteral | None = Field(
+        default=None, description=_AMOUNT_MATCH_DESCRIPTION + ". Omitted: the kind's default"
+    )
+    within_amount: Decimal | None = Field(
         default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
     )
-    auto_confirm_percent: Decimal | None = Field(
+    within_percent: Decimal | None = Field(
         default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
     )
-    auto_confirm_days: int | None = Field(default=None, ge=0, le=5, description="default 3")
-    on_price_change: PriceChangeLiteral | None = Field(
-        default=None,
-        description=_PRICE_CHANGE_DESCRIPTION + ". Omitted: the price_change_default setting",
-    )
+    match_days: int | None = Field(default=None, ge=0, le=5, description="default 3")
     note: str | None = Field(
         default=None,
         max_length=200,
@@ -284,16 +361,41 @@ class ScheduleCreate(BaseModel):
         description="land a suggestion in the inbox for the user to decide instead of "
         "creating the schedule; for an agent acting on its own initiative (#436)",
     )
+    lines: list[ScheduleLineIn] | None = Field(
+        default=None,
+        description=_LINES_DESCRIPTION,
+    )
+    lines_from: uuid.UUID | None = Field(default=None, description=_LINES_FROM_DESCRIPTION)
+    on_difference: Literal["line", "category", "ask"] | None = Field(
+        default=None, description=_ON_DIFFERENCE_DESCRIPTION + "; default line"
+    )
+    difference_target: str | None = Field(
+        default=None, description="see on_difference: a line's target, or a category path"
+    )
 
 
 class ScheduleUpdate(BaseModel):
     """Every field optional; only the fields sent change. A rule change
     resyncs live un-pinned instances; a new name or payee relabels live
-    instances whose label still equals the old one (see DESIGN §6)."""
+    instances whose label still equals the old one (see DESIGN §6). A field
+    the API does not know is refused (#1047)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, description="deprecated (#534): send payee and memo")
-    rrule: str | None = None
+    rrule: str | None = Field(
+        default=None, description="replaces the whole rule, its UNTIL, EXDATE and RDATE included"
+    )
     dtstart: date_value_type | None = None
+    once: bool | None = Field(
+        default=None,
+        description="true makes it a one-time schedule on dtstart (required; no rrule, no "
+        "ends_on); send rrule to make it repeat",
+    )
+    ends_on: date_value_type | None = Field(
+        default=None,
+        description=_ENDS_ON_DESCRIPTION + "; null removes the end. Not sent: the end stays",
+    )
     date_type: Literal["fixed", "estimated"] | None = None
     amount_type: Literal["fixed", "estimated"] | None = None
     amount: Decimal | None = Field(default=None, decimal_places=4, max_digits=20)
@@ -313,23 +415,30 @@ class ScheduleUpdate(BaseModel):
     )
     later_window: int | None = Field(default=None, ge=1, le=24, description="default 6")
     autopost_policy: AutopostLiteral | None = Field(default=None, description=_AUTOPOST_DESCRIPTION)
-    auto_confirm: AutoConfirmLiteral | None = Field(
+    amount_match: AmountMatchLiteral | None = Field(
         default=None,
-        description=_AUTO_CONFIRM_DESCRIPTION
+        description=_AMOUNT_MATCH_DESCRIPTION
         + ". Sending it replaces the rule with the tolerance sent beside it; setting within "
-        "or any confirms the schedule's waiting proposals the rule covers at once",
+        "or any confirms the schedule's waiting proposals the rule covers at once. An edit "
+        "that switches the amount kind and sends none takes the new kind's default",
     )
-    auto_confirm_amount: Decimal | None = Field(
+    within_amount: Decimal | None = Field(
         default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
     )
-    auto_confirm_percent: Decimal | None = Field(
+    within_percent: Decimal | None = Field(
         default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
     )
-    auto_confirm_days: int | None = Field(
+    match_days: int | None = Field(
         default=None, ge=0, le=5, description="default 3; sent alone it adjusts the current rule"
     )
-    on_price_change: PriceChangeLiteral | None = Field(
-        default=None, description=_PRICE_CHANGE_DESCRIPTION
+    lines: list[ScheduleLineIn] | None = Field(default=None, description=_LINES_DESCRIPTION)
+    lines_from: uuid.UUID | None = Field(default=None, description=_LINES_FROM_DESCRIPTION)
+    on_difference: Literal["line", "category", "ask"] | None = Field(
+        default=None, description=_ON_DIFFERENCE_DESCRIPTION
+    )
+    difference_target: str | None = Field(
+        default=None,
+        description="see on_difference: a line's target, or a category path; null clears it",
     )
 
 
@@ -424,6 +533,27 @@ def _handle(exc: LedgerError) -> HTTPException:
     return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
 
 
+def _line_inputs(lines: list[ScheduleLineIn] | None) -> list[Any] | None:
+    from purser import splits
+
+    if lines is None:
+        return None
+    return [
+        splits.LineInput(target=line.category, amount=line.amount, memo=line.memo) for line in lines
+    ]
+
+
+def _requested_lines(
+    session: Session, account_ref: str, body: "ScheduleCreate | ScheduleUpdate"
+) -> list[schedule_lines.Line] | None:
+    from purser import ledger
+
+    account = ledger.resolve_account(session, account_ref)
+    return schedule_lines.requested(
+        session, account=account, lines=_line_inputs(body.lines), lines_from=body.lines_from
+    )
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_schedule(
     body: ScheduleCreate, token: WriteToken, session: DbSession
@@ -432,8 +562,12 @@ def create_schedule(
     a SUGGESTION instead (`status='proposed'`, `suggestion_id`) that the
     user's decision turns into the schedule. A proposal for a payee or
     counterparty the account already has a schedule for is refused (422,
-    naming that schedule)."""
+    naming that schedule). `lines` (or `lines_from`) gives it split lines and
+    `on_difference` what a differing bank amount does with them."""
     try:
+        lines = _requested_lines(session, body.account, body)
+        if body.propose and (lines or body.on_difference or body.difference_target):
+            raise LedgerError("a proposal carries no lines; give them once the schedule exists")
         schedule = service.create_schedule(
             session,
             name=body.name,
@@ -441,7 +575,7 @@ def create_schedule(
             rrule=body.rrule,
             date_mode=body.date_type,
             amount_type=body.amount_type,
-            amount=body.amount,
+            amount=schedule_lines.amount_for(lines, body.amount_type, body.amount),
             payee_name=body.payee,
             memo=body.memo,
             category_path=body.category,
@@ -456,12 +590,23 @@ def create_schedule(
             payment_amount=body.payment_amount,
             later_estimate=body.later_estimate,
             later_window=body.later_window,
-            auto_confirm=body.auto_confirm,
-            auto_confirm_amount=body.auto_confirm_amount,
-            auto_confirm_percent=body.auto_confirm_percent,
-            auto_confirm_days=body.auto_confirm_days,
-            on_price_change=body.on_price_change,
+            amount_match=body.amount_match,
+            within_amount=body.within_amount,
+            within_percent=body.within_percent,
+            match_days=body.match_days,
+            once=body.once,
+            ends_on=body.ends_on,
         )
+        if isinstance(schedule, Schedule):
+            schedule_lines.store(
+                session,
+                schedule,
+                lines=lines,
+                on_difference=body.on_difference,
+                difference_target=body.difference_target,
+                difference_sent=body.difference_target is not None,
+                token=token,
+            )
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
@@ -477,8 +622,8 @@ def create_schedule(
             Emits(
                 payee=True,
                 narrative=True,
-                description=("[].name", "[].memo"),
-                amount=("[].amount",),
+                description=("[].name", "[].memo", "[].lines[].memo"),
+                amount=("[].amount", "[].lines[].amount"),
             )
         )
     ],
@@ -488,7 +633,14 @@ def list_schedules(
     session: DbSession,
     status_in: Annotated[list[str] | None, Query(alias="status")] = None,
 ) -> list[ScheduleOut]:
-    stmt = select(Schedule).options(selectinload(Schedule.payee)).order_by(Schedule.created_at)
+    stmt = (
+        select(Schedule)
+        .options(
+            selectinload(Schedule.payee),
+            selectinload(Schedule.lines).selectinload(ScheduleLine.account),
+        )
+        .order_by(Schedule.created_at)
+    )
     if status_in:
         stmt = stmt.where(Schedule.status.in_(status_in))
     return [ScheduleOut.from_model(s) for s in session.execute(stmt).scalars()]
@@ -515,6 +667,7 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
                 description=(
                     "name",
                     "memo",
+                    "lines[].memo",
                     "instances[].certainty.amount.note",
                     "instances[].certainty.date.note",
                     "matched_instances[].certainty.amount.note",
@@ -522,6 +675,7 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
                 ),
                 amount=(
                     "amount",
+                    "lines[].amount",
                     "instances[].amount",
                     "matched_instances[].amount",
                     "instances[].certainty.amount.value",
@@ -562,8 +716,11 @@ def update_schedule(
     longer produces are voided and released, amounts re-estimated, missing
     slots materialized); pinned instances keep their amounts and dates. A new
     `payee` or `memo` relabels every live instance — pinned ones too — whose
-    description or payee still equals the old one; labels you changed stay."""
+    description or payee still equals the old one; labels you changed stay.
+    `lines` (or `lines_from`) replaces the split lines, `[]` clears them."""
     try:
+        current = service.get_schedule(session, schedule_id)
+        lines = _requested_lines(session, str(current.account_id), body)
         updated = service.update_schedule(
             session,
             schedule_id=schedule_id,
@@ -573,7 +730,9 @@ def update_schedule(
             dtstart=body.dtstart,
             date_mode=body.date_type,
             amount_type=body.amount_type,
-            amount=body.amount,
+            amount=schedule_lines.amount_for(
+                lines, body.amount_type or current.amount_type, body.amount
+            ),
             estimate_basis=body.estimate_basis,
             category_path=body.category,
             payee_name=body.payee,
@@ -586,11 +745,22 @@ def update_schedule(
             cycle_set=bool(
                 {"payment_amount", "later_estimate", "later_window"} & body.model_fields_set
             ),
-            auto_confirm=body.auto_confirm,
-            auto_confirm_amount=body.auto_confirm_amount,
-            auto_confirm_percent=body.auto_confirm_percent,
-            auto_confirm_days=body.auto_confirm_days,
-            on_price_change=body.on_price_change,
+            amount_match=body.amount_match,
+            within_amount=body.within_amount,
+            within_percent=body.within_percent,
+            match_days=body.match_days,
+            once=body.once is True,
+            ends_on=body.ends_on,
+            ends_on_set="ends_on" in body.model_fields_set,
+        )
+        schedule_lines.store(
+            session,
+            updated.schedule,
+            lines=lines,
+            on_difference=body.on_difference,
+            difference_target=body.difference_target,
+            difference_sent="difference_target" in body.model_fields_set,
+            token=token,
         )
     except LedgerError as exc:
         raise _handle(exc) from exc

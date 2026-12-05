@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { mockApi, ok, fail } from "../test/api";
 import { holdingLine, holdingsSummaryOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
+import { closeTip, hoverTip } from "../test/tooltip";
 import { HoldingsCard, pctText, sortLines } from "./HoldingsCard";
 
 const symbols = () =>
@@ -31,6 +32,12 @@ describe("HoldingsCard (#595)", () => {
     expect(within(cash).getByText("$500.00")).toBeInTheDocument();
     expect(within(cash).getByText("20.83%")).toBeInTheDocument();
     expect(within(total).getByText("$2,400.00")).toBeInTheDocument();
+    // The weight bar's segments name themselves in a Hint on hover (#1114).
+    const segments = card.querySelectorAll('.rounded-full[aria-hidden="true"] > div');
+    expect(segments).toHaveLength(3);
+    expect(await hoverTip(segments[0])).toHaveTextContent("AAAA 62.5%");
+    await closeTip();
+    expect(await hoverTip(segments[2])).toHaveTextContent("Cash 20.83%");
   });
 
   it("sorts by a column and flips on a second click", async () => {

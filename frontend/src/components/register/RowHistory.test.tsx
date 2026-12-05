@@ -237,14 +237,8 @@ describe("RowHistoryButton (#981)", () => {
     await user.click(screen.getByRole("button", { name: BUTTON }));
     const links = await screen.findAllByRole("link", { name: /Audit log/ });
     expect(links).toHaveLength(1);
-    // The technical view over all time: the page's default (sharing, the
-    // last 7 days) would hide a change made in the UI or a week ago.
-    const query = new URLSearchParams(links[0].getAttribute("href")!.split("?")[1]);
-    expect(links[0].getAttribute("href")).toMatch(/^\/settings\/audit\?/);
-    expect(query.get("request_id")).toBe("req-1");
-    expect(query.get("view")).toBe("technical");
-    expect(query.get("since")).toBe("1970-01-01T00:00:00.000Z");
-    expect(query.get("until")).toBeTruthy();
+    // The page opens a request link on every view over all time (#990).
+    expect(links[0]).toHaveAttribute("href", "/settings/audit?request_id=req-1");
     unmount();
 
     const member = renderButton(ok(history({ can_open_audit_log: false })));

@@ -354,6 +354,30 @@ def test_completed_sync_wins_over_newer_partial_fetch(
     assert result["balance"] == "100.00"
 
 
+def test_inventory_reads_the_other_balances_when_a_bank_timestamp_is_out_of_range(
+    connected: tuple[uuid.UUID, uuid.UUID], admin_client: TestClient
+) -> None:
+    _, connection_id = connected
+    _archive(
+        connection_id,
+        [
+            _bank(id="GOOD"),
+            _bank(id="TOO-LATE", **{"balance-date": 10**30}),
+            _bank(id="TOO-EARLY", **{"balance-date": -(10**30)}),
+        ],
+    )
+
+    response = admin_client.get("/connections/inventory")
+    assert response.status_code == 200, response.text
+    connection = next(c for c in response.json() if c["connection_id"] == str(connection_id))
+    accounts = [a for login in connection["logins"] for a in login["accounts"]]
+    assert {a["external_id"]: a["balance_date"] for a in accounts} == {
+        "GOOD": BANK_AT.date().isoformat(),
+        "TOO-LATE": None,
+        "TOO-EARLY": None,
+    }
+
+
 @pytest.mark.parametrize(
     "raw,precision",
     [("2026-09-10", "date"), (None, "unknown"), ("nonsense", "unknown"), (10**30, "unknown")],

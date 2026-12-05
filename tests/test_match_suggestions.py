@@ -516,7 +516,11 @@ class TestTheSweep:
         """Proposals made before cards existed get one on the next pass; an
         open card whose proposal is gone is withdrawn."""
         expected_id = _expected(client, "-180.00", TODAY)
-        posted_id = _imported(client, migrated_engine, "assets.checking", "-150.00", TODAY)
+        # A row outside the matcher's date window, which it would never pair
+        # on its own, so the rejected proposal is not proposed again.
+        posted_id = _imported(
+            client, migrated_engine, "assets.checking", "-150.00", TODAY - timedelta(days=30)
+        )
         with migrated_engine.begin() as conn:
             conn.execute(
                 text(

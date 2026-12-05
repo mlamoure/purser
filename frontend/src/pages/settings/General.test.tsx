@@ -46,37 +46,65 @@ describe("Settings, General: labelled fields (#538)", () => {
     renderWithProviders(<General />);
 
     expect(await screen.findByLabelText("Household time zone")).toHaveValue("UTC");
-    expect(screen.getByLabelText("Auto-link strong pairs")).toHaveValue("on");
+    expect(screen.getByLabelText("Matching")).toHaveValue("when_certain");
     expect(screen.getByLabelText("Grafana URL")).toHaveValue("");
     // The security and agent topics moved to their own sections (#542).
     expect(screen.queryByLabelText("Issuer URL")).not.toBeInTheDocument();
   });
 });
 
-describe("Settings, General: price changes (#715)", () => {
-  it("shows the thresholds and saves them", async () => {
+describe("Settings, General: one matching option (#1047)", () => {
+  it("shows the household option and saves the choice", async () => {
     mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()), "PUT /config": ok(CONFIG) });
     const { user } = renderWithProviders(<General />);
-    const amount = await screen.findByLabelText("Smallest change");
-    expect(amount).toHaveValue("1.00");
-    expect(screen.getByLabelText("or percent")).toHaveValue("2");
-    expect(screen.getByLabelText("Charges at the new price before alerting")).toHaveValue("2");
-    expect(screen.getByLabelText("New schedules")).toHaveValue("alert");
-    await user.clear(amount);
-    await user.type(amount, "0.50");
-    await user.selectOptions(screen.getByLabelText("Charges at the new price before alerting"), "1");
-    const card = screen.getByRole("heading", { name: "Price changes" }).closest("div")!;
+    const select = await screen.findByLabelText("Matching");
+    expect(select).toHaveValue("when_certain");
+    await user.selectOptions(select, "recommend");
+    const card = screen
+      .getByRole("heading", { name: "When a bank row arrives for something Purser already recorded" })
+      .closest("div")!;
     await user.click(within(card).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
-        body: {
-          price_change_min_amount: "0.50",
-          price_change_min_percent: "2",
-          price_change_confirm_after: 1,
-          price_change_default: "alert",
-        },
+        body: { auto_match: "recommend", transfer_window_days: 5 },
       }),
     );
+  });
+
+  it("saves the transfer window beside it (#798)", async () => {
+    mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()), "PUT /config": ok(CONFIG) });
+    const { user } = renderWithProviders(<General />);
+    const days = await screen.findByLabelText("Transfer window");
+    expect(days).toHaveValue("5");
+    expect(within(days).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "same day",
+      "up to 1 day apart",
+      "up to 2 days apart",
+      "up to 3 days apart",
+      "up to 4 days apart",
+      "up to 5 days apart",
+      "up to 6 days apart",
+      "up to 7 days apart",
+    ]);
+    await user.selectOptions(days, "3");
+    const card = screen
+      .getByRole("heading", { name: "When a bank row arrives for something Purser already recorded" })
+      .closest("div")!;
+    await user.click(within(card).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
+        body: { auto_match: "when_certain", transfer_window_days: 3 },
+      }),
+    );
+  });
+});
+
+describe("Settings, General: no price-change settings (decision 197)", () => {
+  it("has no Price changes card", async () => {
+    mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()) });
+    renderWithProviders(<General />);
+    expect(await screen.findByLabelText("Matching")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Price changes" })).not.toBeInTheDocument();
   });
 });
 
@@ -100,18 +128,12 @@ describe("Settings, General: how Purser is reached comes first (#771)", () => {
   });
 });
 
-describe("Settings, General: split lines (#627)", () => {
-  it("asks by default and saves attaching on its own", async () => {
-    mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()), "PUT /config": ok(CONFIG) });
-    const { user } = renderWithProviders(<General />);
-    const select = await screen.findByLabelText("When a split line's row arrives");
-    expect(select).toHaveValue("off");
-    expect(within(select).getByRole("option", { name: "Ask me to attach (recommended)" })).toBeInTheDocument();
-    await user.selectOptions(select, "on");
-    const card = screen.getByRole("heading", { name: "Split lines" }).closest("div")!;
-    await user.click(within(card).getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { split_backing_auto_attach: true } }),
-    );
+describe("Settings, General: no split lines card (#1042)", () => {
+  it("retired the attach-on-its-own setting: split entries are settled by a match or a merge", async () => {
+    mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()) });
+    renderWithProviders(<General />);
+    await screen.findByLabelText("Household time zone");
+    expect(screen.queryByRole("heading", { name: "Split lines" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("When a split line's row arrives")).not.toBeInTheDocument();
   });
 });

@@ -51,10 +51,25 @@ accounts, **Sandbox** for Plaid's test institutions), then **Save** and
 ID and a wrong secret the same way, so a failed test means "check both".
 
 The keys are stored encrypted, never shown again, never logged and never sent
-anywhere but Plaid. Only an administrator signed in to Purser's web app can
-set them, test them or link anything: an API token of any scope, an agent's
-included, cannot. One installation talks to one Plaid environment, and the
-environment cannot change while a Plaid link exists.
+anywhere but Plaid. An administrator may also set, test and remove them with
+an API token that has the admin scope, for example from a script:
+
+```bash
+curl -s -X PUT "$PURSER_URL/plaid/keys" \
+  -H "Authorization: Bearer $PURSER_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data @- <<'JSON'
+{"client_id": "your-client-id", "secret": "your-secret", "environment": "production"}
+JSON
+curl -s -X POST "$PURSER_URL/plaid/keys/test" -H "Authorization: Bearer $PURSER_ADMIN_TOKEN"
+```
+
+Linking, repairing and removing a link stay in Purser's web app, for an
+administrator signed in there: no API token can do them. One installation
+talks to one Plaid environment, and the environment cannot change while a
+Plaid link exists. The keys belong to the Plaid account your links were made
+with: to move to another Plaid account, remove the links first. A wrong
+client ID shows as a sync error until the right keys are back.
 
 ## Link a brokerage
 
@@ -112,16 +127,16 @@ Each sync also asks Plaid for the account's investment transactions and
 archives every page before it imports anything:
 
 - **Cash rows** land in the account's register with the amount Plaid states.
-  A **buy** or **sell** is marked as a securities trade on an account whose
-  holdings come from the feed (it moved cash into or out of the holdings, so
-  it is neither spending nor income); you can change the mark like any
+  A **buy**, a **sell** or a **cancellation** of one is marked as a
+  securities trade on an account whose holdings come from the feed (it moved
+  cash into or out of the holdings, so it is neither spending nor income); you can change the mark like any
   category, and a categorize rule of yours comes first. Dividends, interest,
   deposits, fees and taxes land uncategorized, by their sign, for your rules
   and the transfer matcher as usual. Plaid reports a trade's fee separately;
   Purser keeps it beside the trade and never adds it to the amount.
-- **Share movements** (buys, sales, transfers in and out, splits) are kept as
-  Plaid stated them, as soon as they arrive, even while the account's cash
-  transactions wait. A later version uses them to rebuild the account's past
+- **Share movements** (buys, sales, transfers in and out, splits,
+  cancellations) are kept as Plaid stated them, as soon as they arrive. A
+  later version uses them to rebuild the account's past
   holdings; nothing in this version values them.
 - **Nothing is counted twice.** Each row is identified by Plaid's own id, so
   repeated syncs, the full re-pulls below and an archive replay add nothing.
@@ -130,110 +145,86 @@ archives every page before it imports anything:
 
 Right after you link, Plaid may send only recent transactions and gather the
 rest in the background. Plaid announces the rest only by a webhook, which a
-home install cannot receive, so for the first seven days after linking (and
-after you map another account of the link) every sync asks for the whole
-24-month window; after that, the last month or so. While Plaid is still
-gathering it, **Settings -> Connections** and `feed_status` say the history
-is still arriving. Purser never says a history is complete: it only knows
-what Plaid has sent so far.
+home install cannot receive, so every sync asks for the whole 24-month
+window. When Plaid answers that it is still gathering the history (the sync
+result's `investment_history` reads `not_ready`), that sync imports none of
+it and the next sync asks again. Purser never says a history is complete: it only knows what
+Plaid has sent so far.
 
 A sync imports a window only when every page of it came; if the paging stops
 part way (Plaid asks Purser to slow down, say), nothing of that window is
 imported and the next sync asks again.
 
-### Your balance today does not move
+### Where the account's balance stands
 
 Before its transactions arrive, a linked account's cash is kept in step with
 the broker by balance adjustments ([Mark brokerage buys and
-sells](../brokerage-trades/)). When they arrive, Purser takes those
-adjustments back and posts one **Opening cash** entry dated before the first
-transaction: the broker's cash (the balance less the holdings) less every
-transaction up to that day. So the account's balance today stays what the
-broker says, and past days read from the transactions. When older
-transactions arrive later, or you void one, the opening cash moves by
-exactly their amount, and today's balance still does not. The same happens to
-a transaction you enter by hand on such an account and date on or before the
-opening cash's day: the opening cash absorbs it at the next sync, so it
-changes past days only. (This is for an opening cash set from the broker's
-figure; see below for one set while the balance adjustment is off.)
+sells](../brokerage-trades/)). When they arrive, they land at once: Purser
+takes those adjustments back and sets one
+[starting balance](../starting-balance/) dated before the first
+transaction, so the account ends on one figure on the sync's balance day,
+and past days read from the transactions. That figure is the broker's cash
+(the balance less the holdings) when the sync's figures agree, the same
+test as the balance adjustment, so the account reads the broker's figure
+even if it moved since the last sync. Otherwise (Plaid's figures disagree,
+units are not vested yet, or the account's balance adjustment is off) it
+is the account's cash in Purser as it stood just before the transactions
+arrived, and nothing from that day on moves. An account in another currency
+than Purser's keeps its holdings and share movements but takes no cash
+transactions.
 
-Purser sets the opening cash only from a sync whose figures it trusts: the
-same test as the balance adjustment, so the balance less the holdings must
-agree with the cash Plaid reports. Until a sync passes it, that account's
-cash transactions **wait**; its share movements are recorded all the same.
-Nothing is lost while they wait: when they land, every transaction Plaid sent
-for the account since you linked it lands with them, from Purser's archive,
-however long ago it arrived. Where you see it:
-
-- **Settings -> Connections** and `feed_status` say why on the account (for
-  example `cash_mismatch`).
-- When you can do something about it (`cash_mismatch`, `reconciled`, an
-  unpriced holding), **Needs attention -> Bank connections** lists the link
-  too, until the transactions land.
-- When only the institution can change it (units not vested yet, another
-  currency), it is a standing note on the account, not a Needs attention
-  item.
-
-If Plaid's figures for an account never agree, turn the account's balance
-adjustment off ("Keep cash in step with the broker's balance" in its
-settings). Its transactions then land at the next sync without moving today's
-balance: the opening cash is set once from the account's cash in Purser as it
-stands, instead of the broker's figure. From then on the account works like
-any account without balance adjustments: a transaction that arrives later, or
-one you void, moves its balance. Watch for one thing: a retirement plan whose
+From then on it is a starting balance like any other. It starts at the
+account's earliest entry of any kind (a balance adjustment or one you made
+by hand included): older transactions that arrive later take its place, so
+no balance from that day on moves, and transactions dated after it count on
+their dates. A transaction dated inside the 24 months that arrives late, or
+a void of one the starting balance did not count, moves past days; the next
+balance adjustment puts only today back on the broker's figure. If you
+remove the starting balance, Purser does not set it again. Watch for one
+thing on an account whose balance adjustment is off: a retirement plan whose
 contributions arrive only as buys, with no deposit beside them, drifts
-negative by each buy from then on, unless a paycheck split sends the
-contribution's other side to the account (a `[Account]` line).
+negative by each buy, unless a paycheck split sends the contribution's other
+side to the account (a `[Account]` line).
 
 An account whose holdings you enter in Purser takes Plaid's cash transactions
 only from the day the link first reached it (its **feed start**), because
 what came before is what you entered yourself; it records no share
 movements, since your own buys and sales are its trades. Move the feed start
 earlier in the account's settings to take older transactions on purpose:
-they come in at once from what Purser has archived (moving it later removes
-nothing). Switch the account back to holdings from the feed and Purser drops
-the feed start it set itself, so the account takes its whole history like any
-linked account, without counting twice what it already took. A
+they come in with the next sync (moving it later removes nothing). Switching
+the account back to holdings from the feed keeps its feed start; clear it to
+take the older transactions. A
 buy Purser already recorded takes over the broker's copy of its cash, as with
 any feed.
 
 ### Cancellations and unusual rows
 
-When Plaid cancels a transaction, Purser applies the cancellation only when
-the transaction it names is found and the amounts agree: then neither counts.
-Otherwise the cancellation is held, its cash too, and **Needs attention ->
-Bank connections** lists the link. On **Settings -> Connections**, the
-account lists what is held: for a cancellation, choose the transaction it
-cancels (then neither counts and its cash lands), or accept it as cash only
-(its cash lands as Plaid sent it). Share movements Plaid sends without a type
-or a security, or a buy or sale whose cash runs the wrong way, are held the
-same way: look at them at the broker and mark them seen. A choice is recorded
-for good, but you can change it: **Change** beside a resolved item records a
-new choice in its place, and nothing in the register moves. A row with nothing to record (no cash, no shares) is
-skipped and counted in the sync's result, and cash in another currency than
-the account's is not booked and shows as a note on the account. So does a
-transaction with a field Purser cannot read (text far too long, a number it
-cannot store): it is skipped on its own, the rest of the history imports, and
-the account shows how many were skipped.
+When Plaid cancels a transaction, Purser records the cancellation as Plaid
+sends it, like any row: its cash lands as stated (every cancellation that
+carries cash is marked as a securities trade, as a buy or a sale is), and its
+share movement keeps the quantity
+Plaid states and the Plaid transaction it names. Nothing is matched or held
+for you. A share movement Plaid sends without a type, or of a type Purser
+does not know, is kept as an adjustment, and its cash lands uncategorized. A
+row with nothing to record (no cash, no shares) is skipped and counted in
+the sync's result, and cash in another currency than the account's is not
+booked and shows as a note on the account.
 
 ### When the history is too large
 
 One sync reads at most 20,000 investment transactions (40 pages of 500). An
 account with more in 24 months, or a sync Plaid asks to slow down part way,
-gets an answer that is not whole: nothing of that window is imported, the
-link reads "history may still be arriving", and Purser tries again after an
-hour, then after two, four and so on up to once a week, instead of on every
-sync.
+gets an answer that is not whole: nothing of that window is imported, and
+the next sync asks again.
 
 ## When the holdings do not come
 
 Sometimes Plaid answers without the holdings: right after linking while
-Plaid is still gathering the history, or while the institution is down. The
-link then shows that ("history still arriving", or the institution
-unavailable), its accounts stay listed and are marked as not updated, and
-nothing is posted or adjusted from that sync. If the outage lasts, the
-accounts go stale as any feed account does, and **Needs attention -> Bank
-connections** lists the link with nothing to do yet in Purser.
+Plaid is still gathering the history, while the institution is down, or when
+the institution needs you to sign in again. The link then shows that
+("history still arriving", the institution unavailable, or **Repair**), its
+accounts are not listed, and nothing is posted or adjusted from that sync.
+The accounts come back with the next sync whose holdings come.
 
 ## Repair a link
 
@@ -264,23 +255,17 @@ Before you delete a Purser installation, remove its Plaid links first:
 without the database and its key the access tokens are gone, and a paid plan
 keeps billing ([Back up and restore](../backup-restore/)).
 
-## Rotate the access tokens
+## If the database leaked
 
-If you think a copy of the database leaked, **Rotate access token** on a
-link's card, or `purser admin rotate-plaid-tokens` on the host for every link
-([CLI reference](../../reference/cli/)), makes Plaid issue a new token; the old
-one stops working at once. Purser stores the new token straight away; in the
-rare case it cannot (the database failed at that moment), it says so and logs
-the link's Item id: remove that Item in the Plaid Dashboard and link the
-institution again, because Repair needs a working token. Rotate the Plaid secret itself in the Plaid
-Dashboard and enter it again in Purser.
+If you think a copy of the database leaked, remove each link and link the
+institution again, and rotate the Plaid secret itself in the Plaid Dashboard
+and enter it again in Purser.
 
 ## What Purser calls
 
 Each sync asks Plaid about the Item once (`/item/get`) and then for the
 holdings (`/investments/holdings/get`) and every page of the investment
-transactions (`/investments/transactions/get`); when the holdings do not come
-it lists the accounts instead (`/accounts/get`, not billed). Plaid's
+transactions (`/investments/transactions/get`). Plaid's
 documentation lists holdings and investment transactions as subscription
 products on its paid plans (billed per Item per month, not per call), so
 Purser's repeated full-window pulls cost nothing extra there; what your plan
@@ -290,24 +275,10 @@ before it imports anything, with any key or token an answer echoes replaced. Pur
 refresh, real-time balance). If Plaid says to slow down, the sync waits for
 the next scheduled run.
 
-A link syncs at most 24 times in 24 hours, as a SimpleFIN connection fetches,
-and a sync that failed counts too (it called Plaid all the same); a sync
-asked for past that is refused without calling Plaid. An answer Purser
-cannot read (a page that is not Plaid's data, a malformed error, a number too
-large to store, text a database cannot hold such as a NUL character, an
-answer nested deeper than any Plaid sends) fails the sync like a refusal: the
-link shows the error, nothing from that answer is kept, and the next sync
-tries again. For the investment transactions the rule is narrower: an
-unreadable page costs only that sync's history (the holdings and balances of
-the same sync still land, the history reads as possibly still arriving, and
-Purser waits an hour, doubling up to a week, before asking again), and an
-unreadable transaction (one of those fields, or a date before 1900 or after
-2100) is skipped alone. Should anything else go wrong while Purser imports an
-answer, the sync fails the same way: nothing from the answer is kept, the
-history waits before it is asked again, and the server log has the details.
-After three tries in a row whose history did not come whole or could not be
-imported, the link appears in **Needs attention** until a whole history
-arrives.
+A link syncs at most 24 times in 24 hours, as a SimpleFIN connection fetches;
+a sync asked for past that is refused without calling Plaid. An answer Purser
+cannot read or store fails the sync like any other error: nothing from it is
+kept, the server log has the details, and the next sync tries again.
 A security Plaid names with no ticker and no name shows as `UNKNOWN` and a
 short tag, never Plaid's id for it. The client ID
 and secret must be printable ASCII characters (Plaid's are).
@@ -315,9 +286,7 @@ and secret must be printable ASCII characters (Plaid's are).
 ## For agents
 
 An agent reads how links stand with `feed_status` (each login's `provider`,
-`action: repair` when a Plaid link needs a new sign-in, `action:
-check_history` and `history_pending` for its investment history, and an
-account's `history_waiting` reason) and `needs_attention` (the **Bank
+`action: repair` when a Plaid link needs a new sign-in) and `needs_attention` (the **Bank
 connections** type). It sees each account by the institution's name for it,
 never by the last characters of its account number. It tells the person; it
 never starts a link, a repair or a removal, and it never asks for a bank

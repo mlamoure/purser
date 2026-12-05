@@ -40,7 +40,6 @@ from tests.test_privacy import (  # noqa: F401 (fixture re-export)
     PLAID_AMOUNTS,
     PLAID_IDS,
     PLAID_ITEM,
-    PLAID_NOTE,
     PLAID_TEXTS,
     RULE_TEXT,
     SCHEDULE_NAMES,
@@ -242,11 +241,13 @@ def _bank_row(
     on: Any,
     description: str,
     content_hash: str | None = None,
+    account_path: str = "assets.checking",
 ) -> Any:
-    """An import-origin row on checking, as the importer writes one; its id."""
+    """An import-origin row on ``account_path`` (checking), as the importer
+    writes one; its id."""
     with engine.begin() as conn:
         account = conn.execute(
-            text("SELECT id FROM accounts WHERE path = 'assets.checking'")
+            text("SELECT id FROM accounts WHERE path = :p"), {"p": account_path}
         ).scalar_one()
         category = conn.execute(
             text("SELECT id FROM accounts WHERE path = 'expenses.groceries'")
@@ -333,7 +334,7 @@ def evidence_cards(
             "estimate_basis": "last",
             "amount": RULE_AMOUNTS[0],
             "payee": RULE_PAYEE,
-            "auto_confirm": "any",
+            "amount_match": "any",
         },
     )
     assert r.status_code == 201, r.text
@@ -362,6 +363,35 @@ def evidence_cards(
 # them too. The original is Marrowfield's and the groceries' next row, so no
 # total is its own amount.
 SIGN_PAYEE = "Marrowfield Grocer"
+# A transfer partner farther apart than the window (#798): the card row the
+# register offers to link by hand.
+PARTNER_AMOUNT = "71.17"
+PARTNER_PAYEE = "Quillmere Card Services"
+PARTNER_TEXT = "CANARY-PARTNER-BANKTEXT"
+
+
+@pytest.fixture
+def transfer_partner(seeded: dict[str, Any], migrated_engine: Engine) -> str:
+    """A checking row and its exactly opposite card row 20 days later; the
+    partners URL for the checking row."""
+    out_id = _bank_row(
+        migrated_engine,
+        payee=PARTNER_PAYEE,
+        amount=f"-{PARTNER_AMOUNT}",
+        on=today() - timedelta(days=30),
+        description=PARTNER_TEXT,
+    )
+    _bank_row(
+        migrated_engine,
+        payee=PARTNER_PAYEE,
+        amount=PARTNER_AMOUNT,
+        on=today() - timedelta(days=10),
+        description=PARTNER_TEXT,
+        account_path="liabilities.card",
+    )
+    return f"/matching/transfer-partners?transaction_id={out_id}&account=liabilities.card"
+
+
 SIGN_AMOUNT = "-58.63"
 SIGN_BANK_TEXT = "CANARY-SIGN-BANKTEXT"
 
@@ -744,16 +774,21 @@ class TestCanary:
         split_backing_seed: dict[str, str],
         budget_over: None,
         history_row: str,
+        transfer_partner: str,
         admin_client: TestClient,
     ) -> None:
         withholdable = {r.path for r in _read_routes(admin_client) if _declared(r).withholdable()}
         assert withholdable, "the walk found no withholdable route"
         urls = _urls(admin_client, seeded, holdings, voided)
-        # The Plaid IRA's held movements, resolved ones too (#688 slice 2).
-        ira = plaid_history["accounts"]["acct-ira"]
-        urls["/accounts/{account_id}/share-movements/review"] = (
-            f"/accounts/{ira}/share-movements/review?include_resolved=true"
-        )
+        # The merges a split backing seed's automatic matches made (#1042).
+        import purser.db
+        from purser.models import Merge
+
+        with purser.db.get_sessionmaker()() as session:
+            merge_id = session.execute(select(Merge.id).limit(1)).scalar_one()
+        urls["/merges"] = "/merges"
+        urls["/merges/{merge_id}"] = f"/merges/{merge_id}"
+        urls["/matching/transfer-partners"] = transfer_partner
         assert withholdable <= set(urls), withholdable - set(urls)
         extra = {
             "extra_texts": (
@@ -762,8 +797,8 @@ class TestCanary:
                 + VOID_TEXTS
                 + BACKING_PAYEES
                 + BACKING_TEXTS
-                + (SIGN_BANK_TEXT,)
-                + (*PLAID_TEXTS, PLAID_NOTE, *PLAID_IDS)
+                + (SIGN_BANK_TEXT, PARTNER_TEXT, PARTNER_PAYEE)
+                + (*PLAID_TEXTS, *PLAID_IDS)
             ),
             "extra_amounts": (
                 EVIDENCE_AMOUNTS
@@ -771,7 +806,13 @@ class TestCanary:
                 + RULE_AMOUNTS
                 + HOLDING_AMOUNTS
                 + BACKING_AMOUNTS
-                + (holdings["in_lieu_price"], SIGN_AMOUNT, VOID_AMOUNT, BUDGET_OVER_ROW)
+                + (
+                    holdings["in_lieu_price"],
+                    SIGN_AMOUNT,
+                    VOID_AMOUNT,
+                    BUDGET_OVER_ROW,
+                    PARTNER_AMOUNT,
+                )
                 + tuple(PLAID_AMOUNTS)
             ),
         }
@@ -794,20 +835,13 @@ class TestCanary:
                     "transaction.split_backing_added",
                     "transaction.split_backing_removed",
                     "account.balance_adjusted",
-                    "account.opening_cash_set",
+                    "account.starting_balance_set",
                 } <= seen, sorted(seen)
-                # The opening cash's own amounts go; the broker's balance and
-                # holdings (aggregates) stay (#688 slice 2).
+                # A starting balance's own amounts go (decision 194: a Plaid
+                # history lands with one).
                 for event in r.json():
-                    if event["type"] == "account.opening_cash_set":
+                    if event["type"] == "account.starting_balance_set":
                         assert not {"amount", "previous_amount"} & set(event["payload"]), event
-            if path == "/accounts/{account_id}/share-movements/review":
-                items = r.json()["items"]
-                assert sum(1 for i in items if i.get("resolution")) == 1, items
-                assert all("amount" not in i for i in items), items
-                # A security with no ticker and no name reached the walk
-                # under its tag, never Plaid's id (#1013).
-                assert any(str(i.get("symbol")).startswith("UNKNOWN #") for i in items), items
             leaks += _leaks(path, _without_aggregates(path, r.text), **extra)
         # Each evidence-bearing card through the detail route, too.
         for kind, card in sorted(evidence_cards.items()):
@@ -839,10 +873,10 @@ class TestCanary:
         portfolio = admin_client.get("/holdings/portfolio", headers=_bearer(seeded)).text
         assert "UNKNOWN #" in portfolio, portfolio[:500]
         # Every other read route (they emit nothing withholdable) and the
-        # Plaid accounts' own: no Plaid row's text, amount or note, no Plaid
+        # Plaid accounts' own: no Plaid row's text or amount, no Plaid
         # id and no mask, with the history in the ledger (#688 slice 2).
         plaid = {
-            "extra_texts": (*PLAID_TEXTS, PLAID_NOTE, *PLAID_IDS),
+            "extra_texts": (*PLAID_TEXTS, *PLAID_IDS),
             "extra_amounts": tuple(PLAID_AMOUNTS),
         }
         paths = sorted(
@@ -907,7 +941,7 @@ class TestCanary:
             "account.balance_adjusted",
             "feed.sign_changed",
             "transaction.voided",
-            "account.opening_cash_set",
+            "account.starting_balance_set",
             "budget.threshold",
         } <= {e["type"] for e in full}
         private = admin_client.get(
@@ -1029,7 +1063,7 @@ class TestCanary:
                 f"/transactions/{tx}/history?withhold=amount", headers=_bearer(seeded)
             )
             assert r.status_code == 200, r.text
-            assert "42.17" not in r.text
+            assert _amount_at(r.text, "42.17") < 0
             assert_quoted_amount_withheld(r.json())
         calls = [
             item
@@ -1333,6 +1367,44 @@ class TestAudit:
         ).json()["items"]
         assert any(e["action"] == "GET /transactions" for e in filtered), json.dumps(filtered)[:500]
 
+    @pytest.mark.parametrize(
+        ("group_by", "withhold"),
+        [("payee", None), ("payee", "payee"), ("category", None), ("month", None)],
+    )
+    def test_a_spending_summary_row_names_what_its_groups_shared(
+        self,
+        seeded: dict[str, Any],
+        admin_client: TestClient,
+        group_by: str,
+        withhold: str | None,
+    ) -> None:
+        """#939: grouped by payee, each group is a payee's name under ``key``
+        and ``name``; the call row says merchant names were shared and how
+        many, or references only when the call withheld payees."""
+        params = {"group_by": group_by, **({"withhold": withhold} if withhold else {})}
+        r = admin_client.get("/spending/summary", params=params, headers=_bearer(seeded))
+        assert r.status_code == 200, r.text
+        groups = r.json()["groups"]
+        assert groups
+        rows = admin_client.get("/audit", params={"limit": 20}).json()["items"]
+        row = next(x for x in rows if (x.get("detail") or {}).get("path") == "/spending/summary")
+        shared = row["detail"]["sharing"]
+        units = {"payee": "payees", "category": "categories", "month": "months"}
+        assert (shared["record_count"], shared["count_unit"]) == (len(groups), units[group_by])
+        if group_by == "payee" and not withhold:
+            assert any(g["key"] in PAYEES for g in groups), groups
+            assert row["identifiable"] == ["payee"]
+            assert "Merchant names" in shared["data_types"]
+        elif withhold:
+            assert all(g["key"].startswith("py_") for g in groups if g["key"] != "(none)")
+            assert row["identifiable"] == []
+            assert row["privacy_requested"] == ["payee"]
+            assert "Merchant references" in shared["data_types"]
+            assert "Merchant names" not in shared["data_types"]
+        else:
+            assert row["identifiable"] == []
+            assert not {"Merchant names", "Merchant references"} & set(shared["data_types"])
+
 
 def test_plaid_investment_history_on_the_inventory_carries_no_ids_or_amounts(
     seeded: dict[str, Any], admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -1391,19 +1463,17 @@ def test_plaid_investment_history_on_the_inventory_carries_no_ids_or_amounts(
     assert r.status_code == 200, r.text
     entry = next(c for c in r.json() if c["provider"] == "plaid")
     accounts = [a for login in entry["logins"] for a in login["accounts"]]
-    assert {a["history_waiting"] for a in accounts} >= {"cash_mismatch"}
-    assert any(a["movements_to_review"] == {"type_missing": 1} for a in accounts)
+    assert any(a.get("cash_difference") for a in accounts), accounts
     for secret in (
         "itx-rest-secret",
         "item-rest-secret",
         "acct-ira",
         "acct-401k",
         "CANARY",
-        "41.17",
-        "555.13",
-        "12345.67",
     ):
         assert secret not in r.text, secret
+    for amount in ("41.17", "555.13", "12345.67"):
+        assert _amount_at(r.text, amount) < 0, amount
 
 
 def test_no_read_route_gives_a_token_a_plaid_mask_or_account_id(

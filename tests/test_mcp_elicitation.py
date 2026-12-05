@@ -189,7 +189,7 @@ class TestSetting:
                 handler=script,
             )
         )
-        assert out["adjustment"] == "40.0000" and out["created"] is True
+        assert out["adjustment"] == "40.0000" and out["reconciliation_id"]
         assert script.questions == []
         assert _asks("reconcile_account") == [None]
 
@@ -225,7 +225,7 @@ class TestModernEra:
                 handler=script,
             )
         )
-        assert out["adjustment"] == "40.0000" and out["created"] is True
+        assert out["adjustment"] == "40.0000" and out["reconciliation_id"]
         [(question, schema)] = script.questions
         assert question == (
             f"Reconcile Checking (assets.checking) to the statement balance of 1,040.00 USD on "
@@ -293,7 +293,7 @@ class TestModernEra:
                 handler=script,
             )
         )
-        assert out["adjustment"] == "0.0000" and out["created"] is True
+        assert out["adjustment"] == "0.0000" and out["reconciliation_id"]
         assert script.questions == []
         assert _asks("reconcile_account") == [None]
 
@@ -357,7 +357,7 @@ class TestClientThatCannotAsk:
                 (live_server.url, world["token"]), "reconcile_account", _reconcile_args(), mode=mode
             )
         )
-        assert out["created"] is True
+        assert out["reconciliation_id"]
         assert _outcomes("reconcile_account") == [["unsupported"]]
 
     @pytest.mark.parametrize("mode", [MODERN, "legacy"])
@@ -406,7 +406,7 @@ class TestClientThatCannotAsk:
                 mode="legacy",
             )
         )
-        assert out["created"] is True
+        assert out["reconciliation_id"]
         assert _asks("reconcile_account") == [None]
 
 
@@ -450,7 +450,7 @@ class TestHandshakeEraInMemory:
         )
         assert len(script.questions) == 1
         if posted:
-            assert out["created"] is True
+            assert out["reconciliation_id"]
             assert _counts()[1] == before[1] + 1
         else:
             assert out["declined"] is True
@@ -497,7 +497,7 @@ class TestWhichAccount:
         )
         assert script.questions[0][0] == "Which account did you mean by 'Joint'?"
         assert "Joint (assets.second_bank.joint)" in script.questions[1][0]
-        assert out["account_id"] == second and out["created"] is True
+        assert out["account_id"] == second and out["reconciliation_id"]
         # Three rounds: which account, then the confirmation (the choice rode
         # requestState), then the write.
         assert _outcomes("reconcile_account") == [

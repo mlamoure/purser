@@ -28,6 +28,7 @@ def test_healthz_ok(migrated_engine: Engine, monkeypatch: pytest.MonkeyPatch) ->
         "commit": "unknown",
         "built_at": "unknown",
         "schema_revision": _head(),
+        "inert": False,
     }
 
 

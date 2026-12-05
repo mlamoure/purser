@@ -563,3 +563,183 @@ class TestBounded:
         # Memory is the bound here; load does not move it (#1018).
         assert peak < 20, f"{peak:.0f} MiB for 4,000 payees under 1,000 entries"
         assert len(matcher._text_hits) <= co.TEXT_HITS_KEPT
+
+
+# ---------------------------------------------------------------------------
+# #837: linked legs dated apart pair after the entries' pairs, never instead
+# ---------------------------------------------------------------------------
+
+
+def _loose(pending: list[_PendingLeg]) -> list[tuple[int, _PendingLeg]]:
+    """(position, leg) of the legs no leg of the other account partners
+    under the same identity, as both passes count them."""
+    by_identity: dict[str, dict[str, list[tuple[int, _PendingLeg]]]] = {}
+    for position, entry in enumerate(pending):
+        sides = by_identity.setdefault(entry.first_transfer, {})
+        sides.setdefault(entry.leg.qif_name, []).append((position, entry))
+    loose: list[tuple[int, _PendingLeg]] = []
+    for sides in by_identity.values():
+        ordered = [sorted(side, key=lambda p: p[1].pair_key) for side in sides.values()]
+        paired = min(len(side) for side in ordered) if len(ordered) == 2 else 0
+        for side in ordered:
+            loose.extend(side[paired:])
+    return loose
+
+
+def _oracle_pair_linked(
+    pending: list[_PendingLeg], options: dict[str, QifAccountOptions], skip: frozenset[str]
+) -> None:
+    """Every candidate pair of two linked legs still without a partner,
+    sorted by (days apart, earlier position, later position), taken
+    greedily: what ``_pair_linked_across_days`` finds without listing them."""
+    loose = _loose(pending)
+    linked = [
+        (p, e)
+        for p, e in loose
+        if e.leg.override is None
+        and not e.peer
+        and e.leg.other_name not in skip
+        and e.leg.qif_name != e.leg.other_name
+    ]
+    edges = []
+    for i, (x_pos, x) in enumerate(linked):
+        for y_pos, y in linked[i + 1 :]:
+            if (x.leg.qif_name, x.leg.other_name) != (y.leg.other_name, y.leg.qif_name):
+                continue
+            if x.leg.amount != -y.leg.amount:
+                continue
+            gap = abs((x.leg.date - y.leg.date).days)
+            if 0 < gap <= co.DEFAULT_WITHIN_DAYS:
+                first, second = sorted((x_pos, y_pos))
+                edges.append((gap, first, second, x, y))
+    edges.sort(key=lambda e: (e[0], e[1], e[2]))
+    taken: set[int] = set()
+    for _gap, _first, _second, x, y in edges:
+        if id(x) in taken or id(y) in taken:
+            continue
+        taken.update((id(x), id(y)))
+        booked = min(x.leg.date, y.leg.date)
+        for entry, mate in ((x, y), (y, x)):
+            leg = entry.leg
+            leg.booked = booked
+            entry.date_iso = booked.isoformat()
+            entry.first_transfer = _transfer_hash(
+                leg.qif_name, leg.other_name, entry.date_iso, leg.amount
+            )
+            entry.pair_key = (
+                (leg.date, mate.leg.date)
+                if leg.qif_name <= leg.other_name
+                else (mate.leg.date, leg.date)
+            )
+            leg.other_older = _is_older(mate.leg.date, _options_for(options, leg.other_name).cutoff)
+
+
+class TestLinkedLegsAcrossDays:
+    @settings(max_examples=300, deadline=None)
+    @given(
+        specs=st.booleans().flatmap(lambda dense: st.lists(_leg_specs(dense), max_size=50)),
+        cutoffs=st.dictionaries(
+            st.sampled_from(ACCOUNTS), st.integers(min_value=0, max_value=20), max_size=3
+        ),
+        skip_c=st.booleans(),
+    )
+    def test_the_linked_pass_matches_its_oracle(
+        self, specs: list[tuple[Any, ...]], cutoffs: dict[str, int], skip_c: bool
+    ) -> None:
+        options = {
+            name: QifAccountOptions(cutoff=BASE + timedelta(days=day))
+            for name, day in cutoffs.items()
+        }
+        skip = frozenset({"C"}) if skip_c else frozenset()
+        linked = [(*spec[:4], None, *spec[5:]) for spec in specs]
+        with _test_keys():
+            pending = _pending(linked)
+            expected, actual = copy.deepcopy(pending), copy.deepcopy(pending)
+            _oracle_pair_linked(expected, options, skip)
+            qif_import._pair_linked_across_days(actual, options, skip)
+        assert _state(actual) == _state(expected)
+
+    @settings(max_examples=300, deadline=None)
+    @given(
+        specs=st.booleans().flatmap(lambda dense: st.lists(_leg_specs(dense), max_size=50)),
+        windows=st.lists(st.sampled_from(WINDOWS), min_size=4, max_size=4),
+    )
+    def test_the_linked_pass_never_changes_a_pair_an_entry_made(
+        self, specs: list[tuple[Any, ...]], windows: list[int | None]
+    ) -> None:
+        """Run after the entries' pass (as ``_collect`` runs them), the linked
+        pass changes no leg that pass paired, and pairs no entry's leg."""
+        matcher = co.Matcher(
+            [
+                co.Override(index=i, mode="contains", text="x", category="[A]", within_days=window)
+                for i, window in enumerate(windows)
+            ]
+        )
+        with _test_keys():
+            pending = _pending(specs)
+            given_ = _state(pending)
+            qif_import._pair_across_days(pending, {}, frozenset(), matcher)
+            # The legs the entries' pass paired: the ones it changed.
+            paired = [was != now for was, now in zip(given_, _state(pending), strict=True)]
+            before = _state(pending)
+            qif_import._pair_linked_across_days(pending, {}, frozenset())
+            after = _state(pending)
+        for entry, was_paired, was, now in zip(pending, paired, before, after, strict=True):
+            if entry.leg.override is not None or was_paired:
+                assert now == was
+
+    def test_a_leg_the_entries_pass_paired_is_not_paired_again(self) -> None:
+        """The review's trace: A's linked row on day 0 pairs in the entries'
+        pass with B's entry row a day later. In one text A then holds two
+        legs of that identity (its other row on day 0 writes the amount
+        differently) and B one, so a recount leaves the paired row loose;
+        the linked pass still leaves it with the entry's row."""
+        matcher = co.Matcher(
+            [co.Override(index=0, mode="contains", text="x", category="[A]", within_days=None)]
+        )
+        specs = [
+            ("A", "B", Decimal("-5"), 0, None, 1, 1),
+            ("A", "B", Decimal("-5.00"), 0, None, 1, 1),
+            ("B", "A", Decimal("5"), 1, 0, 1, 1),
+            ("B", "A", Decimal("5"), 2, None, 1, 1),
+        ]
+        with _test_keys():
+            pending = _pending(specs)
+            qif_import._pair_across_days(pending, {}, frozenset(), matcher)
+            row, other_text, entry, later = pending
+            assert row.pair_key == entry.pair_key == (BASE, BASE + timedelta(days=1))
+            qif_import._pair_linked_across_days(pending, {}, frozenset())
+        assert row.first_transfer == entry.first_transfer
+        assert row.pair_key == (BASE, BASE + timedelta(days=1))
+        assert row.leg.booked == BASE
+        # B's later row stays on its own date.
+        assert later.leg.booked == BASE + timedelta(days=2)
+        assert other_text.leg.booked == BASE
+
+    def test_the_linked_pass_is_linear(self) -> None:
+        """N identical linked rows each side, a day apart: every pair found,
+        in about the time of N rows of distinct amounts."""
+
+        def collect(n: int, *, own_amounts: bool = False) -> int:
+            rows_a = "".join(
+                f"D3/1/2025\nT-{(i + 1) if own_amounts else 5}.00\nPap\nL[B]\n^\n" for i in range(n)
+            )
+            rows_b = "".join(
+                f"D3/2/2025\nT{(i + 1) if own_amounts else 5}.00\nPap\nL[A]\n^\n" for i in range(n)
+            )
+            content = (
+                f"!Account\nNA\nTBank\n^\n!Type:Bank\n{rows_a}"
+                f"!Account\nNB\nTBank\n^\n!Type:Bank\n{rows_b}"
+            )
+            collected = qif_import._collect(core_qif.parse(content), {})
+            return sum(1 for group in collected.groups if len(group.legs) == 2)
+
+        with _test_keys():
+            paired, _, peak = _measured(lambda: collect(5_000))
+            assert paired == 5_000
+            assert peak < 256, f"{peak:.0f} MiB for 5,000 rows a side"
+            bounds.assert_like_control(
+                lambda: collect(4_000),
+                lambda: collect(4_000, own_amounts=True),
+                what="4,000 identical linked rows a side",
+            )

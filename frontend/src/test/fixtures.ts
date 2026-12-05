@@ -62,6 +62,7 @@ export const previewAccount = (
   mapped: null,
   sign: { positive: "0.00", negative: "-37.02", net: "-37.02", suspect: false },
   counts: counts({ in_file: 3, skipped_unmapped: 3 }),
+  transfers_only: false,
   ...over,
 });
 
@@ -80,10 +81,18 @@ export const previewResponse = (
   balance_only_largest: [],
   balance_only_pairs: [],
   balance_only_unused: [],
+  category_paths: {},
+  categories_created: [],
+  categories_unresolved: [],
+  category_details: [],
+  suggested_request: null,
+  new_transactions: 0,
 });
 
 export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schemas["ImportResult"] => ({
   imported: 0,
+  new_transactions: 0,
+  accounts_created: [],
   transfers_created: 0,
   transfers_absorbed: 0,
   transfers_auto_linked: 0,
@@ -103,12 +112,14 @@ export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schem
   old_uncleared_posted: 0,
   completed_transfers: 0,
   transfers_left_one_leg: 0,
+  uncategorized: 0,
   categories_created: [],
   per_account: {},
   category_overrides: [],
   category_overrides_unmatched: [],
   category_overrides_unmatched_detail: [],
   transfers_unpaired: { count: 0, rows: [], candidates_withheld: false },
+  transfers_paired: { count: 0, rows: [], rows_withheld: false },
   balance_only: [],
   balance_only_largest: [],
   balance_only_pairs: [],
@@ -215,6 +226,7 @@ export const ruleOut = (over: Partial<Schemas["RuleOut"]> = {}): Schemas["RuleOu
   window_days: 3,
   payee_scope: "ZEPHYR BKG SVC SENT",
   securities_trade: false,
+  target_closed: false,
   ...over,
 });
 
@@ -287,8 +299,7 @@ export const networkOut = (over: Partial<Schemas["NetworkOut"]> = {}): Schemas["
   public_url_is_local: true,
   request_host: "localhost:8000",
   request_host_accepted: true,
-  guide_url:
-    "https://docs.example.com/tutorials/ai-setup/#use-purser-from-another-machine-on-the-home-network",
+  guide_url: "https://docs.example.com/how-to/docker-compose/#reach-purser-from-other-machines",
   port_reach: "this_machine",
   via_proxy: false,
   forwarded_trusted: null,
@@ -323,8 +334,8 @@ export const configOut = (
 ): Schemas["ConfigOut"] => ({
   values: {
     sync_schedule: { preset: "daily", hour: 6, minute: 30 },
-    transfer_auto_link: true,
-    split_backing_auto_attach: false,
+    auto_match: "when_certain",
+    transfer_window_days: 5,
     ai_provider: "none",
     ai_model: null,
     ai_base_url: "https://api.example.com/v1",
@@ -346,10 +357,6 @@ export const configOut = (
     price_fallback_provider: "none",
     price_stale_days: 7,
     feed_stale_days: 4,
-    price_change_min_amount: "1.00",
-    price_change_min_percent: "2",
-    price_change_confirm_after: 2,
-    price_change_default: "alert",
     timezone: "UTC",
     ask_before: "never",
     ...values,
@@ -619,12 +626,15 @@ const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], st
   ["late_bills", "Late bills", "problem", "Past their date with no bank transaction yet. Check the account before acting.", [], ["late_bills"]],
   ["reconciliation_adjustments", "Reconciliation adjustments", "problem", "A reconcile posted a difference nobody has explained or accepted.", [], []],
   ["bank_connections", "Bank connections", "problem", "A bank login needs you: sign in again at SimpleFIN Bridge.", [], []],
-  ["payment_variations", "Payment variations", "decide", "A scheduled payment came in different from the plan.", ["match", "price_change"], ["match", "price_change"]],
+  ["rules_to_closed_accounts", "Rules to closed accounts", "problem", "An active rule sends rows to an account that is closed, so it files nothing. Reopen the account or change the rule.", [], []],
+  ["payment_variations", "Payment variations", "decide", "A scheduled payment came in different from the plan.", ["match"], ["match"]],
   ["possible_transfers", "Possible transfers", "decide", "Bank transactions that may be one movement between your accounts, or the other side of a split's account line.", ["transfer_pair", "split_backing"], ["transfer_pair", "split_backing"]],
+  ["split_entries", "Split entries to merge", "decide", "Split lines counted before their account's bank row came. Merge the row with them, or keep one whose row never comes.", [], []],
   ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.", [], []],
   ["agent_proposals", "Agent proposals", "decide", "Transactions an agent proposed, pending in their account's register.", [], []],
   ["recommended_schedules", "Recommended scheduled transactions", "recommended", "Repeating payments Purser found, to add to your forecast.", ["schedule"], ["schedule"]],
   ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "transfer_link", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
+  ["uncategorized_other", "Other uncategorized transactions", "recommended", "Transactions with no category that need no review, such as imported history. Categorize them for complete reports.", [], []],
   ["confirmed_automatically", "Confirmed automatically", "done", "Settled by a schedule's rule, or attached to its split line, in the last 7 days. Nothing to decide.", [], ["auto_confirmed"]],
 ];
 const ATTENTION_LEVELS: [Schemas["AttentionLevelOut"]["key"], string, string][] = [
@@ -733,5 +743,77 @@ export const splitBackingSuggestion = (
   reject_scope: null,
   result_entity_type: null,
   result_entity_id: null,
+  ...over,
+});
+
+/** GET /merges for one destination account (#1042): two split entries from
+ * paychecks waiting on a synthetic 401(k), and one bank row that settles
+ * both together. Never paired by the server. */
+export const splitEntriesOut = (over: Partial<Schemas["SplitEntriesOut"]> = {}): Schemas["SplitEntriesOut"] => ({
+  account_id: "acct-401k",
+  account: "assets.retirement",
+  account_name: "Example 401(k)",
+  entries: [
+    {
+      transaction_id: "tx-pay-1",
+      line: 1,
+      date: "2026-11-14",
+      payee: "EXAMPLE PAYROLL",
+      amount: "400.0000",
+      memo: null,
+      waiting_days: 3,
+      long_waiting: false,
+    },
+    {
+      transaction_id: "tx-bonus-1",
+      line: 2,
+      date: "2026-11-14",
+      payee: "EXAMPLE BONUS",
+      amount: "200.0000",
+      memo: null,
+      waiting_days: 3,
+      long_waiting: false,
+    },
+  ],
+  rows: [
+    {
+      transaction_id: "row-401k-1",
+      date: "2026-11-16",
+      amount: "600.0000",
+      status: "posted",
+      description: "EXAMPLE PLAN CONTRIBUTION",
+    },
+  ],
+  undone: [],
+  oldest: "2026-11-14",
+  ...over,
+});
+
+/** POST /merges's answer (#1042): the row above as the record of both
+ * entries. */
+export const mergeOut = (over: Partial<Schemas["MergeOut"]> = {}): Schemas["MergeOut"] => ({
+  merge_id: "m-1",
+  dry_run: true,
+  kind: "feed_rows",
+  account: "assets.retirement",
+  account_id: "acct-401k",
+  automatic: false,
+  converted: false,
+  unmerged: false,
+  date: "2026-11-16",
+  amount: "600.0000",
+  entries: [
+    { transaction_id: "tx-pay-1", line: 1, date: "2026-11-14", payee: "EXAMPLE PAYROLL", amount: "400.0000" },
+    { transaction_id: "tx-bonus-1", line: 2, date: "2026-11-14", payee: "EXAMPLE BONUS", amount: "200.0000" },
+  ],
+  rows: [
+    {
+      transaction_id: "row-401k-1",
+      date: "2026-11-16",
+      amount: "600.0000",
+      status: "posted",
+      description: "EXAMPLE PLAN CONTRIBUTION",
+    },
+  ],
   ...over,
 });

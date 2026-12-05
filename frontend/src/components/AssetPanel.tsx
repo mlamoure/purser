@@ -20,7 +20,8 @@ const VALUE = /^\d{1,16}(\.\d{1,4})?$/;
  * is, its equity against the loans it secures, and the two ways to change
  * its value — set it on a date (a reconcile, which posts the difference) or
  * record a change (+/−, or money put in). Every entry lands in the register
- * below, where a wrong one is undone. */
+ * below, where a wrong one is undone. A loan gets the same two ways for its
+ * balance and nothing else (#815, decision 190). */
 export function AssetPanel({ account }: { account: AccountOut }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
@@ -40,6 +41,44 @@ export function AssetPanel({ account }: { account: AccountOut }) {
     setNotice(message);
     refresh();
   };
+
+  if (account.type === "loan") {
+    return (
+      <Card className="space-y-3" role="region" aria-label="Loan balance">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <p className="text-sm text-muted-foreground">
+            The balance is the register. Record the balance your lender states, or a change the
+            register does not show (interest, a fee).
+            {account.connection_id &&
+              " This loan follows its lender: an entry you make is kept, and the next sync on or " +
+                "after its date brings the balance back to the lender's figure."}
+          </p>
+          {!closed && (
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={() => setOpen(open === "value" ? null : "value")}>
+                Record balance
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setOpen(open === "change" ? null : "change")}
+              >
+                Change balance
+              </Button>
+            </div>
+          )}
+        </div>
+        {open === "value" && (
+          <RecordValueForm account={account} onDone={done} onError={setError} loan />
+        )}
+        {open === "change" && (
+          <ChangeValueForm account={account} onDone={done} onError={setError} loan />
+        )}
+        {notice && <p className="text-sm text-muted-foreground" role="status">{notice}</p>}
+        <ErrorText>{error}</ErrorText>
+      </Card>
+    );
+  }
 
   return (
     <Card className="space-y-3" role="region" aria-label="Asset">
@@ -148,10 +187,12 @@ function RecordValueForm({
   account,
   onDone,
   onError,
+  loan = false,
 }: {
   account: AccountOut;
   onDone: (message: string) => void;
   onError: (message: string) => void;
+  loan?: boolean;
 }) {
   const today = useLedgerToday();
   // null until edited: the ledger day may arrive after the form opens.
@@ -177,8 +218,8 @@ function RecordValueForm({
     onSuccess: (data) =>
       onDone(
         data && moneySign(data.adjustment) !== 0
-          ? `Value set: a change of ${formatMoney(data.adjustment, { currency: account.currency, signDisplay: "always" })} on ${formatDate(data.as_of)}.`
-          : "The value already matched; nothing was posted.",
+          ? `${loan ? "Balance" : "Value"} set: a change of ${formatMoney(data.adjustment, { currency: account.currency, signDisplay: "always" })} on ${formatDate(data.as_of)}.`
+          : `The ${loan ? "balance" : "value"} already matched; nothing was posted.`,
       ),
     onError: (e) => onError(e.message),
   });
@@ -192,12 +233,12 @@ function RecordValueForm({
       }}
     >
       <label className="space-y-1">
-        <span className="block text-muted-foreground">Worth</span>
+        <span className="block text-muted-foreground">{loan ? "Owed" : "Worth"}</span>
         <Input
-          aria-label="Value"
+          aria-label={loan ? "Balance" : "Value"}
           className="w-36"
           inputMode="decimal"
-          placeholder="612500.00"
+          placeholder={loan ? "198950.00" : "612500.00"}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           autoFocus
@@ -206,7 +247,7 @@ function RecordValueForm({
       <label className="space-y-1">
         <span className="block text-muted-foreground">On</span>
         <Input
-          aria-label="Value date"
+          aria-label={loan ? "Balance date" : "Value date"}
           type="date"
           max={today}
           value={asOf ?? today}
@@ -216,18 +257,22 @@ function RecordValueForm({
       <label className="min-w-48 flex-1 space-y-1">
         <span className="block text-muted-foreground">Source (optional)</span>
         <Input
-          aria-label="Value source"
-          placeholder="Appraisal"
+          aria-label={loan ? "Balance source" : "Value source"}
+          placeholder={loan ? "Lender statement" : "Appraisal"}
           value={note}
           onChange={(e) => setNote(e.target.value)}
         />
       </label>
       <Button size="sm" type="submit" disabled={!valid || save.isPending}>
-        Save value
+        {loan ? "Save balance" : "Save value"}
       </Button>
       <p className="w-full text-xs text-muted-foreground">
-        Purser posts the difference from the current value on that date as a change in value.
-        One value per date; for an earlier date than the latest value, record a change instead.
+        {loan
+          ? "The amount owed, as the lender's statement shows it. Purser posts the difference " +
+            "from the register on that date. Enter balances oldest first: an entry on a date " +
+            "shifts every later day."
+          : "Purser posts the difference from the value on that date as a change in value. " +
+            "Enter values oldest first: an entry on a date shifts every later day."}
       </p>
     </form>
   );
@@ -237,10 +282,12 @@ function ChangeValueForm({
   account,
   onDone,
   onError,
+  loan = false,
 }: {
   account: AccountOut;
   onDone: (message: string) => void;
   onError: (message: string) => void;
+  loan?: boolean;
 }) {
   const today = useLedgerToday();
   // null until edited: the ledger day may arrive after the form opens.
@@ -264,7 +311,7 @@ function ChangeValueForm({
     },
     onSuccess: (data) =>
       onDone(
-        `Recorded. Value now ${formatMoney(data?.balance, { currency: account.currency })}.`,
+        `Recorded. ${loan ? "Balance" : "Value"} now ${formatMoney(data?.balance, { currency: account.currency })}.`,
       ),
     onError: (e) => onError(e.message),
   });
@@ -284,7 +331,7 @@ function ChangeValueForm({
           aria-label="Change amount"
           className="w-36"
           inputMode="decimal"
-          placeholder="25000.00 or -4000.00"
+          placeholder={loan ? "300.00 or -120.00" : "25000.00 or -4000.00"}
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
           autoFocus
@@ -300,18 +347,20 @@ function ChangeValueForm({
           onChange={(e) => setAsOf(e.target.value)}
         />
       </label>
-      <label className="space-y-1">
-        <span className="block text-muted-foreground">What it is</span>
-        <select
-          aria-label="Change kind"
-          className={selectClass}
-          value={kind}
-          onChange={(e) => setKind(e.target.value as "revaluation" | "capital")}
-        >
-          <option value="revaluation">Change in value</option>
-          <option value="capital">Money put in</option>
-        </select>
-      </label>
+      {!loan && (
+        <label className="space-y-1">
+          <span className="block text-muted-foreground">What it is</span>
+          <select
+            aria-label="Change kind"
+            className={selectClass}
+            value={kind}
+            onChange={(e) => setKind(e.target.value as "revaluation" | "capital")}
+          >
+            <option value="revaluation">Change in value</option>
+            <option value="capital">Money put in</option>
+          </select>
+        </label>
+      )}
       <label className="min-w-48 flex-1 space-y-1">
         <span className="block text-muted-foreground">Note (optional)</span>
         <Input
@@ -324,9 +373,12 @@ function ChangeValueForm({
         Save change
       </Button>
       <p className="w-full text-xs text-muted-foreground">
-        Positive when it gained value, negative when it lost value. Money put in is a purchase or
-        an improvement no tracked account paid; one paid from a tracked account is a transfer to
-        this asset in that account's register.
+        {loan
+          ? "Positive when the amount owed fell, negative when it grew (interest, a fee, a draw). " +
+            "A payment from a tracked account is a transfer to this loan in that account's register."
+          : "Positive when it gained value, negative when it lost value. Money put in is a " +
+            "purchase or an improvement no tracked account paid; one paid from a tracked account " +
+            "is a transfer to this asset in that account's register."}
       </p>
     </form>
   );

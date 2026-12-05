@@ -170,8 +170,10 @@ class TestUnclearedPerAccount:
         )
         assert result.exit_code == 0, result.output
         request = json.loads(request_file.read_text())
-        assert request["account_options"] == {
-            LOAN: {"uncleared": {"before": "2020-07-01", "action": "post"}}
+        assert request["account_options"][LOAN]["uncleared"] == {
+            "days": None,
+            "before": "2020-07-01",
+            "action": "post",
         }
         request["close_closed"] = True
         stats = ok(post(admin_client, path, request))
@@ -199,7 +201,6 @@ class TestAccountsThatExist:
     def test_the_starting_request_maps_to_an_account_at_the_path_or_of_the_name(
         self, admin_client: TestClient, file: Path
     ) -> None:
-        from purser.admin.quicken import starting_request
 
         # At the suggested path, and one of the same name elsewhere.
         for body in (
@@ -217,7 +218,7 @@ class TestAccountsThatExist:
             "review": None,
         }
         assert _account(preview, SAVINGS)["existing_account"] is None
-        request = starting_request(preview)
+        request = preview["suggested_request"]
         assert request["account_map"] == {
             CHECKING: "assets.example_checking",
             CARD: "liabilities.visa",
@@ -229,7 +230,7 @@ class TestAccountsThatExist:
                 }
             },
         }
-        assert "review" not in request
+        assert request["review"] == []
         # The request is valid as written.
         stats = ok(post(admin_client, file, request))
         assert stats["accounts_created"] == ["assets.example_savings"]
@@ -745,14 +746,13 @@ class TestClosedAndOpenAccountsOfOneName:
     def test_at_the_suggested_path_it_is_left_out_for_the_person(
         self, admin_client: TestClient, file: Path
     ) -> None:
-        from purser.admin.quicken import starting_request
 
         body = {"name": "Card", "type": "credit_card", "path": "liabilities.example_card"}
         assert admin_client.post("/accounts", json=body).status_code == 201
         preview = ok(post(admin_client, file, {}, preview=True))
         existing = _account(preview, self.OLD)["existing_account"]
         assert existing["match"] == "path" and "found by its suggested path" in existing["review"]
-        request = starting_request(preview)
+        request = preview["suggested_request"]
         assert request["account_map"][self.OLD] is None
         assert "Written left out (null)" in request["review"][0]
         assert ok(post(admin_client, file, request, preview=True))
@@ -760,8 +760,8 @@ class TestClosedAndOpenAccountsOfOneName:
     def test_an_open_file_account_and_a_closed_purser_account_are_flagged_too(
         self, admin_client: TestClient, file: Path
     ) -> None:
-        from purser.admin.quicken import starting_request
-
+        """Rows to write to a closed Purser account (#1106 review): flagged,
+        not mapped and not created; the person decides."""
         body = {"name": self.NEW, "type": "credit_card", "path": "liabilities.old_x1234"}
         created = admin_client.post("/accounts", json=body)
         assert created.status_code == 201, created.text
@@ -769,31 +769,48 @@ class TestClosedAndOpenAccountsOfOneName:
         assert closed.status_code == 200, closed.text
         preview = ok(post(admin_client, file, {}, preview=True))
         existing = _account(preview, self.NEW)["existing_account"]
-        assert existing["closed"] and "open in the file" in existing["review"]
-        request = starting_request(preview)
-        assert request["account_map"][self.NEW] == {
-            "create": {
-                "name": self.NEW,
-                "type": "credit_card",
-                "path": "liabilities.example_card_x1234",
-            }
-        }
+        assert existing["closed"] and "is closed and takes no new rows" in existing["review"]
+        request = preview["suggested_request"]
+        assert self.NEW not in request["account_map"]
+        assert any(
+            note.startswith(f"{self.NEW}: liabilities.old_x1234") for note in request["review"]
+        )
 
-    def test_a_closed_account_matching_a_closed_account_still_maps(
+    def test_a_closed_account_matching_a_closed_account_maps_only_for_a_re_import(
         self, admin_client: TestClient, file: Path
     ) -> None:
-        from purser.admin.quicken import starting_request
-
+        """A closed file account and a closed Purser account of one name:
+        with rows to write, the person decides (the ledger takes no row on a
+        closed account); once the account holds them all (a re-import), the
+        match maps and the commit writes nothing (#1106 review)."""
         body = {"name": self.OLD, "type": "credit_card", "path": "liabilities.visa"}
         created = admin_client.post("/accounts", json=body)
         assert created.status_code == 201, created.text
         closed = admin_client.post(f"/accounts/{created.json()['id']}/close", json={})
         assert closed.status_code == 200, closed.text
         preview = ok(post(admin_client, file, {}, preview=True))
+        assert "is closed" in _account(preview, self.OLD)["existing_account"]["review"]
+        assert self.OLD not in preview["suggested_request"]["account_map"]
+
+        # Reopen, import its rows, close it again: now a re-import.
+        reopened = admin_client.post(f"/accounts/{created.json()['id']}/reopen", json={})
+        assert reopened.status_code == 200, reopened.text
+        first = {"account_map": {self.OLD: "liabilities.visa", self.NEW: None}}
+        ok(post(admin_client, file, first))
+        closed = admin_client.post(f"/accounts/{created.json()['id']}/close", json={})
+        assert closed.status_code == 200, closed.text
+        preview = ok(post(admin_client, file, {}, preview=True))
         assert _account(preview, self.OLD)["existing_account"]["review"] is None
-        request = starting_request(preview)
+        request = preview["suggested_request"]
         assert request["account_map"][self.OLD] == "liabilities.visa"
-        assert "review" not in request
+        stats = ok(
+            post(
+                admin_client,
+                file,
+                {**request, "account_map": {**request["account_map"], self.NEW: None}},
+            )
+        )
+        assert stats["imported"] == 0 and stats["accounts_created"] == []
 
 
 # ---------------------------------------------------------------------------

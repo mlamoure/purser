@@ -24,6 +24,7 @@ const connection = (over: Partial<Schemas["HealthOut"]> = {}): Schemas["HealthOu
   fetches_today: 1,
   backfill_cursor: null,
   backfill_complete: true,
+  supports_refetch: true,
   ...over,
 });
 
@@ -42,10 +43,8 @@ const feedAccount = (
   days_since_balance: 0,
   holdings: 0,
   transactions: 10,
-  reconciliation_affected: false,
   issue: null,
   unvested: false,
-  holdings_missing: false,
   ...over,
 });
 
@@ -61,7 +60,7 @@ const inventory = (
     stale_days: 4,
     status: "active",
     logins: [
-      { conn_id: "login-1", institution: "Example Bank", url: null, issue, other_accounts: 0, history_pending: false, accounts },
+      { conn_id: "login-1", institution: "Example Bank", url: null, issue, other_accounts: 0, accounts },
     ],
   },
 ];
@@ -176,8 +175,7 @@ describe("Settings overview (#827)", () => {
     await waitFor(() => expect(row("Users")).toHaveTextContent("2 users"));
     expect(row("Security")).toHaveTextContent("Password sign-in · 30-day sessions");
     await waitFor(() => expect(row("Audit log")).toHaveTextContent("Last change 2 hours ago"));
-    expect(row("Advanced")).toHaveTextContent("Options most households never change.");
-    expect(row("Advanced")).toHaveAttribute("href", "/settings/advanced");
+    expect(screen.queryByRole("link", { name: /Advanced/ })).not.toBeInTheDocument();
     expect(apiMock.GET).toHaveBeenCalledWith("/audit", { params: { query: { kind: "change", limit: 1 } } });
   });
 
@@ -239,6 +237,18 @@ describe("Settings overview (#827)", () => {
     renderAs(["read", "write"]);
 
     await waitFor(() => expect(row("Connections")).toHaveTextContent("1 bank needs a new login"));
+    expect(row("Connections")).not.toHaveTextContent("Synced");
+  });
+
+  it("leads Connections with a refusal of Purser's access (#1098)", async () => {
+    const refused = "SimpleFIN Bridge refused Purser's access: renew Purser's access at SimpleFIN Bridge";
+    mockApi({
+      ...MEMBER_ROUTES,
+      "GET /connections/inventory": ok([{ ...inventory([feedAccount()])[0], access_refused: refused }]),
+    });
+    renderAs(["read", "write"]);
+
+    await waitFor(() => expect(row("Connections")).toHaveTextContent(refused));
     expect(row("Connections")).not.toHaveTextContent("Synced");
   });
 

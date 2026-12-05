@@ -35,6 +35,31 @@ describe("Settings, Agents & API: the Tokens tab (#542, #771)", () => {
     expect(apiMock.GET).not.toHaveBeenCalledWith("/events/subscriptions");
   });
 
+  it("names one MCP address everywhere: the server's, not this browser's (#874)", async () => {
+    // The page is open at jsdom's origin; the public URL is another address.
+    const mcpUrl = "https://purser.example.com/mcp";
+    expect(window.location.origin).not.toBe("https://purser.example.com");
+    mockApi({
+      "GET /tokens": ok([]),
+      "GET /config/network": ok(
+        networkOut({ public_url: "https://purser.example.com", mcp_url: mcpUrl, reach: "reverse_proxy" }),
+      ),
+      "POST /tokens": ok({ token: "synthetic-token-value" }, 201),
+    });
+    const { user } = renderAs(["read", "write", "admin"]);
+
+    await user.type(await screen.findByLabelText("Token name"), "my-agent");
+    await user.click(screen.getByRole("button", { name: "Create token" }));
+    await screen.findByText("synthetic-token-value");
+
+    // The summary card, the token card and the client snippet all say it.
+    expect(await screen.findAllByText(mcpUrl)).toHaveLength(2);
+    expect(screen.getByText(new RegExp(`claude mcp add .* ${mcpUrl} --header`))).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(`${window.location.origin}/mcp`);
+    await user.click(screen.getByRole("button", { name: "Copy MCP URL" }));
+    expect(await navigator.clipboard.readText()).toBe(mcpUrl);
+  });
+
   it("gives a member the tokens without reading an admin route", async () => {
     mockApi({ "GET /tokens": ok([]) });
     renderAs(["read", "write"]);

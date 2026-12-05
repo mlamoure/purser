@@ -24,10 +24,10 @@
  * `sign_change` card (#638, decision 165) is a problem, not an offer: the
  * bank re-sent transactions with the opposite sign; it shows the pairs and
  * what to do, and Acknowledge closes the episode. A
- * `split_backing` suggestion (#627, decision 180) offers a bank row (or one
- * day's rows from one sync) as the other side of a split's waiting account
- * line: accept attaches it without rewriting the split, Not this one is
- * remembered, and there is nothing to edit.
+ * `split_backing` suggestion (#627, decision 180; #1042) offers a bank row
+ * (or one day's rows from one sync) to settle a split entry still waiting
+ * for it: accept matches it to the entry without rewriting the split, Not
+ * this one is remembered, and there is nothing to edit.
  *
  * Every card reads accounts and categories by name (#552): the server's
  * headline names them, and the card's own lines turn the draft's paths into
@@ -42,6 +42,7 @@ import { formatDate } from "../lib/dates";
 import type { components } from "../api/schema";
 import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
 import SplitEditor from "./SplitEditor";
+import { Explainer, Hint } from "./Tooltip";
 import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
 import CategorySelect from "./CategorySelect";
@@ -52,9 +53,6 @@ type Decision = components["schemas"]["DecisionRequest"];
 type DecisionOut = components["schemas"]["DecisionOut"];
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-
-/** The standard transfer window, when a transfer_link draft sets none. */
-const STANDARD_WINDOW_DAYS = 3;
 
 function sourceLabel(source: string): string {
   if (source === "account_added") return "new account";
@@ -165,20 +163,20 @@ function CardHeader({ suggestion }: { suggestion: SuggestionOut }) {
       </span>
       <Badge>{sourceLabel(suggestion.source)}</Badge>
       {suggestion.confidence && (
-        <Badge
-          variant={confidenceVariant(suggestion.confidence)}
-          title="Heuristic evidence score, not a probability that the suggestion is correct"
+        <Explainer
+          focusable
+          name="Pattern strength"
+          body="A heuristic evidence score, not a probability that the suggestion is correct."
         >
-          Pattern strength {Math.round(Number(suggestion.confidence) * 100)}/100
-        </Badge>
+          <Badge variant={confidenceVariant(suggestion.confidence)}>
+            Pattern strength {Math.round(Number(suggestion.confidence) * 100)}/100
+          </Badge>
+        </Explainer>
       )}
       {suggestion.seen_count > 1 && (
-        <span
-          className="text-xs text-muted-foreground"
-          title="Detector checks, not independent transactions"
-        >
-          checked {suggestion.seen_count} times
-        </span>
+        <Hint focusable text="Detector checks, not independent transactions">
+          <span className="text-xs text-muted-foreground">checked {suggestion.seen_count} times</span>
+        </Hint>
       )}
     </div>
   );
@@ -270,15 +268,11 @@ function RejectButtons({
       <Button size="sm" variant="destructive" disabled={pending} onClick={() => onReject("exact")}>
         Reject this one
       </Button>
-      <Button
-        size="sm"
-        variant="destructive"
-        disabled={pending}
-        title={neverTitle}
-        onClick={() => onReject("counterparty")}
-      >
-        {neverLabel}
-      </Button>
+      <Hint text={neverTitle}>
+        <Button size="sm" variant="destructive" disabled={pending} onClick={() => onReject("counterparty")}>
+          {neverLabel}
+        </Button>
+      </Hint>
       <p className="w-full text-xs text-muted-foreground">
         Reject this one remembers this pattern. Never suggest again also suppresses future patterns
         for this account and payee. Neither changes bank transactions.
@@ -310,8 +304,6 @@ export function SuggestionCard({
     return <SplitCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "trade_rule")
     return <TradeRuleCard suggestion={suggestion} onDecided={onDecided} />;
-  if (suggestion.kind === "price_change")
-    return <PriceChangeCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "sign_change")
     return <SignChangeCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "split_backing")
@@ -331,13 +323,14 @@ type SplitBackingDraft = {
   automatic: boolean;
 };
 
-/** A split_backing suggestion (#627, decision 180): a split's account line
- * no bank row backs yet, and the row on that account (or one day's rows
- * from one sync, which add up to it together) that may be its other side.
- * Purser attaches a row on its own only when it is certain; this card is
- * the rest. Attach merges the rows into the split without rewriting it (the
- * money then counts once); Not this one is remembered; snooze only hides
- * the card. To pick another row, edit the split's backing in the register. */
+/** A split_backing suggestion (#627, decision 180; #1042): a split entry (a
+ * split's account line, counted on that account at once) still waiting for
+ * its bank row, and the row on that account (or one day's rows from one
+ * sync, which add up to it together) that may settle it. Purser matches a
+ * row on its own only when it is certain; this card is the rest. Match to
+ * the split entry settles it without rewriting the split (the money then
+ * counts once); Not this one is remembered; snooze only hides the card.
+ * Several entries for one row are merged in that account's register. */
 function SplitBackingCard({
   suggestion,
   onDecided,
@@ -359,8 +352,8 @@ function SplitBackingCard({
       <CardHeader suggestion={suggestion} />
       <p className="mt-1 text-xs text-muted-foreground">
         The split of {formatDate(draft.split_date)} on {accountName(draft.split_account)}
-        {draft.payee ? ` (${draft.payee})` : ""} has a line to {accountName(draft.account)} of{" "}
-        {formatMoney(negateMoney(draft.line_amount))} that no bank row backs yet.
+        {draft.payee ? ` (${draft.payee})` : ""} has a split entry on {accountName(draft.account)} of{" "}
+        {formatMoney(negateMoney(draft.line_amount))}, waiting for its bank row.
       </p>
       <Table className="mt-2 text-xs">
         <thead>
@@ -382,8 +375,8 @@ function SplitBackingCard({
       </Table>
       <p className="mt-1 text-xs text-muted-foreground">
         {several
-          ? "These rows arrived together and add up to the line exactly. Attaching them counts the money once."
-          : "Its amount is exactly the line's. Attaching it counts the money once instead of twice."}
+          ? "These rows arrived together and add up to the entry exactly. Matching them settles it: the money counts once."
+          : "Its amount is exactly the entry's. Matching it settles the entry: the money counts once instead of twice."}
       </p>
       <Link
         className="mt-2 inline-block text-xs underline"
@@ -392,14 +385,15 @@ function SplitBackingCard({
         Inspect the split and {several ? "the rows" : "the row"}
       </Link>
       <div className="mt-3 flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          disabled={decide.isPending}
-          title="Merges the row into the split as the other side of its line, without changing the split"
-          onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-        >
-          Attach to the split
-        </Button>
+        <Hint text="The row settles the split entry and becomes its record on that account, without changing the split">
+          <Button
+            size="sm"
+            disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+          >
+            Match to the split entry
+          </Button>
+        </Hint>
         <Button
           size="sm"
           variant="ghost"
@@ -408,15 +402,16 @@ function SplitBackingCard({
         >
           Snooze 30d
         </Button>
-        <Button
-          size="sm"
-          variant="destructive"
-          disabled={decide.isPending}
-          title="Remembered: this row is never attached to that line, by a card or on its own"
-          onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
-        >
-          Not this one
-        </Button>
+        <Hint text="Remembered: this row is never matched to that split entry, by a card or on its own">
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
+          >
+            Not this one
+          </Button>
+        </Hint>
       </div>
       {error && <ErrorText>{error}</ErrorText>}
     </div>
@@ -425,18 +420,23 @@ function SplitBackingCard({
 
 type SplitDraft = {
   transaction_id: string;
-  template_id: string;
+  template_id: string | null;
+  /** A schedule's lines (#1079) instead of a template: the schedule and the
+   * difference from its lines' total, placed on a line. */
+  schedule_id?: string | null;
+  schedule?: string | null;
+  difference?: string | null;
   account: string;
   date: string;
   amount: string;
-  template_amount: string;
+  template_amount: string | null;
   payee: string | null;
   lines: { target: string; amount: string; memo: string | null; backing_ids: string[] }[];
 };
 
 /** A split suggestion (#590): "split like last time?" for a new bank row
- * from a payee whose last split you (or your agent) made. The lines are the
- * last split's, with the difference in amount on its largest category line;
+ * from a payee you (or your agent) split before for a close amount. The lines
+ * are that split's, with the difference in amount on its largest category line;
  * an account line names the one bank row that backs it exactly, when there
  * is one. Accept splits the row as shown; Edit opens the split editor; reject
  * is remembered (or never for this payee); snooze only hides the card. */
@@ -467,7 +467,16 @@ function SplitCard({
       <CardHeader suggestion={suggestion} />
       <p className="mt-1 text-xs text-muted-foreground">
         {formatMoney(draft.amount)} on {pathName(draft.account)} · {formatDate(draft.date)}
-        {draft.payee ? ` · ${draft.payee}` : ""} · last time {formatMoney(draft.template_amount)}
+        {draft.payee ? ` · ${draft.payee}` : ""}
+        {draft.schedule_id
+          ? ` · the lines of the schedule ${draft.schedule ?? ""}${
+              moneySign(draft.difference) !== 0
+                ? `, ${formatMoney(draft.difference)} different`
+                : ""
+            }`
+          : draft.template_amount
+            ? ` · last time ${formatMoney(draft.template_amount)}`
+            : ""}
       </p>
       <Table className="mt-2 text-xs">
         <thead>
@@ -665,7 +674,6 @@ function TransferPairCard({
             <Button
               size="sm"
               disabled={decide.isPending}
-              title="Links the two rows as one transfer between these accounts"
               onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
             >
               Link as transfer
@@ -685,15 +693,16 @@ function TransferPairCard({
         )}
         {rejecting && (
           <>
-            <Button
-              size="sm"
-              variant="destructive"
-              disabled={decide.isPending}
-              title="Never link these two rows automatically — no rule or keyword will"
-              onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
-            >
-              Not a transfer
-            </Button>
+            <Hint text="Never link these two rows automatically — no rule or keyword will">
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={decide.isPending}
+                onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
+              >
+                Not a transfer
+              </Button>
+            </Hint>
             <Button size="sm" variant="ghost" onClick={() => setRejecting(false)}>
               Cancel
             </Button>
@@ -722,7 +731,7 @@ type MatchDraft = {
   amount_estimated?: boolean;
   reason?: string | null;
 };
-type AutoConfirmOffer = components["schemas"]["AutoConfirmOfferOut"];
+type AmountMatchOffer = components["schemas"]["AmountMatchOfferOut"];
 type PriceChangeOffer = components["schemas"]["PriceChangeOfferOut"];
 export type MatchOutcome = "accepted" | "rejected";
 
@@ -757,8 +766,13 @@ export function matchDifference(draft: MatchDraft): { text: string; large: boole
 const REASON_TEXT: Record<string, string> = {
   ambiguous: "Another bank transaction looks just as likely.",
   payee: "The bank's description doesn't match the payee.",
-  price_changed: "The amount differs from the schedule's fixed amount.",
+  price_changed: "The amount changed: the bank posted a different amount than expected.",
 };
+
+/** A certain match the household option holds for approval (#1047): said so,
+ * and still confirmable in bulk, since nothing argues against it. */
+const RECOMMEND_TEXT =
+  "A certain match. Waiting for your approval because matching is set to Recommend.";
 
 /** A bulk confirm takes only cards nothing argues against: no reason to look
  * closer and a difference under a quarter of the amount. */
@@ -770,7 +784,7 @@ export function confirmableInBulk(suggestion: SuggestionOut): boolean {
 
 /** After a confirm (#705): offer to confirm this schedule automatically from
  * now on, within the percentage its history fits, or at any amount. */
-function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: string }) {
+function AmountMatchPrompt({ offer, label }: { offer: AmountMatchOffer; label: string }) {
   const qc = useQueryClient();
   const [done, setDone] = useState<string | null>(null);
   const [skipped, setSkipped] = useState(false);
@@ -787,7 +801,7 @@ function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: s
       qc.invalidateQueries({ queryKey: ["suggestions"] });
       qc.invalidateQueries({ queryKey: ["auto-confirmed"] });
       setDone(
-        body.auto_confirm === "any"
+        body.amount_match === "any"
           ? `${label} is now confirmed automatically at any amount.`
           : `${label} is now confirmed automatically within ${offer.suggested_percent}%.`,
       );
@@ -804,7 +818,7 @@ function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: s
           variant="outline"
           disabled={save.isPending}
           onClick={() =>
-            save.mutate({ auto_confirm: "within", auto_confirm_percent: offer.suggested_percent })
+            save.mutate({ amount_match: "within", within_percent: offer.suggested_percent })
           }
         >
           Within {offer.suggested_percent}%
@@ -814,7 +828,7 @@ function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: s
         size="sm"
         variant="outline"
         disabled={save.isPending}
-        onClick={() => save.mutate({ auto_confirm: "any" })}
+        onClick={() => save.mutate({ amount_match: "any" })}
       >
         Any amount
       </Button>
@@ -826,8 +840,8 @@ function AutoConfirmPrompt({ offer, label }: { offer: AutoConfirmOffer; label: s
   );
 }
 
-/** After a confirm whose bank amount differs from a fixed schedule's (#715):
- * offer to make it the schedule's amount from now on. */
+/** After a confirm whose bank amount differs from a fixed schedule's
+ * (decision 197): offer to make it the schedule's amount from now on. */
 function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: string }) {
   const qc = useQueryClient();
   const [done, setDone] = useState(false);
@@ -868,70 +882,6 @@ function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: s
   );
 }
 
-/** A schedule's fixed amount whose latest charges posted at a new price
- * (#715, decision 146): update the schedule, or dismiss that price. */
-function PriceChangeCard({
-  suggestion,
-  onDecided,
-}: {
-  suggestion: SuggestionOut;
-  onDecided?: () => void;
-}) {
-  const qc = useQueryClient();
-  const accountName = useAccountNames();
-  const draft = suggestion.draft as {
-    label: string;
-    account: string;
-    from_amount: string;
-    to_amount: string;
-    occurrences: number;
-  };
-  const [outcome, setOutcome] = useState<"accepted" | "rejected" | null>(null);
-  const { decide, error } = useDecide(suggestion.id, (data) => {
-    qc.invalidateQueries({ queryKey: ["suggestions"] });
-    qc.invalidateQueries({ queryKey: ["schedules"] });
-    setOutcome(data.suggestion.status === "accepted" ? "accepted" : "rejected");
-    onDecided?.();
-  });
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <span className="font-medium">{draft.label}</span>
-        <span className="text-xs text-muted-foreground">{accountName(draft.account)}</span>
-      </div>
-      <p className="mt-1">
-        {formatMoney(draft.from_amount)} → {formatMoney(draft.to_amount)}
-        <span className="text-xs text-muted-foreground"> · the last {draft.occurrences} charges</span>
-      </p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        {outcome === null && (
-          <>
-            <Button
-              size="sm"
-              disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-            >
-              Update the schedule
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}
-            >
-              Dismiss
-            </Button>
-          </>
-        )}
-        {outcome === "accepted" && (
-          <span role="status">Updated to {formatMoney(draft.to_amount)}.</span>
-        )}
-        {outcome === "rejected" && <span role="status">Dismissed.</span>}
-      </div>
-      {error && <ErrorText>{error}</ErrorText>}
-    </div>
-  );
-}
 
 type SignChangeDraft = {
   account: string;
@@ -1071,7 +1021,7 @@ function MatchCard({
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as MatchDraft;
   const [outcome, setOutcome] = useState<MatchOutcome | "picked" | null>(decidedOutside ?? null);
-  const [offer, setOffer] = useState<AutoConfirmOffer | null>(null);
+  const [offer, setOffer] = useState<AmountMatchOffer | null>(null);
   const [priceOffer, setPriceOffer] = useState<PriceChangeOffer | null>(null);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1098,7 +1048,7 @@ function MatchCard({
       setError(null);
       const done: MatchOutcome = decision === "accept" ? "accepted" : "rejected";
       setOutcome(done);
-      setOffer(data.auto_confirm_offer ?? null);
+      setOffer(data.amount_match_offer ?? null);
       setPriceOffer(data.price_change_offer ?? null);
       refresh();
       onDecided?.(done);
@@ -1137,7 +1087,12 @@ function MatchCard({
     onError: (e: Error) => setError(e.message),
   });
   const difference = matchDifference(draft);
-  const reason = draft.reason ? REASON_TEXT[draft.reason] : undefined;
+  const reason =
+    draft.reason === "recommend"
+      ? RECOMMEND_TEXT
+      : draft.reason
+        ? REASON_TEXT[draft.reason]
+        : undefined;
   const busy = decide.isPending || undo.isPending || pick.isPending;
 
   return (
@@ -1222,7 +1177,7 @@ function MatchCard({
         {outcome === "accepted" && priceOffer && (
           <PriceChangePrompt offer={priceOffer} label={draft.label} />
         )}
-        {outcome === "accepted" && offer && <AutoConfirmPrompt offer={offer} label={draft.label} />}
+        {outcome === "accepted" && offer && <AmountMatchPrompt offer={offer} label={draft.label} />}
       </div>
       {outcome === "rejected" && picking && (
         <div className="mt-2">
@@ -1313,7 +1268,7 @@ function ScheduleCard({
         ) : (
           formatMoney(edits.amount)
         )}
-        . Pause or edit it from Bills &amp; forecast.
+        . Pause or edit it from Bills &amp; income.
       </p>
 
       {editing && (
@@ -1419,7 +1374,7 @@ type TransferLinkDraft = {
   effective_from: string | null;
 };
 
-type CreatedRule = { id: string; windowDays: number; projected: number };
+type CreatedRule = { id: string; windowDays: number | null; projected: number };
 
 /** A transfer_link suggestion: a rule declaring this account pair a transfer
  * whenever one leg carries the payee (or an alias of it). Accept lands the
@@ -1458,7 +1413,7 @@ function TransferLinkCard({
       qc.invalidateQueries({ queryKey: ["rules"] });
       setCreated({
         id: data.rule.id,
-        windowDays: data.rule.window_days ?? STANDARD_WINDOW_DAYS,
+        windowDays: data.rule.window_days ?? null,
         projected: data.projected_links,
       });
       return;
@@ -1501,16 +1456,17 @@ function TransferLinkCard({
     decide.mutate({ decision: "edit_then_accept", edits: changed, reject_scope: "exact" });
   };
 
-  const windowDays = draft.window_days ?? STANDARD_WINDOW_DAYS;
-
   if (created) {
     return (
       <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
         <CardHeader suggestion={suggestion} />
         <p className="mt-2">
           Rule created as a <strong>draft</strong>. Activating it links{" "}
-          <strong>{created.projected}</strong> past pair(s) with legs up to {created.windowDays}{" "}
-          days apart, then future pairs as they post.
+          <strong>{created.projected}</strong> past pair(s) with legs{" "}
+          {created.windowDays == null
+            ? "within the household's transfer window"
+            : `up to ${created.windowDays} days apart`}
+          , then future pairs as they post.
         </p>
         <p className="mt-1 text-xs text-muted-foreground">
           Merging two rows leaves every balance unchanged, so the post-sync balance check cannot
@@ -1537,8 +1493,8 @@ function TransferLinkCard({
       <CardHeader suggestion={suggestion} />
       <p className="mt-1 text-xs">
         {accountName(draft.from_account)} and {accountName(draft.to_account)} · payee{" "}
-        <span className="font-medium">{draft.payee}</span> or an alias · legs within {windowDays}{" "}
-        days{draft.window_days == null ? " (standard)" : ""}
+        <span className="font-medium">{draft.payee}</span> or an alias · legs within{" "}
+        {draft.window_days == null ? "the transfer window" : `${draft.window_days} days`}
         {draft.amount_exact ? ` · exactly ${formatMoney(draft.amount_exact)}` : " · any amount"}
         {draft.effective_from ? ` · from ${draft.effective_from}` : ""}
       </p>
@@ -1554,7 +1510,7 @@ function TransferLinkCard({
               max={14}
               value={edits.window_days}
               onChange={(e) => setEdits({ ...edits, window_days: e.target.value })}
-              placeholder={String(STANDARD_WINDOW_DAYS)}
+              placeholder="standard"
             />
           </div>
           <div>
@@ -1579,14 +1535,15 @@ function TransferLinkCard({
       <div className="mt-3 flex flex-wrap gap-2">
         {!editing && !rejecting && (
           <>
-            <Button
-              size="sm"
-              disabled={decide.isPending}
-              title="Creates the rule as a draft; activating it is the next step"
-              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-            >
-              Create draft rule
-            </Button>
+            <Hint text="Creates the rule as a draft; activating it is the next step">
+              <Button
+                size="sm"
+                disabled={decide.isPending}
+                onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+              >
+                Create draft rule
+              </Button>
+            </Hint>
             <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
               Edit & accept
             </Button>
@@ -1825,14 +1782,15 @@ function TradeRuleCard({
       <div className="mt-3 flex flex-wrap gap-2">
         {!editing && !rejecting && (
           <>
-            <Button
-              size="sm"
-              disabled={decide.isPending}
-              title="Creates the rule as a draft; activating it is the next step"
-              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-            >
-              Create draft rule
-            </Button>
+            <Hint text="Creates the rule as a draft; activating it is the next step">
+              <Button
+                size="sm"
+                disabled={decide.isPending}
+                onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+              >
+                Create draft rule
+              </Button>
+            </Hint>
             <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
               Edit & accept
             </Button>

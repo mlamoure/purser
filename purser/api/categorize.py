@@ -1,19 +1,16 @@
 """AI/deterministic categorization API."""
 
 import uuid
-from typing import Annotated, Literal
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.orm import Session
 
 from purser import categorize as service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/categorize", tags=["categorize"])
 
@@ -24,11 +21,14 @@ class CategorizeStatus(BaseModel):
     configured: bool = Field(description="A provider is chosen, so AI categorization is on.")
     daily_limit: int = Field(
         description="ai_daily_limit: the most transactions the automatic pass (after a sync, "
-        "POST /categorize/run) sends to the provider in one ledger day. 0 sends none."
+        "POST /categorize/run) and asks by an API token (POST /categorize/ask with a token, "
+        "MCP recategorize_with_ai) together send to the provider in one ledger day. 0 sends "
+        "none."
     )
     asked_today: int = Field(
-        description="Transactions the automatic pass has sent this ledger day (the household "
-        "time zone). Transactions asked about on request (POST /categorize/ask) are not counted."
+        description="Transactions the automatic pass and asks by an API token, dry runs "
+        "included, have sent this ledger day (the household time zone). Asks by a person "
+        "signed in to the web app are not counted."
     )
     remaining_today: int = Field(description="daily_limit less asked_today, never below 0.")
     waiting: int = Field(
@@ -61,7 +61,10 @@ def run(token: WriteToken, session: DbSession) -> dict[str, int]:
     `ai_daily_limit` transactions per ledger day across every run, newest
     first, and never one it has already answered about; the answer counts
     `rule`, `deterministic`, `ai`, `unresolved` (still uncategorized) and
-    `deferred` (left for a later day by the limit)."""
+    `deferred` (left for a later day by the limit). On a copy started inert
+    (PURSER_INERT, decision 200) the model step is skipped, as with no
+    provider: rules and payee memory run for every row, and the rows only
+    the model could answer count `unresolved`."""
     stats = service.run(session, token=token)
     session.commit()
     return stats
@@ -82,8 +85,9 @@ class AskIn(BaseModel):
     )
     dry_run: bool = Field(
         False,
-        description="Ask and answer without writing anything: no category changes and no "
-        "record of the ask. The provider is still sent each transaction.",
+        description="Ask and answer without changing any category. The provider is still "
+        "sent each transaction, so each one sent is recorded (marked a dry run) and, when an "
+        "API token asks, counted toward the daily limit.",
     )
 
 
@@ -94,7 +98,8 @@ class AskResult(BaseModel):
         "the model chose the category the transaction has · below_confidence: the answer was "
         "under the bar, nothing written · no_answer: the reply was unusable · refused: the "
         "transaction cannot take the answer (`reason`) · skipped: never sent (`reason`) · "
-        "not_asked: the provider failed first."
+        "not_asked: never sent, because the provider failed first or today's limit was "
+        "reached (`reason`)."
     )
     category: str | None = Field(None, description="The category it has (when it kept it).")
     old_category: str | None = Field(None, description="changed: the category it had.")
@@ -116,6 +121,21 @@ class AskResult(BaseModel):
     )
 
 
+class AskLimit(BaseModel):
+    daily_limit: int = Field(description="ai_daily_limit.")
+    remaining_today: int = Field(
+        description="What the automatic pass and asks by an API token may still send today."
+    )
+    left_out: int = Field(
+        description="Transactions of this call not sent because the limit was reached "
+        "(outcome not_asked)."
+    )
+    resets_at: str = Field(
+        description="When the count starts again: the next midnight in the household time "
+        "zone, ISO 8601."
+    )
+
+
 class AskOut(BaseModel):
     provider: str
     model: str
@@ -128,9 +148,30 @@ class AskOut(BaseModel):
         "or an error type, never the key or the provider's reply.",
     )
     results: list[AskResult] = Field(description="One per transaction, in the order given.")
+    limit: AskLimit | None = Field(
+        None,
+        description="Set when an API token asked, which counts toward the daily limit: where "
+        "the day's count stands after this call.",
+    )
 
 
-@router.post("/ask", response_model_exclude_none=True)
+@router.post(
+    "/ask",
+    response_model_exclude_none=True,
+    responses={
+        429: {
+            "description": "API token only: today's ai_daily_limit is reached, so nothing "
+            "was sent; retry after `Retry-After` seconds (the next midnight in the household "
+            "time zone).",
+            "headers": {
+                "Retry-After": {
+                    "description": "Seconds until the day's count starts again.",
+                    "schema": {"type": "integer"},
+                }
+            },
+        }
+    },
+)
 def ask(body: AskIn, token: WriteToken, session: DbSession) -> AskOut:
     """Ask the AI provider to categorize the transactions you choose, with or
     without a category (#776). The model is asked directly, one request per
@@ -138,17 +179,26 @@ def ask(body: AskIn, token: WriteToken, session: DbSession) -> AskOut:
     applied under the same bars as the automatic pass (`ai_min_confidence`;
     at least 0.85 for an `[account]` answer) and the same way (a pending
     transaction is edited in place, a posted one gets a reversal and a
-    replacement), with `requested` in its audit provenance. `ai_daily_limit`
-    does not apply. 422 when no provider is configured. A provider failure
-    ends the asking: transactions already handled keep their outcome, the
-    rest answer `not_asked`."""
+    replacement), with `requested` in its audit provenance. Asked with an
+    API token, each transaction sent counts toward `ai_daily_limit` with the
+    automatic pass's, dry runs included (#876): 422 when the limit is 0,
+    429 with `Retry-After` when today's is already reached, and past the
+    limit the rest answer `not_asked` (`limit` says how many and when the
+    count starts again). The count is read before each request, so asks
+    running at once may pass it by the requests in flight. A person signed
+    in to the web app is not limited. 422 when no provider is configured. A
+    provider failure ends the asking: transactions already handled keep
+    their outcome, the rest answer `not_asked`."""
     try:
         result = service.ask(
             session,
             transaction_ids=body.transaction_ids,
             dry_run=body.dry_run,
             token=token,
+            limited=token.kind != "session",
         )
+    except service.AskLimitReached as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)}) from exc
     except LedgerError as exc:
         raise HTTPException(422, str(exc)) from exc
     if body.dry_run:

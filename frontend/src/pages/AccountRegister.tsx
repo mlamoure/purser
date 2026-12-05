@@ -2,18 +2,21 @@ import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Plus, Search } from "lucide-react";
+import { readRanges, writeRanges } from "../lib/accountChart";
 import { api, errorDetail } from "../lib/api";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
+import { Explainer, Hint } from "../components/Tooltip";
 import { Button, Card, ErrorText, Input } from "../components/ui";
 import { QueryState } from "../components/QueryState";
 import { SearchHelp } from "../components/SearchHelp";
 import PositionsPanel from "./Positions";
 import { AssetPanel } from "../components/AssetPanel";
-import { BalanceHistoryChart } from "../components/BalanceHistoryChart";
+import { BalanceCard } from "../components/BalanceCard";
 import { HoldingsCard } from "../components/HoldingsCard";
 import { AccountHeader } from "../components/register/AccountHeader";
 import { AddTransaction } from "../components/register/AddTransaction";
+import { MergePanel, useSplitEntries } from "../components/register/Merge";
 import { RegisterTable } from "../components/register/RegisterTable";
 
 // The register's rows and the pieces it is built from live in
@@ -52,7 +55,7 @@ function statusFromParam(value: string | null): StatusFilter {
  * opens only those rows. */
 export default function AccountRegister() {
   const { accountId } = useParams<{ accountId: string }>();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const [reviewOnly, setReviewOnly] = useState(params.get("needs_review") === "true");
   // Voided rows move nothing, so they are hidden unless asked for (#637).
   const [showVoided, setShowVoided] = useState(false);
@@ -63,6 +66,9 @@ export default function AccountRegister() {
   const [end, setEnd] = useState(params.get("end") ?? "");
   const [offset, setOffset] = useState(0);
   const [adding, setAdding] = useState(false);
+  // The merge panel (#1042): this account's waiting split entries and the
+  // bank rows that settle them.
+  const [merging, setMerging] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
   // A brokerage account whose holdings are entered in Purser (#390) adds a Positions tab.
   const [tab, setTab] = useState<"register" | "positions">("register");
@@ -116,11 +122,14 @@ export default function AccountRegister() {
     },
     enabled: !!accountId,
   });
+  const waitingHere = useSplitEntries(accountId ?? "", !!accountId && !!account.data?.connection_id);
 
+  // Not on every change of the address: the chart's ranges live there too.
+  const linkedTransaction = params.get("transaction");
   useEffect(() => {
-    const id = params.get("transaction");
-    if (id && page.data) document.getElementById(`transaction-${id}`)?.scrollIntoView?.({ block: "center" });
-  }, [params, page.data]);
+    if (linkedTransaction && page.data)
+      document.getElementById(`transaction-${linkedTransaction}`)?.scrollIntoView?.({ block: "center" });
+  }, [linkedTransaction, page.data]);
   if (!accountId) return null;
   const currency = account.data?.currency;
   const total = page.data?.total ?? 0;
@@ -128,6 +137,13 @@ export default function AccountRegister() {
   const manualHoldings = account.data?.type === "brokerage" && account.data?.holdings_source === "manual";
   const canAdd = !!account.data && !account.data.closed_at && !account.data.is_virtual;
   const reviews = reviewCount.data ?? 0;
+  // Merge… is offered while a split entry waits for this account's bank row
+  // (#1042): one read of the account's waiting entries when it has a feed
+  // (an account without one never has any), else what this page shows.
+  const canMerge =
+    merging ||
+    !!waitingHere.data?.length ||
+    !!page.data?.items.some((t) => t.split_entry === "waiting");
   const filterChanged = () => {
     setOffset(0);
     setSaved(null);
@@ -137,19 +153,26 @@ export default function AccountRegister() {
     <div className="space-y-6">
       <AccountHeader account={account.data} />
       {account.data && !account.data.is_virtual && (
-        <BalanceHistoryChart
+        <BalanceCard
           account={account.data}
-          compact
-          onPickDate={(day) => {
-            // A day on the chart opens that day in the register (#594).
+          // Both ranges live in the address (#1144), absent at the type's default.
+          ranges={readRanges(params, account.data)}
+          onRangesChange={(next) => setParams(writeRanges(params, next, account.data!), { replace: true })}
+          onPickDate={(day, ahead) => {
+            // A day on the chart opens that day in the register (#594): a day
+            // ahead as its expected rows, as the late-bill link does (#1144).
             setTab("register");
+            if (ahead) setStatusFilter("expected");
+            else if (statusFilter === "expected") setStatusFilter("live");
             setStart(day);
             setEnd(day);
-            setOffset(0);
+            filterChanged();
           }}
         />
       )}
-      {account.data?.type === "property" && <AssetPanel account={account.data} />}
+      {(account.data?.type === "property" || account.data?.type === "loan") && (
+        <AssetPanel account={account.data} />
+      )}
       {account.data?.type === "brokerage" && (
         <HoldingsCard
           accountId={account.data.id}
@@ -247,38 +270,58 @@ export default function AccountRegister() {
                 }}
               />
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              aria-pressed={reviewOnly}
-              aria-label={reviews > 0 ? `Needs review, ${reviews} ${reviews === 1 ? "row" : "rows"}` : "Needs review"}
-              title="A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted"
-              className={cn(reviewOnly && "border-primary bg-primary/10")}
-              onClick={() => {
-                setReviewOnly((v) => !v);
-                filterChanged();
-              }}
+            <Explainer name="Needs review" body="A bank-sync row with no category, or a reconciliation adjustment nobody has explained or accepted.">
+              <Button
+                type="button"
+                variant="outline"
+                aria-pressed={reviewOnly}
+                aria-label={reviews > 0 ? `Needs review, ${reviews} ${reviews === 1 ? "row" : "rows"}` : "Needs review"}
+                className={cn(reviewOnly && "border-primary bg-primary/10")}
+                onClick={() => {
+                  setReviewOnly((v) => !v);
+                  filterChanged();
+                }}
+              >
+                Needs review
+                {reviews > 0 && (
+                  <span aria-hidden="true" className="rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning">
+                    {reviews}
+                  </span>
+                )}
+              </Button>
+            </Explainer>
+            <Explainer
+              name="Voided rows"
+              body="Rows you voided: a duplicate or an information-only row the bank sent. They count zero."
             >
-              Needs review
-              {reviews > 0 && (
-                <span aria-hidden="true" className="rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning">
-                  {reviews}
-                </span>
-              )}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              aria-pressed={showVoided}
-              title="Rows you voided: a duplicate or an information-only row the bank sent. They count zero."
-              className={cn(showVoided && "border-primary bg-primary/10")}
-              onClick={() => {
-                setShowVoided((v) => !v);
-                filterChanged();
-              }}
-            >
-              Show voided
-            </Button>
+              <Button
+                type="button"
+                variant="outline"
+                aria-pressed={showVoided}
+                className={cn(showVoided && "border-primary bg-primary/10")}
+                onClick={() => {
+                  setShowVoided((v) => !v);
+                  filterChanged();
+                }}
+              >
+                Show voided
+              </Button>
+            </Explainer>
+            {canMerge && (
+              <Hint text="Settle split entries waiting on this account with its bank rows: the rows become their record">
+                <Button
+                  type="button"
+                  variant="outline"
+                  aria-expanded={merging}
+                  onClick={() => {
+                    setMerging((v) => !v);
+                    setSaved(null);
+                  }}
+                >
+                  Merge…
+                </Button>
+              </Hint>
+            )}
             {canAdd && (
               <Button
                 type="button"
@@ -306,6 +349,21 @@ export default function AccountRegister() {
                 );
               }}
             />
+          )}
+          {merging && (
+            <div className="border-b border-border px-4 py-3 sm:px-6">
+              <MergePanel
+                account={accountId}
+                currency={currency}
+                onClose={() => setMerging(false)}
+                onDone={(result) => {
+                  setMerging(false);
+                  setSaved(
+                    `Merged. The bank ${(result.rows ?? []).length === 1 ? "row is" : "rows are"} now the record of ${result.entries.length} split ${result.entries.length === 1 ? "entry" : "entries"}.`,
+                  );
+                }}
+              />
+            </div>
           )}
           {saved && (
             <p role="status" className="border-b border-border px-4 py-2 text-sm text-muted-foreground sm:px-6">

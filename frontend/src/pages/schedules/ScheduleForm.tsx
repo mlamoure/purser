@@ -13,18 +13,34 @@ import {
   buildRrule,
   type Cadence,
   cadenceLabel,
+  carryRuleExtras,
+  pickerParams,
   rruleParams,
   selectClass,
   today,
   WEEKDAY_LABELS,
   WEEKDAYS,
+  withUntil,
 } from "./cadence";
-import { AUTO_CONFIRM_LABELS, PRICE_CHANGE_LABELS } from "../../lib/labels";
+import { AMOUNT_MATCH_LABELS } from "../../lib/labels";
 import { moneyEditText, moneySign } from "../../lib/money";
+import ScheduleLines, { type LinesState, linesBody, linesProblem } from "./ScheduleLines";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 type ScheduleCreate = components["schemas"]["ScheduleCreate"];
 type AccountOut = components["schemas"]["AccountOut"];
+
+/** Fixed or estimated, for the amount option (decision 197): a card payment
+ * sized from its statement is estimated. */
+function amountKind(f: Pick<FormState, "amount_type" | "payment_amount">): "fixed" | "estimated" {
+  if (f.payment_amount && f.payment_amount !== "fixed") return "estimated";
+  return f.amount_type;
+}
+
+/** Each kind's starting option: the server's DEFAULT_AMOUNT_MATCH. */
+function defaultAmountMatch(f: Pick<FormState, "amount_type" | "payment_amount">): FormState["amount_match"] {
+  return amountKind(f) === "fixed" ? "exact" : "any";
+}
 
 type FormState = {
   payee: string;
@@ -38,19 +54,20 @@ type FormState = {
   month: number;
   custom: string;
   dtstart: string;
+  // The end (#1116, decision 211): the last day an occurrence can fall on.
+  ends: "never" | "on";
+  ends_on: string;
   date_type: "fixed" | "estimated";
   amount_type: "fixed" | "estimated";
   estimate_basis: "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance";
   amount: string;
-  // What happens when it posts (#705): ask, or confirm within a tolerance or at
-  // any amount, the dates within auto_confirm_days.
-  auto_confirm: "ask" | "within" | "any";
-  auto_confirm_amount: string;
-  auto_confirm_percent: string;
-  auto_confirm_days: number;
-  // A fixed amount posting at a new price (#715): alert, ask or ignore; "" on a
-  // new schedule = the household default (Settings, Price changes).
-  on_price_change: "" | "alert" | "ask" | "ignore";
+  // How far the amount may differ for a match to be certain (decision 197):
+  // exact, within an amount or a percent, or any; the dates within match_days.
+  // A fixed amount starts at exact, an estimated one at any.
+  amount_match: "exact" | "within" | "any";
+  within_amount: string;
+  within_percent: string;
+  match_days: number;
   // A payment to a credit card sized from its statement cycle (#674); "" = by the
   // estimate basis, as before.
   payment_amount: "" | "statement_balance" | "minimum_due" | "fixed" | "current_balance";
@@ -73,27 +90,43 @@ function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath
   const counterparty = existing?.counterparty_account_id
     ? accounts.find((a) => a.id === existing.counterparty_account_id)?.path
     : undefined;
+  const picker = {
+    weekday: p.BYDAY ?? "FR",
+    day: bymonthday[0] ?? Number(today().slice(8, 10)),
+    day2: bymonthday[1] ?? 20,
+    month: Number(p.BYMONTH ?? today().slice(5, 7)),
+    custom: existing?.rrule ?? "",
+  };
+  // The picker shows a rule only when it writes exactly that rule (its end
+  // aside); any other shape (every 4 weeks, a monthly rule without a day) is
+  // a custom rule, kept as written (#1116).
+  if (existing && cadence !== "custom") {
+    const built = rruleParams(buildRrule({ ...picker, cadence }));
+    const own = pickerParams(existing.rrule);
+    const same =
+      Object.keys(built).length === Object.keys(own).length &&
+      Object.entries(built).every(([k, v]) => own[k] === v);
+    if (!same) cadence = "custom";
+  }
+  if (existing?.once) cadence = "once";
   return {
     payee: existing?.payee ?? "",
     memo: existing?.memo ?? "",
     account: accountPath ?? accounts.find((a) => !a.is_virtual && !a.closed_at)?.path ?? "",
     target: counterparty ? `[${counterparty}]` : (existing?.category_path ?? ""),
     cadence,
-    weekday: p.BYDAY ?? "FR",
-    day: bymonthday[0] ?? Number(today().slice(8, 10)),
-    day2: bymonthday[1] ?? 20,
-    month: Number(p.BYMONTH ?? today().slice(5, 7)),
-    custom: existing?.rrule ?? "",
+    ...picker,
     dtstart: existing?.dtstart ?? today(),
+    ends: existing?.ends_on ? "on" : "never",
+    ends_on: existing?.ends_on ?? "",
     date_type: existing?.date_type ?? "fixed",
     amount_type: (existing?.amount_type as "fixed" | "estimated") ?? "fixed",
     estimate_basis: (existing?.estimate_basis as FormState["estimate_basis"]) ?? "rolling_avg_3",
     amount: existing?.amount ?? "",
-    auto_confirm: existing?.auto_confirm ?? "ask",
-    auto_confirm_amount: existing?.auto_confirm_amount ? moneyEditText(existing.auto_confirm_amount) : "",
-    auto_confirm_percent: existing?.auto_confirm_percent ?? "",
-    auto_confirm_days: existing?.auto_confirm_days ?? 3,
-    on_price_change: existing?.on_price_change ?? "",
+    amount_match: existing?.amount_match ?? "exact", // a new schedule starts fixed
+    within_amount: existing?.within_amount ? moneyEditText(existing.within_amount) : "",
+    within_percent: existing?.within_percent ?? "",
+    match_days: existing?.match_days ?? 3,
     payment_amount: existing?.payment_amount ?? "",
     later_estimate: existing?.later_estimate ?? "statement_average",
     later_window: existing?.later_window ?? 6,
@@ -122,25 +155,69 @@ export default function ScheduleForm({
     return initialForm(accounts, existing, accountPath);
   });
   const [error, setError] = useState<string | null>(null);
+  // Split lines (#1079): kept beside the form's fields, sent with them.
+  const [lines, setLines] = useState<LinesState>(() => ({
+    lines: (existing?.lines ?? []).map((l) => ({
+      category: l.category ?? "",
+      amount: moneyEditText(l.amount),
+      memo: l.memo ?? "",
+    })),
+    on_difference: existing?.on_difference ?? "line",
+    difference_target: existing?.difference_target ?? "",
+  }));
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
-    setForm((f) => ({ ...f, [key]: value }));
+    setForm((f) => {
+      const next = { ...f, [key]: value };
+      // Switching the amount's kind proposes the new kind's option (decision
+      // 197): fixed settles only its amount on its own, estimated any amount.
+      if ((key === "amount_type" || key === "payment_amount") && amountKind(next) !== amountKind(f))
+        return { ...next, amount_match: defaultAmountMatch(next) };
+      // Made one-time, an existing schedule happens on its next due date (or
+      // today), never on its original start date (decision 211).
+      if (key === "cadence" && value === "once" && f.cadence !== "once" && existing && !existing.once)
+        return { ...next, dtstart: existing.next_due ?? today() };
+      return next;
+    });
   const rrule = buildRrule(form);
+  const once = form.cadence === "once";
+  const endsOn = !once && form.ends === "on" ? form.ends_on : null;
+  // The rule the form opened with, as the picker writes it, and its end: an
+  // edit sends a rule only when the person changed the cadence, and an end
+  // only when they changed it (#1116).
+  const [opened] = useState(() => ({ rrule, endsOn }));
   const isTransfer = form.target.startsWith("[");
   const card = isTransfer
     ? accounts.find((a) => a.path === form.target.slice(1, -1) && a.type === "credit_card")
     : undefined;
   const needsPayee = !isTransfer && form.payee.trim() === "" && form.memo.trim() === "";
+  const needsEnd = form.ends === "on" && !once && form.ends_on === "";
   const needsTolerance =
-    form.auto_confirm === "within" &&
-    form.auto_confirm_amount.trim() === "" &&
-    form.auto_confirm_percent.trim() === "";
+    form.amount_match === "within" &&
+    form.within_amount.trim() === "" &&
+    form.within_percent.trim() === "";
 
   const save = useMutation({
     mutationFn: async () => {
       const payee = isTransfer ? null : form.payee.trim();
       const memo = form.memo.trim();
+      // A one-time schedule is `once: true` (decision 211). On an edit the rule
+      // goes only when the cadence changed: a custom rule is the whole rule as
+      // typed; a picked cadence keeps the end and the extra dates the picker
+      // does not edit. The end goes when it changed, as `ends_on`.
+      const cadence: { rrule?: string; once?: boolean; ends_on?: string | null } = once
+        ? existing?.once
+          ? {}
+          : { once: true }
+        : !existing
+          ? { rrule, ends_on: endsOn }
+          : {
+              ...(rrule === opened.rrule
+                ? {}
+                : { rrule: form.cadence === "custom" ? rrule : carryRuleExtras(rrule, existing.rrule) }),
+              ...(endsOn === opened.endsOn ? {} : { ends_on: endsOn }),
+            };
       const shared = {
-        rrule,
+        ...cadence,
         dtstart: form.dtstart || null,
         date_type: form.date_type,
         amount_type: form.amount_type,
@@ -148,17 +225,18 @@ export default function ScheduleForm({
         category: isTransfer || form.target === "" ? null : form.target,
         counterparty_account: isTransfer ? form.target.slice(1, -1) : null,
         estimate_basis: form.amount_type === "estimated" ? form.estimate_basis : null,
-        auto_confirm: form.auto_confirm,
-        auto_confirm_amount:
-          form.auto_confirm === "within" && form.auto_confirm_amount.trim() !== ""
-            ? form.auto_confirm_amount.trim()
+        amount_match: form.amount_match,
+        within_amount:
+          form.amount_match === "within" && form.within_amount.trim() !== ""
+            ? form.within_amount.trim()
             : null,
-        auto_confirm_percent:
-          form.auto_confirm === "within" && form.auto_confirm_percent.trim() !== ""
-            ? form.auto_confirm_percent.trim()
+        within_percent:
+          form.amount_match === "within" && form.within_percent.trim() !== ""
+            ? form.within_percent.trim()
             : null,
-        auto_confirm_days: form.auto_confirm_days,
-        on_price_change: form.on_price_change || null,
+        match_days: form.match_days,
+        // A transfer schedule has no lines (#1079); a flat one sends its own.
+        ...(isTransfer ? {} : linesBody(lines)),
         // Statement-cycle sizing (#674) only on a payment to a card; all three null
         // turns it off on an edit.
         ...(card
@@ -183,10 +261,11 @@ export default function ScheduleForm({
       } else {
         const body: ScheduleCreate = {
           ...shared,
+          once,
           account: form.account,
           payee: payee || null,
           memo: memo || null,
-          // Stored, never enacted (the auto-confirm rule decides): the default.
+          // Stored, never enacted (amount_match and the household's auto_match decide): the default.
           autopost_policy: "wait_for_match",
           propose: false,
         };
@@ -258,6 +337,16 @@ export default function ScheduleForm({
             placeholder="optional note, e.g. family plan"
           />
         </div>
+        {!isTransfer && (
+          <ScheduleLines
+            state={lines}
+            onChange={setLines}
+            account={form.account}
+            payee={form.payee}
+            amount={form.amount}
+            amountType={form.amount_type}
+          />
+        )}
         <div />
 
         <div>
@@ -268,6 +357,7 @@ export default function ScheduleForm({
             value={form.cadence}
             onChange={(e) => set("cadence", e.target.value as Cadence)}
           >
+            <option value="once">Once</option>
             <option value="weekly">Weekly</option>
             <option value="biweekly">Every 2 weeks</option>
             <option value="semimonthly">Twice a month</option>
@@ -349,6 +439,34 @@ export default function ScheduleForm({
             />
           </div>
         )}
+        {!once && (
+          <div>
+            <Label htmlFor={field("ends")}>Ends</Label>
+            <select
+              id={field("ends")}
+              className={`${selectClass} w-full`}
+              value={form.ends}
+              onChange={(e) => set("ends", e.target.value as FormState["ends"])}
+            >
+              <option value="never">Never</option>
+              <option value="on">On a date</option>
+            </select>
+            {form.ends === "on" && (
+              <>
+                <Label htmlFor={field("ends_on")}>Last date</Label>
+                <Input
+                  id={field("ends_on")}
+                  type="date"
+                  value={form.ends_on}
+                  onChange={(e) => set("ends_on", e.target.value)}
+                />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  An occurrence on this day still happens; none after it.
+                </p>
+              </>
+            )}
+          </div>
+        )}
         <div>
           <Label htmlFor={field("date_type")}>Date certainty</Label>
           <select
@@ -360,16 +478,18 @@ export default function ScheduleForm({
             <option value="fixed">Known recurring date</option>
             <option value="estimated">Estimated arrival date</option>
           </select>
-          <Label htmlFor={field("dtstart")}>Starts from</Label>
+          <Label htmlFor={field("dtstart")}>{once ? "On" : "Starts from"}</Label>
           <Input
             id={field("dtstart")}
             type="date"
             value={form.dtstart}
             onChange={(e) => set("dtstart", e.target.value)}
           />
-          <p className="mt-1 text-xs text-muted-foreground">
-            Every-2-weeks counts from here; use the last real occurrence.
-          </p>
+          {!once && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Every-2-weeks counts from here; use the last real occurrence.
+            </p>
+          )}
         </div>
 
         <div>
@@ -462,91 +582,74 @@ export default function ScheduleForm({
           />
         </div>
         <div className="md:col-span-3">
-          <Label htmlFor={field("auto_confirm")}>When it posts</Label>
+          <Label htmlFor={field("amount_match")}>Amount may differ</Label>
           <div className="flex flex-wrap items-end gap-3">
             <select
-              id={field("auto_confirm")}
+              id={field("amount_match")}
               className={selectClass}
-              value={form.auto_confirm}
-              onChange={(e) => set("auto_confirm", e.target.value as FormState["auto_confirm"])}
+              value={form.amount_match}
+              onChange={(e) => set("amount_match", e.target.value as FormState["amount_match"])}
             >
-              {Object.entries(AUTO_CONFIRM_LABELS).map(([value, label]) => (
+              {Object.entries(AMOUNT_MATCH_LABELS).map(([value, label]) => (
                 <option key={value} value={value}>
                   {label}
                 </option>
               ))}
             </select>
-            {form.auto_confirm === "within" && (
+            {form.amount_match === "within" && (
               <>
                 <div>
-                  <Label htmlFor={field("auto_confirm_amount")}>Within amount</Label>
+                  <Label htmlFor={field("within_amount")}>Within amount</Label>
                   <Input
-                    id={field("auto_confirm_amount")}
+                    id={field("within_amount")}
                     className="w-28"
                     inputMode="decimal"
-                    value={form.auto_confirm_amount}
-                    onChange={(e) => set("auto_confirm_amount", e.target.value)}
+                    value={form.within_amount}
+                    onChange={(e) => set("within_amount", e.target.value)}
                     placeholder="5.00"
                   />
                 </div>
                 <div>
-                  <Label htmlFor={field("auto_confirm_percent")}>or percent</Label>
+                  <Label htmlFor={field("within_percent")}>or percent</Label>
                   <Input
-                    id={field("auto_confirm_percent")}
+                    id={field("within_percent")}
                     className="w-20"
                     inputMode="decimal"
-                    value={form.auto_confirm_percent}
-                    onChange={(e) => set("auto_confirm_percent", e.target.value)}
+                    value={form.within_percent}
+                    onChange={(e) => set("within_percent", e.target.value)}
                     placeholder="2"
                   />
                 </div>
               </>
             )}
-            {form.auto_confirm !== "ask" && (
-              <div>
-                <Label htmlFor={field("auto_confirm_days")}>Dates within (days)</Label>
-                <Input
-                  id={field("auto_confirm_days")}
-                  className="w-20"
-                  type="number"
-                  min={0}
-                  max={5}
-                  value={form.auto_confirm_days}
-                  onChange={(e) => set("auto_confirm_days", Number(e.target.value))}
-                />
-              </div>
-            )}
+            <div>
+              <Label htmlFor={field("match_days")}>Dates within (days)</Label>
+              <Input
+                id={field("match_days")}
+                className="w-20"
+                type="number"
+                min={0}
+                max={5}
+                value={form.match_days}
+                onChange={(e) => set("match_days", Number(e.target.value))}
+              />
+            </div>
           </div>
-          {form.auto_confirm !== "ask" && (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Only when the payee matches and no other transaction is as likely.
-            </p>
-          )}
+          <p className="mt-1 text-xs text-muted-foreground">
+            A bank row from the payee, this close in date and amount, with no other transaction as
+            likely, is a certain match; a different amount the option does not allow waits as a
+            card saying the amount changed. Whether a certain match is confirmed on its own or
+            waits for you is set in Settings. With &quot;Any amount&quot;, a different charge from
+            the same payee that arrives inside the date window before the real one can settle the
+            bill: for a payee that also sends other amounts (an employer that pays a bonus, a shop
+            you also buy from), choose &quot;Within an amount or percent&quot;.
+          </p>
         </div>
-        {form.amount_type === "fixed" && !(card && form.payment_amount) && (
-          <div>
-            <Label htmlFor={field("on_price_change")}>If the amount changes</Label>
-            <select
-              id={field("on_price_change")}
-              className={`${selectClass} w-full`}
-              value={form.on_price_change}
-              onChange={(e) =>
-                set("on_price_change", e.target.value as FormState["on_price_change"])
-              }
-            >
-              {!existing && <option value="">Household default</option>}
-              {Object.entries(PRICE_CHANGE_LABELS).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
       </div>
       <p className="mt-3 text-xs text-muted-foreground">
         {/* Words only (#541): the raw rule is in the custom-rule input above. */}
-        Repeats {rrule ? cadenceLabel(rrule) : "—"}
+        {once ? "Happens" : "Repeats"}{" "}
+        {rrule ? cadenceLabel(endsOn ? withUntil(rrule, endsOn) : rrule, form.dtstart) : "—"}
       </p>
       {needsPayee && <p className="mt-1 text-xs text-muted-foreground">Enter a payee (or a memo) to save.</p>}
       {needsTolerance && (
@@ -555,7 +658,15 @@ export default function ScheduleForm({
       {error && <ErrorText>{error}</ErrorText>}
       <div className="mt-3 flex gap-2">
         <Button
-          disabled={save.isPending || needsPayee || needsTolerance || !rrule}
+          disabled={
+            save.isPending ||
+            needsPayee ||
+            needsTolerance ||
+            needsEnd ||
+            !rrule ||
+            (once && !form.dtstart) ||
+            (!isTransfer && linesProblem(lines) !== null)
+          }
           onClick={() => save.mutate()}
         >
           {existing ? "Save" : "Create"}

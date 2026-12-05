@@ -97,9 +97,6 @@ _GUARD_TRIGGERS: tuple[tuple[str, str], ...] = (
     ("postings", "postings_posted_immutable"),
     ("position_events", "position_events_immutable"),  # append-only (#390)
     ("holdings_captures", "holdings_captures_immutable"),  # append-only (#393)
-    # A person's resolutions of held share movements (#688 slice 2): their
-    # notes are encrypted, the rows append-only.
-    ("share_movement_resolutions", "share_movement_resolutions_immutable"),
 )
 
 

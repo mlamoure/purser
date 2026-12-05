@@ -2,7 +2,7 @@
 
 Off, every /plaid route answers 404 with one sentence, for every caller and
 before anything else runs; nothing Plaid-related is written; GET /config
-tells the UI it is off; the CLI's token rotation refuses. On, the routes
+tells the UI it is off. On, the routes
 answer as before (tests/test_plaid_link.py covers them with it on)."""
 
 import re
@@ -17,7 +17,7 @@ from purser.api.plaid import UNAVAILABLE
 from tests.plaid_fake import plaid_enabled  # noqa: F401 (fixture)
 
 SOME_ID = str(uuid.UUID(int=1))
-# The nine routes of purser/api/plaid.py, each with a body it would accept.
+# The eight routes of purser/api/plaid.py, each with a body it would accept.
 ROUTES = [
     ("GET", "/plaid", None),
     ("PUT", "/plaid/keys", {"client_id": "c", "secret": "s", "environment": "sandbox"}),
@@ -27,7 +27,6 @@ ROUTES = [
     ("GET", f"/plaid/links/{SOME_ID}", None),
     ("POST", f"/plaid/links/{SOME_ID}/poll", None),
     ("POST", f"/plaid/connections/{SOME_ID}/remove", {"confirm": True}),
-    ("POST", f"/plaid/connections/{SOME_ID}/rotate-token", {"confirm": True}),
 ]
 COUNTS = (
     "SELECT (SELECT count(*) FROM audit_log), (SELECT count(*) FROM app_settings),"
@@ -50,7 +49,7 @@ def test_the_routes_all_have_a_case() -> None:
 
     served = {(m, shape(r.path)) for r in router.routes for m in r.methods}  # type: ignore[attr-defined]
     assert served == {(m, p.replace(SOME_ID, "{}")) for m, p, _ in ROUTES}
-    assert len(served) == 9
+    assert len(served) == 8
 
 
 def test_off_every_route_answers_404_and_writes_nothing(
@@ -87,13 +86,3 @@ def test_on_the_routes_answer_as_before(admin_client: TestClient) -> None:
     # Authentication runs again once the switch lets the request through.
     admin_client.post("/auth/logout")
     assert admin_client.get("/plaid").status_code == 401
-
-
-def test_off_the_cli_rotation_refuses() -> None:
-    from typer.testing import CliRunner
-
-    from purser.cli import app
-
-    result = CliRunner().invoke(app, ["admin", "rotate-plaid-tokens"])
-    assert result.exit_code == 1
-    assert UNAVAILABLE in result.output

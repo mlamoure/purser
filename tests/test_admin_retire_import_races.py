@@ -1,13 +1,13 @@
 """A writer that meets the apply of a removal (issue #922).
 
-The apply of ``purge-retired-rows`` and ``withdraw-reconciliation`` plans
-under its locks and then deletes. A correction locks only the row it
-corrects, so with the account locks alone one could land between the plan
-and the delete; the delete then cut its reversal loose and committed, and
-the ledger kept a reversal and a replacement for a row that no longer
-existed. The apply now shuts every other writer out of the ledger before it
-plans for the last time, refuses in words when it cannot, and checks that
-the delete cuts exactly the links the plan expects.
+The apply of ``purge-retired-rows`` plans under its locks and then deletes.
+A correction locks only the row it corrects, so with the account locks alone
+one could land between the plan and the delete; the delete then cut its
+reversal loose and committed, and the ledger kept a reversal and a
+replacement for a row that no longer existed. The apply now shuts every
+other writer out of the ledger before it plans for the last time, refuses in
+words when it cannot, and checks that the delete cuts exactly the links the
+plan expects.
 
 The races are deterministic: the second writer runs on a thread and the test
 waits until ``pg_stat_activity`` shows a backend waiting on a lock (or the
@@ -33,7 +33,6 @@ from purser.db import get_sessionmaker
 from purser.ledger import RowChanged
 from tests.conftest import today
 from tests.test_admin_retire_import import (
-    CARD,
     CHECKING,
     FUEL,
     SAVINGS,
@@ -44,9 +43,7 @@ from tests.test_admin_retire_import import (
     _ledger_rows,
     _plan,
     _purge,
-    _reconcile,
     _token,
-    _withdraw,
     _world,
 )
 
@@ -144,24 +141,6 @@ class TestACorrectionDuringTheApply:
         assert isinstance(out["error"], RowChanged)
         assert "no longer exists" in str(out["error"])
         # No reversal or replacement outlives the row they corrected.
-        assert _ledger_rows() == before
-        _ledger_is_sound()
-
-    def test_it_waits_for_a_withdrawal_and_finds_its_row_gone(
-        self, world: uuid.UUID, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _batch([(CARD, "-200.00", 40)], origin=core.Origin.HUMAN)
-        before = _ledger_rows()
-        adjustment = _reconcile(world, CARD, 10, "-50.00")
-        assert adjustment is not None
-        seen = _race_at_the_delete(monkeypatch, world, adjustment)
-
-        summary = _withdraw(10)
-        out = _finish(seen)
-
-        assert seen["waited"], "the correction was not held back by the apply"
-        assert summary["transactions_deleted"] == 1
-        assert "replacement" not in out and isinstance(out["error"], RowChanged)
         assert _ledger_rows() == before
         _ledger_is_sound()
 

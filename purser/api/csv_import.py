@@ -9,34 +9,42 @@ render a column-mapping sub-form seeded with the detected headers, rather than a
 generic parse error.
 """
 
-from typing import Annotated
-
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 
-from purser import networth, qif_import
+from purser import import_mapping, networth
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
     BALANCE_ONLY_DOC,
+    CATEGORY_MAP_DOC,
+    UNCLEARED_DOC,
     AccountOptions,
     CategoryOverride,
+    CreateTarget,
     ImportPreviewResponse,
     ImportResult,
+    UnclearedOlderThan,
     service_options,
     service_overrides,
+    service_targets,
+    suggested_with,
+    uncleared_options,
 )
 from purser.core.csv_import import CsvLayoutError, CsvParseError
 from purser.core.qif import QifParseError
-from purser.db import get_session
+from purser.db import DbSession
 from purser.ledger import LedgerError
-
-DbSession = Annotated[Session, Depends(get_session)]
 
 router = APIRouter(prefix="/import/csv", tags=["import"])
 
 LAYOUT_UNRECOGNIZED = "csv_layout_unrecognized"
+
+_ACCOUNT_MAP_DOC = (
+    'File account -> Purser account id or path, `{"create": {...}}` to create one at the '
+    "commit, or null to leave it out (its rows count `skipped_unmapped`). A file whose rows "
+    "name no account has one file account, `__default__`; a `create` for it needs a `name`."
+)
 
 
 class CsvPreviewRequest(BaseModel):
@@ -44,7 +52,9 @@ class CsvPreviewRequest(BaseModel):
     date_format: str = "mdy"
     # A null value marks a file account "don't import" (its rows count
     # skipped_unmapped); a missing key is simply unmapped-so-far.
-    account_map: dict[str, str | None] | None = None
+    account_map: dict[str, str | CreateTarget | None] | None = Field(
+        default=None, description=_ACCOUNT_MAP_DOC
+    )
     account_options: dict[str, AccountOptions] = {}
     # Payee-level category overrides, first match wins (issue #812). The
     # preview reports what each would decide; the commit applies them.
@@ -53,8 +63,9 @@ class CsvPreviewRequest(BaseModel):
     # it (a target the commit refuses is a 422 here too), and counted in the
     # balance-only report when it maps a category to the balance-adjustments
     # category.
-    category_map: dict[str, str] | None = None
+    category_map: dict[str, str | None] | None = Field(default=None, description=CATEGORY_MAP_DOC)
     balance_only_categories: list[str] | None = Field(default=None, description=BALANCE_ONLY_DOC)
+    uncleared_older_than: UnclearedOlderThan | None = Field(default=None, description=UNCLEARED_DOC)
     # Explicit {date, amount, payee, memo?, category?, account?} -> header names,
     # supplied by the UI when auto-detection fails.
     column_map: dict[str, str] | None = None
@@ -63,25 +74,15 @@ class CsvPreviewRequest(BaseModel):
 class CsvImportRequest(BaseModel):
     content: str
     date_format: str = "mdy"
-    account_map: dict[str, str | None]  # file account -> Purser id/path, or null to skip
-    category_map: dict[str, str] = {}
+    account_map: dict[str, str | CreateTarget | None] = Field(description=_ACCOUNT_MAP_DOC)
+    category_map: dict[str, str | None] = Field(default={}, description=CATEGORY_MAP_DOC)
     account_options: dict[str, AccountOptions] = {}
     # Payee-level category overrides, first match wins (issue #812). The
     # preview reports what each would decide; the commit applies them.
     category_overrides: list[CategoryOverride] | None = None
     balance_only_categories: list[str] | None = Field(default=None, description=BALANCE_ONLY_DOC)
+    uncleared_older_than: UnclearedOlderThan | None = Field(default=None, description=UNCLEARED_DOC)
     column_map: dict[str, str] | None = None
-
-
-def _split_map(
-    account_map: dict[str, str | None] | None,
-) -> tuple[dict[str, str], frozenset[str]]:
-    """Split a nullable map into the resolvable targets and the skip set."""
-    if not account_map:
-        return {}, frozenset()
-    real = {name: ref for name, ref in account_map.items() if ref is not None}
-    skip = frozenset(name for name, ref in account_map.items() if ref is None)
-    return real, skip
 
 
 def _layout_error(exc: CsvLayoutError) -> HTTPException:
@@ -98,22 +99,23 @@ def preview(body: CsvPreviewRequest, token: ReadToken, session: DbSession) -> Im
     """DB-aware, read-only CSV mapping preview — identical contract to QIF's.
     A layout that can't be auto-detected returns 422 with a
     ``csv_layout_unrecognized`` code + the header columns for the mapping UI."""
-    account_map, skip = _split_map(body.account_map)
     try:
-        qif_import.check_category_map(session, body.category_map or {})
         return ImportPreviewResponse.model_validate(
-            qif_import.preview(
-                session,
-                body.content,
-                date_format=body.date_format,
-                account_map=account_map,
-                account_options=service_options(body.account_options),
-                category_overrides=service_overrides(body.category_overrides),
-                balance_only_categories=body.balance_only_categories,
-                category_map=body.category_map,
-                fmt="csv",
-                column_map=body.column_map,
-                skip=skip,
+            suggested_with(
+                import_mapping.preview_file(
+                    session,
+                    body.content,
+                    fmt="csv",
+                    date_format=body.date_format,
+                    account_map=service_targets(body.account_map or {}),
+                    account_options=service_options(body.account_options),
+                    category_overrides=service_overrides(body.category_overrides),
+                    balance_only_categories=body.balance_only_categories,
+                    category_map=body.category_map or {},
+                    **uncleared_options(body),
+                    column_map=body.column_map,
+                ),
+                body,
             )
         )
     except CsvLayoutError as exc:
@@ -134,20 +136,19 @@ def import_csv(
     """Commit a CSV import through the shared content-hash dedup pipeline —
     re-running the same request is a no-op; file accounts mapped to null are
     skipped (counted skipped_unmapped)."""
-    account_map, skip = _split_map(body.account_map)
     try:
-        stats = qif_import.import_qif(
+        stats = import_mapping.import_file(
             session,
-            content=body.content,
-            account_map=account_map,
-            category_map=body.category_map,
+            body.content,
+            fmt="csv",
+            date_format=body.date_format,
+            account_map=service_targets(body.account_map),
+            account_options=service_options(body.account_options),
             category_overrides=service_overrides(body.category_overrides),
             balance_only_categories=body.balance_only_categories,
-            date_format=body.date_format,
-            account_options=service_options(body.account_options),
-            fmt="csv",
+            category_map=body.category_map,
+            **uncleared_options(body),
             column_map=body.column_map,
-            skip=skip,
             token=token,
         )
     except CsvLayoutError as exc:

@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
@@ -74,6 +74,54 @@ describe("RecentTransactions", () => {
     expect(within(saving).getByText("Checking")).toBeInTheDocument();
     expect(within(saving).getByText("-$200.00")).not.toHaveClass("text-success");
     expect(within(card).queryByText(/Transfer from/)).not.toBeInTheDocument();
+  });
+
+  it("names a split row by its main line and the count of the others, every line in its card (#1080, #1114)", async () => {
+    routeOverview({
+      accounts,
+      categories: [
+        ...categories,
+        accountOut({ id: "c-h", name: "Household", path: "expenses.household", type: "category_expense" }),
+      ],
+      recent: [
+        txRow({
+          id: "t1",
+          payee: "Warehouse Store",
+          category_path: null,
+          amount: "-180.0000",
+          split_lines: 2,
+          split_account_path: "assets.checking",
+          split_brief: [
+            { target: "expenses.groceries", amount: "-120.0000", unbacked: false },
+            { target: "expenses.household", amount: "-60.0000", unbacked: false },
+          ],
+        }),
+      ],
+    });
+    const { user } = renderWithProviders(<RecentTransactions />);
+
+    const card = await screen.findByRole("region", { name: "Recent transactions" });
+    const store = (await within(card).findByRole("link", { name: "Warehouse Store" })).closest("tr")!;
+    const label = await within(store).findByText("Groceries +1");
+    expect(label).not.toHaveAttribute("title");
+    // A screen reader hears every line in the text; the card is not read again.
+    expect(label).toHaveTextContent("Groceries +1. Split: Groceries -$120.00; Household -$60.00");
+    // Not a control here, so Tab reaches it, and focus opens the card.
+    expect(label).toHaveAttribute("tabindex", "0");
+    act(() => label.focus());
+    const tip = await screen.findByRole("tooltip", { hidden: true });
+    expect(tip).toHaveAttribute("aria-hidden", "true");
+    expect(label).not.toHaveAttribute("aria-describedby");
+    expect(within(tip).getByText("Split into 2 lines")).toBeInTheDocument();
+    // One kind of line: no group heading, each line's share.
+    expect(within(tip).queryByText("Expenses")).not.toBeInTheDocument();
+    expect(within(tip).getByText("67%")).toBeInTheDocument();
+    expect(within(tip).getByText("33%")).toBeInTheDocument();
+    expect(within(tip).getByText("Paid from Checking").nextElementSibling).toHaveTextContent("\u2212$180.00");
+    // The text opens nothing, so the card says nothing about a click.
+    expect(within(tip).queryByText(/^Click/)).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByText("Split into 2 lines")).not.toBeInTheDocument());
   });
 
   it("says there are no transactions yet on an empty instance", async () => {

@@ -57,7 +57,6 @@ from purser.models import (
     Payee,
     RawFetch,
     Transaction,
-    Valuation,
 )
 from tests.conftest import PinnedClock
 
@@ -566,14 +565,6 @@ def _holdings_rows(session: Session) -> list[dict[str, Any]]:
     )
 
 
-def _valuations(session: Session) -> list[list[str]]:
-    paths = {a.id: a.path for a in session.execute(select(Account)).scalars()}
-    return sorted(
-        [paths[v.account_id], v.as_of.isoformat(), str(v.value), v.source]
-        for v in session.execute(select(Valuation)).scalars()
-    )
-
-
 def _true_up_rows(session: Session, labels: Labels) -> list[list[str]]:
     paths = {a.id: a.path for a in session.execute(select(Account)).scalars()}
     return sorted(
@@ -729,7 +720,6 @@ def run_scenario(pinned_clock: PinnedClock) -> dict[str, Any]:
         ledger_before = _ledger(session, labels)
         out["ledger"] = ledger_before
         out["holdings"] = _holdings_rows(session)
-        out["valuations"] = _valuations(session)
         out["brokerage_true_ups"] = _true_up_rows(session, labels)
         out["events"] = _events(session, labels)
         readers = _readers(session, connection)
@@ -742,7 +732,6 @@ def run_scenario(pinned_clock: PinnedClock) -> dict[str, Any]:
         out["replay"] = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
         out["ledger_after_replay_matches"] = _ledger(session, labels) == ledger_before
         out["holdings_after_replay"] = _holdings_rows(session)
-        out["valuations_after_replay"] = _valuations(session)
     out["row_identities"] = _row_identities(fetches)
     return _plain(out, labels)
 
@@ -795,11 +784,14 @@ def test_the_scenario_exercises_what_it_claims(scenario: dict[str, Any]) -> None
     assert steps["f2_v2"]["mapped"] == "assets.seam_savings"
     assert any(t["status"] == trueup.ADJUSTED for t in steps["f2_v2"]["true_ups"])
     assert scenario["holdings"]
-    assert scenario["valuations"]
+    # The loan's reported balance moves it by a row (decision 190).
+    assert any(
+        e["type"] == "asset.value_changed" and e["payload"]["path"] == "liabilities.seam_loan"
+        for e in scenario["events"]
+    )
     assert scenario["ledger_after_replay_matches"] is True
     assert scenario["replay"]["imported"] == 0
     assert scenario["holdings_after_replay"] == scenario["holdings"]
-    assert scenario["valuations_after_replay"] == scenario["valuations"]
     # Every stored identity is the keyed form of the recipe's (DESIGN §7.1).
     stored = [row["content_hash"] for row in scenario["ledger"] if row["content_hash"]]
     assert stored and all(h.startswith("identity:") for h in stored)

@@ -841,7 +841,7 @@ class TestWindowDaysValidation:
         assert ok.json()["window_days"] == 7
         # null resets to the standard window.
         reset = client.patch(f"/rules/{rule_id}", json={"window_days": None})
-        assert reset.json()["window_days"] == 3
+        assert reset.json()["window_days"] == 5  # the household's window (decision 195)
 
     def test_the_service_check_rejects_bools_and_floats(self) -> None:
         """The shared validator behind REST, MCP and the service: bool is an
@@ -877,17 +877,18 @@ class TestWindowDaysSurfaces:
     def test_a_pair_rule_always_says_its_window(
         self, seeded: dict[str, str], client: TestClient
     ) -> None:
-        """Unset reads as the standard window it links within, so the 'When'
-        column never claims "every row" for a declared pair."""
+        """Unset reads as the household's window it links within (5 by
+        default, decision 195), so the 'When' column never claims "every
+        row" for a declared pair."""
         _pair_rule(client, seeded)
-        _pair_rule(client, seeded, window_days=5, amount_exact="184.50", priority=200)
+        _pair_rule(client, seeded, window_days=9, amount_exact="184.50", priority=200)
         client.post("/rules", json={"type": "categorize", "category_id": seeded["expenses.dining"]})
         # Evaluation order: (priority, created_at) — the 200 sorts last.
         default, categorize, wide = client.get("/rules").json()
-        assert default["predicate"] == "legs <= 3 days apart"
-        assert default["window_days"] == 3
-        assert wide["predicate"] == "amount = 184.5000 AND legs <= 5 days apart"
-        assert wide["window_days"] == 5
+        assert default["predicate"] == "legs <= 5 days apart"
+        assert default["window_days"] == 5
+        assert wide["predicate"] == "amount = 184.5000 AND legs <= 9 days apart"
+        assert wide["window_days"] == 9
         assert wide["action"] == "link assets.checking <-> assets.savings"
         assert categorize["window_days"] is None
         assert "days apart" not in categorize["predicate"]
@@ -1001,7 +1002,7 @@ class TestWindowDaysSurfaces:
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
             "type": "transfer_link",
-            "window_days": 3,
+            "window_days": 5,
             "links": 0,
             "sample": [],
         }
@@ -1101,3 +1102,361 @@ def test_migration_0029_round_trips(scratch_db: tuple[Config, sa.Engine]) -> Non
     assert "window_days" not in _rule_columns(engine)
     command.upgrade(cfg, "0029")
     assert "window_days" in _rule_columns(engine)
+
+
+# --------------------------------------------------------------------------
+# Import-time shaping of a rule that targets a real account (#1091)
+# --------------------------------------------------------------------------
+
+
+def _card_payload(
+    checking_txns: list[dict[str, Any]], card_txns: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """A checking account and a card on one synthetic connection."""
+    return {
+        "errors": [],
+        "accounts": [
+            {
+                "id": "chk-1",
+                "name": "Checking",
+                "currency": "USD",
+                "balance": "1000.00",
+                "org": {"name": "Demo Bank"},
+                "transactions": checking_txns,
+            },
+            {
+                "id": "card-1",
+                "name": "Card",
+                "currency": "USD",
+                "balance": "-250.00",
+                "org": {"name": "Demo Bank"},
+                "transactions": card_txns,
+            },
+        ],
+    }
+
+
+@pytest.fixture
+def card_feed(clean_db: None, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A checking account and a card, both mapped to one feed, and an active
+    rule ``autopay -> [liabilities.card]``."""
+    from tests.test_transfer_pair_suggestions import _categorize_rule
+    from tests.test_transfers import SETUP_TOKEN, Harness
+
+    harness = Harness(client, monkeypatch)
+    harness.use_payload(_card_payload([], []))
+    resp = client.post("/connections", json={"setup_token": SETUP_TOKEN})
+    assert resp.status_code == 201, resp.text
+    connection_id = resp.json()["id"]
+    assert client.post(f"/connections/{connection_id}/sync").status_code == 200
+    for external_id, type_, path in (
+        ("chk-1", "checking", "assets.checking"),
+        ("card-1", "credit_card", "liabilities.card"),
+    ):
+        resp = client.post(
+            f"/connections/{connection_id}/map",
+            json={
+                "external_id": external_id,
+                "create": {"name": external_id, "type": type_, "path": path},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+    _categorize_rule(client, "autopay", "[liabilities.card]")
+    return harness, connection_id
+
+
+def _recent(days_ago: int) -> int:
+    from datetime import UTC, datetime, time
+
+    return int(
+        datetime.combine(today() - timedelta(days=days_ago), time(12), tzinfo=UTC).timestamp()
+    )
+
+
+_AUTOPAY = {"id": "autopay-1", "amount": "-250.00", "description": "EXAMPLE CARD AUTOPAY"}
+_PAYMENT = {"id": "payment-1", "amount": "250.00", "description": "PAYMENT THANK YOU"}
+
+
+def _rows(client: TestClient, account: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = client.get("/transactions", params={"account": account}).json()[
+        "items"
+    ]
+    return items
+
+
+class TestImportTimeAccountTarget:
+    """#1091: a categorize rule whose target is a real account (the
+    ``[account]`` transfer sugar) does not shape the new row's category at
+    import; the row lands as it would with no rule, and the categorize pass
+    after the sync converts it."""
+
+    def test_shape_leaves_a_real_account_target_to_the_pass(self) -> None:
+        from purser import rules as rules_service
+
+        def categorize(category_is_account: bool) -> rules_service.LoadedRule:
+            return rules_service.LoadedRule(
+                id=uuid.uuid4(),
+                type=rules_service.TYPE_CATEGORIZE,
+                priority=1,
+                predicate=core_rules.Predicate(),
+                category_id=uuid.uuid4(),
+                payee_name=None,
+                pair=None,
+                amount_exact=None,
+                effective_from=None,
+                category_is_account=category_is_account,
+            )
+
+        kwargs: dict[str, Any] = {
+            "account_id": uuid.uuid4(),
+            "amount": Decimal("-250.00"),
+            "when": date(2026, 8, 1),
+            "payee_name": "EXAMPLE CARD AUTOPAY",
+            "description": None,
+        }
+        to_account = rules_service.shape_new_row([categorize(True)], **kwargs)
+        assert (to_account.category_id, to_account.applied) == (None, [])
+        to_category = categorize(False)
+        shaped = rules_service.shape_new_row([to_category], **kwargs)
+        assert shaped.category_id == to_category.category_id
+        assert shaped.applied == [to_category.id]
+
+    def test_sync_lands_the_row_and_the_pass_makes_the_transfer(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        from tests.test_transfer_pair_suggestions import _categorize_pass
+
+        harness, connection_id = card_feed
+        harness.use_payload(_card_payload([{**_AUTOPAY, "posted": _recent(3)}], []))
+        harness.sync(connection_id)  # asserts 200 (was a 500)
+
+        (row,) = _rows(client, "assets.checking")
+        assert row["is_transfer"] is False
+        assert _categorize_pass()["rule"] == 1
+        (row,) = _rows(client, "assets.checking")
+        assert row["is_transfer"] is True
+        assert row["transfer_account_path"] == "liabilities.card"
+
+    def test_under_recommend_the_row_waits_for_the_card(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        """Decision 186: under Recommend a rule's ``[account]`` answer naming
+        an account with its own feed counts as no answer; the row is kept and
+        the pair is offered as a card when the card's row arrives."""
+        from tests.test_transfer_pair_suggestions import _categorize_pass
+
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness, connection_id = card_feed
+        autopay = {**_AUTOPAY, "posted": _recent(3)}
+        harness.use_payload(_card_payload([autopay], []))
+        harness.sync(connection_id)
+        _categorize_pass()
+        (row,) = _rows(client, "assets.checking")
+        assert row["is_transfer"] is False
+
+        harness.use_payload(_card_payload([autopay], [{**_PAYMENT, "posted": _recent(2)}]))
+        harness.sync(connection_id)
+        _categorize_pass()
+
+        assert len(_rows(client, "assets.checking")) == 1
+        cards = client.get(
+            "/suggestions", params={"kind": "transfer_pair", "status": "open"}
+        ).json()
+        assert len(cards) == 1
+
+    def test_a_rule_to_a_category_still_shapes_the_row_at_import(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        from tests.test_transfer_pair_suggestions import _categorize_rule
+
+        harness, connection_id = card_feed
+        resp = client.post(
+            "/categories",
+            json={"name": "Groceries", "type": "category_expense", "path": "expenses.groceries"},
+        )
+        assert resp.status_code == 201, resp.text
+        _categorize_rule(client, "example grocer", "expenses.groceries")
+        grocer = {"id": "grocer-1", "amount": "-42.00", "description": "EXAMPLE GROCER 0412"}
+        harness.use_payload(_card_payload([{**grocer, "posted": _recent(3)}], []))
+        harness.sync(connection_id)
+
+        (row,) = _rows(client, "assets.checking")
+        assert row["category_path"] == "expenses.groceries"
+
+    @staticmethod
+    def _memory(client: TestClient, payee: str) -> None:
+        """Two posted rows of ``payee`` on checking in one category: payee
+        memory knows an answer for the next checking row of that payee."""
+        resp = client.post(
+            "/categories",
+            json={"name": "Misc", "type": "category_expense", "path": "expenses.misc"},
+        )
+        assert resp.status_code == 201, resp.text
+        for days_ago in (40, 20):
+            resp = client.post(
+                "/transactions",
+                json={
+                    "account": "assets.checking",
+                    "category": "expenses.misc",
+                    "amount": "-99.00",
+                    "date": (today() - timedelta(days=days_ago)).isoformat(),
+                    "payee": payee,
+                    "status": "posted",
+                },
+            )
+            assert resp.status_code == 201, resp.text
+
+    @staticmethod
+    def _hits(client: TestClient, match_text: str) -> int:
+        (rule,) = [r for r in client.get("/rules").json() if match_text in r["predicate"]]
+        return int(rule["applied_count"])
+
+    def test_payee_memory_does_not_beat_the_rule_at_import(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        """Rule > payee memory (decision 46, §11) holds for an ``[account]``
+        rule too: the row is born uncategorized for the pass, not in the
+        category the payee's history points to."""
+        from tests.test_transfer_pair_suggestions import _categorize_pass
+
+        harness, connection_id = card_feed
+        self._memory(client, _AUTOPAY["description"])
+        harness.use_payload(_card_payload([{**_AUTOPAY, "posted": _recent(3)}], []))
+        harness.sync(connection_id)
+
+        (row,) = [
+            r
+            for r in _rows(client, "assets.checking")
+            if Decimal(r["amount"]) == Decimal("-250.00")
+        ]
+        assert row["category_path"] == "expenses.uncategorized"
+        assert _categorize_pass()["rule"] == 1
+        (row,) = [
+            r
+            for r in _rows(client, "assets.checking")
+            if Decimal(r["amount"]) == Decimal("-250.00")
+        ]
+        assert row["is_transfer"] is True
+        assert row["transfer_account_path"] == "liabilities.card"
+        assert self._hits(client, "autopay") == 1
+
+    def test_payee_memory_under_recommend_the_pair_is_still_offered(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        from tests.test_transfer_pair_suggestions import _categorize_pass
+
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness, connection_id = card_feed
+        self._memory(client, _AUTOPAY["description"])
+        autopay = {**_AUTOPAY, "posted": _recent(3)}
+        harness.use_payload(_card_payload([autopay], []))
+        harness.sync(connection_id)
+        _categorize_pass()
+        harness.use_payload(_card_payload([autopay], [{**_PAYMENT, "posted": _recent(2)}]))
+        harness.sync(connection_id)
+        _categorize_pass()
+
+        cards = client.get(
+            "/suggestions", params={"kind": "transfer_pair", "status": "open"}
+        ).json()
+        assert len(cards) == 1
+
+    def test_payee_memory_and_a_target_with_no_feed(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        """A hand-tracked target (no feed) is converted at once by the pass,
+        so nothing later would correct a row memory had filed as spending."""
+        from tests.test_transfer_pair_suggestions import _categorize_pass, _categorize_rule
+
+        harness, connection_id = card_feed
+        resp = client.post(
+            "/accounts", json={"name": "Plan", "type": "savings", "path": "assets.plan"}
+        )
+        assert resp.status_code == 201, resp.text
+        _categorize_rule(client, "plan contrib", "[assets.plan]")
+        payee = "EXAMPLE PLAN CONTRIB"
+        self._memory(client, payee)
+        contrib = {"id": "plan-1", "amount": "-250.00", "description": payee, "posted": _recent(3)}
+        harness.use_payload(_card_payload([contrib], []))
+        harness.sync(connection_id)
+
+        assert _categorize_pass()["rule"] == 1
+        (row,) = [
+            r
+            for r in _rows(client, "assets.checking")
+            if Decimal(r["amount"]) == Decimal("-250.00")
+        ]
+        assert row["is_transfer"] is True
+        assert row["transfer_account_path"] == "assets.plan"
+        assert self._hits(client, "plan contrib") == 1
+
+
+class TestRuleToAClosedAccount:
+    """#1105, decision 201: a categorize rule whose target account is closed
+    is skipped by the categorize pass (the row stays as with no rule), the
+    rule is left alone, and Needs attention warns once per such rule until
+    the account is reopened or the rule changed or paused. Closed accounts
+    stay read-only."""
+
+    @staticmethod
+    def _account_id(client: TestClient, path: str) -> str:
+        accounts = client.get("/accounts", params={"include_hidden": True, "include_closed": True})
+        return str(next(a["id"] for a in accounts.json() if a["path"] == path))
+
+    @staticmethod
+    def _warnings(client: TestClient) -> int:
+        types = client.get("/attention/summary").json()["types"]
+        return int(next(t["count"] for t in types if t["key"] == "rules_to_closed_accounts"))
+
+    def _close_card(self, client: TestClient) -> str:
+        card = self._account_id(client, "liabilities.card")
+        resp = client.post(f"/accounts/{card}/close", json={})
+        assert resp.status_code == 200, resp.text
+        return card
+
+    def test_the_pass_skips_the_rule_and_needs_attention_warns(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        from tests.test_transfer_pair_suggestions import _categorize_pass
+
+        harness, connection_id = card_feed
+        card = self._close_card(client)
+        assert self._warnings(client) == 1
+        harness.use_payload(_card_payload([{**_AUTOPAY, "posted": _recent(3)}], []))
+        harness.sync(connection_id)
+
+        stats = _categorize_pass()  # raised before (#1105)
+        assert stats["rule"] == 0
+        (row,) = _rows(client, "assets.checking")
+        assert row["is_transfer"] is False
+        assert row["category_path"] == "expenses.uncategorized"
+        (rule,) = client.get("/rules").json()
+        assert rule["state"] == "active"  # left alone
+        assert rule["target_closed"] is True
+
+        assert client.post(f"/accounts/{card}/reopen").status_code == 200
+        assert self._warnings(client) == 0
+        assert _categorize_pass()["rule"] == 1  # the rule works again
+
+    def test_the_warning_clears_when_the_rule_is_paused(
+        self, card_feed: Any, client: TestClient
+    ) -> None:
+        self._close_card(client)
+        (rule,) = client.get("/rules").json()
+        assert self._warnings(client) == 1
+        resp = client.post(f"/rules/{rule['id']}/state", json={"state": "disabled"})
+        assert resp.status_code == 200, resp.text
+        assert self._warnings(client) == 0
+
+    def test_the_agent_reads_the_warning(self, card_feed: Any, client: TestClient) -> None:
+        from purser import attention, db
+
+        self._close_card(client)
+        with db.get_sessionmaker()() as session:
+            picture = attention.picture(session, kind="rules_to_closed_accounts")
+        (group,) = picture["groups"]
+        (item,) = group["items"]
+        assert item["message"] == (
+            'Rule payee contains "autopay" sends rows to liabilities.card, which is closed: '
+            "reopen the account or change the rule."
+        )

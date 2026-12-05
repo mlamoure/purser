@@ -21,13 +21,13 @@ image.
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.0/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.1/docker-compose.yml
 docker compose pull
-docker run --rm ghcr.io/mlamoure/purser:v2026.12.0 keygen
+docker run --rm ghcr.io/mlamoure/purser:v2026.12.1 keygen
 ```
 
-The compose file belongs to the latest release, 2026.12.0, and names its image,
-`ghcr.io/mlamoure/purser:v2026.12.0` (linux/amd64 and linux/arm64). Every
+The compose file belongs to the latest release, 2026.12.1, and names its image,
+`ghcr.io/mlamoure/purser:v2026.12.1` (linux/amd64 and linux/arm64). Every
 release publishes its own at the same address under its tag (`vYYYY.M.PATCH`).
 The last command generates a key without starting the app or connecting
 to the database.
@@ -79,7 +79,9 @@ everything else:
 4. Map the discovered accounts, when you connected a bank in step 3: Purser
    proposes a type for each from the bank's name, and starts each account
    from the balance your bank reports.
-5. (Optional) Import bank history from a QIF or CSV export.
+5. (Optional) Import history from a Quicken for Mac data file, a QIF file or
+   a bank's CSV export: the same flow as the **Import** page, where you can
+   also do it later.
 6. Connect your AI agent: the wizard creates a scoped **read + write** API
    token and shows the exact steps for your client, with the address and
    token filled in: Claude Code, Claude Desktop, Codex, Gemini, OpenClaw or

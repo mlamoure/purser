@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { components } from "../../api/schema";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { meQuery } from "../../lib/me";
-import { configOut, plaidStatusOut } from "../../test/fixtures";
+import { accountOut, configOut, plaidStatusOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
-import Connections, { HeldMovements } from "./Connections";
+import Connections from "./Connections";
 
 type DiscoveredOut = components["schemas"]["DiscoveredOut"];
 
@@ -331,11 +331,22 @@ describe("Connections for a member session (#547, #542)", () => {
     // Plaid is admin-only (#688): no card, no GET /plaid.
     expect(paths).not.toContain("/plaid");
     expect(screen.queryByRole("region", { name: "Plaid" })).not.toBeInTheDocument();
+    // A member cannot read /config, so Plaid reads as coming soon.
+    expect(screen.getByRole("region", { name: "Plaid, coming soon" })).toBeInTheDocument();
   });
 });
 
-describe("Connections with Plaid switched off (#1030)", () => {
-  it("shows no Plaid text to an admin and calls no /plaid route", async () => {
+/** Every GET/POST/PUT/DELETE path the page called. */
+const calledPaths = () =>
+  [apiMock.GET, apiMock.POST, apiMock.PUT, apiMock.DELETE].flatMap((m) => m.mock.calls.map(([path]) => String(path)));
+
+/** A greyed provider offers nothing to click or tab to. */
+function expectNothingToUse(region: HTMLElement) {
+  expect(region.querySelectorAll("a, button, input, select, textarea, [tabindex]")).toHaveLength(0);
+}
+
+describe("Connections lists bank-data providers (decision 218)", () => {
+  it("shows Plaid as coming soon while the server has it off, and calls no /plaid route", async () => {
     mockApi({
       "GET /accounts": ok([]),
       "GET /connections": ok([CONNECTION]),
@@ -347,9 +358,58 @@ describe("Connections with Plaid switched off (#1030)", () => {
 
     expect(await screen.findByText("Sync schedule")).toBeInTheDocument();
     expect((await screen.findAllByText("Example Card")).length).toBeGreaterThan(0);
-    expect(document.body.textContent).not.toMatch(/plaid/i);
-    const calls = [...apiMock.GET.mock.calls, ...apiMock.POST.mock.calls].map(([path]) => path);
-    expect(calls.filter((path) => String(path).startsWith("/plaid"))).toEqual([]);
+    // SimpleFIN is the offered provider: its name, what it is, its connection.
+    expect(screen.getByRole("heading", { level: 2, name: "SimpleFIN" })).toBeInTheDocument();
+    expect(screen.getByText(/subscription you pay SimpleFIN for/)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "SimpleFIN connection" })).toBeInTheDocument();
+
+    const plaid = screen.getByRole("region", { name: "Plaid, coming soon" });
+    expect(within(plaid).getByText("Coming soon")).toBeInTheDocument();
+    expect(
+      within(plaid).getByText("Will link banks, cards and brokerages through your own Plaid account, billed by Plaid."),
+    ).toBeInTheDocument();
+    expectNothingToUse(plaid);
+    expect(screen.queryByRole("region", { name: "Plaid" })).not.toBeInTheDocument();
+    expect(calledPaths().filter((path) => path.startsWith("/plaid"))).toEqual([]);
+  });
+
+  it("offers a first SimpleFIN connection beside the coming-soon Plaid", async () => {
+    mockApi({
+      "GET /accounts": ok([]),
+      "GET /connections": ok([]),
+      "GET /config": ok(configOut()),
+      "GET /connections/inventory": ok([]),
+    });
+    renderAs(["read", "write", "admin"]);
+
+    expect(await screen.findByRole("heading", { level: 3, name: "Add a SimpleFIN connection" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+    expectNothingToUse(screen.getByRole("region", { name: "Plaid, coming soon" }));
+    expect(calledPaths().filter((path) => path.startsWith("/plaid"))).toEqual([]);
+  });
+
+  it("shows today's Plaid management, and no coming soon, when the server has Plaid on", async () => {
+    mockApi({
+      "GET /accounts": ok([]),
+      "GET /connections": ok([CONNECTION]),
+      "GET /config": ok(configOut({}, { plaid_enabled: true })),
+      "GET /connections/{connection_id}/discovered": ok([row({})]),
+      "GET /connections/inventory": ok([]),
+      "GET /plaid": ok(plaidStatusOut()),
+    });
+    renderAs(["read", "write", "admin"]);
+
+    const plaid = await screen.findByRole("region", { name: "Plaid" });
+    expect(within(plaid).getByText(/Bring your own Plaid keys/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Plaid" })).toBeInTheDocument();
+    expect(screen.getByText(/through your own Plaid account and keys/)).toBeInTheDocument();
+    expect(screen.queryByText("Coming soon")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Will link banks, cards and brokerages/)).not.toBeInTheDocument();
+    // Card titles sit one level below their provider's name.
+    expect(screen.getByRole("heading", { level: 3, name: "Connection" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 3, name: "Keys and links" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Plaid, coming soon" })).not.toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/plaid");
   });
 });
 
@@ -407,6 +467,7 @@ describe("A Plaid connection (#688)", () => {
     ...CONNECTION,
     id: "33333333-3333-4333-8333-333333333333",
     provider: "plaid",
+    supports_refetch: false,
     status: "warning",
     fetches_today: 5,
     last_errors: ["Sign in again", "Example Brokerage needs an update"],
@@ -430,7 +491,6 @@ describe("A Plaid connection (#688)", () => {
           issue: { code: action === "repair" ? "con.auth" : "con.removed", message: "Sign in again" },
           action,
           other_accounts: 1,
-          history_pending: true,
           accounts: [
             {
               name: "Example Brokerage IRA",
@@ -443,9 +503,6 @@ describe("A Plaid connection (#688)", () => {
               holdings: 3,
               transactions: 4,
               cash_difference: "12.5000",
-              history_waiting: "cash_mismatch",
-              movements_to_review: { unresolved_cancel: 1 },
-              rows_unreadable: 2,
             },
             {
               name: "Example Brokerage 401k",
@@ -458,7 +515,6 @@ describe("A Plaid connection (#688)", () => {
               holdings: 2,
               transactions: 0,
               unvested: true,
-              holdings_missing: true,
             },
           ],
         },
@@ -514,18 +570,6 @@ describe("A Plaid connection (#688)", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      within(card).getByText("Not updated at the latest sync: Plaid sent no holdings for it."),
-    ).toBeInTheDocument();
-    // Investment transactions (#688 slice 2).
-    expect(within(card).getByText(/Plaid's cash and the balance less holdings disagree/)).toBeInTheDocument();
-    expect(
-      within(card).getByText(/Held for you to look at: a cancellation Purser could not match \(1\)/),
-    ).toBeInTheDocument();
-    expect(within(card).getByText(/Investment history may still be arriving/)).toBeInTheDocument();
-    expect(
-      within(card).getByText(/2 transaction\(s\) from the provider had a field Purser cannot read/),
-    ).toBeInTheDocument();
-    expect(
       within(card).getByText(
         /1 bank or card account at this link is not read: this version reads only investment accounts/,
       ),
@@ -573,7 +617,7 @@ describe("A Plaid connection (#688)", () => {
       drift: null,
       drift_basis: null,
     });
-    setup([mapped, waiting], { ...CONNECTION, provider: "plaid" });
+    setup([mapped, waiting], { ...CONNECTION, provider: "plaid", supports_refetch: false });
     expect(await screen.findByText("· ending 3C45", { exact: false })).toBeInTheDocument();
     expect(screen.getByText("· ending 12", { exact: false })).toBeInTheDocument();
     expect(screen.getAllByText("Example IRA", { exact: false })).toHaveLength(2);
@@ -586,158 +630,62 @@ describe("A Plaid connection (#688)", () => {
   });
 });
 
-
-describe("Share movements held for a person (#688 slice 2)", () => {
-  const brief = {
-    kind: "buy",
-    occurred_on: "2026-06-01",
-    posted_on: "2026-06-01",
-    symbol: "AAAX",
-    quantity: "3.000000",
-    amount: "-30.0000",
-    provider_type: "buy",
-    provider_subtype: "buy",
-  };
-
-  it("matches a cancellation to the movement it cancels, or takes it as cash only", async () => {
+describe("Connections: removing a SimpleFIN connection (#1124)", () => {
+  it("names the accounts first, removes after a confirm, and keeps saying which became manual", async () => {
+    let removed = false;
     mockApi({
-      "GET /accounts/{account_id}/share-movements/review": ok({
-        items: [
-          {
-            ...brief,
-            id: "m-cancel",
-            kind: "cancel",
-            quantity: "0.000000",
-            amount: "30.0000",
-            provider_type: "cancel",
-            review: "unresolved_cancel",
-            actions: ["cancels", "cash_only"],
-            candidates: [{ ...brief, id: "m-buy" }],
-          },
-        ],
-      }),
-      "POST /accounts/{account_id}/share-movements/{movement_id}/resolve": ok({
-        movement_id: "m-cancel",
-        action: "cancels",
-        cancels_id: "m-buy",
-        cash_rows_imported: 1,
-      }),
+      "GET /accounts": () =>
+        ok(
+          removed
+            ? [accountOut({ id: "a-1", path: "assets.checking", connection_id: null })]
+            : [accountOut({ id: "a-1", path: "assets.checking", connection_id: "conn-1" })],
+        ),
+      "GET /connections": () => ok([{ ...CONNECTION, status: removed ? "disabled" : "active" }]),
+      "GET /config": ok(undefined),
+      "GET /connections/{connection_id}/discovered": ok([]),
+      "GET /connections/inventory": ok([]),
+      "GET /plaid": ok(plaidStatusOut()),
+      "POST /connections/{connection_id}/remove": () => {
+        removed = true;
+        return ok({ connection_id: "conn-1", unmapped_accounts: ["assets.checking"] });
+      },
     });
-    const { user } = renderWithProviders(
-      <HeldMovements accountId="acc-1" counts={{ unresolved_cancel: 1 }} canResolve />,
+    const { user } = renderAs(["read", "write", "admin"]);
+
+    const card = await screen.findByRole("region", { name: "Remove this SimpleFIN connection" });
+    expect(await within(card).findByText(/become manual .*: assets\.checking\./)).toBeInTheDocument();
+    const button = within(card).getByRole("button", { name: "Remove connection" });
+    expect(button).toBeDisabled();
+    await user.click(within(card).getByRole("checkbox", { name: "Remove this connection" }));
+    await user.click(button);
+
+    // The connection now reads removed: its card offers nothing, the remove
+    // card is gone, and the page still says which accounts became manual.
+    expect(await screen.findByText(/This connection no longer syncs/)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Remove this SimpleFIN connection" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Connection removed" })).toHaveTextContent(
+      /manual until you map them again: assets\.checking\./,
     );
-    expect(screen.getByText(/Held for you to look at: a cancellation Purser could not match \(1\)/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Resolve it" }));
-    const list = await screen.findByRole("list", { name: "Held share movements" });
-    expect(within(list).getByRole("combobox", { name: "The movement it cancels" })).toHaveValue("m-buy");
-    await user.click(within(list).getByRole("button", { name: "It cancels this" }));
-    await waitFor(() =>
-      expect(apiMock.POST).toHaveBeenCalledWith(
-        "/accounts/{account_id}/share-movements/{movement_id}/resolve",
-        {
-          params: { path: { account_id: "acc-1", movement_id: "m-cancel" } },
-          body: { action: "cancels", cancels_id: "m-buy", change: false },
-        },
-      ),
-    );
-    expect(within(list).getByRole("button", { name: "Cash only" })).toBeInTheDocument();
+    expect(apiMock.POST).toHaveBeenCalledWith("/connections/{connection_id}/remove", {
+      params: { path: { connection_id: "conn-1" } },
+      body: { confirm: true },
+    });
   });
 
-  it("marks an adjustment seen, and offers nothing to a reader", async () => {
+  it("offers nothing on a removed connection: no accounts, no sync, no maintenance", async () => {
     mockApi({
-      "GET /accounts/{account_id}/share-movements/review": ok({
-        items: [
-          {
-            ...brief,
-            id: "m-odd",
-            kind: "adjustment",
-            provider_type: null,
-            review: "type_missing",
-            actions: ["acknowledged"],
-            candidates: [],
-          },
-        ],
-      }),
-      "POST /accounts/{account_id}/share-movements/{movement_id}/resolve": ok({
-        movement_id: "m-odd",
-        action: "acknowledged",
-        cancels_id: null,
-        cash_rows_imported: 0,
-      }),
+      "GET /accounts": ok([]),
+      "GET /connections": ok([{ ...CONNECTION, status: "disabled" }]),
+      "GET /config": ok(undefined),
+      "GET /connections/{connection_id}/discovered": ok([row({ mapped_account_id: null })]),
+      "GET /connections/inventory": ok([]),
+      "GET /plaid": ok(plaidStatusOut()),
     });
-    const { user, unmount } = renderWithProviders(
-      <HeldMovements accountId="acc-1" counts={{ type_missing: 1 }} canResolve />,
-    );
-    await user.click(screen.getByRole("button", { name: "Resolve it" }));
-    await user.click(await screen.findByRole("button", { name: "Mark seen" }));
-    await waitFor(() =>
-      expect(apiMock.POST).toHaveBeenCalledWith(
-        "/accounts/{account_id}/share-movements/{movement_id}/resolve",
-        {
-          params: { path: { account_id: "acc-1", movement_id: "m-odd" } },
-          body: { action: "acknowledged", cancels_id: null, change: false },
-        },
-      ),
-    );
-    unmount();
-    renderWithProviders(<HeldMovements accountId="acc-1" counts={{ type_missing: 1 }} canResolve={false} />);
-    expect(screen.queryByRole("button", { name: "Resolve it" })).not.toBeInTheDocument();
-  });
-});
-
-
-describe("Changing a resolution (#688 slice 2)", () => {
-  it("offers Change beside a resolved cancellation and sends change: true", async () => {
-    const brief = {
-      kind: "buy",
-      occurred_on: "2026-06-01",
-      posted_on: "2026-06-01",
-      symbol: "AAAX",
-      quantity: "3.000000",
-      amount: "-30.0000",
-      provider_type: "buy",
-      provider_subtype: "buy",
-    };
-    mockApi({
-      "GET /accounts/{account_id}/share-movements/review": ok({
-        items: [
-          {
-            ...brief,
-            id: "m-cancel",
-            kind: "cancel",
-            quantity: "0.000000",
-            provider_type: "cancel",
-            review: "unresolved_cancel",
-            actions: ["cancels", "cash_only"],
-            candidates: [{ ...brief, id: "m-buy" }],
-            resolution: { action: "cash_only", cancels_id: null },
-          },
-        ],
-      }),
-      "POST /accounts/{account_id}/share-movements/{movement_id}/resolve": ok({
-        movement_id: "m-cancel",
-        action: "cancels",
-        cancels_id: "m-buy",
-        supersedes_id: "r-1",
-        cash_rows_imported: 0,
-      }),
-    });
-    const { user } = renderWithProviders(
-      <HeldMovements accountId="acc-1" counts={{}} resolved={1} canResolve />,
-    );
-    expect(screen.getByText(/Share movements you resolved: 1/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Review it" }));
-    expect(await screen.findByText(/Resolved: cash only/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Change" }));
-    await user.click(screen.getByRole("button", { name: "It cancels this" }));
-    await waitFor(() =>
-      expect(apiMock.POST).toHaveBeenCalledWith(
-        "/accounts/{account_id}/share-movements/{movement_id}/resolve",
-        {
-          params: { path: { account_id: "acc-1", movement_id: "m-cancel" } },
-          body: { action: "cancels", cancels_id: "m-buy", change: true },
-        },
-      ),
-    );
+    renderAs(["read", "write", "admin"]);
+    const card = await screen.findByRole("region", { name: "SimpleFIN connection" });
+    expect(await within(card).findByText(/This connection no longer syncs/)).toBeInTheDocument();
+    expect(within(card).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Remove this SimpleFIN connection" })).not.toBeInTheDocument();
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/connections/{connection_id}/discovered", expect.anything());
   });
 });

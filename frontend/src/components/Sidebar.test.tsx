@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { accountOut, attentionSummaryOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
+import { focusTip } from "../test/tooltip";
 import { THEME_STORAGE_KEY } from "../lib/theme";
 import { AppShell, SIDEBAR_COLLAPSED_GROUPS_KEY } from "./Sidebar";
 
@@ -62,7 +63,7 @@ describe("Sidebar", () => {
       "Needs attention",
       "Transactions",
       "Spending",
-      "Bills & forecast",
+      "Bills & income",
       "Budgets",
       "Investments",
       "All accounts",
@@ -74,7 +75,7 @@ describe("Sidebar", () => {
     expect(href("Needs attention")).toBe("/needs-attention");
     expect(href("Transactions")).toBe("/transactions");
     expect(href("Spending")).toBe("/spending");
-    expect(href("Bills & forecast")).toBe("/schedules");
+    expect(href("Bills & income")).toBe("/schedules");
     expect(href("Investments")).toBe("/holdings");
     expect(href("All accounts")).toBe("/accounts");
     expect(href("Import")).toBe("/import");
@@ -178,7 +179,11 @@ describe("Sidebar", () => {
   it("shows the signed-in email and logs out", async () => {
     mockApi({ "POST /auth/logout": ok(null) });
     const { user } = renderShell();
-    expect(await within(sidebar()).findByText("pat@example.test")).toBeInTheDocument();
+    const email = await within(sidebar()).findByText("pat@example.test");
+    // Cut off when long, it shows whole in a Hint that Tab reaches (#1114).
+    const tip = await focusTip(email);
+    expect(tip).toHaveTextContent("pat@example.test");
+    expect(tip).toHaveAttribute("aria-hidden", "true");
     await user.click(within(sidebar()).getByRole("button", { name: "Log out" }));
     await waitFor(() => expect(apiMock.POST).toHaveBeenCalledWith("/auth/logout"));
   });

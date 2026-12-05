@@ -111,7 +111,7 @@ export function ComingUpCard() {
       <div className="flex items-baseline justify-between gap-2">
         <h2 className="text-base font-semibold">Coming up</h2>
         <Link to="/schedules" className="text-sm font-medium text-primary hover:underline">
-          Bills &amp; forecast
+          Bills &amp; income
         </Link>
       </div>
 
@@ -201,18 +201,24 @@ function ForecastLine({
   const belowZero = moneySign(low.balance) < 0;
   const belowFloor = floor != null && compareMoney(low.balance, floor) < 0;
   const when = low.date ? ` on ${formatDate(low.date)}` : "";
+  // The line opens the account's forecast (#1144), whatever its type's default.
+  const forecastLink = `/accounts/${account.id}?forecast=${COMING_UP_DAYS}`;
   if (belowZero || belowFloor) {
     return (
       <p className="font-medium text-warning">
-        {account.name} falls to {formatMoney(low.balance, { currency })}
-        {when},{" "}
-        {belowZero ? "below zero" : `below its minimum balance of ${formatMoney(floor, { currency })}`}.
+        <Link to={forecastLink} className="hover:underline">
+          {account.name} falls to {formatMoney(low.balance, { currency })}
+          {when},{" "}
+          {belowZero ? "below zero" : `below its minimum balance of ${formatMoney(floor, { currency })}`}.
+        </Link>
       </p>
     );
   }
   return (
     <p className="text-muted-foreground">
-      {account.name} stays above {formatMoney(low.balance, { currency })} for the next {COMING_UP_DAYS} days.
+      <Link to={forecastLink} className="hover:underline">
+        {account.name} stays above {formatMoney(low.balance, { currency })} for the next {COMING_UP_DAYS} days.
+      </Link>
     </p>
   );
 }

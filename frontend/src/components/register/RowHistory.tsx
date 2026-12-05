@@ -30,12 +30,14 @@ import {
 } from "../../lib/transactionHistory";
 import { cn } from "../../lib/utils";
 import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "../Popover";
+import { HOVER_OPEN_MS } from "../Tooltip";
 import { Button } from "../ui";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 
-/** How long the pointer rests on the button before the preview opens. */
-export const HOVER_OPEN_MS = 300;
+/** How long the pointer rests on the button before the preview opens: the
+ * tooltips' delay (#1114). */
+export { HOVER_OPEN_MS };
 /** How long the pointer may be off both the button and the popover before
  * a preview closes. */
 export const HOVER_CLOSE_MS = 200;

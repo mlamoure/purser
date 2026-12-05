@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -42,13 +42,14 @@ from sqlalchemy.orm import Session
 from purser import audit, balances, ledger
 from purser import rules as rules_service
 from purser.core import ledger as core
-from purser.feed import envelope, movements, opening_cash, providers, reconcile, sign_changes
+from purser.feed import envelope, movements, providers, reconcile, sign_changes
 from purser.feed.providers import Provider
-from purser.feed.providers import plaid as plaid_provider
 from purser.feed.providers import simplefin as simplefin_provider
-from purser.feed.providers.plaid import HOLDINGS_MISSING
 from purser.logging import get_logger
 from purser.models import Account, Position, PositionEvent, Posting, RawFetch, Transaction
+
+if TYPE_CHECKING:
+    from purser import starting_balance
 
 log = get_logger(__name__)
 
@@ -76,18 +77,19 @@ def _uncategorized(session: Session, *, income: bool) -> Account:
 
 
 def category_for_new_row(
-    session: Session, *, payee_name: str | None, income: bool
+    session: Session, *, payee_name: str | None, account: Account, income: bool
 ) -> tuple[Account, bool]:
-    """Deterministic categorization at import time (DESIGN §11): rows are
-    BORN categorized when the payee's accepted history already knows the
-    answer — no posted-row correction ever needed. Returns (category,
-    from_memory)."""
+    """Deterministic categorization at import time (DESIGN §11): a row is
+    BORN categorized when payee memory has an answer for its payee on
+    ``account`` for money going its way (``income``: money in), so no
+    posted-row correction is ever needed. Returns (category, from_memory);
+    with no answer, the uncategorized placeholder of the row's sign."""
     if payee_name:
         # Function-local import: categorize imports this module's constants.
         from purser import categorize
 
         payee = ledger.resolve_payee(session, payee_name)
-        remembered = categorize.payee_memory(session, payee.id)
+        remembered = categorize.payee_memory(session, payee.id, account=account, inflow=income)
         if remembered is not None:
             category = session.get(Account, remembered)
             if category is not None:
@@ -158,11 +160,11 @@ def import_fetch(
     import path (#282); those voids count in ``voided_pendings`` too.
 
     ``replay`` is set by the archive replay (decision 45) only: it re-derives
-    ledger rows and records no holdings snapshot and no balance valuation.
+    ledger rows and records no holdings snapshot and no reported balance.
     Those describe the moment the fetch was made, which the live import
-    already recorded, and ``_record_balance_valuation`` compares a fetch's
-    balance with the account's LATEST valuation, so replaying an old fetch
-    would insert its old balance again as a new historical valuation (#328).
+    already recorded, and ``_record_reported_balance`` moves an asset or loan
+    to the fetch's balance, so replaying an old fetch would move it back to
+    an old figure (#328).
 
     ``tail_before`` starts the payload's tail: posted rows dated before it are
     checked for re-description (#331, decision 74) and counted in
@@ -207,6 +209,12 @@ def import_fetch(
     sign_changed: list[dict[str, str]] = []
 
     mapped: dict[str, Account] = {}
+    # Feed-mapped assets and loans: moved to their reported balance after
+    # the passes below (decisions 113 and 190).
+    reported: list[tuple[dict[str, Any], Account]] = []
+    # Brokerage accounts whose first cash rows this import brings, with the
+    # figure taken before they landed (decision 194).
+    landings: list[tuple[Account, starting_balance.Landing]] = []
     # Lock order is account before watermark (decision 88, #413): the
     # connection's accounts are locked here, in id order, before anything
     # below marks the balance watermark, so holdings_source and the manual
@@ -245,24 +253,30 @@ def import_fetch(
             continue
         mapped[sf_account["id"]] = account
         held_first = False
-        decision = None
+        landing = None
         if investment is not None:
             # A Plaid fetch (#688 slice 2): the day's holdings set first, so
-            # the opening cash a history sets reads the set this fetch
-            # stored; then the share movements, which never wait; then what
-            # to do with the account's cash rows.
-            if not replay and not sf_account.get(HOLDINGS_MISSING):
+            # the starting balance a history sets reads the set this fetch
+            # stored; then the share movements; then the cash rows, which
+            # never wait.
+            if not replay:
                 _holdings_into(stats, _import_holdings(session, raw_fetch, sf_account, account))
-                _record_balance_valuation(session, raw_fetch, sf_account, account)
+                _record_reported_balance(session, raw_fetch, sf_account, account)
                 held_first = True
             if account.holdings_source == "manual":
                 _hand_tracked_feed_start(session, account)
             else:
-                _feed_holdings_feed_start(session, account)
                 record_movements(session, raw_fetch, sf_account, account, investment)
-            decision = _investment_decision(session, raw_fetch, sf_account, account, investment)
+            for reason, n in (sf_account.get(envelope.SKIPPED_ROWS) or {}).items():
+                investment["skipped"][reason] = investment["skipped"].get(reason, 0) + int(n)
+            if not replay:
+                landing = _landing(session, raw_fetch, sf_account, account)
         rows_account = sf_account
-        if decision is not None and decision.action == opening_cash.WAIT:
+        if investment is not None and account.currency.strip() != _ledger_currency(session):
+            # A fetch that states investment history (``envelope.HISTORY``):
+            # an account in another currency than the ledger's cannot book
+            # its cash against the ledger's categories (v1 has no FX), so it
+            # takes its holdings and share movements only (decision 194).
             rows_account = {**sf_account, "transactions": []}
         stats_account = _import_account(
             session,
@@ -275,10 +289,8 @@ def import_fetch(
             sign_changed=sign_changed,
             investment=investment,
         )
-        if decision is not None and investment is not None:
-            _settle_investment(
-                session, raw_fetch, sf_account, account, decision, investment, active_rules
-            )
+        if landing is not None and stats_account["imported"]:
+            landings.append((account, landing))
         stats["imported"] += stats_account["imported"]
         stats["skipped"] += stats_account["skipped"]
         stats["skipped_zero_amount"] += stats_account["skipped_zero_amount"]
@@ -296,28 +308,38 @@ def import_fetch(
         for key in VOID_COUNTERS:
             if stats_account.get(key):
                 stats[key] = stats.get(key, 0) + stats_account[key]
-        # Point-in-time facts the live import already recorded (#328); none
-        # from an account a provider listed without its holdings (#688).
-        if not replay and not held_first and not sf_account.get(HOLDINGS_MISSING):
+        # Point-in-time facts the live import already recorded (#328).
+        if not replay and not held_first:
             _holdings_into(stats, _import_holdings(session, raw_fetch, sf_account, account))
-            _record_balance_valuation(session, raw_fetch, sf_account, account)
+            reported.append((sf_account, account))
 
     if window_start is not None:
         stats["voided_pendings"] += _reconcile_vanished_pendings(
             session, payload, mapped, window_start, providers.of_fetch(raw_fetch)
         )
 
-    # A row that is exactly and only the other side of a split's unbacked
-    # [Account] line is attached to it (decision 180): after the pending
-    # reconciliation hands merged pendings on, BEFORE the transfer pass (the
-    # person's split line wins over the name-signal heuristic) and before
-    # the caller's drift check and true-up, which so never see it counted
-    # twice. Function-local, like every service import of the feed layer.
+    # A merge whose record row was a pending the bank has since posted or
+    # dropped (#1042 A4): its posted successor takes its place at the same
+    # amount, else the merge is undone and its entries wait again.
+    from purser import merges
+
+    carried = merges.carry_pending_records(
+        session, account_ids=[account.id for account in mapped.values()]
+    )
+    for key, value in carried.items():
+        if value:
+            stats[key] = value
+    # A row that settles a waiting split entry with certainty is matched to
+    # it (#1042 A2, decision 185): after the pending reconciliation, BEFORE
+    # the transfer pass (the person's split line wins over the name-signal
+    # heuristic) and before the caller's drift check and true-up, which so
+    # never see it counted twice. Function-local, like every service import
+    # of the feed layer.
     from purser import split_backing
 
-    # Reported only when something was attached, so an import that attaches
+    # Reported only when something was settled, so an import that settles
     # nothing answers exactly as before (the seam characterisation, #688).
-    attached = split_backing.attach_arrivals(session)
+    attached = split_backing.settle_arrivals(session)
     if attached:
         stats["split_backing_attached"] = attached
 
@@ -327,6 +349,22 @@ def import_fetch(
     from purser import transfers
 
     stats.update(transfers.auto_link_pass(session))
+    # The reported-balance row of an asset or a loan is worked out after
+    # this import's own passes (vanished pendings, carried merge records,
+    # settled split entries, absorbed transfer sides), so a row one of them
+    # changes is never counted twice (decision 190). The row has a system
+    # leg, so no later pass takes it.
+    for sf_account, account in reported:
+        _record_reported_balance(session, raw_fetch, sf_account, account)
+    # A brokerage account's first rows are in, and so are this import's own
+    # passes over them (a row absorbed into a person's transfer, a settled
+    # split entry): its starting balance keeps its balance on day B at the
+    # figure taken before they landed (decision 194).
+    if landings:
+        from purser.starting_balance import land
+
+        for account, landing in landings:
+            land(session, account=account, landing=landing)
     # What it left unlinked becomes the inbox's transfer_pair cards and the
     # transfer.candidate events (#386); its counts stay out of the import's.
     transfers.sync_candidate_suggestions(session)
@@ -339,30 +377,11 @@ def import_fetch(
         # The person hears of a sign change once per original (#638): a
         # replay re-derives what the live import already reported.
         sign_changes.notify(session, sign_changed)
-    # What the attach step left (several exact rows, a transfer candidate,
-    # one day's rows summing to a line) becomes split_backing cards.
+    # What the automatic match left (several exact rows, a transfer
+    # candidate, one day's rows summing to a line) becomes split_backing
+    # cards.
     split_backing.sync_cards(session)
     if investment is not None:
-        # The attach step and the transfer pass may have voided or merged a
-        # row an opening cash absorbs: it follows before the caller's
-        # true-up reads the postings (#688 slice 2, #627). This import holds
-        # these accounts' locks.
-        for account in mapped.values():
-            if opening_cash.get(session, account.id) is not None:
-                moved = opening_cash.reseat(session, account.id, skip_locked=False)
-                if moved is not None:
-                    investment.setdefault("opening_cash", []).append(
-                        {
-                            "account_id": moved["account_id"],
-                            "amount": moved["amount"],
-                            "date": moved["entry_date"],
-                            **(
-                                {"reconciliation_affected": True}
-                                if moved.get("reconciliation_affected")
-                                else {}
-                            ),
-                        }
-                    )
         stats["investment_history"] = _investment_summary(investment)
     stats["redescribed"] = redescribed  # rows, not a count: callers summing counts skip it
     stats["sign_changes"] = sign_changed  # rows too: each mirrored row the guard saw
@@ -377,13 +396,11 @@ def _holdings_into(stats: dict[str, Any], held: "_HoldingsResult") -> None:
 
 
 def _investment_block(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The running record of a Plaid fetch's investment transactions, or None
-    for any other fetch (and a Plaid fetch that made no such call)."""
+    """The running record of a fetch's investment transactions, when its
+    provider states them (``envelope.HISTORY``); None for any other fetch."""
     for connection in payload.get("connections") or []:
-        if isinstance(connection, dict) and isinstance(
-            connection.get(plaid_provider.HISTORY), dict
-        ):
-            return {"call": dict(connection[plaid_provider.HISTORY]), "counts": {}, "skipped": {}}
+        if isinstance(connection, dict) and isinstance(connection.get(envelope.HISTORY), dict):
+            return {"call": dict(connection[envelope.HISTORY]), "counts": {}, "skipped": {}}
     return None
 
 
@@ -392,116 +409,27 @@ def _count(block: dict[str, Any], key: str, n: int = 1) -> None:
         block["counts"][key] = block["counts"].get(key, 0) + n
 
 
-def _investment_decision(
-    session: Session,
-    raw_fetch: RawFetch,
-    sf_account: dict[str, Any],
-    account: Account,
-    block: dict[str, Any],
-) -> "opening_cash.Decision | None":
-    """What this import does with one account's investment transactions (the
-    opening cash's rules, ``purser.feed.opening_cash``); None when the fetch
-    carries none for it."""
-    from purser import appsettings
+def _ledger_currency(session: Session) -> str:
+    return ledger.securities_account(session).currency.strip()
 
-    for reason, n in (sf_account.get(plaid_provider.SKIPPED_ROWS) or {}).items():
-        block["skipped"][reason] = block["skipped"].get(reason, 0) + int(n)
-    unbooked = sum(
-        1
-        for row in sf_account.get("transactions") or []
-        if row.get("x-unmapped") == plaid_provider.SKIP_OTHER_CURRENCY
-    ) + int(
-        (sf_account.get(plaid_provider.SKIPPED_ROWS) or {}).get(
-            plaid_provider.SKIP_OTHER_CURRENCY, 0
-        )
-    )
-    if unbooked:
-        # Cash in another currency is never booked as the account's: a
-        # note on the account (feed_status, Connections), not only a count.
-        block.setdefault("other_currency", {})[str(account.id)] = unbooked
-    unreadable = int(
-        (sf_account.get(plaid_provider.SKIPPED_ROWS) or {}).get(plaid_provider.SKIP_UNREADABLE, 0)
-    )
-    if unreadable:
-        # Rows with a field Purser cannot read were skipped one by one (the
-        # rest imported): a note on the account, as above.
-        block.setdefault("unreadable", {})[str(account.id)] = unreadable
-    rows = sf_account.get("transactions") or []
-    if not rows:
-        return None
-    if not any(Decimal(str(row.get("amount") or 0)) != 0 for row in rows):
-        # Share movements only: nothing to move the account's cash.
-        return opening_cash.Decision(opening_cash.PLAIN, "no_cash_rows")
-    decision = opening_cash.decide(
+
+def _landing(
+    session: Session, raw_fetch: RawFetch, sf_account: dict[str, Any], account: Account
+) -> "starting_balance.Landing | None":
+    """The figure to set the account's starting balance on, when this
+    import brings it its first cash rows (``starting_balance.landing``)."""
+    from purser import appsettings, starting_balance
+
+    return starting_balance.landing(
         session,
         account=account,
         sf_account=sf_account,
         raw_fetch=raw_fetch,
         stale_days=appsettings.effective().feed_stale_days,
     )
-    if decision.action == opening_cash.WAIT:
-        _count(block, "rows_waiting", len(rows))
-        block.setdefault("waiting", []).append(
-            {
-                "account_id": str(account.id),
-                "reason": decision.reason,
-                "rows": len(rows),
-                # Only the institution can change it: a standing note, not
-                # a Needs attention item (decision 183).
-                **({"standing": True} if decision.reason in opening_cash.STANDING_REASONS else {}),
-                **decision.facts,
-            }
-        )
-    return decision
 
 
 AUTOMATIC_FEED_START = "plaid_hand_tracked"
-
-
-def _feed_holdings_feed_start(session: Session, account: Account) -> None:
-    """An account switched back to feed holdings (#688 slice 2): a feed
-    start Purser set automatically while it was hand-tracked is cleared
-    (audited), so the account lands like any feed-holdings account, with its
-    whole history from the archive. A date a person chose stays."""
-    if account.feed_start is None:
-        return
-    from purser.models import AuditLog
-
-    # The write that set the feed start as it is now: the newest account
-    # update whose feed start changed.
-    setter: dict[str, Any] = {}
-    for before_after in session.execute(
-        select(AuditLog.before_after)
-        .where(
-            AuditLog.entity_type == "account",
-            AuditLog.entity_id == account.id,
-            AuditLog.action == "account.update",
-        )
-        .order_by(AuditLog.at.desc(), AuditLog.id.desc())
-        .limit(50)
-    ).scalars():
-        after = (before_after or {}).get("after") or {}
-        before_row = (before_after or {}).get("before") or {}
-        if "feed_start" in after and before_row.get("feed_start") != after.get("feed_start"):
-            setter = after
-            break
-    if (
-        setter.get("reason") != AUTOMATIC_FEED_START
-        or setter.get("feed_start") != account.feed_start.isoformat()
-    ):
-        return
-    before = account.feed_start
-    account.feed_start = None
-    session.flush()
-    audit.record(
-        session,
-        actor_token_id=None,
-        action="account.update",
-        entity_type="account",
-        entity_id=account.id,
-        before={"feed_start": before.isoformat()},
-        after={"feed_start": None, "reason": "plaid_feed_holdings"},
-    )
 
 
 def _hand_tracked_feed_start(session: Session, account: Account) -> None:
@@ -527,226 +455,13 @@ def _hand_tracked_feed_start(session: Session, account: Account) -> None:
     )
 
 
-def _settle_investment(
-    session: Session,
-    raw_fetch: RawFetch,
-    sf_account: dict[str, Any],
-    account: Account,
-    decision: "opening_cash.Decision",
-    block: dict[str, Any],
-    active_rules: list[rules_service.LoadedRule],
-) -> None:
-    """After an account's rows are in: set its opening cash when this is the
-    import its history arrived with (every row the archive holds for it
-    first), else let it follow the rows."""
-    if decision.action == opening_cash.LAND:
-        archived = import_archive(
-            session, raw_fetch, account, str(sf_account["id"]), block, active_rules
-        )
-        landed = opening_cash.land(session, account=account, decision=decision, raw_fetch=raw_fetch)
-        if archived:
-            landed["archived_rows"] = archived
-        block.setdefault("opening_cash", []).append(landed)
-        # Ask Plaid for the whole window once more: the next sync's answer
-        # is the first since these rows landed (#688 slice 2, D2).
-        from purser.feed import plaid_link
-
-        if raw_fetch.connection_id is not None:
-            plaid_link.ask_whole_window_once(session, raw_fetch.connection_id)
-    elif decision.action == opening_cash.LANDED:
-        changed = opening_cash.reseat(session, account.id, skip_locked=False)
-        if changed is not None:
-            block.setdefault("opening_cash", []).append(
-                {
-                    "account_id": changed["account_id"],
-                    "amount": changed["amount"],
-                    "date": changed["entry_date"],
-                    **(
-                        {"reconciliation_affected": True}
-                        if changed.get("reconciliation_affected")
-                        else {}
-                    ),
-                }
-            )
-    elif decision.reason and decision.action == opening_cash.PLAIN:
-        block.setdefault("plain", {})
-        block["plain"][decision.reason] = block["plain"].get(decision.reason, 0) + 1
-
-
-def import_archive(
-    session: Session,
-    raw_fetch: RawFetch,
-    account: Account,
-    external_id: str,
-    block: dict[str, Any] | None,
-    active_rules: list[rules_service.LoadedRule],
-) -> int:
-    """Import ``account``'s rows (and record its movements) from every earlier
-    archived Plaid fetch of its connection whose investment-transactions
-    answer was whole, newest first, so rows that waited, and rows older than
-    the window Purser still asks for, all land with the account (#688 slice
-    2, D2). Idempotent (Plaid's ids are the identities). No answer stands for
-    another: a row an older answer listed and a later one no longer lists is
-    brought in too, as Purser never removes a row its feed stops listing
-    (SimpleFIN's posted rows likewise). It reads every such fetch once, at
-    landing (and when a feed start moves earlier). Returns the cash rows it
-    imported."""
-    from purser.feed.providers import plaid as plaid_prov
-
-    imported = 0
-    for archived in session.execute(
-        select(RawFetch)
-        .where(
-            RawFetch.connection_id == raw_fetch.connection_id,
-            RawFetch.source == plaid_prov.NAME,
-            RawFetch.id != raw_fetch.id,
-            RawFetch.fetched_at <= raw_fetch.fetched_at,
-        )
-        .order_by(RawFetch.fetched_at.desc(), RawFetch.id.desc())
-    ).scalars():
-        payload = envelope.load(archived)
-        info = _history_of(payload)
-        if info.get("status") != plaid_prov.LISTED:
-            continue
-        sf_account = next(
-            (a for a in payload.get("accounts") or [] if a.get("id") == external_id), None
-        )
-        if not sf_account or not sf_account.get("transactions"):
-            continue
-        if account.holdings_source != "manual":
-            record_movements(session, archived, sf_account, account, block)
-        result = _import_account(
-            session,
-            archived,
-            sf_account,
-            account,
-            active_rules,
-            tail_before=archived.fetched_at.date(),
-            redescribed=[],
-            sign_changed=[],
-            investment=block,
-        )
-        imported += result["imported"]
-    return imported
-
-
-def feed_start_moved_earlier(session: Session, account: Account) -> int:
-    """A Plaid account's feed start moved earlier (#688 slice 2): import its
-    rows from the archive back to the new date, and ask Plaid for the whole
-    window once more. Only where its cash rows land now (a hand-tracked
-    account, or one whose opening cash is set); an account whose cash waits
-    takes them all when it lands. Returns the rows imported."""
-    from purser.feed import plaid_link
-    from purser.feed.providers import plaid as plaid_prov
-    from purser.models import Connection
-
-    if account.connection_id is None or account.external_id is None:
-        return 0
-    connection = session.get(Connection, account.connection_id)
-    if connection is None or connection.provider != plaid_prov.NAME:
-        return 0
-    from purser.holdings import projection
-
-    projection.lock_account(session, account.id)
-    plaid_link.ask_whole_window_once(session, account.connection_id)
-    if account.holdings_source != "manual" and opening_cash.get(session, account.id) is None:
-        return 0
-    imported = import_held_cash(session, account)
-    opening_cash.reseat(session, account.id, skip_locked=False)
-    return imported
-
-
-def import_one_row(session: Session, account: Account, movement: Any) -> int:
-    """Import the one cash row a resolved cancellation held (#688 slice 2),
-    from the fetch its movement came in, through the ordinary idempotent
-    import. The caller holds the account's lock."""
-    archived = session.get(RawFetch, movement.raw_fetch_id)
-    if archived is None or account.external_id is None:
-        return 0
-    payload = envelope.load(archived)
-    sf_account = next(
-        (a for a in payload.get("accounts") or [] if a.get("id") == account.external_id), None
-    )
-    if not sf_account:
-        return 0
-    provider = providers.of_fetch(archived)
-    rows = sf_account.get("transactions") or []
-    picked = [
-        row
-        for row, identity in zip(rows, _row_hashes(sf_account, provider), strict=True)
-        if identity == movement.cash_identity
-    ]
-    if not picked:
-        return 0
-    return int(
-        _import_account(
-            session,
-            archived,
-            {**sf_account, "transactions": picked},
-            account,
-            rules_service.load_active(session),
-            tail_before=archived.fetched_at.date(),
-            redescribed=[],
-            sign_changed=[],
-        )["imported"]
-    )
-
-
-def import_held_cash(session: Session, account: Account) -> int:
-    """Import an account's cash rows the archive holds that are not in the
-    ledger yet (a cancellation a person just resolved): the newest Plaid
-    fetch and every older whole one, through the ordinary idempotent import.
-    The caller holds the account's lock."""
-    from purser.feed.service import latest_sync_fetch
-
-    if account.connection_id is None or account.external_id is None:
-        return 0
-    latest = latest_sync_fetch(session, account.connection_id)
-    if latest is None:
-        return 0
-    rules = rules_service.load_active(session)
-    payload = envelope.load(latest)
-    imported = 0
-    sf_account = next(
-        (a for a in payload.get("accounts") or [] if a.get("id") == account.external_id), None
-    )
-    if sf_account and sf_account.get("transactions"):
-        imported += _import_account(
-            session,
-            latest,
-            sf_account,
-            account,
-            rules,
-            tail_before=latest.fetched_at.date(),
-            redescribed=[],
-            sign_changed=[],
-        )["imported"]
-    return imported + import_archive(session, latest, account, account.external_id, None, rules)
-
-
-def _history_of(payload: dict[str, Any]) -> dict[str, Any]:
-    """What a Plaid fetch's investment-transactions answer was (its account
-    set's connection entry), or nothing for a fetch that made no such call."""
-    for connection in payload.get("connections") or []:
-        if isinstance(connection, dict) and isinstance(
-            connection.get(plaid_provider.HISTORY), dict
-        ):
-            return dict(connection[plaid_provider.HISTORY])
-    return {}
-
-
 def _investment_summary(block: dict[str, Any]) -> dict[str, Any]:
     """What the sync result and its audit row say about the investment
-    transactions: the call's status, window and total, then only what is
-    nonzero."""
-    out: dict[str, Any] = {k: v for k, v in block["call"].items() if v is not None}
+    transactions: the call's status, then only what is nonzero."""
+    out: dict[str, Any] = {"status": block["call"].get("status")}
     out.update({k: v for k, v in block["counts"].items() if v})
-    for key in ("skipped", "plain", "other_currency", "unreadable"):
-        if block.get(key):
-            out[key] = block[key]
-    for key in ("waiting", "opening_cash"):
-        if block.get(key):
-            out[key] = block[key]
+    if block.get("skipped"):
+        out["skipped"] = block["skipped"]
     return out
 
 
@@ -876,56 +591,44 @@ def _import_holdings(
     return result
 
 
-def _record_balance_valuation(
+def _record_reported_balance(
     session: Session,
     raw_fetch: RawFetch,
     sf_account: dict[str, Any],
     account: Account,
 ) -> None:
-    """SimpleFIN-synced loans are valued by their reported balance (DESIGN §8:
-    'SimpleFIN-synced or manual valuations'). A feed-mapped hand-valued asset
-    (property) is a ledger (decision 113): when the reported balance differs
-    from its balance on the fetch's ledger day, a value change for the
-    difference moves it there."""
+    """A feed-mapped hand-valued asset (property, decision 113) or loan
+    (decision 190) is a ledger moved to the balance its feed reports: when
+    the reported balance differs from the register on the fetch's ledger
+    day, one value change for the difference. Entries a person or a schedule
+    makes on the account are kept; the row covers whatever the feed's figure
+    does not agree with, at every fetch. Re-importing a fetch posts nothing
+    (the register then already equals its figure)."""
     from purser import assets, clock, reconciliation
-    from purser.models import Valuation
-    from purser.networth import VALUATION_NEWEST_FIRST, VALUATION_TYPES
 
-    if account.type in assets.ASSET_TYPES and sf_account.get("balance") is not None:
-        if account.closed_at is not None:
-            return
-        reported = core.quantize(Decimal(str(sf_account["balance"])))
-        on = clock.ledger_date(raw_fetch.fetched_at)
-        held = reconciliation.ledger_balance(
-            session, account.id, on, reconciliation.BASIS_PENDING_INCLUSIVE
+    if account.type not in assets.VALUE_CHANGE_TYPES or sf_account.get("balance") is None:
+        return
+    if account.closed_at is not None:
+        return
+    reported = core.quantize(Decimal(str(sf_account["balance"])))
+    on = clock.ledger_date(raw_fetch.fetched_at)
+    held = reconciliation.ledger_balance(
+        session, account.id, on, reconciliation.BASIS_PENDING_INCLUSIVE
+    )
+    if reported != held:
+        assets.record_value_change(
+            session,
+            account_ref=str(account.id),
+            as_of=on,
+            amount=reported - held,
+            token=None,
+            note="Balance the lender reported"
+            if account.type == "loan"
+            else "Balance the bank reported",
+            origin=core.Origin.IMPORT,
+            today=max(on, clock.ledger_today()),
+            lock=False,
         )
-        if reported != held:
-            assets.record_value_change(
-                session,
-                account_ref=str(account.id),
-                as_of=on,
-                amount=reported - held,
-                token=None,
-                note="Balance the bank reported",
-                origin=core.Origin.IMPORT,
-                today=max(on, clock.ledger_today()),
-                lock=False,
-            )
-        return
-    if account.type not in VALUATION_TYPES or sf_account.get("balance") is None:
-        return
-    value = Decimal(str(sf_account["balance"]))
-    as_of = raw_fetch.fetched_at.date()
-    latest = session.execute(
-        select(Valuation.value)
-        .where(Valuation.account_id == account.id)
-        .order_by(*VALUATION_NEWEST_FIRST)
-        .limit(1)
-    ).scalar_one_or_none()
-    if latest is not None and Decimal(latest) == value:
-        return
-    session.add(Valuation(account_id=account.id, as_of=as_of, value=value, source="api"))
-    balances.mark_dirty(session, as_of, networth_only=True)
     session.flush()
 
 
@@ -972,6 +675,7 @@ def _import_account(
     hashes = _row_hashes(sf_account, provider)
     mirrors = _mirror_hashes(sf_account, provider)
     listing = _PayloadListing.of(transactions, hashes, invert=account.feed_invert, mirrors=mirrors)
+    linked = reconcile.linked_pendings(session, [account.id], hashes=set(hashes)) if hashes else {}
     replaced: set[uuid.UUID] = set()  # originals already matched to a re-described row
     for sf_tx, tx_hash, mirror_hash in zip(transactions, hashes, mirrors, strict=True):
         tx_date = _tx_date(sf_tx).date()
@@ -979,7 +683,6 @@ def _import_account(
         # content heuristics below (masked references, re-description) exist
         # because a content identity changes with the text; an id does not.
         stated_id = bool(sf_tx.get("identity"))
-        movement = sf_tx.get("movement") if isinstance(sf_tx.get("movement"), dict) else None
         if account.feed_start is not None and tx_date < account.feed_start:
             # Per-account feed sync-from (issue #154, decision 40): rows dated
             # strictly before the boundary belong to manual imports (the
@@ -991,23 +694,6 @@ def _import_account(
             # counts here, not below.
             stats["skipped_before_feed_start"] += 1
             continue
-        held: movements.HeldCash | None = None
-        if (
-            movement is not None
-            and movement.get("kind") == movements.CANCEL
-            and account.holdings_source != "manual"
-        ):
-            # A cancellation's cash imports only once its cancellation is
-            # resolved (the automatic rule, or a person's resolution);
-            # nothing is guessed (#688 slice 2). The movement pass recorded
-            # it before this loop runs. A hand-tracked account records no
-            # movements: its trades are the person's position events, and a
-            # cancel's cash is an ordinary row there, as from any feed.
-            held = movements.cancel_cash(session, movement)
-            if not held.import_it:
-                if investment is not None:
-                    _count(investment, "cash_held")
-                continue
         amount = Decimal(str(sf_tx["amount"]))
         if amount == 0:
             # Investment feeds (brokerages) send zero-amount
@@ -1038,8 +724,15 @@ def _import_account(
                 voided_pending = voids.pending_void_of(session, holder.id, account.id)
             if voided_pending is None and (
                 is_pending
-                or not _is_open_pending_on(
-                    session, holder.id, status=holder.status, origin=holder.origin, account=account
+                or (
+                    holder.id not in linked
+                    and not _is_open_pending_on(
+                        session,
+                        holder.id,
+                        status=holder.status,
+                        origin=holder.origin,
+                        account=account,
+                    )
                 )
             ):
                 stats["skipped"] += 1
@@ -1167,7 +860,25 @@ def _import_account(
 
         from_memory = False
         system_leg = False
-        if rule_category is not None:
+        # The bank posted an open pending under its own identity: the posted
+        # row keeps the category a person, an agent or the AI chose on it,
+        # ahead of a rule, payee memory and the AI (decision 219, #1149). A
+        # pending a person voided closes as posted below and carries nothing.
+        carried = (
+            reconcile.carried_category(session, posted_twin)
+            if posted_twin is not None and voided_pending is None
+            else None
+        )
+        if carried is not None:
+            category = carried[0]
+            rule_category = None
+            # A rename still applies; the categorize rule gave nothing.
+            shaped = rules_service.Shaped(
+                payee_name=shaped.payee_name,
+                category_id=None,
+                applied=[r for r in shaped.applied if r != shaped.categorize_rule_id],
+            )
+        elif rule_category is not None:
             category = ledger.resolve_account(session, str(rule_category))
             if category.path == ledger.SECURITIES_PATH:
                 # A rule marks the row a securities trade (decision 119): only
@@ -1184,25 +895,29 @@ def _import_account(
                         category_id=None,
                         applied=[r for r in shaped.applied if r != shaped.categorize_rule_id],
                     )
-        provider_trade = bool(sf_tx.get(plaid_provider.TRADE)) or (held is not None and held.trade)
         if (
-            rule_category is None
-            and provider_trade
+            carried is None
+            and rule_category is None
+            and sf_tx.get(envelope.TRADE)
             and ledger.securities_trade_refusal(account) is None
         ):
-            # The provider states a buy or a sale (its structured type, never
-            # its wording), so the row is born a securities trade on an
-            # account whose holdings come from the feed (#688 slice 2,
-            # amending decision 119): a mark a person can change like any
-            # category. A cancellation of one takes the same mark. A person's
+            # The provider states a buy, a sale or a cancellation (its
+            # structured type, never its wording), so the row is born a
+            # securities trade on an account whose holdings come from the
+            # feed (#688 slice 2, amending decision 119; a cancellation,
+            # decision 193): a mark a person can change like any
+            # category. A person's
             # categorize rule still comes first; an account whose holdings
             # are entered in Purser refuses the mark, as for a person.
             category = ledger.securities_account(session)
             system_leg = True
             rule_category = None
-        elif rule_category is None:
+        elif carried is None and rule_category is None:
             category, from_memory = category_for_new_row(
-                session, payee_name=payee_name, income=amount > 0
+                session,
+                payee_name=None if shaped.for_the_pass else payee_name,
+                account=account,
+                income=amount > 0,
             )
         tx = ledger.create_flat_transaction(
             session,
@@ -1235,6 +950,15 @@ def _import_account(
                     "rule_ids": [str(r) for r in shaped.applied],
                 },
             )
+        if carried is not None:
+            audit.record(
+                session,
+                actor_token_id=None,
+                action="transaction.categorize",
+                entity_type="transaction",
+                entity_id=tx.id,
+                after={"category": category.path, **carried[1], "stage": "import"},
+            )
         if from_memory:
             # Same audit shape as the categorization pass — the accept/correct
             # corpus and the register's provenance badge stay uniform.
@@ -1251,7 +975,12 @@ def _import_account(
 
             voids.close_posted(session, voided_pending, pending=posted_twin, posted=tx)
         elif posted_twin is not None and reconcile.void_pending(
-            session, posted_twin, successor=tx, identity_moved=True
+            session,
+            posted_twin,
+            successor=tx,
+            account_id=account.id,
+            linked_transfer=linked.get(posted_twin.id),
+            identity_moved=True,
         ):
             stats["voided_pendings"] += 1
         if taking_over is not None:
@@ -1285,32 +1014,17 @@ def record_movements(
     """Record the share movements one account's rows state (#688 slice 2),
     once each, before (and whether or not) its cash rows land: a movement is
     a provider-stated fact with no ledger effect, so it never waits. Rows
-    before the account's ``feed_start`` are not the feed's. A cancellation
-    is resolved by the automatic rule here, or recorded unresolved; the
-    payload lists cancellations after every other row."""
+    before the account's ``feed_start`` are not the feed's."""
     for sf_tx in sf_account.get("transactions") or []:
         spec = sf_tx.get("movement") if isinstance(sf_tx, dict) else None
         if not isinstance(spec, dict):
             continue
         if account.feed_start is not None and _tx_date(sf_tx).date() < account.feed_start:
             continue
-        cancel = None
-        if (
-            spec.get("kind") == movements.CANCEL
-            and movements.stored(session, str(spec["provider_id"])) is None
-        ):
-            cancel = movements.resolve_cancel(session, account, spec)
-        outcome = movements.record(
-            session, account=account, raw_fetch=raw_fetch, spec=spec, cancel=cancel
-        )
+        outcome = movements.record(session, account=account, raw_fetch=raw_fetch, spec=spec)
         if investment is None or outcome != movements.CREATED:
             continue
-        if spec.get("kind") == movements.CANCEL:
-            _count(investment, "cancels" if cancel is not None else "cancels_unresolved")
-        else:
-            _count(investment, "movements")
-            if spec.get("review"):
-                _count(investment, "movements_to_review")
+        _count(investment, "cancels" if spec.get("kind") == movements.CANCEL else "movements")
 
 
 def _is_open_pending_on(
@@ -1318,7 +1032,7 @@ def _is_open_pending_on(
 ) -> bool:
     """An import pending still open on ``account`` — the only holder of a
     posted row's identity that the posted row may take over (#282)."""
-    if status != core.Status.PENDING.value or origin != core.Origin.IMPORT.value:
+    if status != "pending" or origin != "import":
         return False
     return (
         session.execute(
@@ -1532,18 +1246,6 @@ def _reconcile_vanished_pendings(
     for external_id, account in mapped.items():
         still_pending = _current_pending_hashes(payload, external_id, provider)
         voided += reconcile.reconcile_vanished_pendings(
-            session,
-            account=account,
-            still_pending_hashes=still_pending,
-            window_start=window_start,
-        )
-        # A bank pending merged into a split as a backing row that posted
-        # under a new identity hands its place to the posted row, so the
-        # money is counted once (decision 118). Function-local, like every
-        # service import of the feed layer.
-        from purser import splits
-
-        splits.carry_posted_backers(
             session,
             account=account,
             still_pending_hashes=still_pending,

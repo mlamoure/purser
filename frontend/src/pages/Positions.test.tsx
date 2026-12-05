@@ -92,6 +92,11 @@ describe("PositionsPanel (#390)", () => {
     const basis = screen.getByLabelText("Cost basis of ACME (total, optional)");
     expect(basis).toHaveValue("");
     expect(basis).toHaveAttribute("placeholder", "Basis (now 1000)");
+    // What an empty basis means is visible help text under the inputs (#1114).
+    expect(basis).toHaveAccessibleDescription(
+      "The total cost basis of the shares after this count. Left empty, a re-count of the same number of shares keeps the basis, a new count makes it unknown, and 0 shares have none.",
+    );
+    expect(screen.getByText(/^The total cost basis of the shares after this count\./)).toBeVisible();
     const input = screen.getByLabelText("Quantity of ACME");
     await user.clear(input);
     await user.type(input, "0");
@@ -317,6 +322,49 @@ describe("PositionsPanel (#390)", () => {
       );
     });
 
+    it("asks which lot when two captured lots could be the purchase", async () => {
+      mockApi({
+        ...CLOCK,
+        "GET /accounts/{account_id}/positions": ok([tracked]),
+        "GET /positions/{position_id}/lots": ok(
+          page([lot(), lot({ id: "lot-2", plan: "Plan B" })]),
+        ),
+        "POST /positions/{position_id}/events": ok({}),
+      });
+      const { user } = renderWithProviders(
+        <PositionsPanel accountId="acct-1" />,
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "Record buy of ACME" }),
+      );
+      const picker = await screen.findByLabelText("This purchase is lot…");
+      expect(picker).toHaveValue("choose");
+      expect(screen.getByRole("option", { name: "Choose…" })).toBeDisabled();
+      await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
+      await user.type(screen.getByLabelText("Price per share of ACME"), "25");
+      const record = screen.getByRole("button", { name: "Record buy" });
+      expect(record).toBeDisabled(); // nothing chosen: neither a link nor a new lot
+      await user.selectOptions(picker, "lot-2");
+      expect(record).toBeEnabled();
+      await user.click(record);
+      await waitFor(() =>
+        expect(apiMock.POST).toHaveBeenCalledWith(
+          "/positions/{position_id}/events",
+          {
+            params: { path: { position_id: "pos-1" } },
+            body: {
+              kind: "buy",
+              occurred_on: LEDGER_DAY,
+              quantity: "4",
+              price: "25",
+              funded_from: "none",
+              link_lot: "lot-2",
+            },
+          },
+        ),
+      );
+    });
+
     it("names a sale before the capture that took shares from no lot", async () => {
       mockApi({
         ...CLOCK,
@@ -342,7 +390,7 @@ describe("PositionsPanel (#390)", () => {
       );
     });
 
-    it("opens a new lot beside it only as a different purchase, and shows a refusal", async () => {
+    it("opens a new lot beside it when that is chosen, and shows a refusal", async () => {
       mockApi({
         ...CLOCK,
         "GET /accounts/{account_id}/positions": ok([tracked]),
@@ -365,10 +413,7 @@ describe("PositionsPanel (#390)", () => {
       );
       await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
       await user.type(screen.getByLabelText("Price per share of ACME"), "25");
-      const record = screen.getByRole("button", { name: "Record buy" });
-      expect(record).toBeDisabled(); // a new lot beside the captured one must be meant
-      await user.click(screen.getByLabelText(/It is a different purchase/));
-      await user.click(record);
+      await user.click(screen.getByRole("button", { name: "Record buy" }));
       await waitFor(() =>
         expect(apiMock.POST).toHaveBeenCalledWith(
           "/positions/{position_id}/events",
@@ -380,7 +425,6 @@ describe("PositionsPanel (#390)", () => {
               quantity: "4",
               price: "25",
               funded_from: "none",
-              force_new_lot: true,
             },
           },
         ),

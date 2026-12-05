@@ -55,6 +55,8 @@ class Provider:
         self.fail_for: set[str] = set()
         self.prompts: list[str] = []
         self.failed = 0
+        # Called with the payee while a request is on the wire (#872, #935).
+        self.during: Callable[[str], None] | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         prompt = json.loads(request.content)["messages"][0]["content"]
@@ -63,6 +65,8 @@ class Provider:
             self.failed += 1
             return httpx.Response(500 if self.status == 200 else self.status)
         self.prompts.append(prompt)
+        if self.during is not None:
+            self.during(payee)
         reply = self.reply(payee) if callable(self.reply) else self.reply
         if request.url.host == "api.anthropic.com":
             return httpx.Response(200, json={"content": [{"text": reply}]})
@@ -310,6 +314,9 @@ class TestDailyLimit:
             holder.rollback()
             holder.close()
         assert (busy["ai"], busy["deferred"], busy["unresolved"]) == (0, 1, 0)
+        # #935: its lock is tried before the provider is asked, so nothing
+        # was sent about it either.
+        assert provider.prompts == []
         assert _asks(migrated_engine) == []
         assert client.get("/categorize/status").json()["asked_today"] == 0
         assert _category(client, row) == UNCATEGORIZED
@@ -621,7 +628,7 @@ class TestAskMemory:
         }
         assert len(provider.prompts) == 1
 
-    def test_the_pass_writes_one_audit_row_for_its_asks(
+    def test_each_ask_has_its_own_audit_row(
         self,
         book: dict[str, str],
         client: TestClient,
@@ -629,25 +636,41 @@ class TestAskMemory:
         monkeypatch: pytest.MonkeyPatch,
         migrated_engine: Engine,
     ) -> None:
+        """An ask commits as it is made (#872), so its audit row goes with it
+        in the same transaction: the record and who asked never part."""
         _ai(monkeypatch, limit=2)
         provider.reply = lambda payee: _reply(GROCERIES, 0.9 if payee.endswith("2") else 0.2)
-        for n in range(3):
-            _row(client, f"Example Shop {n}")
+        ids = [_row(client, f"Example Shop {n}") for n in range(3)]
         _run(client)
         # Newest first: Shop 2 (applied) and Shop 1 (below the floor) were asked.
-        (row,) = _audits(migrated_engine, "categorize.ask")
-        assert row["after"] == {
-            "trigger": "auto",
-            "provider": "openai",
-            "model": MODEL,
-            "asked": 2,
-            "outcomes": {"applied": 1, "below_confidence": 1},
-            "deferred": 1,
-            "daily_limit": 2,
-        }
+        rows = _audits(migrated_engine, "categorize.ask")
+        assert [(row["entity_id"], row["after"]) for row in rows] == [
+            (
+                ids[2],
+                {
+                    "trigger": "auto",
+                    "provider": "openai",
+                    "model": MODEL,
+                    "outcome": "applied",
+                    "suggested_category": GROCERIES,
+                    "confidence": 0.9,
+                },
+            ),
+            (
+                ids[1],
+                {
+                    "trigger": "auto",
+                    "provider": "openai",
+                    "model": MODEL,
+                    "outcome": "below_confidence",
+                    "suggested_category": GROCERIES,
+                    "confidence": 0.2,
+                },
+            ),
+        ]
         # A pass that asks nothing writes none.
         _run(client)
-        assert len(_audits(migrated_engine, "categorize.ask")) == 1
+        assert len(_audits(migrated_engine, "categorize.ask")) == 2
 
     def test_the_record_holds_no_payee_description_or_amount(self, migrated_engine: Engine) -> None:
         with migrated_engine.connect() as conn:
@@ -670,6 +693,8 @@ class TestAskMemory:
             "outcome",
             "suggested_path",
             "confidence",
+            "counted",
+            "dry_run",
         }
 
     def test_a_provider_without_a_model_sends_nothing(
@@ -684,6 +709,247 @@ class TestAskMemory:
         _row(client, "Example Shop")
         assert _run(client)["unresolved"] == 1
         assert provider.prompts == [] and _asks(migrated_engine) == []
+
+
+# --------------------------------------------------------------------------
+# No transaction open while the provider answers (#872, #935)
+# --------------------------------------------------------------------------
+
+
+def _barrier_lag(engine: Engine) -> timedelta:
+    """How far the MCP events barrier trails ``now()`` as another session
+    sees it: zero when no other client transaction is open (#872)."""
+    from purser import event_subscriptions
+
+    with Session(engine) as other:
+        return event_subscriptions.db_now(other) - event_subscriptions.barrier(other)
+
+
+def _set_category(engine: Engine, tx_id: str, old: str, new: str) -> None:
+    """Another writer recategorizes a pending row and commits."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE postings SET account_id = CAST(:new AS uuid)"
+                " WHERE transaction_id = CAST(:tx AS uuid) AND account_id = CAST(:old AS uuid)"
+            ),
+            {"tx": tx_id, "old": old, "new": new},
+        )
+
+
+class TestNoTransactionWhileAsking:
+    def test_an_ask_holds_no_transaction_open_during_a_provider_request(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        """#872.1: events/poll and webhook deliveries serve nothing newer
+        than the oldest open transaction. An ask of many rows must not hold
+        one open while it waits on the provider."""
+        _ai(monkeypatch)
+        ids = [_row(client, f"Example Shop {n}") for n in range(3)]
+        lags: list[timedelta] = []
+        provider.during = lambda _payee: lags.append(_barrier_lag(migrated_engine))
+        out = _ask(client, ids)
+        assert out["counts"]["changed"] == 3
+        assert lags == [timedelta(0)] * 3
+        assert [a["outcome"] for a in _asks(migrated_engine)] == ["applied"] * 3
+
+    def test_the_automatic_pass_holds_no_transaction_open_during_a_provider_request(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch)
+        for _ in range(2):
+            _row(client, "Example Diner", category=DINING, status="posted")
+        for n in range(3):
+            _row(client, f"Example Shop {n}")
+        # Created last, so newest first it comes first: payee memory places
+        # it, a write, before the model is asked about the rest.
+        remembered = _row(client, "Example Diner")
+        lags: list[timedelta] = []
+        provider.during = lambda _payee: lags.append(_barrier_lag(migrated_engine))
+        stats = _run(client)
+        assert (stats["deterministic"], stats["ai"]) == (1, 3)
+        assert lags == [timedelta(0)] * 3
+        assert _category(client, remembered) == DINING
+
+    def test_the_pass_does_not_overwrite_a_category_set_while_it_asked_about_another_row(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        """Review of #1060: the pass commits around each request, so a row
+        it reaches later may have been categorized by a person meanwhile.
+        Neither a rule nor payee memory may write over that category."""
+        _ai(monkeypatch)
+        # Older rows the rule and payee memory would place; the pass reaches
+        # them after it has asked the model about the newer row.
+        ruled = _row(client, "Example Grocer", on=today() - timedelta(days=3))
+        for _ in range(2):
+            _row(client, "Example Diner", category=DINING, status="posted")
+        remembered = _row(client, "Example Diner", on=today() - timedelta(days=3))
+        rule = client.post(
+            "/rules",
+            json={
+                "type": "categorize",
+                "match_field": "payee",
+                "match_mode": "contains",
+                "match_text": "example grocer",
+                "category_id": book[GROCERIES],
+                "activate": True,
+            },
+        )
+        assert rule.status_code == 201, rule.text
+        _row(client, "Example Shop")
+
+        def person_categorizes(_payee: str) -> None:
+            # Each to a category its tier would not have chosen.
+            _set_category(migrated_engine, ruled, book[UNCATEGORIZED], book[DINING])
+            _set_category(migrated_engine, remembered, book[UNCATEGORIZED], book[GROCERIES])
+
+        provider.during = person_categorizes
+        stats = _run(client)
+        assert len(provider.prompts) == 1
+        assert (stats["rule"], stats["deterministic"]) == (0, 0)
+        assert _category(client, ruled) == DINING
+        assert _category(client, remembered) == GROCERIES
+
+    def test_a_pass_that_fails_part_way_keeps_its_asks_counted(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+        db_session: Session,
+    ) -> None:
+        """#872.2: an error after some answers no longer rolls their records
+        back, so the day's count is true and the answered rows are not paid
+        for again."""
+        _ai(monkeypatch, limit=5)
+        for n in range(4):
+            _row(client, f"Example Shop {n}")
+        real_judge = categorize._judge
+        judged: list[int] = []
+
+        def judge_then_fail(*args: Any, **kwargs: Any) -> Any:
+            judged.append(1)
+            if len(judged) == 3:
+                raise RuntimeError("synthetic failure after two answers")
+            return real_judge(*args, **kwargs)
+
+        monkeypatch.setattr(categorize, "_judge", judge_then_fail)
+        with pytest.raises(RuntimeError):
+            categorize.run(db_session, token=None)
+        db_session.rollback()
+        assert len(provider.prompts) == 3
+        assert [(a["trigger"], a["outcome"]) for a in _asks(migrated_engine)] == [
+            ("auto", "applied"),
+            ("auto", "applied"),
+        ]
+        status = client.get("/categorize/status").json()
+        assert (status["asked_today"], status["remaining_today"]) == (2, 3)
+        assert [row["after"]["outcome"] for row in _audits(migrated_engine, "categorize.ask")] == [
+            "applied",
+            "applied",
+        ]
+
+        monkeypatch.setattr(categorize, "_judge", real_judge)
+        stats = _run(client)
+        # The two answered rows are not asked again; the other two are.
+        assert (stats["ai"], stats["deferred"]) == (2, 0)
+        assert len(provider.prompts) == 5
+        assert client.get("/categorize/status").json()["asked_today"] == 4
+
+    def test_a_row_that_becomes_busy_while_the_provider_answers_is_counted(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        """#935: every request that is made counts against the day. A row
+        another writer took while the request was on the wire keeps its
+        state; the answer is recorded as refused and is not asked again."""
+        from purser import db
+        from purser.models import Transaction
+
+        _ai(monkeypatch, limit=5)
+        row = _row(client, "Example Shop")
+        holder = db.get_sessionmaker()()
+
+        def take(_payee: str) -> None:
+            held = holder.get(Transaction, uuid.UUID(row))
+            assert held is not None
+            ledger.lock_rows(holder, [held])
+
+        provider.during = take
+        try:
+            stats = _run(client)
+        finally:
+            holder.rollback()
+            holder.close()
+        assert (stats["ai"], stats["unresolved"], stats["deferred"]) == (0, 1, 0)
+        assert [a["outcome"] for a in _asks(migrated_engine)] == ["refused"]
+        assert client.get("/categorize/status").json()["asked_today"] == 1
+        assert _category(client, row) == UNCATEGORIZED
+        provider.during = None
+        assert _run(client)["unresolved"] == 1
+        assert len(provider.prompts) == 1
+
+    def test_the_pass_does_not_overwrite_a_row_changed_while_the_provider_answers(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch)
+        row = _row(client, "Example Shop")
+        provider.during = lambda _payee: _set_category(
+            migrated_engine, row, book[UNCATEGORIZED], book[DINING]
+        )
+        stats = _run(client)
+        assert (stats["ai"], stats["unresolved"]) == (0, 1)
+        assert _category(client, row) == DINING
+        assert [a["outcome"] for a in _asks(migrated_engine)] == ["refused"]
+        assert _audits(migrated_engine, "transaction.categorize") == []
+
+    def test_an_ask_does_not_overwrite_a_row_changed_while_the_provider_answers(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch)
+        changed = _row(client, "Example Shop")
+        steady = _row(client, "Example Market")
+        provider.during = lambda payee: (
+            _set_category(migrated_engine, changed, book[UNCATEGORIZED], book[DINING])
+            if payee == "Example Shop"
+            else None
+        )
+        out = _ask(client, [changed, steady])
+        assert [r["outcome"] for r in out["results"]] == ["refused", "changed"]
+        assert "changed while" in out["results"][0]["reason"]
+        assert _category(client, changed) == DINING
+        assert _category(client, steady) == GROCERIES
+        assert [a["outcome"] for a in _asks(migrated_engine)] == ["refused", "applied"]
 
 
 # --------------------------------------------------------------------------
@@ -776,13 +1042,14 @@ class TestAskOnRequest:
             "requested": True,
         }
         (call,) = _audits(migrated_engine, "categorize.ask")
+        assert call["entity_id"] == tx_id
         assert call["after"] == {
             "trigger": "request",
             "provider": "openai",
             "model": MODEL,
-            "asked": 1,
-            "outcomes": {"changed": 1},
-            "transaction_ids": [tx_id],
+            "outcome": "applied",
+            "suggested_category": GROCERIES,
+            "confidence": 0.9,
         }
         (ask,) = _asks(migrated_engine)
         assert (ask["transaction_id"], ask["trigger"], ask["outcome"]) == (
@@ -977,7 +1244,7 @@ class TestAskOnRequest:
         assert _category(client, tx_id) == DINING
         assert [a["outcome"] for a in _asks(migrated_engine)] == ["refused"]
 
-    def test_dry_run_asks_and_writes_nothing(
+    def test_dry_run_changes_nothing_and_records_what_was_sent(
         self,
         book: dict[str, str],
         client: TestClient,
@@ -1007,16 +1274,23 @@ class TestAskOnRequest:
             },
         ]
         assert len(provider.prompts) == 2
-        # Nothing was written: no category, no correction pair, no ask record,
-        # no audit row for a change.
+        # No category changed: no correction pair, no audit row for a change.
         assert _category(client, pending) == UNCATEGORIZED
         assert _category(client, posted) == DINING
-        assert _asks(migrated_engine) == []
         assert _audits(migrated_engine, "transaction.categorize") == []
-        assert _audits(migrated_engine, "categorize.ask") == []
         with migrated_engine.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM transactions")).scalar_one() == 2
-        # So the automatic pass still treats the row as never asked.
+        # What was sent is on record, marked a dry run (#876); a person in
+        # the web app is not counted.
+        assert _counted_asks(migrated_engine) == [
+            (pending, "request", False, True),
+            (posted, "request", False, True),
+        ]
+        assert [row["entity_id"] for row in _audits(migrated_engine, "categorize.ask")] == [
+            pending,
+            posted,
+        ]
+        # The automatic pass still treats the row as never asked.
         assert client.get("/categorize/status").json()["waiting"] == 1
 
     def test_it_is_not_held_to_the_daily_limit_and_does_not_spend_it(
@@ -1114,9 +1388,9 @@ class TestAskOnRequest:
         # The service holds the same bound for every caller.
         with purser.db.get_sessionmaker()() as session:
             with pytest.raises(ledger.LedgerError, match="at most 100"):
-                categorize.ask(session, transaction_ids=unknown, token=None)
+                categorize.ask(session, transaction_ids=unknown, token=None, limited=False)
             with pytest.raises(ledger.LedgerError, match="at least one"):
-                categorize.ask(session, transaction_ids=[], token=None)
+                categorize.ask(session, transaction_ids=[], token=None, limited=False)
         assert provider.prompts == []
 
     def test_a_repeated_id_is_asked_once(
@@ -1433,6 +1707,247 @@ class TestSkippedRows:
 
 
 # --------------------------------------------------------------------------
+# Asks by an API token count toward the daily limit (#876)
+# --------------------------------------------------------------------------
+
+
+def _token(client: TestClient, name: str = "agent") -> dict[str, str]:
+    """A read+write API token's Authorization header."""
+    resp = client.post("/tokens", json={"name": name, "scopes": ["read", "write"]})
+    assert resp.status_code in (200, 201), resp.text
+    return {"Authorization": f"Bearer {resp.json()['token']}"}
+
+
+def _token_ask(
+    client: TestClient, auth: dict[str, str], ids: list[str], **body: Any
+) -> httpx.Response:
+    return client.post("/categorize/ask", json={"transaction_ids": ids, **body}, headers=auth)
+
+
+def _counted_asks(engine: Engine) -> list[tuple[str, str, bool, bool]]:
+    """(transaction, trigger, counted, dry_run) of every ask, oldest first."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT transaction_id::text, trigger, counted, dry_run FROM ai_category_asks"
+                " ORDER BY asked_at, id"
+            )
+        ).all()
+    return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+
+class TestAskByToken:
+    def test_a_token_is_cut_short_then_refused_at_the_limit_and_a_person_is_not(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch, limit=2)
+        auth = _token(client)
+        ids = [_row(client, f"Example Shop {n}") for n in range(4)]
+
+        resp = _token_ask(client, auth, ids[:3])
+        assert resp.status_code == 200, resp.text
+        out = resp.json()
+        assert out["asked"] == 2 and len(provider.prompts) == 2
+        assert [r["outcome"] for r in out["results"]] == ["changed", "changed", "not_asked"]
+        assert "limit" in out["results"][2]["reason"]
+        limit = out["limit"]
+        assert (limit["daily_limit"], limit["remaining_today"], limit["left_out"]) == (2, 0, 1)
+        tomorrow = (today() + timedelta(days=1)).isoformat()
+        assert limit["resets_at"].startswith(tomorrow + "T00:00:00")
+        assert _category(client, ids[2]) == UNCATEGORIZED
+
+        # At the limit the next ask by a token is refused, and nothing is
+        # sent: 429, retry when the day's count starts again.
+        refused = _token_ask(client, auth, [ids[3]])
+        assert refused.status_code == 429
+        detail = refused.json()["detail"]
+        assert "limit of 2" in detail and "none of these 1" in detail.lower()
+        assert tomorrow in detail
+        retry_after = int(refused.headers["Retry-After"])
+        assert 0 < retry_after <= 24 * 60 * 60
+        assert len(provider.prompts) == 2
+
+        # The person signed in to the web app is not limited, and not counted.
+        mine = _ask(client, [ids[3]])
+        assert mine["counts"]["changed"] == 1 and "limit" not in mine
+        status = client.get("/categorize/status").json()
+        assert (status["asked_today"], status["remaining_today"]) == (2, 0)
+        assert [(t, c) for _, t, c, _ in _counted_asks(migrated_engine)] == [
+            ("request", True),
+            ("request", True),
+            ("request", False),
+        ]
+
+    def test_a_limit_of_zero_sends_nothing_for_a_token(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _ai(monkeypatch, limit=0)
+        auth = _token(client)
+        tx_id = _row(client, "Example Shop")
+        for dry_run in (False, True):
+            refused = _token_ask(client, auth, [tx_id], dry_run=dry_run)
+            assert refused.status_code == 422
+            assert "ai_daily_limit is 0" in refused.json()["detail"]
+        assert provider.prompts == []
+        # The web app's ask still works.
+        assert _ask(client, [tx_id])["counts"]["changed"] == 1
+
+    def test_a_token_ask_spends_the_automatic_pass_budget(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _ai(monkeypatch, limit=3)
+        auth = _token(client)
+        ids = [_row(client, f"Example Shop {n}") for n in range(5)]
+        assert _token_ask(client, auth, ids[:2]).status_code == 200
+        stats = _run(client)
+        # Two rows were categorized on request; one of the three left fits.
+        assert (stats["ai"], stats["deferred"]) == (1, 2)
+        assert len(provider.prompts) == 3
+
+    def test_a_dry_run_is_counted_and_recorded(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch, limit=5)
+        auth = _token(client)
+        pending = _row(client, "Example Market")
+        posted = _row(client, "Example Grocer", category=DINING, status="posted")
+        resp = _token_ask(client, auth, [pending, posted], dry_run=True)
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["dry_run"], resp.json()["asked"]) == (True, 2)
+        # Nothing changed.
+        assert _category(client, pending) == UNCATEGORIZED
+        assert _category(client, posted) == DINING
+        assert _audits(migrated_engine, "transaction.categorize") == []
+        # Each transaction sent is on record, marked a dry run, and counted.
+        assert _counted_asks(migrated_engine) == [
+            (pending, "request", True, True),
+            (posted, "request", True, True),
+        ]
+        rows = _audits(migrated_engine, "categorize.ask")
+        assert [row["entity_id"] for row in rows] == [pending, posted]
+        assert all(row["after"]["dry_run"] is True for row in rows)
+        assert rows[0]["after"]["outcome"] == "applied"
+        status = client.get("/categorize/status").json()
+        assert (status["asked_today"], status["remaining_today"]) == (2, 3)
+        # A dry run's answer is not one the automatic pass remembers: the row
+        # is still waiting, and the pass sends it.
+        assert (status["waiting"], status["unplaced"]) == (1, 0)
+        assert _run(client)["ai"] == 1
+        assert _category(client, pending) == GROCERIES
+
+    def test_a_persons_dry_run_is_recorded_and_not_counted(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        _ai(monkeypatch, limit=0)
+        tx_id = _row(client, "Example Market")
+        assert _ask(client, [tx_id], dry_run=True)["asked"] == 1
+        assert _counted_asks(migrated_engine) == [(tx_id, "request", False, True)]
+        (row,) = _audits(migrated_engine, "categorize.ask")
+        assert (row["entity_id"], row["after"]["dry_run"]) == (tx_id, True)
+        assert client.get("/categorize/status").json()["asked_today"] == 0
+
+    def test_asks_and_the_pass_running_at_once_all_proceed(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        """An ask by a token takes no lock (#876): a second ask and the
+        automatic pass that start while it is sending both proceed, each
+        reading the day's count before each request. The total stays within
+        the limit plus what was in flight when it was reached."""
+        _ai(monkeypatch, limit=3)
+        auth = _token(client)
+        first = [_row(client, f"Example First {n}") for n in range(2)]
+        second = [_row(client, f"Example Second {n}") for n in range(2)]
+        started: list[str] = []
+        overlapping: list[Any] = []
+
+        def overlap(payee: str) -> None:
+            if started:
+                return
+            started.append(payee)
+            # While "Example First 0" is on the wire, not yet counted.
+            overlapping.append(_token_ask(client, auth, second))
+            overlapping.append(_run(client))
+
+        provider.during = overlap
+        resp = _token_ask(client, auth, first)
+        provider.during = None
+        assert resp.status_code == 200, resp.text
+        other, pass_stats = overlapping
+        assert other.status_code == 200, other.text
+        assert other.json()["asked"] == 2
+        # The pass was not held back by the ask: it sent the one request the
+        # day had left, and the in-flight row waits for a later day.
+        assert (pass_stats["ai"], pass_stats["deferred"]) == (1, 1)
+        assert provider.payees == [
+            "Example First 0",
+            "Example Second 0",
+            "Example Second 1",
+            "Example First 1",
+        ]
+        # The first ask's request in flight was answered and counted; after
+        # it the limit stood reached, so its last row was not sent.
+        out = resp.json()
+        assert [r["outcome"] for r in out["results"]] == ["changed", "not_asked"]
+        assert out["limit"]["left_out"] == 1
+        status = client.get("/categorize/status").json()
+        assert (status["asked_today"], status["remaining_today"]) == (4, 0)
+
+    def test_parallel_token_asks_stay_within_the_limit_plus_in_flight(
+        self,
+        book: dict[str, str],
+        client: TestClient,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+        migrated_engine: Engine,
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _ai(monkeypatch, limit=3)
+        auth = _token(client)
+        batches = [[_row(client, f"Example Shop {b}-{n}") for n in range(3)] for b in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            answers = list(pool.map(lambda ids: _token_ask(client, auth, ids), batches))
+        # None is refused for another sender; one that starts after the limit
+        # is reached is refused for the limit.
+        assert {resp.status_code for resp in answers} <= {200, 429}
+        # Each sender can pass the limit by at most its one request in flight.
+        assert 3 <= len(provider.prompts) <= 3 + len(batches) - 1
+        status = client.get("/categorize/status").json()
+        assert status["asked_today"] == len(provider.prompts)
+        assert sum(r.json()["asked"] for r in answers if r.status_code == 200) == len(
+            provider.prompts
+        )
+
+
+# --------------------------------------------------------------------------
 # MCP: recategorize_with_ai is the same service function
 # --------------------------------------------------------------------------
 
@@ -1476,13 +1991,18 @@ class TestMcpTool:
         # The same payload and answer as the route.
         route = _ask(admin_client, [by_route])
         tool_row, route_row = applied["results"][0], route["results"][0]
-        assert set(applied) == set(route) | {"provider_error"}
+        # The tool's answer also says where the day's count stands (#876).
+        assert set(applied) == set(route) | {"provider_error", "limit"}
         assert {k: v for k, v in tool_row.items() if k not in ("transaction_id", "current_id")} == {
             k: v for k, v in route_row.items() if k not in ("transaction_id", "current_id")
         }
-        # Only the dry run left no record; both real calls are audited.
-        assert [a["transaction_id"] for a in _asks(migrated_engine)] == [by_tool, by_route]
-        assert [a["trigger"] for a in _asks(migrated_engine)] == ["request", "request"]
+        # Every call is on record, the dry run marked; the tool's are counted.
+        assert _counted_asks(migrated_engine) == [
+            (by_tool, "request", True, True),
+            (by_tool, "request", True, False),
+            (by_route, "request", False, False),
+        ]
+        assert applied["limit"]["remaining_today"] == 198
         (row, _) = _audits(migrated_engine, "transaction.categorize")
         assert row["after"]["requested"] is True
 
@@ -1495,6 +2015,30 @@ class TestMcpTool:
         )
         assert "error" in denied and "scope" in denied["error"]
         assert len(provider.prompts) == sent
+
+    def test_the_tool_is_held_to_the_daily_limit(
+        self,
+        book: dict[str, str],
+        admin_client: TestClient,
+        live_server: LiveServer,
+        provider: Provider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Every MCP call is made with an API token, so it counts (#876)."""
+        _ai(monkeypatch, limit=0)
+        token = admin_client.post(
+            "/tokens", json={"name": "agent", "scopes": ["read", "write"]}
+        ).json()["token"]
+        tx_id = _row(admin_client, "Example Market")
+        (refused,) = _mcp_call(
+            live_server.url,
+            token,
+            [("recategorize_with_ai", {"transaction_ids": [tx_id], "dry_run": True})],
+        )
+        assert "ai_daily_limit is 0" in refused["error"]
+        assert provider.prompts == []
+        # The person in the web app still can.
+        assert _ask(admin_client, [tx_id])["counts"]["changed"] == 1
 
     def test_the_tool_refuses_without_a_provider(
         self,

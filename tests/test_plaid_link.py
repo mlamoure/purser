@@ -1,10 +1,11 @@
-"""Plaid keys, Hosted Link sessions, repair, removal and token rotation
-(#688 slice 1b), through the REST API an administrator's browser uses.
+"""Plaid keys, Hosted Link sessions, repair and removal (#688 slice 1b),
+through the REST API.
 
 No test reaches Plaid: ``tests/plaid_fake.py`` answers every call. Covered:
-the keys are write-only and need a browser sign-in; the link state machine
-(confirm first, waiting, linked, exited, expired, failed exchange, the same
-login twice); a repair never exchanges; removal; token rotation; and no key,
+the keys are write-only and take admin scope, a sign-in or a token, while
+every link route needs a browser sign-in (decision 206); the link state
+machine (confirm first, waiting, linked, exited, expired, failed exchange,
+the same login twice); a repair never exchanges; removal; and no key,
 token or hosted URL in any log line, audit row, event or response that is
 not the one place it belongs."""
 
@@ -49,7 +50,6 @@ def plaid(
     admin_client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> fake.FakePlaid:
     fake.clear_plaid(db_session)
-    monkeypatch.setattr(plaid_link, "MIN_POLL_SECONDS", 0.0)
     # Item ids are unique for good (plaid_items keeps removed links), and the
     # connections earlier tests made survive reset_db: one id per test.
     return fake.FakePlaid().standard(item_id=f"item-{uuid.uuid4().hex[:12]}").install(monkeypatch)
@@ -137,24 +137,71 @@ class TestKeys:
         ).one()
         assert raw.value is None and fake.SECRET.encode() not in bytes(raw.value_enc)
 
-    def test_an_api_token_cannot_touch_the_keys_or_links(
+    def test_an_admin_token_sets_tests_and_removes_the_keys_but_never_links(
         self, keyed: TestClient, plaid: fake.FakePlaid
     ) -> None:
+        """Decision 206: the keys take admin scope, so an administrator may
+        script them with an admin API token; every link route stays an
+        administrator's own browser sign-in."""
+        from tests.test_identity import _second_client
+
         headers = admin_token_headers(keyed)
-        assert keyed.get("/plaid", headers=headers).status_code == 200  # admin read
-        for method, path, body in (
-            ("PUT", "/plaid/keys", KEYS_BODY),
-            ("DELETE", "/plaid/keys", None),
-            ("POST", "/plaid/keys/test", None),
-            ("POST", "/plaid/links", {"purpose": "new", "confirm": True}),
-        ):
-            resp = keyed.request(method, path, json=body, headers=headers)
-            assert resp.status_code == 403, (path, resp.text)
+        with _second_client(keyed) as script:  # the token alone, no session cookie
+            assert script.get("/plaid", headers=headers).status_code == 200  # admin read
+            assert script.delete("/plaid/keys", headers=headers).status_code == 200
+            assert keyed.get("/plaid").json()["configured"] is False
+            resp = script.put("/plaid/keys", json=KEYS_BODY, headers=headers)
+            assert resp.status_code == 200, resp.text
+            assert fake.SECRET not in resp.text and fake.CLIENT_ID not in resp.text
+            calls = len(plaid.calls)
+            tested = script.post("/plaid/keys/test", headers=headers)
+            assert tested.json() == {"ok": True, "environment": "sandbox", "error_code": None}
+            assert len(plaid.calls) == calls + 1
+            assert plaid.hosts[-1] == "https://sandbox.plaid.com"
+            # Every link route refuses the token: starting, reading and polling a
+            # session, and removing a link.
+            connection_id = link_one(keyed)
+            session_id = start(keyed)["id"]
+            for method, path, body in (
+                ("POST", "/plaid/links", {"purpose": "new", "confirm": True}),
+                ("GET", f"/plaid/links/{session_id}", None),
+                ("POST", f"/plaid/links/{session_id}/poll", None),
+                ("POST", f"/plaid/connections/{connection_id}/remove", {"confirm": True}),
+            ):
+                resp = script.request(method, path, json=body, headers=headers)
+                assert resp.status_code == 403, (path, resp.text)
+                assert URL not in resp.text
         # Nor through /config, which an admin token may write.
         assert keyed.delete("/config/plaid_secret", headers=headers).status_code == 404
         resp = keyed.put("/config", json={"plaid_secret": "x"}, headers=headers)
         assert resp.status_code == 422
-        assert plaid.count("/link/token/create") == 0
+        assert plaid.count("/link/token/create") == 2  # the session's two; none for the token
+
+    def test_only_admin_scope_touches_the_keys(
+        self, keyed: TestClient, plaid: fake.FakePlaid
+    ) -> None:
+        """Read and write tokens and a member's session are refused on every
+        key route, and nothing reaches Plaid."""
+        from tests.test_identity import MEMBER, _second_client
+
+        minted = keyed.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]})
+        agent = {"Authorization": f"Bearer {minted.json()['token']}"}
+        reader = keyed.post("/tokens", json={"name": "reader", "scopes": ["read"]})
+        read_only = {"Authorization": f"Bearer {reader.json()['token']}"}
+        assert keyed.post("/users", json=MEMBER).status_code == 201
+        calls = len(plaid.calls)
+        with _second_client(keyed) as member, _second_client(keyed) as script:
+            assert member.post("/auth/login", json=MEMBER).status_code == 200
+            for client, headers in ((script, agent), (script, read_only), (member, {})):
+                for method, path, body in (
+                    ("PUT", "/plaid/keys", KEYS_BODY),
+                    ("DELETE", "/plaid/keys", None),
+                    ("POST", "/plaid/keys/test", None),
+                ):
+                    resp = client.request(method, path, json=body, headers=headers)
+                    assert resp.status_code == 403, (path, resp.text)
+        assert len(plaid.calls) == calls
+        assert keyed.get("/plaid").json()["configured"] is True
 
     def test_reader_and_writer_tokens_cannot_read_plaid_status(self, keyed: TestClient) -> None:
         minted = keyed.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]})
@@ -442,14 +489,6 @@ class TestRemoveAndRotate:
         assert resp.status_code == 422
         assert keyed.get("/plaid").json()["counts"]["active"] == 1
 
-    def test_rotate_token(self, keyed: TestClient, db_session: Session) -> None:
-        connection_id = link_one(keyed)
-        resp = keyed.post(f"/plaid/connections/{connection_id}/rotate-token")
-        assert resp.status_code == 200, resp.text
-        db_session.expire_all()
-        connection = db_session.get(Connection, connection_id)
-        assert crypto.decrypt(connection.credential_enc) == fake.ACCESS_TOKEN_MARK + "-rotated"
-
 
 def test_no_bearer_value_leaks_anywhere(
     keyed: TestClient,
@@ -463,7 +502,7 @@ def test_no_bearer_value_leaks_anywhere(
     audit row (the request-audit detail too), every event, every archived
     fetch (decrypted) and every response but the ones that hand a waiting
     session's URL to an administrator, across link, sync (an echoing error
-    included), repair, rotation, removal and the 409 and 422 refusals."""
+    included), repair, removal and the 409 and 422 refusals."""
     caplog.set_level(logging.DEBUG)
     capsys.readouterr()
     responses = []
@@ -476,6 +515,13 @@ def test_no_bearer_value_leaks_anywhere(
     responses.append(keyed.put("/plaid/keys", json={"client_id": fake.CLIENT_ID}))  # 422
     responses.append(keyed.post(f"/plaid/links/{started.json()['id']}/poll"))
     connection_id = responses[-1].json()["connection_id"]
+    # The keys by an admin API token (decision 206): set, test, a 422 that
+    # names a key, and a removal refused while a link exists.
+    token = admin_token_headers(keyed)
+    responses.append(keyed.put("/plaid/keys", json=KEYS_BODY, headers=token))
+    responses.append(keyed.post("/plaid/keys/test", headers=token))
+    responses.append(keyed.put("/plaid/keys", json={"client_id": fake.CLIENT_ID}, headers=token))
+    responses.append(keyed.delete("/plaid/keys", headers=token))  # 409
     responses.append(keyed.post(f"/connections/{connection_id}/sync"))
     # Investment transactions (#688 slice 2): history still arriving (its
     # error text echoes the access token), then every page of it.
@@ -498,7 +544,6 @@ def test_no_bearer_value_leaks_anywhere(
     hands_url.append(repair)
     responses.append(keyed.get(f"/plaid/links/{repair.json()['id']}"))
     hands_url.append(responses.pop())
-    responses.append(keyed.post(f"/plaid/connections/{connection_id}/rotate-token"))
     responses.append(
         keyed.post(f"/plaid/connections/{connection_id}/remove", json={"confirm": True})
     )
@@ -539,38 +584,6 @@ def test_no_bearer_value_leaks_anywhere(
         assert value not in logged, value
 
 
-def test_cli_rotates_every_link_and_prints_no_token(
-    keyed: TestClient,
-    plaid: fake.FakePlaid,
-    db_session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from typer.testing import CliRunner
-
-    import purser.cli
-    from purser.cli import app
-
-    # The command configures logging onto the runner's stdout, which closes
-    # when it returns: later tests in this process would log to a closed file.
-    monkeypatch.setattr(purser.cli, "configure_logging", lambda *_a, **_k: None)
-
-    connection_id = link_one(keyed)
-    result = CliRunner().invoke(app, ["admin", "rotate-plaid-tokens"])
-    assert result.exit_code == 0, result.output
-    assert f"rotated: {fake.INSTITUTION}" in result.output
-    for value in BEARERS:
-        assert value not in result.output
-    db_session.expire_all()
-    connection = db_session.get(Connection, connection_id)
-    assert crypto.decrypt(connection.credential_enc) == fake.ACCESS_TOKEN_MARK + "-rotated"
-    plaid.answer(
-        "/item/access_token/invalidate", fake.error_body("ITEM_ERROR", "ITEM_NOT_FOUND"), status=400
-    )
-    result = CliRunner().invoke(app, ["admin", "rotate-plaid-tokens"])
-    assert result.exit_code == 1
-    assert "not rotated" in result.output
-
-
 class TestReviewFixes:
     """The review of PR #882: one waiting link, the access token committed
     at once, a transient exchange failure retried, the duplicate check on
@@ -587,7 +600,7 @@ class TestReviewFixes:
         slow = plaid.routes["/link/token/create"]
 
         def slowly(body: dict) -> tuple[int, Any]:
-            time.sleep(0.5)  # the first request holds the lock across its Plaid call
+            time.sleep(0.5)  # both requests ask Plaid; the unique index keeps one
             return slow(body)
 
         plaid.routes["/link/token/create"] = slowly
@@ -617,7 +630,6 @@ class TestReviewFixes:
         for thread in threads:
             thread.join(timeout=30)
         assert sorted(outcomes) == ["conflict", "started"]
-        assert plaid.count("/link/token/create") == 1  # the second never asked Plaid
 
     def test_the_database_allows_one_waiting_new_link(
         self, keyed: TestClient, db_session: Session
@@ -646,7 +658,6 @@ class TestReviewFixes:
         start(keyed)
         again = keyed.post("/plaid/links", json={"purpose": "new", "confirm": True})
         assert again.status_code == 409
-        assert plaid.count("/link/token/create") == 1
 
     def test_get_is_read_only_and_poll_is_a_post(
         self, keyed: TestClient, plaid: fake.FakePlaid
@@ -697,51 +708,6 @@ class TestReviewFixes:
         again = keyed.post(f"/plaid/links/{started['id']}/poll").json()
         assert again["state"] == "failed"
         assert plaid.count("/item/public_token/exchange") == 1
-
-    def test_a_poll_that_stores_the_link_in_the_gap_is_never_overwritten(
-        self,
-        keyed: TestClient,
-        plaid: fake.FakePlaid,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """The write fails after the exchange and the rollback frees the row
-        while it still waits; another poll (the minute job, in its own
-        session) takes it in that gap and stores the link. The session stays
-        linked: no "remove Item" outcome or log line, one plaid_items row."""
-        from purser.db import get_sessionmaker
-
-        real_create = plaid_link._create_connection
-        real_not_stored = plaid_link._not_stored
-        calls = {"create": 0}
-
-        def flaky(*args: Any, **kwargs: Any) -> Any:
-            calls["create"] += 1
-            if calls["create"] == 1:
-                raise RuntimeError("a transient write failure")
-            return real_create(*args, **kwargs)
-
-        def racing(session: Session, link_session_id: uuid.UUID, *args: Any, **kwargs: Any) -> Any:
-            with get_sessionmaker()() as other:
-                plaid_link.advance(other, link_session_id, force=True)
-                other.commit()
-            return real_not_stored(session, link_session_id, *args, **kwargs)
-
-        monkeypatch.setattr(plaid_link, "_create_connection", flaky)
-        monkeypatch.setattr(plaid_link, "_not_stored", racing)
-        started = start(keyed)
-        capsys.readouterr()
-        ended = keyed.post(f"/plaid/links/{started['id']}/poll").json()
-        logged = capsys.readouterr().out
-        assert ended["state"] == "linked" and ended["connection_id"]
-        assert not (ended["outcome"] or "").startswith("not_stored")
-        assert "exchanged but not stored" not in logged and "remove this Item" not in logged
-        assert plaid.count("/item/public_token/exchange") == 2
-        with get_sessionmaker()() as fresh:
-            items = fresh.scalars(select(PlaidItem)).all()
-            assert [str(i.connection_id) for i in items] == [ended["connection_id"]]
-            row = fresh.get(PlaidLinkSession, uuid.UUID(started["id"]))
-            assert row is not None and row.state == "linked"
 
     def test_a_crashed_first_sync_keeps_the_link(
         self,
@@ -876,28 +842,3 @@ class TestReviewFixes:
         resp = keyed.put("/plaid/keys", json={"client_id": "cid-xyz", "secret": "sek-ECHO-123"})
         assert resp.status_code == 422
         assert "sek-ECHO-123" not in resp.text
-
-    def test_a_rotation_that_cannot_be_stored_says_which_item(
-        self,
-        keyed: TestClient,
-        plaid: fake.FakePlaid,
-        db_session: Session,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        connection_id = link_one(keyed)
-        item_id = db_session.get(PlaidItem, connection_id).item_id  # type: ignore[union-attr]
-        real_record = plaid_link.audit.record
-
-        def fail(*args: Any, **kwargs: Any) -> Any:
-            if kwargs.get("action") == "connection.rotate_token":
-                raise RuntimeError("the database went away")
-            return real_record(*args, **kwargs)
-
-        monkeypatch.setattr(plaid_link.audit, "record", fail)
-        capsys.readouterr()
-        resp = keyed.post(f"/plaid/connections/{connection_id}/rotate-token")
-        logged = capsys.readouterr().out
-        assert resp.status_code == 422 and item_id in resp.json()["detail"]
-        assert "plaid token rotated but not stored" in logged and item_id in logged
-        assert fake.ACCESS_TOKEN_MARK not in logged

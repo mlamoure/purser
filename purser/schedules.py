@@ -35,7 +35,7 @@ from typing import Any
 from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import audit, clock, crypto, events, occurrences, voids
+from purser import appsettings, audit, clock, crypto, events, occurrences, voids
 from purser import cycles as cycles_service
 from purser import ledger as ledger_service
 from purser import networth as networth_service
@@ -66,15 +66,15 @@ NEXT_DUE_LOOKAHEAD_DAYS = 366
 AMOUNT_TYPES = ("fixed", "estimated")
 ESTIMATE_BASES = tuple(b.value for b in core_forecasting.EstimateBasis)
 AUTOPOST_POLICIES = ("auto_post", "wait_for_match", "reminder_only")
-# The auto-confirm rule's date window can be no wider than the matcher's own
+# The amount match's date window can be no wider than the matcher's own
 # candidate window (decision 142).
-AUTO_CONFIRM_MAX_DAYS = core_matching.DATE_WINDOW_DAYS
-AUTO_CONFIRM_DEFAULT_DAYS = 3
+MATCH_DAYS_MAX = core_matching.DATE_WINDOW_DAYS
+MATCH_DAYS_DEFAULT = 3
 # The percentages the review card offers after a confirm, smallest first: the
 # smallest one the schedule's recent differences all fit inside.
-AUTO_CONFIRM_OFFER_STEPS = (Decimal(1), Decimal(2), Decimal(5), Decimal(10), Decimal(25))
-AUTO_CONFIRM_OFFER_HISTORY = 6
-AUTO_CONFIRM_OFFER_MIN_CONFIRMED = 2
+AMOUNT_MATCH_OFFER_STEPS = (Decimal(1), Decimal(2), Decimal(5), Decimal(10), Decimal(25))
+AMOUNT_MATCH_OFFER_HISTORY = 6
+AMOUNT_MATCH_OFFER_MIN_CONFIRMED = 2
 # How far a card statement's due date may sit from the payment instance it
 # addresses by card (#351): a statement names the cycle's due date, and the
 # instance's date is the rule's slot or the user's override.
@@ -102,6 +102,34 @@ def _validate_rule(rrule: str, dtstart: date_type) -> list[date_type]:
         )
     except (ValueError, KeyError) as exc:
         raise LedgerError(f"invalid RRULE: {exc}") from exc
+
+
+def _cadence_rule(
+    rrule: str | None,
+    *,
+    once: bool,
+    ends_on: date_type | None,
+    ends_on_set: bool,
+    dtstart: date_type,
+) -> str | None:
+    """The rule a request asks for (decision 211): ``once`` is the one-time
+    rule (one occurrence, on dtstart); ``ends_on`` sets the rule's UNTIL
+    (None removes it) and leaves the rest of the rule, EXDATE and RDATE
+    lines included, as written. None: the request leaves the rule alone."""
+    if once:
+        if rrule is not None:
+            raise LedgerError("send rrule or once=true, not both")
+        if ends_on is not None:
+            raise LedgerError("a one-time schedule has no ends_on")
+        return core_forecasting.ONCE_RRULE
+    if not ends_on_set or rrule is None:
+        return rrule
+    if ends_on is not None:
+        if core_forecasting.is_once(rrule):
+            raise LedgerError("a one-time schedule has no ends_on")
+        if ends_on < dtstart:
+            raise LedgerError(f"ends_on {ends_on} is before dtstart {dtstart}")
+    return core_forecasting.with_until(rrule, ends_on)
 
 
 def _validate_amount_fields(
@@ -255,11 +283,11 @@ def resolve_labels(
 
 
 @dataclass(frozen=True)
-class AutoConfirmFields:
-    mode: str = "ask"
+class AmountMatchFields:
+    mode: str = "exact"
     amount: Decimal | None = None
     percent: Decimal | None = None
-    days: int = AUTO_CONFIRM_DEFAULT_DAYS
+    days: int = MATCH_DAYS_DEFAULT
 
 
 def _decimal_places(value: Decimal) -> int:
@@ -267,36 +295,80 @@ def _decimal_places(value: Decimal) -> int:
     return -exponent if isinstance(exponent, int) and exponent < 0 else 0
 
 
-def _validate_auto_confirm(
+# The amount option each kind starts at (decision 197): a fixed amount
+# settles on its own only at that amount; an estimated one (and a card payment
+# sized from its statement) at any amount. One constant, so a change of the
+# estimated default is one line.
+DEFAULT_AMOUNT_MATCH = {"fixed": "exact", "estimated": "any"}
+
+
+def amount_kind(amount_type: str, payment_amount: str | None) -> str:
+    """``fixed`` or ``estimated`` for the amount option (decision 197): a card
+    payment sized from its statement is estimated, whatever its amount type;
+    a fixed payment mode pays the schedule's amount."""
+    if payment_amount is not None and payment_amount != core_cycles.PAYMENT_FIXED:
+        return "estimated"
+    return "fixed" if amount_type == "fixed" else "estimated"
+
+
+def default_amount_match(amount_type: str, payment_amount: str | None) -> str:
+    return DEFAULT_AMOUNT_MATCH[amount_kind(amount_type, payment_amount)]
+
+
+def fixed_amount(schedule: Schedule) -> Decimal | None:
+    """The schedule's declared amount when it has one a price can change:
+    a fixed amount that no statement cycle sizes."""
+    if (
+        schedule.amount_type != "fixed"
+        or schedule.payment_amount is not None
+        or schedule.amount is None
+    ):
+        return None
+    # Quantized as the column stores it, so an amount just set from a request
+    # ("-84.00") reads the same as a stored one ("-80.0000").
+    return Decimal(schedule.amount).quantize(Decimal("0.0001"))
+
+
+def posted_amount(schedule: Schedule, tx: Transaction) -> Decimal | None:
+    """One bank row's amount from the schedule's account: its leg there, or
+    for a transfer settled from the far side the negated counterparty leg
+    (as ``matched_actuals`` reads it)."""
+    real = [p for p in tx.postings if not p.account.is_virtual]
+    own = next((p for p in real if p.account_id == schedule.account_id), None)
+    if own is not None:
+        return Decimal(own.amount)
+    far = next((p for p in real if p.account_id == schedule.counterparty_account_id), None)
+    if far is not None:
+        return -Decimal(far.amount)
+    return Decimal(real[0].amount) if len(real) == 1 else None
+
+
+def _validate_amount_match(
     mode: str, amount: Decimal | None, percent: Decimal | None, days: int | None
-) -> AutoConfirmFields:
-    """The auto-confirm rule (decision 142): ``ask``, ``within`` with an
-    amount and/or a percent of the scheduled amount, or ``any``; dates within
-    0 to 5 days. A tolerance sent with ``ask`` or ``any`` is refused rather
-    than dropped, so a caller never believes it set one."""
-    if mode not in core_matching.AUTO_CONFIRM_MODES:
-        raise LedgerError("auto_confirm must be ask | within | any")
+) -> AmountMatchFields:
+    """The amount match (decisions 142 and 186): ``exact``, ``within`` with
+    an amount and/or a percent of the scheduled amount, or ``any``; dates
+    within 0 to 5 days. A tolerance sent with ``exact`` or ``any`` is
+    refused rather than dropped, so a caller never believes it set one."""
+    if mode not in core_matching.AMOUNT_MATCH_MODES:
+        raise LedgerError("amount_match must be exact | within | any")
     if days is None:
-        days = AUTO_CONFIRM_DEFAULT_DAYS
-    if not 0 <= days <= AUTO_CONFIRM_MAX_DAYS:
-        raise LedgerError(f"auto_confirm_days must be 0 to {AUTO_CONFIRM_MAX_DAYS}")
+        days = MATCH_DAYS_DEFAULT
+    if not 0 <= days <= MATCH_DAYS_MAX:
+        raise LedgerError(f"match_days must be 0 to {MATCH_DAYS_MAX}")
     if amount is not None and (not amount.is_finite() or amount < 0 or _decimal_places(amount) > 4):
-        raise LedgerError("auto_confirm_amount must be 0 or more, with at most 4 decimal places")
+        raise LedgerError("within_amount must be 0 or more, with at most 4 decimal places")
     if percent is not None and not (
         percent.is_finite() and 0 < percent <= 100 and _decimal_places(percent) <= 2
     ):
-        raise LedgerError("auto_confirm_percent must be more than 0 and at most 100 (2 decimals)")
+        raise LedgerError("within_percent must be more than 0 and at most 100 (2 decimals)")
     if mode == "within" and amount is None and percent is None:
-        raise LedgerError(
-            "auto_confirm=within needs auto_confirm_amount or auto_confirm_percent (or both)"
-        )
+        raise LedgerError("amount_match=within needs within_amount or within_percent (or both)")
     if mode != "within" and (amount is not None or percent is not None):
-        raise LedgerError(
-            "auto_confirm_amount and auto_confirm_percent apply only to auto_confirm=within"
-        )
+        raise LedgerError("within_amount and within_percent apply only to amount_match=within")
     # Stored as NUMERIC(20,4) / NUMERIC(5,2): quantized here, so what the
     # caller reads back now is what the database will hold.
-    return AutoConfirmFields(
+    return AmountMatchFields(
         mode=mode,
         amount=amount.quantize(Decimal("0.0001")) if amount is not None else None,
         percent=percent.quantize(Decimal("0.01")) if percent is not None else None,
@@ -309,7 +381,7 @@ def create_schedule(
     *,
     name: str | None = None,
     account_ref: str,
-    rrule: str,
+    rrule: str | None,
     amount_type: str,
     amount: Decimal | None,
     token: ApiToken | None,
@@ -327,11 +399,12 @@ def create_schedule(
     payment_amount: str | None = None,
     later_estimate: str | None = None,
     later_window: int | None = None,
-    auto_confirm: str = "ask",
-    auto_confirm_amount: Decimal | None = None,
-    auto_confirm_percent: Decimal | None = None,
-    auto_confirm_days: int | None = None,
-    on_price_change: str | None = None,
+    amount_match: str | None = None,
+    within_amount: Decimal | None = None,
+    within_percent: Decimal | None = None,
+    match_days: int | None = None,
+    once: bool = False,
+    ends_on: date_type | None = None,
 ) -> Schedule | Suggestion:
     """Create an ACTIVE schedule and materialize it. With ``propose`` the
     caller asks instead (#436): a **suggestion** carrying the validated draft
@@ -343,7 +416,10 @@ def create_schedule(
     A proposal is refused when the account already has a schedule for that
     payee or counterparty, and carries no confidence: nothing scored it.
     ``note`` is its evidence for the person deciding it (#250); a direct
-    create has no suggestion, so it keeps no note."""
+    create has no suggestion, so it keeps no note.
+
+    ``once`` makes a one-time schedule on ``dtstart`` (no rrule then) and
+    ``ends_on`` ends the rule on that date, inclusive (decision 211)."""
     from purser import suggestions as suggestions_service
 
     if date_mode not in ("fixed", "estimated"):
@@ -356,19 +432,6 @@ def create_schedule(
         raise LedgerError(f"{account.path} is closed; reopen it before scheduling against it")
     if autopost_policy not in AUTOPOST_POLICIES:
         raise LedgerError("autopost_policy must be auto_post | wait_for_match | reminder_only")
-    rule = _validate_auto_confirm(
-        auto_confirm, auto_confirm_amount, auto_confirm_percent, auto_confirm_days
-    )
-    if propose and rule.mode != "ask":
-        raise LedgerError(
-            "a proposed schedule starts at auto_confirm=ask; the person who accepts it sets a rule"
-        )
-    from purser import price_changes
-
-    if on_price_change is None:
-        on_price_change = price_changes.default_mode()
-    elif on_price_change not in price_changes.MODES:
-        raise LedgerError("on_price_change must be alert | ask | ignore")
     if counterparty_account_ref is not None and category_path is not None:
         raise LedgerError("a schedule is either a transfer (counterparty) or flat (category)")
     counterparty = _resolve_counterparty(session, account, counterparty_account_ref)
@@ -393,6 +456,10 @@ def create_schedule(
     )
     if cycle.payment_amount is None:
         cycle = _default_cycle_fields(counterparty, amount_type)
+    default_match = default_amount_match(amount_type, cycle.payment_amount)
+    rule = _validate_amount_match(
+        amount_match or default_match, within_amount, within_percent, match_days
+    )
     if category_path is not None:
         category = ledger_service.resolve_account(session, category_path)
         if not category.is_virtual:
@@ -400,7 +467,15 @@ def create_schedule(
         ledger_service.refuse_system_account(category)
         category_path = category.path
     refuse_out_of_range(dtstart, "dtstart")
+    refuse_out_of_range(ends_on, "ends_on")
+    if once and dtstart is None:
+        raise LedgerError("once=true needs dtstart, the day it happens")
     anchor = dtstart or clock.ledger_today()
+    rrule = _cadence_rule(
+        rrule, once=once, ends_on=ends_on, ends_on_set=ends_on is not None, dtstart=anchor
+    )
+    if rrule is None:
+        raise LedgerError("send rrule, or once=true for a one-time schedule")
     upcoming = _validate_rule(rrule, anchor)
 
     if propose:
@@ -435,6 +510,9 @@ def create_schedule(
             category_path=category_path,
             autopost_policy=autopost_policy,
             counterparty_account_ref=counterparty_account_ref,
+            amount_match=amount_match,
+            within_amount=within_amount,
+            within_percent=within_percent,
         )
         key = suggestions_service.counterparty_key_for(
             counterparty_account_id=counterparty.id if counterparty else None,
@@ -479,11 +557,10 @@ def create_schedule(
         currency=account.currency.strip(),
         next_due=upcoming[0] if upcoming else None,
         autopost_policy=autopost_policy,
-        auto_confirm=rule.mode,
-        auto_confirm_amount=rule.amount,
-        auto_confirm_percent=rule.percent,
-        auto_confirm_days=rule.days,
-        on_price_change=on_price_change,
+        amount_match=rule.mode,
+        within_amount=rule.amount,
+        within_percent=rule.percent,
+        match_days=rule.days,
         source=source,
         status=status,
     )
@@ -505,7 +582,7 @@ def create_schedule(
             "payment_amount": cycle.payment_amount,
             "later_estimate": cycle.later_estimate,
             "later_window": cycle.later_window,
-            **_auto_confirm_audit(schedule),
+            **_amount_match_audit(schedule),
             "source": source,
             "status": status,
         },
@@ -520,25 +597,22 @@ def _require_write(token: ApiToken, what: str) -> None:
         raise LedgerError(f"{what} requires write scope")
 
 
-def _auto_confirm_audit(schedule: Schedule) -> dict[str, Any]:
+def _amount_match_audit(schedule: Schedule) -> dict[str, Any]:
     return {
-        "on_price_change": schedule.on_price_change,
-        "auto_confirm": schedule.auto_confirm,
-        "auto_confirm_amount": (
-            str(schedule.auto_confirm_amount) if schedule.auto_confirm_amount is not None else None
+        "amount_match": schedule.amount_match,
+        "within_amount": (
+            str(schedule.within_amount) if schedule.within_amount is not None else None
         ),
-        "auto_confirm_percent": (
-            str(schedule.auto_confirm_percent)
-            if schedule.auto_confirm_percent is not None
-            else None
+        "within_percent": (
+            str(schedule.within_percent) if schedule.within_percent is not None else None
         ),
-        "auto_confirm_days": schedule.auto_confirm_days,
+        "match_days": schedule.match_days,
     }
 
 
 def _schedule_audit_shape(schedule: Schedule) -> dict[str, Any]:
     return {
-        **_auto_confirm_audit(schedule),
+        **_amount_match_audit(schedule),
         "name": schedule.name,
         "memo": schedule.memo,
         "rrule": schedule.rrule,
@@ -567,7 +641,7 @@ class UpdatedSchedule:
 
     schedule: Schedule
     relabeled: int
-    # Waiting proposals a newly set auto-confirm rule settled at once (#705).
+    # Waiting proposals a newly set amount match settled at once (#705).
     auto_confirmed: int = 0
 
 
@@ -658,11 +732,13 @@ def update_schedule(
     later_estimate: str | None = None,
     later_window: int | None = None,
     cycle_set: bool = False,
-    auto_confirm: str | None = None,
-    auto_confirm_amount: Decimal | None = None,
-    auto_confirm_percent: Decimal | None = None,
-    auto_confirm_days: int | None = None,
-    on_price_change: str | None = None,
+    amount_match: str | None = None,
+    within_amount: Decimal | None = None,
+    within_percent: Decimal | None = None,
+    match_days: int | None = None,
+    once: bool = False,
+    ends_on: date_type | None = None,
+    ends_on_set: bool = False,
 ) -> UpdatedSchedule:
     """Edit the rule (write scope). Live, un-pinned instances are resynced:
     slots the new rule no longer produces are voided-and-released, amounts
@@ -678,17 +754,29 @@ def update_schedule(
     turns statement-cycle sizing off. A schedule that stops being a transfer
     to a card loses them.
 
-    The auto-confirm rule (decision 142) changes when ``auto_confirm`` is
-    sent: the sent mode with the sent tolerance (``within`` needs one; the
-    others carry none) and days (default 3). Days alone adjust the current
-    rule. Setting ``within`` or ``any`` settles the schedule's waiting
-    proposals the rule covers at once (``auto_confirmed``)."""
+    The amount match (decisions 142, 186, 197) changes when ``amount_match``
+    is sent: the sent mode with the sent tolerance (``within`` needs one;
+    the others carry none) and days (default 3). Days alone adjust the
+    current rule. An edit that switches the amount kind (fixed or
+    estimated, statement sizing on or off) and sends no ``amount_match``
+    takes the new kind's default with no tolerance. A fixed amount changed
+    to a new price emits ``recurring.price_changed`` (``fixed``). A change
+    settles the schedule's waiting proposals it now makes certain at once
+    (``auto_confirmed``), unless the household option is "Recommend".
+
+    ``once`` replaces the rule with the one-time rule on the sent
+    ``dtstart`` (required); ``ends_on`` (sent when
+    ``ends_on_set``) sets, moves or (None) removes the rule's end, on the
+    sent rrule or the current one (decision 211). The resync then drops the
+    live instances the rule no longer produces, those after the end."""
     _require_write(token, "editing a schedule")
     schedule = get_schedule(session, schedule_id)
     if schedule.status == "ended":
         raise LedgerError("an ended schedule is terminal; create a new one")
     refuse_out_of_range(dtstart, "dtstart")
     before = _schedule_audit_shape(schedule)
+    old_kind = amount_kind(schedule.amount_type, schedule.payment_amount)
+    old_fixed = fixed_amount(schedule)
     old_name = schedule.name
     old_payee_name = _rule_payee_name(session, schedule)
     account = session.get(Account, schedule.account_id)
@@ -770,26 +858,23 @@ def update_schedule(
         if autopost_policy not in AUTOPOST_POLICIES:
             raise LedgerError("autopost_policy must be auto_post | wait_for_match | reminder_only")
         schedule.autopost_policy = autopost_policy
-    if on_price_change is not None:
-        from purser import price_changes
-
-        if on_price_change not in price_changes.MODES:
-            raise LedgerError("on_price_change must be alert | ask | ignore")
-        schedule.on_price_change = on_price_change
     rule_changed = False
-    if any(
-        v is not None
-        for v in (auto_confirm, auto_confirm_amount, auto_confirm_percent, auto_confirm_days)
+    if (
+        amount_match is None
+        and amount_kind(schedule.amount_type, schedule.payment_amount) != old_kind
     ):
-        if auto_confirm is None and (
-            auto_confirm_amount is not None or auto_confirm_percent is not None
-        ):
-            raise LedgerError("send auto_confirm=within with its tolerance")
-        rule = _validate_auto_confirm(
-            auto_confirm or schedule.auto_confirm,
-            auto_confirm_amount if auto_confirm is not None else schedule.auto_confirm_amount,
-            auto_confirm_percent if auto_confirm is not None else schedule.auto_confirm_percent,
-            auto_confirm_days if auto_confirm_days is not None else schedule.auto_confirm_days,
+        # The kind decides the option's default (decision 197): a schedule
+        # made fixed settles only its amount on its own, one made estimated
+        # any amount, unless the request says otherwise.
+        amount_match = default_amount_match(schedule.amount_type, schedule.payment_amount)
+    if any(v is not None for v in (amount_match, within_amount, within_percent, match_days)):
+        if amount_match is None and (within_amount is not None or within_percent is not None):
+            raise LedgerError("send amount_match=within with its tolerance")
+        rule = _validate_amount_match(
+            amount_match or schedule.amount_match,
+            within_amount if amount_match is not None else schedule.within_amount,
+            within_percent if amount_match is not None else schedule.within_percent,
+            match_days if match_days is not None else schedule.match_days,
         )
         rule_changed = (
             rule.mode,
@@ -797,15 +882,15 @@ def update_schedule(
             rule.percent,
             rule.days,
         ) != (
-            schedule.auto_confirm,
-            schedule.auto_confirm_amount,
-            schedule.auto_confirm_percent,
-            schedule.auto_confirm_days,
+            schedule.amount_match,
+            schedule.within_amount,
+            schedule.within_percent,
+            schedule.match_days,
         )
-        schedule.auto_confirm = rule.mode
-        schedule.auto_confirm_amount = rule.amount
-        schedule.auto_confirm_percent = rule.percent
-        schedule.auto_confirm_days = rule.days
+        schedule.amount_match = rule.mode
+        schedule.within_amount = rule.amount
+        schedule.within_percent = rule.percent
+        schedule.match_days = rule.days
     name = _clean(name)
     if name is not None or payee_name is not None or memo is not None or shape_changed:
         # Fields not sent keep their value; "" clears the payee or the memo.
@@ -830,9 +915,20 @@ def update_schedule(
         )
         schedule.memo = new_memo
         schedule.name = label
+    new_anchor = dtstart or schedule.dtstart
+    if once and dtstart is None:
+        raise LedgerError("once=true needs dtstart, the day it happens")
+    if once or ends_on_set:
+        refuse_out_of_range(ends_on, "ends_on")
+        rrule = _cadence_rule(
+            rrule if once else (rrule or schedule.rrule),
+            once=once,
+            ends_on=ends_on,
+            ends_on_set=ends_on_set,
+            dtstart=new_anchor,
+        )
     if rrule is not None or dtstart is not None:
         new_rrule = rrule or schedule.rrule
-        new_anchor = dtstart or schedule.dtstart
         _validate_rule(new_rrule, new_anchor)
         schedule.rrule = new_rrule
         schedule.dtstart = new_anchor
@@ -868,22 +964,42 @@ def update_schedule(
     if rule_changed and schedule.status == "active":
         from purser import matching  # function-local: matching imports this module
 
-        auto_confirmed = matching.apply_auto_confirm(session, schedule)
-    # A new amount or setting decides whether a price-change card still
-    # applies (decision 146).
-    from purser import price_changes
-
-    price_changes.check(session, schedule, actor_token_id=token.id)
+        auto_confirmed = matching.apply_amount_match(session, schedule)
+    new_fixed = fixed_amount(schedule)
+    if old_fixed is not None and new_fixed is not None and new_fixed != old_fixed:
+        # A fixed bill's new price is a fact (decision 197): the accepted
+        # offer of a changed charge, or a person's or an agent's edit.
+        payee = session.get(Payee, schedule.payee_id) if schedule.payee_id else None
+        events.emit(
+            session,
+            type_="recurring.price_changed",
+            entity_type="schedule",
+            entity_id=schedule.id,
+            payload={
+                "schedule_id": str(schedule.id),
+                "payee": payee.name if payee is not None else schedule.name,
+                "old_estimate": str(old_fixed),
+                "new_estimate": str(new_fixed),
+                "delta": str(abs(new_fixed) - abs(old_fixed)),
+                "fixed": True,
+            },
+        )
     return UpdatedSchedule(schedule=schedule, relabeled=relabeled, auto_confirmed=auto_confirmed)
 
 
-def auto_confirm_offer(session: Session, schedule: Schedule) -> dict[str, Any] | None:
+def amount_match_offer(session: Session, schedule: Schedule) -> dict[str, Any] | None:
     """What the review card offers after a person confirms one of this
-    schedule's occurrences (#705): None unless the schedule still asks and
-    has at least two confirmed matches; else how many, and the smallest
+    schedule's occurrences (#705): None unless the schedule matches the exact
+    amount only, has at least two confirmed matches and the household option
+    matches on its own (a tolerance under "Recommend" settles nothing,
+    decision 186); else how many, and the smallest
     offered percentage its last six differences all fit inside (None when one
     was over 25%: then only "any amount" is offered)."""
-    if schedule.auto_confirm != "ask" or schedule.status != "active":
+    if (
+        schedule.amount_match != "exact"
+        or schedule.status != "active"
+        or not appsettings.matches_on_its_own()
+    ):
         return None
     rows = session.execute(
         select(Match, Transaction)
@@ -892,17 +1008,21 @@ def auto_confirm_offer(session: Session, schedule: Schedule) -> dict[str, Any] |
         .where(Transaction.schedule_id == schedule.id, Match.state == "confirmed")
         .order_by(Transaction.date.desc(), Match.id)
     ).all()
-    if len(rows) < AUTO_CONFIRM_OFFER_MIN_CONFIRMED:
+    if len(rows) < AMOUNT_MATCH_OFFER_MIN_CONFIRMED:
         return None
     ratios: list[Decimal] = []
-    for match, expected in rows[:AUTO_CONFIRM_OFFER_HISTORY]:
+    for match, expected in rows[:AMOUNT_MATCH_OFFER_HISTORY]:
         leg = next((p for p in expected.postings if p.account_id == schedule.account_id), None)
         if leg is None or Decimal(leg.amount) == 0:
             continue
         variance = abs(Decimal(match.variance)) if match.variance is not None else Decimal(0)
         ratios.append(variance * 100 / abs(Decimal(leg.amount)))
     worst = max(ratios, default=Decimal(0))
-    percent = next((step for step in AUTO_CONFIRM_OFFER_STEPS if worst <= step), None)
+    percent = next((step for step in AMOUNT_MATCH_OFFER_STEPS if worst <= step), None)
+    if percent is None and fixed_amount(schedule) is not None:
+        # "Any amount" is no answer to a fixed bill's new price (decision
+        # 197): the offer of the new amount is (``price_change_offer``).
+        return None
     return {"schedule_id": schedule.id, "confirmed": len(rows), "suggested_percent": percent}
 
 
@@ -1460,7 +1580,9 @@ def _refresh_cycle(
 
 def refresh_next_due(session: Session, schedule: Schedule) -> date_type | None:
     """``next_due`` = the earliest live instance (overdue counts: it is still
-    due), else the next rrule occurrence from today; NULL when paused/ended."""
+    due), else the next rrule occurrence from today; NULL when paused/ended.
+    An active schedule with no live instance and no free slot after today
+    is finished (``_finish``)."""
     if schedule.status != "active":
         schedule.next_due = None
         session.flush()
@@ -1470,6 +1592,9 @@ def refresh_next_due(session: Session, schedule: Schedule) -> date_type | None:
         schedule.next_due = live[0].date
     else:
         today = clock.ledger_today()
+        if not _has_occurrence_to_come(session, schedule, today):
+            _finish(session, schedule)
+            return None
         upcoming = core_forecasting.expand_rrule(
             schedule.rrule,
             dtstart=schedule.dtstart,
@@ -1479,6 +1604,48 @@ def refresh_next_due(session: Session, schedule: Schedule) -> date_type | None:
         schedule.next_due = upcoming[0] if upcoming else None
     session.flush()
     return schedule.next_due
+
+
+def _has_occurrence_to_come(session: Session, schedule: Schedule, today: date_type) -> bool:
+    """Whether the rule has an occurrence after today whose slot holds no
+    instance of any status: a settled or skipped slot is not to come."""
+    taken = set(
+        session.execute(
+            select(Transaction.occurrence_date).where(
+                Transaction.schedule_id == schedule.id,
+                Transaction.occurrence_date > today,
+            )
+        ).scalars()
+    )
+    for slot in core_forecasting.occurrences_after(
+        schedule.rrule, dtstart=schedule.dtstart, day=today
+    ):
+        if slot not in taken:
+            return True
+    return False
+
+
+def _finish(session: Session, schedule: Schedule) -> None:
+    """A schedule whose rule has nothing left to come (its UNTIL passed, its
+    COUNT ran out: a one-time schedule once its occurrence is settled,
+    skipped or released) and no open instance is finished (decision 211): it
+    takes the status ``end`` gives, history kept, nothing more materialized.
+    A late instance still waiting for its bank row keeps it active. Written
+    where the status naturally changes: the settle and skip paths
+    (``touch_instance``) and the materialize pass; attributed to no token."""
+    schedule.status = "ended"
+    schedule.ended_at = datetime.now(UTC)
+    schedule.next_due = None
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=None,
+        action="schedule.ended",
+        entity_type="schedule",
+        entity_id=schedule.id,
+        before={"status": "active"},
+        after={"status": "ended", "reason": "finished"},
+    )
 
 
 def touch_instance(session: Session, tx: Transaction, *, pin: bool) -> None:
@@ -2043,10 +2210,13 @@ def materialize_schedule(
     if account.closed_at is not None:
         return 0  # a closed account accepts no new expected instances (DESIGN §3.4)
     today = clock.ledger_today()
+    # A one-time schedule makes its one instance even on a date before today:
+    # it waits as a late instance (decision 211). A repeating rule starts today.
+    once = core_forecasting.is_once(schedule.rrule)
     due_dates = core_forecasting.expand_rrule(
         schedule.rrule,
         dtstart=schedule.dtstart,
-        start=today,
+        start=min(schedule.dtstart, today) if once else today,
         end=today + timedelta(days=horizon_days),
     )
     payee_name = _rule_payee_name(session, schedule)
@@ -2737,7 +2907,7 @@ def forecast_account(
     account = ledger_service.resolve_account(session, account_ref)
     today = clock.ledger_today()
     # Start where the register headline says the account is (decision 50):
-    # the LIVE postings basis plus the valuation/holdings overlay. The basis
+    # the LIVE postings basis plus the holdings overlay. The basis
     # stays live rather than balance_asof(today) on purpose — a future-dated
     # pending row is not an `expected` row, so it never appears in the event
     # loop below; dropping it from the opening balance too would erase it

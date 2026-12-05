@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import Select, case, func, or_, select
@@ -16,11 +16,10 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from purser import appsettings, audit, sharing
 from purser.admin.auth import AdminToken
-from purser.db import get_session, get_sessionmaker
+from purser.db import DbSession, get_sessionmaker
 from purser.models import Account, ApiToken, AuditLog, AuditReceipt
 
 router = APIRouter(prefix="/audit", tags=["audit"])
-DbSession = Annotated[Session, Depends(get_session)]
 
 
 class ActivityFilter(BaseModel):

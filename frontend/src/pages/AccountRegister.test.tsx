@@ -1,12 +1,19 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { Route, Routes } from "react-router-dom";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { meQuery } from "../lib/me";
-import { accountOut, transferCandidate, balanceHistoryOut, holdingsSummaryOut } from "../test/fixtures";
+import { accountOut, transferCandidate, balanceHistoryOut, holdingsSummaryOut, mergeOut, splitEntriesOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import AccountRegister, { RegisterRow } from "./AccountRegister";
+import { forecastOut } from "../test/overview";
+
+/** A checking account's Balance card reads its forecast too (#1144): flat, nothing scheduled. */
+const flatForecast = forecastOut("a-1", "200.0000", [
+  ["2026-11-03", "200.0000"],
+  ["2026-11-04", "200.0000"],
+]);
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 
@@ -36,7 +43,6 @@ const instanceRow = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   money_put_in: false,
   starting_balance: false,
   opening_balance: false,
-  opening_cash: false,
   split_unbacked: false,
   created_at: "2026-10-05T12:00:00Z",
   ...over,
@@ -253,6 +259,7 @@ describe("AccountRegister search (#141)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -281,6 +288,7 @@ describe("AccountRegister balance chart (#594)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -293,20 +301,102 @@ describe("AccountRegister balance chart (#594)", () => {
       { route: "/accounts/acct-1" },
     );
 
-    const chart = await screen.findByRole("img", { name: /^Balance past year/ });
-    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    // A past day (or today) opens that day as the register shows it now.
+    const chart = await screen.findByRole("img", { name: /^Balance past 3 months/ });
+    fireEvent.keyDown(chart, { key: "Home" });
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
     fireEvent.keyDown(chart, { key: "Enter" });
 
     expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-02");
     expect(screen.getByLabelText("End date")).toHaveValue("2026-11-02");
+    expect(screen.getByLabelText("Transaction status")).toHaveValue("live");
+    const reads = () =>
+      apiMock.GET.mock.calls
+        .filter(([path]) => path === "/transactions")
+        .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
+    await waitFor(() => expect(reads().some((q) => q.start === "2026-11-02")).toBe(true));
+
+    // A day ahead opens its expected rows, as the late-bill link does (#1144).
+    fireEvent.keyDown(chart, { key: "End" });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(screen.getByLabelText("Transaction status")).toHaveValue("expected");
+    expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-04");
+    expect(screen.getByLabelText("End date")).toHaveValue("2026-11-04");
     await waitFor(() =>
-      expect(
-        apiMock.GET.mock.calls.some(
-          ([path, init]) =>
-            path === "/transactions" &&
-            (init as { params: { query: Record<string, unknown> } }).params.query.start === "2026-11-02",
-        ),
-      ).toBe(true),
+      expect(reads().some((q) => q.start === "2026-11-04" && q.end === "2026-11-04" && String(q.status) === "expected")).toBe(
+        true,
+      ),
+    );
+
+    // Back to a past day: the register leaves the expected rows.
+    fireEvent.keyDown(chart, { key: "Home" });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(screen.getByLabelText("Transaction status")).toHaveValue("live");
+    expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-01");
+  });
+});
+
+/** Where the page's address is now: its query string. */
+function SearchProbe() {
+  return <output data-testid="search">{useLocation().search}</output>;
+}
+
+describe("AccountRegister Balance card ranges in the address (#1144)", () => {
+  const routes = (account = accountOut({ id: "acct-1" })) =>
+    mockApi({
+      "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+    });
+  const open = (route: string) =>
+    renderWithProviders(
+      <Routes>
+        <Route
+          path="/accounts/:accountId"
+          element={
+            <>
+              <AccountRegister />
+              <SearchProbe />
+            </>
+          }
+        />
+      </Routes>,
+      { route },
+    );
+  const lastQuery = (path: string) =>
+    (apiMock.GET.mock.calls.filter(([p]) => p === path).at(-1)?.[1] as { params: { query: Record<string, unknown> } })
+      .params.query;
+
+  it("reads both ranges from the address beside the register's own parameters, and writes them back", async () => {
+    routes();
+    const { user } = open("/accounts/acct-1?status=expected&history=6m&forecast=90");
+    await screen.findByRole("img", { name: /^Balance past 6 months/ });
+    expect(lastQuery("/accounts/{account_id}/balance/history")).toEqual({ range: "6m" });
+    expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 90 });
+    expect(screen.getByLabelText("Transaction status")).toHaveValue("expected");
+
+    await user.click(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "1Y" }));
+    expect(screen.getByTestId("search")).toHaveTextContent("?status=expected&history=6m&forecast=365");
+    await waitFor(() => expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 365 }));
+
+    // Back at the type's defaults, the parameters leave the address.
+    await user.click(within(screen.getByRole("group", { name: "History" })).getByRole("button", { name: "3M" }));
+    await user.click(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "30d" }));
+    expect(screen.getByTestId("search")).toHaveTextContent(/^\?status=expected$/);
+  });
+
+  it("opens a non-cash account's forecast from a link, though off by default", async () => {
+    routes(accountOut({ id: "acct-1", type: "brokerage" }));
+    open("/accounts/acct-1?forecast=30");
+    await screen.findByRole("img", { name: /^Balance past year/ });
+    expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 30 });
+    expect(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "30d" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
   });
 });
@@ -316,6 +406,7 @@ describe("AccountRegister manual holdings (#390)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -392,6 +483,7 @@ describe("AccountRegister statement closing day (#674)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(card),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /accounts/{account_id}/statement-cycle": ok({
         account: "liabilities.card",
@@ -434,6 +526,7 @@ describe("AccountRegister minimum balance (#466)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -709,6 +802,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -744,6 +838,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /connections": ok([
         { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
       ]),
@@ -751,6 +846,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
       "PATCH /accounts/{account_id}": ok({ ...account, feed_invert: true }),
+      "GET /merges": ok([]),
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const scrolled = vi.fn();
@@ -767,6 +863,11 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     // they are on the page.
     const toggle = await screen.findByLabelText("The bank sends amounts with the opposite sign");
     expect(toggle.closest("label")).toHaveClass("ring-2");
+    // What the switch does is visible help text under it (#1114).
+    expect(toggle).toHaveAccessibleDescription(
+      "Turn on when the bank sends this account's money in as negative and money out as positive. Purser flips the sign of every transaction it imports from now on; transactions already in the register keep theirs, so correct any that landed backwards.",
+    );
+    expect(screen.getByText(/^Turn on when the bank sends this account's money in as negative/)).toBeVisible();
     await waitFor(() => expect(scrolled).toHaveBeenCalledTimes(1));
     expect(scrolled.mock.contexts[0]).toBe(toggle.closest("label"));
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
@@ -789,6 +890,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -801,7 +903,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     );
     const session: Record<string, unknown> = { scopes: ["admin"] };
     view.queryClient.setQueryData(meQuery.queryKey, session);
-    expect(await screen.findByText("Balance")).toBeInTheDocument();
+    expect(await screen.findByText("Balance", { selector: "p" })).toBeInTheDocument();
     expect(
       screen.queryByLabelText("The bank sends amounts with the opposite sign"),
     ).not.toBeInTheDocument();
@@ -842,6 +944,7 @@ describe("Account register: transactions that need review (#694)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: rows(), total: rows().length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -879,13 +982,13 @@ describe("Account register: transactions that need review (#694)", () => {
     await screen.findByText("Example shop");
 
     const table = within(screen.getByRole("table"));
-    // A tag under the payee; its reason is the tooltip and, for a screen
-    // reader, part of its name (#824). Status is no longer a column.
+    // A tag under the payee; its reason is the tooltip (an Explainer, #1114)
+    // and, for a screen reader, part of its name (#824). Status is no longer
+    // a column.
     const tags = table.getAllByText(/^Needs review/);
     expect(tags).toHaveLength(2);
     expect(tags[0]).toHaveTextContent("Needs review: no category");
-    expect(tags[0]).toHaveAttribute("title", expect.stringContaining("no category"));
-    expect(tags[1]).toHaveAttribute("title", expect.stringContaining("reconcile"));
+    expect(tags[1]).toHaveTextContent(/^Needs review: reconciliation adjustment\. The difference a reconcile posted\./);
     expect(table.queryByRole("columnheader", { name: "Status" })).not.toBeInTheDocument();
     expect(within(screen.getByText("Filed shop").closest("tr")!).queryByText(/Needs review/)).not.toBeInTheDocument();
     // Review marks, escalation and the bulk review are gone.
@@ -994,6 +1097,7 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1045,6 +1149,7 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1074,6 +1179,7 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1127,6 +1233,7 @@ describe("Account register: securities trades on a brokerage account (#591)", ()
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: current, total: current.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1187,8 +1294,11 @@ describe("Account register: securities trades on a brokerage account (#591)", ()
       [buyRow({ id: "tx-start", payee: "Starting balance", account_path: "assets.checking", starting_balance: true })],
       accountOut({ id: "a-1" }),
     );
-    expect(await screen.findByTitle(/What the account held before its first transaction/)).toHaveTextContent(
-      "Starting balance",
+    const label = await screen.findByText("Starting balance", { selector: "td span.text-sm" });
+    // What it is, in an Explainer a keyboard opens too (#1114).
+    act(() => label.focus());
+    expect(await screen.findByText(/^What the account held before its first transaction/)).toHaveTextContent(
+      /Purser lowers it by itself when older history is imported\.$/,
     );
     expect(
       screen.queryByRole("combobox", { name: "Category for Starting balance" }),
@@ -1237,11 +1347,12 @@ describe("Account register: securities trades on a brokerage account (#591)", ()
   });
 });
 
-describe("Account register: Ask AI (#776)", () => {
+describe("Account register: sending a row to the AI (#776, #1046)", () => {
   const CATEGORIES = [
     accountOut({ id: "c-1", name: "Groceries", path: "expenses.groceries", type: "category_expense", is_virtual: true }),
     accountOut({ id: "c-2", name: "Dining out", path: "expenses.dining", type: "category_expense", is_virtual: true }),
   ];
+  /** A row that has a category: it offers "Recategorize with AI" in its menu. */
   const flat = (over: Partial<TransactionOut> = {}) =>
     instanceRow({
       id: "tx-flat",
@@ -1255,6 +1366,8 @@ describe("Account register: Ask AI (#776)", () => {
       is_transfer: false,
       ...over,
     });
+  /** A row with no category: it offers "Send to AI for categorization". */
+  const bare = (over: Partial<TransactionOut> = {}) => flat({ category_path: null, ...over });
   const RESERVE = accountOut({ id: "a-2", name: "Reserve", path: "assets.savings" });
   const renderRow = (t: TransactionOut, aiConfigured = true) => {
     mockApi({ "GET /categories": ok(CATEGORIES), "GET /accounts": ok([RESERVE]) });
@@ -1281,26 +1394,80 @@ describe("Account register: Ask AI (#776)", () => {
       counts: {},
       results: [{ transaction_id: "tx-flat", ...result }],
     });
-  const ASK = { name: "Ask AI to categorize Example Market" };
+  const SEND = { name: "Send Example Market to AI for categorization" };
+  const ANY_SEND = { name: /to AI for categorization/ };
+  const RECATEGORIZE = "Recategorize with AI";
+  const MORE = { name: "More actions for Example Market" };
+  const recategorize = (user: User) => chooseRowAction(user, "Example Market", RECATEGORIZE);
+  /** Whether the row's menu, if it has one, offers "Recategorize with AI". */
+  const menuOffersAi = async (user: User, rowName = "Example Market") => {
+    const more = screen.queryByRole("button", { name: `More actions for ${rowName}` });
+    if (!more) return false;
+    await user.click(more);
+    await screen.findAllByRole("menuitem");
+    const offered = screen.queryByRole("menuitem", { name: RECATEGORIZE }) !== null;
+    await user.keyboard("{Escape}");
+    return offered;
+  };
 
-  it("asks about the one row and says what the model chose", async () => {
-    const { user } = renderRow(flat());
+  it("sends a row with no category and says what the model chose", async () => {
+    const { user } = renderRow(bare());
     mockApi({
       "POST /categorize/ask": answer({
+        outcome: "changed",
+        old_category: null,
+        new_category: "expenses.groceries",
+        confidence: 0.91,
+        current_id: "tx-flat",
+      }),
+    });
+    await user.click(screen.getByRole("button", SEND));
+
+    expect(apiMock.POST).toHaveBeenCalledWith("/categorize/ask", {
+      body: { transaction_ids: ["tx-flat"], dry_run: false },
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("AI chose Groceries (91% sure). It was —.");
+  });
+
+  it("offers the button, not the menu item, on a row with no category", async () => {
+    for (const row of [
+      bare({ status: "posted" }),
+      flat({ status: "posted", category_path: "expenses.uncategorized" }),
+    ]) {
+      const { user, unmount } = renderRow(row);
+      expect(screen.getByRole("button", SEND)).toHaveTextContent("Send to AI for categorization");
+      expect(await menuOffersAi(user)).toBe(false);
+      unmount();
+    }
+  });
+
+  it("offers the menu item, not the button, on a row that has a category", async () => {
+    const { user } = renderRow(flat({ status: "posted" }));
+    expect(screen.queryByRole("button", ANY_SEND)).not.toBeInTheDocument();
+    expect(await menuOffersAi(user)).toBe(true);
+  });
+
+  it("recategorizes from the menu: says it is asking, then what the model chose", async () => {
+    let reply: (r: ReturnType<typeof ok>) => void = () => {};
+    mockApi({ "POST /categorize/ask": () => new Promise((resolve) => (reply = resolve)) });
+    const { user } = renderRow(flat());
+    await recategorize(user);
+
+    expect(apiMock.POST).toHaveBeenCalledWith("/categorize/ask", {
+      body: { transaction_ids: ["tx-flat"], dry_run: false },
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent("Asking the AI…");
+    reply(
+      answer({
         outcome: "changed",
         old_category: "expenses.dining",
         new_category: "expenses.groceries",
         confidence: 0.91,
         current_id: "tx-flat",
       }),
-    });
-    await user.click(screen.getByRole("button", ASK));
-
-    expect(apiMock.POST).toHaveBeenCalledWith("/categorize/ask", {
-      body: { transaction_ids: ["tx-flat"], dry_run: false },
-    });
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      "AI chose Groceries (91% sure). It was Dining out.",
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("AI chose Groceries (91% sure). It was Dining out."),
     );
   });
 
@@ -1338,8 +1505,8 @@ describe("Account register: Ask AI (#776)", () => {
   ])("shows the outcome %#", async (result, text) => {
     const { user } = renderRow(flat());
     mockApi({ "POST /categorize/ask": answer(result) });
-    await user.click(screen.getByRole("button", ASK));
-    expect(await screen.findByRole("status")).toHaveTextContent(text);
+    await recategorize(user);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(text));
   });
 
   it("words a transfer answer from the row's side", async () => {
@@ -1353,7 +1520,7 @@ describe("Account register: Ask AI (#776)", () => {
       }),
     });
     const { user } = renderRow(flat());
-    await user.click(screen.getByRole("button", ASK));
+    await recategorize(user);
     await waitFor(() =>
       expect(screen.getByRole("status")).toHaveTextContent(
         "AI chose Transfer to Reserve (93% sure). It was Dining out.",
@@ -1362,16 +1529,19 @@ describe("Account register: Ask AI (#776)", () => {
   });
 
   it("shows the server's refusal when no provider answers the call", async () => {
-    const { user } = renderRow(flat());
+    const { user } = renderRow(bare());
     mockApi({ "POST /categorize/ask": fail(422, "AI categorization is off: no provider is configured.") });
-    await user.click(screen.getByRole("button", ASK));
+    await user.click(screen.getByRole("button", SEND));
     expect(await screen.findByText(/no provider is configured/)).toBeInTheDocument();
   });
 
-  it("is hidden without a provider, and on rows the model cannot categorize", () => {
-    const off = renderRow(flat(), false);
-    expect(screen.queryByRole("button", { name: /Ask AI/ })).not.toBeInTheDocument();
-    off.unmount();
+  it("offers neither without a provider, nor on rows the model cannot categorize", async () => {
+    for (const row of [bare({ status: "posted" }), flat({ status: "posted" })]) {
+      const { user, unmount } = renderRow(row, false);
+      expect(screen.queryByRole("button", ANY_SEND)).not.toBeInTheDocument();
+      expect(await menuOffersAi(user)).toBe(false);
+      unmount();
+    }
 
     for (const row of [
       flat({ is_transfer: true, transfer_account_path: "assets.savings", category_path: null }),
@@ -1379,13 +1549,17 @@ describe("Account register: Ask AI (#776)", () => {
       flat({ securities_trade: true, category_path: "equity.securities" }),
       flat({ balance_adjustment: true, securities_trade: true }),
       flat({ starting_balance: true }),
+      bare({ starting_balance: true }),
       flat({ value_change: true }),
       flat({ status: "expected", schedule_id: "s-1" }),
+      bare({ status: "expected", schedule_id: "s-1" }),
       flat({ status: "void" }),
+      bare({ status: "void" }),
     ]) {
-      const view = renderRow(row);
-      expect(screen.queryByRole("button", { name: /Ask AI/ })).not.toBeInTheDocument();
-      view.unmount();
+      const { user, unmount } = renderRow(row);
+      expect(screen.queryByRole("button", ANY_SEND)).not.toBeInTheDocument();
+      expect(await menuOffersAi(user)).toBe(false);
+      unmount();
     }
   });
 
@@ -1408,6 +1582,7 @@ describe("Account register: Ask AI (#776)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1441,7 +1616,9 @@ describe("Account register: Ask AI (#776)", () => {
       { route: "/accounts/a-1" },
     );
 
-    await user.click(await screen.findByRole("button", ASK));
+    await screen.findByRole("button", MORE);
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
+    await recategorize(user);
     expect(apiMock.POST).toHaveBeenCalledWith("/categorize/ask", {
       body: { transaction_ids: ["tx-orig"], dry_run: false },
     });
@@ -1464,12 +1641,13 @@ describe("Account register: Ask AI (#776)", () => {
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
-      "GET /transactions": ok({ items: [flat()], total: 1, limit: 50, offset: 0 }),
+      "GET /transactions": ok({ items: [bare(), flat({ id: "tx-filed", payee: "Example Cafe" })], total: 2, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
     });
-    renderWithProviders(
+    const { user } = renderWithProviders(
       <Routes>
         <Route path="/accounts/:accountId" element={<AccountRegister />} />
       </Routes>,
@@ -1477,7 +1655,8 @@ describe("Account register: Ask AI (#776)", () => {
     );
     await screen.findByRole("combobox", { name: "Category for Example Market" });
     await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/categorize/status"));
-    expect(screen.queryByRole("button", { name: /Ask AI/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", ANY_SEND)).not.toBeInTheDocument();
+    expect(await menuOffersAi(user, "Example Cafe")).toBe(false);
   });
 });
 
@@ -1507,12 +1686,15 @@ describe("Account register: adding a transaction by hand (#824)", () => {
       "GET /accounts": ok([account, SAVINGS_FED, CASH]),
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /connections": ok([]),
       "GET /transactions": ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
       "POST /transactions": ok(handEntry, 201),
       "POST /transactions/transfer": ok(handEntry, 201),
+      // A fed account reads its waiting split entries (#1042): none here.
+      "GET /merges": ok([]),
     });
     return renderWithProviders(
       <Routes>
@@ -1900,6 +2082,7 @@ describe("Void and restore (#637, decision 174)", () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
       "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1919,5 +2102,81 @@ describe("Void and restore (#637, decision 174)", () => {
     await waitFor(() => expect(pageQueries()).toHaveLength(2));
     expect(pageQueries()[1]).toMatchObject({ include_voided: true });
     expect(toggle).toHaveAttribute("aria-pressed", "true");
+  });
+});
+
+describe("AccountRegister Merge… (#1042)", () => {
+  const entryRow = instanceRow({
+    id: "tx-pay-1",
+    description: "EXAMPLE PAYROLL",
+    status: "posted",
+    origin: "human",
+    amount: "400.0000",
+    is_transfer: false,
+    transfer_account_path: null,
+    schedule_id: null,
+    split_lines: 2,
+    split_account_path: "assets.checking",
+    split_entry: "waiting",
+  });
+  const world = (items: TransactionOut[]) =>
+    mockApi({
+      "GET /accounts/{account_id}": ok(accountOut({ id: "acct-401k", path: "assets.retirement" })),
+      "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /transactions": ok({ items, total: items.length, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+      "GET /categories": ok([]),
+      "GET /accounts": ok([]),
+    });
+  const render = () =>
+    renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-401k" },
+    );
+
+  it("is offered while a split entry waits on the account, and merges through the preview", async () => {
+    world([entryRow]);
+    mockApi({
+      "GET /merges": ok([splitEntriesOut()]),
+      "POST /merges": (init) => ok(mergeOut({ dry_run: (init.body as { dry_run: boolean }).dry_run })),
+    });
+    const { user } = render();
+    expect(await screen.findByText("waiting for its bank row")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Merge…" }));
+    expect(await screen.findByRole("heading", { name: "Merge split entries on Example 401(k)" })).toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/merges", { params: { query: { account: "acct-401k" } } });
+    for (const name of [/EXAMPLE PAYROLL/, /EXAMPLE BONUS/, /EXAMPLE PLAN CONTRIBUTION/])
+      await user.click(screen.getByRole("checkbox", { name }));
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Merge" }));
+    expect(await screen.findByText("Merged. The bank row is now the record of 2 split entries.")).toBeInTheDocument();
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/merges", {
+      body: expect.objectContaining({ dry_run: false, account: "acct-401k" }),
+    });
+  });
+
+  it("is offered on a fed account whose waiting entries are on another page", async () => {
+    world([instanceRow()]);
+    mockApi({
+      "GET /accounts/{account_id}": ok(
+        accountOut({ id: "acct-401k", path: "assets.retirement", connection_id: "conn-1" }),
+      ),
+      "GET /connections": ok([]),
+      "GET /merges": ok([splitEntriesOut()]),
+    });
+    render();
+    expect(await screen.findByRole("button", { name: "Merge…" })).toBeInTheDocument();
+  });
+
+  it("is not offered when nothing on the page waits for a bank row", async () => {
+    world([instanceRow()]);
+    render();
+    await screen.findByText("Card payment");
+    expect(screen.queryByRole("button", { name: "Merge…" })).not.toBeInTheDocument();
   });
 });

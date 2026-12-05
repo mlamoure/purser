@@ -11,7 +11,7 @@ import { useFeedConnection } from "./wizard/useFeedConnection";
 const STEPS = [
   "Create admin",
   "Record encryption key",
-  "Connect SimpleFIN",
+  "Connect bank feed",
   "Map accounts",
   "Import history",
   "Connect agent",
@@ -22,7 +22,7 @@ const leaveWizard = () => {
   window.location.href = "/";
 };
 
-// First-run wizard: create admin -> record encryption key -> connect SimpleFIN
+// First-run wizard: create admin -> record encryption key -> connect a bank feed
 // -> map accounts -> optional QIF import -> connect agent. Reaching first sync
 // and a connected agent should need no docs.
 //

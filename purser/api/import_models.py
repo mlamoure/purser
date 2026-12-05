@@ -7,23 +7,89 @@ models live here and are reused by both routers. Modelling them (they were
 pins the DESIGN §7.2 counts contract in code.
 """
 
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
-from typing import Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from purser import ledger, qif_import
+from purser import import_mapping, ledger, qif_import
 from purser.core import import_overrides as core_overrides
 from purser.core.rules import Direction, MatchMode
 
 
+class UnclearedOlderThan(BaseModel):
+    """What to do with rows the file marks uncleared that are dated before
+    `before` (a date, or `"cutoff"`: the account's own cutoff, every row of
+    an account that has none) or more than `days` before today: `post` lands
+    them posted, as the source's own register balance counts them; `leave_out` does not
+    import them; `expected` is no rule (an account's own entry uses it to
+    keep the request-wide rule off it). Give `before` or `days`, not both; a
+    date keeps the request the same request whenever it runs. Without a rule
+    every uncleared row lands `expected`, however old. A transfer is decided
+    as one, on the date it is booked: it posts when the rule of either
+    side's account posts it, and is left out only when both leave it out;
+    opening balances always post."""
+
+    days: int | None = Field(default=None, ge=0, le=36500)
+    before: date | Literal["cutoff"] | None = None
+    action: Literal["post", "leave_out", "expected"]
+
+    @model_validator(mode="after")
+    def _one_threshold(self) -> Self:
+        if self.action == "expected":
+            if self.days is not None or self.before is not None:
+                raise ValueError("action expected takes neither days nor before")
+        elif (self.days is None) == (self.before is None):
+            raise ValueError("give one of days or before")
+        return self
+
+    def service(self) -> import_mapping.OldUncleared:
+        return import_mapping.OldUncleared(self.days, self.action, self.before)
+
+
 class AccountOptions(BaseModel):
     """Per-file-account import knobs. ``cutoff``: import only rows strictly older
-    than this date (null = import everything). ``invert``: flip every amount."""
+    than this date (null = import everything). ``invert``: flip every amount.
+    ``uncleared``: this account's own rule for old uncleared rows, over the
+    request's ``uncleared_older_than`` (#850; every format, decision 204)."""
 
     cutoff: date | None = None
     invert: bool = False
+    uncleared: UnclearedOlderThan | None = None
+
+
+class CreateAccount(BaseModel):
+    """The Purser account to create for a file account at the commit
+    (decision 204: nothing is created before it). Every field is optional:
+    the name defaults to the file account's (a file that names no account,
+    `__default__`, needs one), the type to the one suggested for it and the
+    path to its `suggested_path`. The same request again finds the account
+    its first run created."""
+
+    name: str | None = None
+    type: str | None = None
+    path: str | None = None
+
+
+class CreateTarget(BaseModel):
+    create: CreateAccount
+
+
+def service_targets(
+    account_map: Mapping[str, str | CreateTarget | None],
+) -> dict[str, import_mapping.Target]:
+    """Adapt the request's ``account_map`` to the service's targets."""
+    out: dict[str, import_mapping.Target] = {}
+    for name, target in account_map.items():
+        if isinstance(target, CreateTarget):
+            out[name] = import_mapping.CreateAccount(
+                name=target.create.name, type=target.create.type, path=target.create.path
+            )
+        else:
+            out[name] = target
+    return out
 
 
 def service_options(
@@ -125,8 +191,8 @@ class CategoryOverride(BaseModel):
             "For a `[File account]` target only: how many days apart the other register's "
             "side may be dated and still pair (issue #893), nearest date first, then file "
             "order; each line pairs once at most. Left out: "
-            f"{core_overrides.DEFAULT_WITHIN_DAYS}, the window the transfer auto-link pass "
-            "uses. 0 pairs only sides of the same day."
+            f"{core_overrides.DEFAULT_WITHIN_DAYS}, the default of the household's transfer "
+            "window. 0 pairs only sides of the same day."
         ),
     )
     balance_only: bool = Field(
@@ -161,6 +227,17 @@ BALANCE_ONLY_DOC = (
     "date. An override that names a category still decides a line first. The preview's "
     "`balance_only` shows per account and year what leaves spending. A name may not also be "
     "in `category_map`."
+)
+
+
+CATEGORY_MAP_DOC = (
+    "File category -> the Purser category path its lines go to; one that does not exist is "
+    'created under `income` or `expenses`. Null is "No category" (decision 204): each line '
+    "goes to the uncategorized placeholder of its sign, `expenses.uncategorized` or "
+    "`income.uncategorized`, with no payee memory (a row the file left without a category takes "
+    "payee memory first: the category last chosen for its payee on that account, for money going "
+    "the same way). The placeholders are never listed in "
+    "`categories_created`. A category the map leaves out goes under its own name."
 )
 
 
@@ -386,6 +463,74 @@ class MappedAccount(BaseModel):
     type: str
 
 
+class WillCreate(BaseModel):
+    name: str
+    type: str
+    path: str
+
+
+class ExistingAccount(BaseModel):
+    """The Purser account a file account's suggested path (`match: path`) or
+    its name (`match: name`, one account of that name only) already finds.
+    `review` (issue #895) says why the match is only a suggestion to
+    confirm: one of the two is closed and the other open (a Quicken data
+    file says which of its accounts are closed; a QIF or CSV file does not,
+    and its matches are never flagged). `suggested_request` maps an account
+    to it only when `review` is null."""
+
+    id: str
+    path: str
+    match: Literal["path", "name"]
+    closed: bool
+    review: str | None = None
+
+
+class CategoryTarget(BaseModel):
+    path: str
+    entries: int
+    total: str
+    exists: bool  # false: the commit creates this category
+
+
+class ExistingCategory(BaseModel):
+    path: str
+    name: str
+
+
+class ImportCategory(BaseModel):
+    """A file category, over every line of the file (decision 204: the same
+    row for QIF, CSV and a Quicken data file). ``resolves_to`` is where its
+    lines go under ``category_map``: an unmapped category takes one root for
+    all its lines (#821), and ``exists: false`` marks a path the commit
+    creates; mapped to null ("No category"), its lines go to the
+    uncategorized placeholder of their sign, so one used both ways lists
+    two. ``suggested_path`` is the one path its file ``kind`` implies;
+    ``existing_category`` the one existing category, under the same root,
+    whose name is the file category's last name part ("Fuel" for
+    "Auto:Fuel"), given only when its own path does not exist and the
+    request does not map it: `suggested_request` maps it there. ``error``
+    says why a name yields no path (the commit refuses it until it is
+    mapped). Lines that ``category_overrides`` send elsewhere are reported in
+    ``category_summary``. ``error`` is also the refusal of a ``category_map``
+    target the commit refuses before it starts (#984): a system account
+    under ``equity`` (name the category in ``balance_only_categories``
+    instead), an account, a new path outside ``income`` and ``expenses``."""
+
+    name: str
+    kind: str | None
+    entries: int
+    total: str
+    mapped: bool
+    # Named in `balance_only_categories` (#983): its lines book to the
+    # balance-adjustments category, expenses.reconciliation_adjustments, the
+    # one path `resolves_to` lists.
+    balance_only: bool = False
+    resolves_to: list[CategoryTarget]
+    suggested_path: str | None
+    existing_category: ExistingCategory | None = None
+    error: str | None
+
+
 class ImportPreviewAccount(BaseModel):
     name: str
     type: str
@@ -394,6 +539,32 @@ class ImportPreviewAccount(BaseModel):
     default_cutoff: str | None
     counts: ImportCounts
     sign: SignDiagnostic
+    # Decision 204: what the Import page maps from.
+    existing_account: ExistingAccount | None = None
+    will_create: WillCreate | None = None
+    found_created: str | None = Field(
+        default=None,
+        description=(
+            "The path of the account a `create` entry finds because an earlier run of the "
+            "same import created it for this file account (#859)."
+        ),
+    )
+    suggested_path: str | None = Field(
+        default=None,
+        description=(
+            "Where a new account for this file account would go; null when no path can be made "
+            "from its name (a `create` then needs a `path` or a `name`) or the file names no "
+            "account."
+        ),
+    )
+    transfers_only: bool = Field(
+        default=False,
+        description=(
+            "A QIF or CSV file names this account only in its transfers (`[Savings]`), with no "
+            "register of its own: map it to take the transfers' other side (a two-sided "
+            "transfer), create it, or leave it out (null: each such transfer books one-sided)."
+        ),
+    )
 
 
 class ImportDateRange(BaseModel):
@@ -401,8 +572,93 @@ class ImportDateRange(BaseModel):
     end: str | None
 
 
+class UnresolvedCategory(BaseModel):
+    name: str
+    error: str
+
+
+SUGGESTED_DOC = (
+    "The request to start from (decision 204): the request this preview ran, with what it "
+    "does not say filled in, less its `category_overrides` (they name payees, which a preview "
+    "never echoes: send them with it). Each file account it does not name goes to the account "
+    "`existing_account` finds (unless that match needs `review`), else is set to be created at "
+    "its suggested type and path; each category it does not map goes to its "
+    "`existing_category`. Send it back, edited or not; nothing is created before the commit."
+)
+
+
+class SuggestedRequest(BaseModel):
+    """The request a QIF or CSV preview suggests: every field of the request
+    but the file itself and `category_overrides` (they name payees, which a
+    preview never echoes); send it with the file's `content` (and
+    `date_format`, `column_map`) and your overrides."""
+
+    account_map: dict[str, str | CreateTarget | None]
+    category_map: dict[str, str | None]
+    account_options: dict[str, AccountOptions]
+    balance_only_categories: list[str] | None = None
+    uncleared_older_than: UnclearedOlderThan | None = None
+
+
+def uncleared_options(body: Any) -> dict[str, Any]:
+    """The service's keyword arguments for a request's uncleared rules."""
+    return {
+        "old_uncleared": (
+            None if body.uncleared_older_than is None else body.uncleared_older_than.service()
+        ),
+        "uncleared_by_account": {
+            name: option.uncleared.service()
+            for name, option in body.account_options.items()
+            if option.uncleared is not None
+        },
+    }
+
+
+def suggested_with(result: dict[str, Any], body: Any) -> dict[str, Any]:
+    """The preview's suggested request with what the request itself said:
+    its balance-only names, its per-account options as sent, and its
+    uncleared rule when it gave one (null included)."""
+    suggested = result["suggested_request"]
+    result["suggested_request"] = {
+        **suggested,
+        "balance_only_categories": body.balance_only_categories,
+        "account_options": {
+            **suggested["account_options"],
+            **{
+                name: option.model_dump(mode="json")
+                for name, option in body.account_options.items()
+            },
+        },
+        "uncleared_older_than": (
+            None
+            if body.uncleared_older_than is None
+            else body.uncleared_older_than.model_dump(mode="json")
+        )
+        if "uncleared_older_than" in body.model_fields_set
+        else suggested["uncleared_older_than"],
+    }
+    return result
+
+
+UNCLEARED_DOC = (
+    "Rows the file marks uncleared and dates before a threshold (decision 204, every format): "
+    "`post` lands them posted, as the source's register balance counts them; `leave_out` "
+    "does not import them. Without a rule every uncleared row lands `expected`, however old. "
+    "An account's own `account_options[...].uncleared` wins over it. An account that marks no "
+    "row cleared carries no clearing information: all its rows count as cleared."
+)
+
+
+NEW_TRANSACTIONS_DOC = (
+    "The transactions this request adds to the ledger: each row, split row and opening balance "
+    "once, each transfer once for both its sides. A promotion of an earlier expected row adds "
+    "none. The preview and the commit give the same number for the same request."
+)
+
+
 class ImportPreviewResponse(BaseModel):
     accounts: list[ImportPreviewAccount]
+    new_transactions: int = Field(default=0, description=NEW_TRANSACTIONS_DOC)
     categories: list[str]
     date_range: ImportDateRange
     total_transactions: int
@@ -422,6 +678,34 @@ class ImportPreviewResponse(BaseModel):
         default=[],
         description="Names in `balance_only_categories` that no line of the file carries.",
     )
+    # Issue #820/#821: the categories the commit resolves, as it resolves them.
+    category_paths: dict[str, str] = Field(
+        default={},
+        description=(
+            "Each file category the commit books a line to, with the category path it lands "
+            "in: its `category_map` entry, else its own name under one root for all its lines "
+            "(the type the file gives it, else `income` when its lines bring money in overall, "
+            "`expenses` otherwise). Lines an override decides go where `category_summary` says."
+        ),
+    )
+    categories_created: list[str] = Field(
+        default=[],
+        description=(
+            "The category paths the commit would create, ancestors included: the commit "
+            "result's `categories_created` for the same request."
+        ),
+    )
+    categories_unresolved: list[UnresolvedCategory] = Field(
+        default=[],
+        description=(
+            "File categories that yield no category path (`-`, `???`, `Food:`): the commit "
+            "refuses the request at the first line it would book under one. Map each with "
+            "`category_map`, or leave its lines out, before committing."
+        ),
+    )
+    # Decision 204: every file category in one shape, for every file type.
+    category_details: list[ImportCategory] = []
+    suggested_request: SuggestedRequest | None = Field(default=None, description=SUGGESTED_DOC)
 
 
 class UnpairedCandidate(BaseModel):
@@ -469,8 +753,41 @@ class UnpairedTransfers(BaseModel):
     )
 
 
+class PairedTransfer(BaseModel):
+    """A row the ledger held that the import paired with a one-leg row of a
+    transfer the file links to its account (issue #1008): the transfer took
+    the place of the row's category. `transaction_id` is the transfer;
+    `POST /transactions/{id}/unlink-transfer` on it gives the two rows back."""
+
+    file_account: str
+    transaction_id: str
+    date: str
+    amount: str
+    names_account: str
+    categories: list[str]
+
+
+class PairedTransfers(BaseModel):
+    """Rows the import's pairing turned into transfers that had a category;
+    `rows` lists the first 100, `count` all of them. Uncategorized rows are
+    not listed."""
+
+    count: int = 0
+    rows: list[PairedTransfer] = []
+    rows_withheld: bool = Field(
+        default=False,
+        description=(
+            "True when the token holds no `read` scope: the rows are rows the ledger already "
+            "held, so only `count` is given."
+        ),
+    )
+
+
 class ImportResult(BaseModel):
+    new_transactions: int = Field(default=0, description=NEW_TRANSACTIONS_DOC)
     imported: int
+    # Accounts a `create` entry made (decision 204), by path.
+    accounts_created: list[str] = []
     skipped: int
     transfers_created: int
     opening_balances: int
@@ -490,6 +807,14 @@ class ImportResult(BaseModel):
     transfers_left_one_leg: int = 0
     transfers_absorbed: int
     transfers_auto_linked: int
+    uncategorized: int = Field(
+        default=0,
+        description=(
+            "Of the rows this import created, those with no category (a category or split "
+            "line on expenses.uncategorized or income.uncategorized), issue #796. They do not "
+            "need review; the Needs attention page lists them as one recommendation."
+        ),
+    )
     categories_created: list[str]
     per_account: dict[str, ImportCounts]
     # Issue #812: what each override decided, as the preview reported it.
@@ -498,6 +823,8 @@ class ImportResult(BaseModel):
     category_overrides_unmatched_detail: list[UnmatchedOverride] = []
     # Issue #985: one-leg rows the auto-link pass left unpaired.
     transfers_unpaired: UnpairedTransfers = UnpairedTransfers()
+    # Issue #1008: categorized rows it paired, which became transfers.
+    transfers_paired: PairedTransfers = PairedTransfers()
     # Issue #983: the balance-only lines booked, as the preview reported them.
     balance_only: list[BalanceOnlyRow] = []
     balance_only_largest: list[BalanceOnlyLine] = []

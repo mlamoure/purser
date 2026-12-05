@@ -11,67 +11,24 @@ account or choosing its holdings source needs no admin token here.
 """
 
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import typer
-from sqlalchemy import select
-
-from purser import quicken_investments, quicken_reader
-from purser.core import quicken_mac_investments as quicken
 
 
-def add_to_starting_request(request: dict[str, Any], path: Path) -> int:
-    """Complete a starting request of the register import with the
-    investment half: every investment account with history goes into
-    ``account_map`` (the brokerage account at its suggested path when Purser
-    has one, else created there as a brokerage account), unless the request
-    already names it, and ``investments`` lists every held security the file
-    gives no usable ticker with an empty symbol to fill in. Returns the
-    accounts added; a file without investment history changes nothing."""
-    from purser.db import get_sessionmaker
-    from purser.models import Account
-
-    try:
-        source = quicken_reader.read_investments(path)
-    except quicken.QuickenFileError:
-        return 0  # a store without investment tables: there is no investment half
-    with get_sessionmaker()() as session:
-        preview = quicken_investments.preview(session, source)
-        existing = set(
-            session.execute(
-                select(Account.path).where(
-                    Account.type == "brokerage", Account.is_virtual.is_(False)
-                )
-            ).scalars()
-        )
-    added = 0
-    for account in preview["accounts"]:
-        name = account["file_account"]
-        if not (account["share_changes"] or account["cash_lines"]):
-            continue
-        if request["account_map"].get(name) is not None:
-            continue
-        at = account["suggested_path"]
-        if at is not None and at in existing:
-            request["account_map"][name] = at
-        else:
-            create: dict[str, Any] = {"name": name, "type": "brokerage"}
-            if at is not None:
-                create["path"] = at
-            request["account_map"][name] = {"create": create}
-        added += 1
-    if added:
-        request["investments"] = {
-            "security_map": {
-                security["security"]: ""
-                for security in preview["securities"]
-                if security["symbol"] is None
-            },
-            "account_options": {},
-            "price_dates": "all",
-        }
-    return added
+def security_placeholders(request: dict[str, Any], half: dict[str, Any] | None) -> dict[str, Any]:
+    """The starting request as ``--write-request`` writes it: each held
+    security the file gives no usable ticker gets an empty symbol in
+    ``investments.security_map`` for the person to fill in (the import
+    refuses it until they do). A request without an investment half is
+    written as it is."""
+    if half is None or request.get("investments") is None:
+        return request
+    blanks = {s["security"]: "" for s in half["securities"] if s["symbol"] is None}
+    if blanks:
+        investments = request["investments"]
+        investments["security_map"] = {**blanks, **investments["security_map"]}
+    return request
 
 
 def _print_plans(accounts: list[dict[str, Any]]) -> None:
@@ -178,6 +135,22 @@ def _print_reconciliation(report: dict[str, Any]) -> None:
         )
 
 
+def _print_prices(securities: list[dict[str, Any]]) -> None:
+    """Per mapped security, the prices recorded by hand it keeps (#926) and
+    whether the price providers skip its symbol (#1017)."""
+    for security in securities:
+        if not security["mapped"] or security["symbol"] is None:
+            continue
+        kept = (security["closes"] or {}).get("to_keep", 0)
+        if kept:
+            typer.echo(
+                f"  {security['symbol']}: {kept} prices recorded by hand differ from the "
+                "file's and stay (investments.replace_closes replaces them)"
+            )
+        if security.get("skip_providers"):
+            typer.echo(f"  {security['symbol']}: priced by hand, never asked of a price provider")
+
+
 def print_half(result: dict[str, Any], *, apply: bool) -> None:
     """The investment half of a preview or a result, as the command prints
     it after the registers."""
@@ -185,6 +158,7 @@ def print_half(result: dict[str, Any], *, apply: bool) -> None:
     for warning in result["warnings"]:
         typer.echo(f"  warning: {warning['message']}")
     _print_plans(result["accounts"])
+    _print_prices(result["securities"])
     for revalued in result.get("revalued_holdings") or []:
         typer.echo(
             f"  {revalued['account']} {revalued['symbol']} (feed, no price of its own): valued "

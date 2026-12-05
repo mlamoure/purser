@@ -1,29 +1,29 @@
-/** Bills & forecast page (#236, #535; the shared pieces #829): the rules behind the forecast.
- * The account forecast comes first; below it every scheduled transaction is
- * listed under its account (a transfer under both of its accounts), with
+/** Bills & income page (#236, #535; #1144): the rules behind each account's
+ * forecast, which the account's own page draws. Every scheduled transaction is
+ * listed under its account (a transfer under both of its accounts), each
+ * account linking to its forecast, with
  * pause / resume / end, "Detect now" into the suggestions inbox, a
  * per-schedule instance panel (skip / override / reset, a card payment's
  * statement balance) and the create/edit form (payee + memo, #534). The page
  * dogfoods the same REST surface agents use. */
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
 import { overrideBody } from "../lib/utils";
-import { compareMoney, formatEstimate, formatMoney, negateMoney } from "../lib/money";
+import { formatMoney, negateMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import { ATTENTION_PAGE } from "../lib/attention";
 import { amountBasisLabel } from "../lib/labels";
 import { useCategoryNames, type PathName } from "../lib/names";
-import type { ChartPoint } from "../lib/balanceChart";
 import type { components } from "../api/schema";
 import { EstimatedAmount } from "../components/EstimatedAmount";
 import { OccurrenceCertainty, OccurrenceEvidence } from "../components/OccurrenceCertainty";
-import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from "../components/ui";
+import { Hint } from "../components/Tooltip";
+import { Badge, Button, Card, ErrorText, Input, Table, Td, Th } from "../components/ui";
 import { QueryState } from "../components/QueryState";
 import { PageHeader } from "../components/PageHeader";
-import { TrendChart, type TrendBand, type TrendDot, type TrendMark, type TrendReference } from "../components/TrendChart";
 import { cadenceLabel, selectClass } from "./schedules/cadence";
 import ScheduleForm from "./schedules/ScheduleForm";
 
@@ -32,7 +32,6 @@ export { cadenceLabel };
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 type ScheduleDetail = components["schemas"]["ScheduleDetail"];
 type AccountOut = components["schemas"]["AccountOut"];
-type ForecastOut = components["schemas"]["ForecastOut"];
 
 /* --------------------------------------------------------------------------
  * Instances panel (skip / override / reset / statement)
@@ -46,12 +45,11 @@ type InstanceOut = ScheduleDetail["instances"][number];
 function BasisBadge({ instance, currency }: { instance: InstanceOut; currency?: string | null }) {
   if (instance.basis === "statement") {
     return (
-      <Badge
-        variant="green"
-        title={`statement balance ${formatMoney(instance.statement_balance, { currency })}`}
-      >
-        {instance.statement_date ? `statement · closed ${formatDate(instance.statement_date)}` : "statement"}
-      </Badge>
+      <Hint focusable text={`Statement balance ${formatMoney(instance.statement_balance, { currency })}`}>
+        <Badge variant="green">
+          {instance.statement_date ? `statement · closed ${formatDate(instance.statement_date)}` : "statement"}
+        </Badge>
+      </Hint>
     );
   }
   if (instance.pinned) return <Badge variant="amber">pinned</Badge>;
@@ -249,41 +247,36 @@ export function InstancesPanel({
                       Override
                     </Button>
                     {cardPayment && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        title="Record the card statement balance this payment pays"
-                        onClick={() => {
-                          setStatement({
-                            balance: i.statement_balance ?? "",
-                            closed: i.statement_date ?? "",
-                            minimum: i.minimum_due ?? "",
-                          });
-                          setEditing(null);
-                          setStating(i.transaction_id);
-                        }}
-                      >
-                        Statement
-                      </Button>
+                      <Hint text="Record the card statement balance this payment pays">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setStatement({
+                              balance: i.statement_balance ?? "",
+                              closed: i.statement_date ?? "",
+                              minimum: i.minimum_due ?? "",
+                            });
+                            setEditing(null);
+                            setStating(i.transaction_id);
+                          }}
+                        >
+                          Statement
+                        </Button>
+                      </Hint>
                     )}
                     {i.pinned && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        title="Undo your override — the rule's date, name and estimate come back"
-                        onClick={() => reset.mutate(i.transaction_id)}
-                      >
-                        Reset
-                      </Button>
+                      <Hint text="Undo your override — the rule's date, name and estimate come back">
+                        <Button size="sm" variant="ghost" onClick={() => reset.mutate(i.transaction_id)}>
+                          Reset
+                        </Button>
+                      </Hint>
                     )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      title="Skip this occurrence — it will not come back"
-                      onClick={() => skip.mutate(i.transaction_id)}
-                    >
-                      Skip
-                    </Button>
+                    <Hint text="Skip this occurrence — it will not come back">
+                      <Button size="sm" variant="ghost" onClick={() => skip.mutate(i.transaction_id)}>
+                        Skip
+                      </Button>
+                    </Hint>
                   </span>
                 )}
               </Td>
@@ -304,187 +297,7 @@ export function InstancesPanel({
 }
 
 /* --------------------------------------------------------------------------
- * Forecast chart
- * ------------------------------------------------------------------------ */
-
-type ForecastDays = 30 | 90 | 365;
-const FORECAST_RANGES: { value: `${ForecastDays}`; label: string }[] = [
-  { value: "30", label: "30d" },
-  { value: "90", label: "90d" },
-  { value: "365", label: "365d" },
-];
-
-/** The account forecast (#236, #829): the balance day by day, drawn by the
- * shared TrendChart in the balance chart's line style. Today is the first
- * point; the line turns dashed where it rests on projected occurrences (not
- * yet materialized), the low day is marked, each event is a dot (hollow when
- * projected) with its amount in the tooltip, and the estimate range is
- * shaded. The scale follows the balances (and a floor, when the account has
- * one), not zero. Hovering a day lists its events above the chart. */
-export function ForecastChart({
-  accountPath,
-  currency,
-}: {
-  accountPath: string;
-  /** The account's currency (USD when unknown). */
-  currency?: string | null;
-}) {
-  const money = (value: string | null | undefined) => formatMoney(value, { currency });
-  // An estimated event's amount reads "≈ −$95.00" (#556).
-  const eventAmount = (e: { amount: string; certainty?: { amount_estimated: boolean } | null }) =>
-    e.certainty?.amount_estimated ? formatEstimate(e.amount, { currency }) : money(e.amount);
-  const [days, setDays] = useState<ForecastDays>(30);
-  const forecast = useQuery({
-    queryKey: ["forecast", accountPath, days],
-    enabled: accountPath !== "",
-    queryFn: async () => {
-      const { data, error } = await api.GET("/forecast", {
-        params: { query: { account: accountPath, days } },
-      });
-      if (error) throw new Error(errorDetail(error));
-      return data as ForecastOut;
-    },
-  });
-  const data = forecast.data;
-  const view = useMemo(() => {
-    if (!data || data.days.length === 0) return null;
-    // Money stays decimal strings: the low day is picked by exact string
-    // comparison; only TrendChart's pixel positions become numbers.
-    const points: ChartPoint[] = data.days.map((d) => ({ date: d.date, balance: d.balance }));
-    // The first day at the lowest balance.
-    const lowIndex = points.reduce(
-      (best, p, i) => (compareMoney(p.balance, points[best].balance) < 0 ? i : best),
-      0,
-    );
-    // The estimate range band (#247), when every day carries one.
-    const band: TrendBand[] | null = data.days.every((d) => d.low != null && d.high != null)
-      ? data.days.map((d) => ({ low: d.low!, high: d.high! }))
-      : null;
-    const dots: TrendDot[] = data.days.flatMap((d, index) =>
-      d.events.map((e) => ({
-        index,
-        hollow: e.projected,
-        title:
-          `${e.label} ${eventAmount(e)} · ${formatDate(d.date)}${e.projected ? " · projected" : ""}${e.overdue ? " · overdue" : ""}` +
-          (e.basis ? ` · ${amountBasisLabel(e.basis)}` : "") +
-          (e.range ? ` · ${money(e.range.low)} to ${money(e.range.high)}` : ""),
-      })),
-    );
-    // Dashed from the step into the first projected occurrence.
-    const firstProjected = data.days.findIndex((d) => d.events.some((e) => e.projected));
-    const dashFrom = firstProjected < 0 ? undefined : Math.max(0, firstProjected - 1);
-    const references: TrendReference[] = data.min_balance
-      ? [{ id: "floor", value: data.min_balance, label: "Floor" }]
-      : [];
-    const marks: TrendMark[] = [{ index: lowIndex, label: "Low" }];
-    return { points, lowIndex, band, dots, dashFrom, references, marks };
-    // money and eventAmount change only with currency.
-  }, [data, currency]);
-
-  const label =
-    view && data
-      ? `Forecast for ${accountPath}: ${money(view.points[0].balance)} on ${formatDate(view.points[0].date)} to ` +
-        `${money(view.points[view.points.length - 1].balance)} on ${formatDate(view.points[view.points.length - 1].date)}, ` +
-        `low ${money(view.points[view.lowIndex].balance)} on ${formatDate(view.points[view.lowIndex].date)}. Use the arrow keys to read each day.`
-      : `Forecast for ${accountPath}`;
-  const dayOf = (date: string) => data?.days.find((d) => d.date === date);
-
-  return (
-    <div>
-      <TrendChart
-        points={view && view.points.length > 1 ? view.points : null}
-        currency={currency ?? "USD"}
-        label={label}
-        drawKey={`${accountPath}:${days}`}
-        loading={forecast.isLoading}
-        error={forecast.error ? `Could not load the forecast: ${forecast.error.message}` : null}
-        empty={data ? "Nothing to forecast yet." : null}
-        nowIndex={0}
-        marks={view?.marks}
-        references={view?.references}
-        dots={view?.dots}
-        band={view?.band}
-        dashFrom={view?.dashFrom}
-        range={{
-          value: `${days}` as `${ForecastDays}`,
-          options: FORECAST_RANGES,
-          onChange: (value) => setDays(Number(value) as ForecastDays),
-        }}
-        header={(hovered) => {
-          const day = hovered ? dayOf(hovered.date) : undefined;
-          return (
-            <div className="flex min-h-7 flex-wrap items-baseline gap-x-2" aria-live="polite">
-              {hovered ? (
-                <>
-                  <span className="text-lg font-semibold">{money(hovered.balance)}</span>
-                  <span className="text-sm text-muted-foreground">
-                    {formatDate(hovered.date)}
-                    {day?.events.map((e) => ` · ${e.label} ${eventAmount(e)}`).join("")}
-                  </span>
-                </>
-              ) : view ? (
-                <>
-                  <span className="text-sm text-muted-foreground">Low</span>
-                  <span className="text-lg font-semibold">{money(view.points[view.lowIndex].balance)}</span>
-                  <span className="text-sm text-muted-foreground">
-                    on {formatDate(view.points[view.lowIndex].date)}
-                  </span>
-                </>
-              ) : null}
-            </div>
-          );
-        }}
-      />
-      {data && view && (
-        <>
-          <details className="mt-2 text-sm">
-            <summary>Upcoming occurrences and estimate details</summary>
-            <div className="max-h-80 space-y-2 overflow-auto">
-              {data.days.flatMap(day => day.events.map((event, index) => <div key={`${day.date}-${index}`}>
-                <span>
-                  {formatDate(day.date)} · {event.label} ·{" "}
-                  {event.certainty?.amount_estimated ? (
-                    <EstimatedAmount value={event.amount} currency={currency} />
-                  ) : (
-                    money(event.amount)
-                  )}
-                </span>
-                <span className="text-xs text-muted-foreground"> · Amount calculation: {event.basis ? amountBasisLabel(event.basis) : "not recorded"}</span>
-                <OccurrenceCertainty value={event.certainty} />
-                {event.certainty?.slot && <OccurrenceEvidence slot={event.certainty.slot} onSaved={() => { void forecast.refetch(); }} />}
-              </div>))}
-            </div>
-          </details>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {data.coverage.schedules_active === 0
-              ? "No scheduled transactions are modeled on this account — the line is flat by construction."
-              : `Modeled from ${data.coverage.schedules_active} scheduled transaction${data.coverage.schedules_active === 1 ? "" : "s"}: ${data.coverage.instances} instance${data.coverage.instances === 1 ? "" : "s"}, ${data.coverage.projected} projected (dashed, hollow dots).`}
-            {data.coverage.suggestions_open > 0 && (
-              <>
-                {" "}
-                <Link to="/" className="underline">
-                  {data.coverage.suggestions_open} suggestion{data.coverage.suggestions_open === 1 ? "" : "s"} open
-                </Link>
-                .
-              </>
-            )}
-            {(data.coverage.matches_pending ?? 0) > 0 &&
-              ` ${data.coverage.matches_pending} awaiting match confirmation (left out as paid).`}
-            {data.first_shortfall && ` Projected below the floor on ${formatDate(data.first_shortfall)}.`}
-            {` Low ${money(view.points[view.lowIndex].balance)} on ${formatDate(view.points[view.lowIndex].date)}.`}
-            {data.pessimistic_low &&
-              compareMoney(data.pessimistic_low.balance, data.min_balance ?? "0") < 0 &&
-              !data.first_shortfall &&
-              ` Could dip to ${money(data.pessimistic_low.balance)} on ${formatDate(data.pessimistic_low.date)} if estimates come in at the edge of their range (shaded).`}
-          </p>
-        </>
-      )}
-    </div>
-  );
-}
-
-/* --------------------------------------------------------------------------
- * Page: forecast first, then scheduled transactions grouped by account
+ * Page: scheduled transactions grouped by account
  * ------------------------------------------------------------------------ */
 
 /** A schedule as one account sees it: a transfer is listed under both of
@@ -533,7 +346,6 @@ export default function Schedules() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [forecastAccount, setForecastAccount] = useState<string>("");
 
   const accounts = useQuery({
     queryKey: ["accounts", "schedules-page"],
@@ -567,11 +379,9 @@ export default function Schedules() {
   const realAccounts = allAccounts.filter((a) => !a.is_virtual);
   const accountById = new Map(allAccounts.map((a) => [a.id, a]));
   const groups = groupByAccount(schedules.data ?? [], realAccounts);
-  const chartAccount =
-    forecastAccount ||
-    groups.find((g) => !g.account.closed_at)?.account.path ||
-    realAccounts.find((a) => !a.closed_at)?.path ||
-    "";
+  // A new scheduled transaction starts on the first open account listed.
+  const defaultAccount =
+    groups.find((g) => !g.account.closed_at)?.account.path || realAccounts.find((a) => !a.closed_at)?.path || "";
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["schedules"] });
@@ -612,7 +422,7 @@ export default function Schedules() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Bills & forecast"
+        title="Bills & income"
         actions={
           <>
             <select
@@ -655,7 +465,7 @@ export default function Schedules() {
       {creating && accounts.data && (
         <ScheduleForm
           accounts={accounts.data}
-          defaultAccount={chartAccount}
+          defaultAccount={defaultAccount}
           onDone={() => {
             setCreating(false);
             refresh();
@@ -676,33 +486,6 @@ export default function Schedules() {
         />
       )}
 
-      <Card role="region" aria-label="Account forecast">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
-          <CardTitle className="mb-0">Account forecast</CardTitle>
-          <select
-            className={selectClass}
-            aria-label="Forecast account"
-            value={chartAccount}
-            onChange={(e) => setForecastAccount(e.target.value)}
-          >
-            {realAccounts
-              .filter((a) => !a.closed_at || a.path === chartAccount)
-              .map((a) => (
-                <option key={a.id} value={a.path}>
-                  {a.name}
-                </option>
-              ))}
-          </select>
-        </div>
-        <QueryState query={accounts} what="accounts" />
-        {chartAccount && (
-          <ForecastChart
-            accountPath={chartAccount}
-            currency={realAccounts.find((a) => a.path === chartAccount)?.currency}
-          />
-        )}
-      </Card>
-
       <QueryState
         query={schedules}
         what="scheduled transactions"
@@ -716,14 +499,9 @@ export default function Schedules() {
         }
       />
       {groups.map(({ account, rows }) => {
-        const shown = account.path === chartAccount;
         const next = rows.map((r) => r.schedule.next_due).filter(Boolean).sort()[0];
         return (
-          <section
-            key={account.id}
-            aria-label={account.name}
-            className={shown ? "rounded-lg ring-2 ring-primary" : undefined}
-          >
+          <section key={account.id} aria-label={account.name}>
             <Card>
               <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <h2 className="text-lg font-semibold">{account.name}</h2>
@@ -731,20 +509,15 @@ export default function Schedules() {
                   {rows.length} scheduled{next ? ` · next due ${formatDate(next)}` : ""}
                 </span>
                 <span className="grow" />
-                {shown ? (
-                  <span className="text-xs text-muted-foreground">Shown in the forecast</span>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setForecastAccount(account.path);
-                      window.scrollTo?.({ top: 0, behavior: "smooth" });
-                    }}
-                  >
-                    Show forecast
-                  </Button>
-                )}
+                {/* The forecast lives on the account's page (#1144); the link
+                    opens it at 30 days whatever the type's default. */}
+                <Link
+                  to={`/accounts/${account.id}?forecast=30`}
+                  aria-label={`View forecast for ${account.name}`}
+                  className="text-sm font-medium text-primary hover:underline"
+                >
+                  View forecast →
+                </Link>
               </div>
               <ul className="divide-y divide-border lg:hidden">
                 {rows.map((row) => {
@@ -863,7 +636,7 @@ function rowLabels({ schedule: s, mirror, other }: Row) {
   ) : (
     formatMoney(amount, { currency: s.currency })
   );
-  // Muted, with where the estimate comes from on hover: table and phone list.
+  // Muted, with where the estimate comes from as a Hint: table and phone list.
   const amountClass = `whitespace-nowrap${estimated ? " text-muted-foreground" : ""}`;
   const amountTitle = estimated
     ? s.estimate_basis
@@ -926,12 +699,12 @@ function ScheduleItem({ row, cardPayment, expanded, onToggle, onEdit, onAction }
         >
           {who}
         </button>
-        <span className={amountClass} title={amountTitle}>
-          {amountText}
-        </span>
+        <Hint focusable text={amountTitle}>
+          <span className={amountClass}>{amountText}</span>
+        </Hint>
       </div>
       <p className="mt-1 text-muted-foreground">
-        {[s.memo, cadenceLabel(s.rrule), s.next_due ? `next ${formatDate(s.next_due)}` : null].filter(Boolean).join(" · ")}
+        {[s.memo, cadenceLabel(s.rrule, s.dtstart), s.next_due ? `next ${formatDate(s.next_due)}` : null].filter(Boolean).join(" · ")}
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <StatusBadge status={s.status} />
@@ -962,15 +735,15 @@ function ScheduleRow({ row, categoryName, cardPayment, expanded, onToggle, onEdi
           </button>
         </Td>
         <Td className="text-muted-foreground">{s.memo ?? ""}</Td>
-        <Td
-          className="truncate text-muted-foreground"
-          title={isTransfer || !s.category_path ? undefined : categoryName(s.category_path)}
-        >
-          {isTransfer ? "Transfer" : categoryName(s.category_path)}
-        </Td>
-        <Td>{cadenceLabel(s.rrule)}</Td>
-        <Td className={`${amountClass} text-right`} title={amountTitle}>
-          {amountText}
+        {/* Cut off when long: the Hint shows it whole; the cell's text is whole for a screen reader. */}
+        <Hint announced text={isTransfer || !s.category_path ? null : categoryName(s.category_path)}>
+          <Td className="truncate text-muted-foreground">{isTransfer ? "Transfer" : categoryName(s.category_path)}</Td>
+        </Hint>
+        <Td>{cadenceLabel(s.rrule, s.dtstart)}</Td>
+        <Td className={`${amountClass} text-right`}>
+          <Hint focusable text={amountTitle}>
+            <span>{amountText}</span>
+          </Hint>
         </Td>
         <Td className="whitespace-nowrap">{formatDate(s.next_due)}</Td>
         <Td>

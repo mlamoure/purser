@@ -708,3 +708,93 @@ class TestUntrustedFile:
         assert took < 10
         assert outcome.startswith("not_quicken"), outcome
         assert "its catalog is not written the way SQLite writes it" in outcome
+
+
+@pytest.mark.parametrize(
+    ("depth", "label", "what"),
+    [
+        (33, "Level", "a category nests more than 32 levels deep"),
+        (2, "x" * 600, "a category's path is longer than 1,024 characters"),
+    ],
+)
+def test_a_category_chain_quicken_does_not_write_is_refused(
+    tmp_path: Path, depth: int, label: str, what: str
+) -> None:
+    """The investment reader bounds its category paths as the register
+    reader does (#1081 review)."""
+    file = _file(tmp_path)
+    account = file.add_account("Brokerage One")
+    fund = file.add_security("EXAMPLE FUND A", "EXA")
+    file.add_action(account, fund, DAY, store.BUY, units="10", amount="-1000")
+    parent: int | None = None
+    for level in range(depth):
+        parent = file.add_category(f"{label} {level}", store.EXPENSE, parent=parent)
+    with pytest.raises(quicken.QuickenFileError) as caught:
+        quicken.read(file.close())
+    assert caught.value.code == "not_quicken"
+    assert what in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "kind", ["security", "ticker", "payee", "account", "currency", "category", "category count"]
+)
+def test_a_shared_name_longer_than_quicken_writes_is_refused(tmp_path: Path, kind: str) -> None:
+    """The investment reader bounds the names rows share as the register
+    reader does, and the categories it reads (#1081 review)."""
+    long = "n" * 1025
+    file = _file(tmp_path)
+    account = file.add_account(
+        long if kind == "account" else "Brokerage One",
+        currency=long if kind == "currency" else "USD",
+    )
+    fund = file.add_security(
+        long if kind == "security" else "EXAMPLE FUND A", long if kind == "ticker" else "EXA"
+    )
+    category = file.add_category(long if kind == "category" else "Synthetic Fees", store.EXPENSE)
+    for _ in range(2000):
+        file.add_action(account, fund, DAY, store.BUY, units="1", amount="-10")
+        file.add_cash(
+            account,
+            DAY,
+            "-1.00",
+            category=category,
+            payee=long if kind == "payee" else "Synthetic A",
+        )
+    if kind == "category count":
+        file.db.executemany(
+            "INSERT INTO ZTAG (Z_ENT, ZNAME, ZTYPE) VALUES (?, ?, 1)",
+            [(store.ENTITIES["CategoryTag"][0], f"Synthetic {i}") for i in range(20_001)],
+        )
+    started = time.monotonic()
+    with pytest.raises(quicken.QuickenFileError) as caught:
+        quicken.read(file.close())
+    assert time.monotonic() - started < 5
+    assert caught.value.code == "not_quicken"
+    expected = (
+        "it names more than 20,000 categories"
+        if kind == "category count"
+        else "a name is longer than 1,024 characters"
+    )
+    assert expected in str(caught.value)
+
+
+def test_an_unnamed_account_keyed_by_long_text_gets_a_short_name(tmp_path: Path) -> None:
+    """A file may store text where Quicken keeps a number; the name made
+    from the key for an unnamed account is a name rows share, so the key is
+    shown cut (#1081 review)."""
+    file = _file(tmp_path)
+    file.add_account("Brokerage One")
+    # An untyped key column, which can hold text.
+    file.db.executescript(
+        "ALTER TABLE ZACCOUNT RENAME TO OLDACCOUNT; "
+        "CREATE TABLE ZACCOUNT (Z_PK, Z_ENT INTEGER, ZNAME VARCHAR, ZTYPENAME VARCHAR, "
+        "ZCLOSED INTEGER, ZCLOSEDDATE TIMESTAMP, ZCURRENCY VARCHAR, ZDELETIONCOUNT INTEGER); "
+        "INSERT INTO ZACCOUNT SELECT * FROM OLDACCOUNT; DROP TABLE OLDACCOUNT;"
+    )
+    file.db.execute(
+        "INSERT INTO ZACCOUNT (Z_PK, Z_ENT, ZNAME, ZTYPENAME, ZCLOSED, ZDELETIONCOUNT) "
+        "VALUES (?, ?, NULL, 'BROKERAGENORMAL', 0, 0)",
+        ("k" * 4000, store.ENTITIES["Account"][0]),
+    )
+    source = quicken.read(file.close())
+    assert max(len(account.name) for account in source.accounts) < 100

@@ -9,7 +9,7 @@ last point — for a brokerage account (whose points are its cash) and a loan
 `postings`.
 
 MCP `balance_history` reports the account's REPORTED balance (holdings added
-for brokerage, valuations for loans), and its `low`/`high` rank that same
+for brokerage; a loan is its postings, decision 190), and its `low`/`high` rank that same
 basis over every day with activity in the window
 (`networth.account_window_extremes`), never the postings store's cash.
 """
@@ -34,7 +34,6 @@ from purser.models import (
     ApiToken,
     HoldingsSnapshot,
     User,
-    Valuation,
 )
 from tests.conftest import reset_db, today
 
@@ -128,13 +127,11 @@ def test_brokerage_opening_is_the_cash_its_points_continue(
     assert Decimal(client.get(f"/accounts/{brokerage}").json()["balance"]) == Decimal("2410.00")
 
 
-def test_loan_opening_is_its_postings_not_its_valuation(
-    seeded: dict[str, str], client: TestClient
-) -> None:
+def test_loan_opening_is_its_postings(seeded: dict[str, str], client: TestClient) -> None:
     mortgage = seeded["liabilities.mortgage"]
     resp = client.post(
-        f"/accounts/{mortgage}/valuations",
-        json={"as_of": (today() - timedelta(days=50)).isoformat(), "value": "-300000.00"},
+        f"/accounts/{mortgage}/value-changes",
+        json={"as_of": (today() - timedelta(days=50)).isoformat(), "amount": "-300000.00"},
     )
     assert resp.status_code == 201, resp.text
     _post_row(client, mortgage, "-1000.00", today() - timedelta(days=45))
@@ -143,8 +140,8 @@ def test_loan_opening_is_its_postings_not_its_valuation(
 
     body = _series(client, mortgage, today() - timedelta(days=30), today())
     _assert_postings_contract(body)
-    assert Decimal(body["opening"]) == Decimal("-1000.00")
-    assert Decimal(body["points"][-1]["balance"]) == Decimal("2000.00")
+    assert Decimal(body["opening"]) == Decimal("-301000.00")
+    assert Decimal(body["points"][-1]["balance"]) == Decimal("-298000.00")
 
 
 def test_postings_account_is_unchanged(seeded: dict[str, str], client: TestClient) -> None:
@@ -203,40 +200,6 @@ def test_brokerage_extremes_rank_the_reported_balance(
     assert history["high"] == {"date": high[0].isoformat(), "balance": "10000.0000"}
 
 
-def test_loan_extremes_rank_valuations_and_the_close_cutoff(
-    seeded: dict[str, str], client: TestClient, db_session: Session
-) -> None:
-    mortgage = seeded["liabilities.mortgage"]
-    for days, value in ((40, "-300000.00"), (20, "-310000.00"), (10, "-305000.00")):
-        resp = client.post(
-            f"/accounts/{mortgage}/valuations",
-            json={"as_of": (today() - timedelta(days=days)).isoformat(), "value": value},
-        )
-        assert resp.status_code == 201, resp.text
-    _post_row(client, mortgage, "2000.00", today() - timedelta(days=15))
-
-    account = db_session.get(Account, uuid.UUID(mortgage))
-    assert account is not None
-    low, high = networth.account_window_extremes(
-        db_session, account, start=today() - timedelta(days=30), end=today()
-    )
-    # The posting day (15) reads the valuation in effect, -310000.00 from
-    # day 20, and loses the tie to day 20.
-    assert low == (today() - timedelta(days=20), Decimal("-310000.00"))
-    assert high == (today() - timedelta(days=10), Decimal("-305000.00"))
-
-    # From the close date on, the account answers from postings: the close
-    # day counts as activity even with no row on it.
-    closed_on = today() - timedelta(days=3)
-    account.closed_at = datetime.combine(closed_on, time(12), tzinfo=clock.ledger_zone())
-    db_session.commit()
-    low, high = networth.account_window_extremes(
-        db_session, account, start=today() - timedelta(days=30), end=today()
-    )
-    assert low == (today() - timedelta(days=20), Decimal("-310000.00"))
-    assert high == (closed_on, Decimal("2000.00"))
-
-
 def test_no_activity_in_the_window_has_no_extremes(
     seeded: dict[str, str], client: TestClient, db_session: Session
 ) -> None:
@@ -285,15 +248,15 @@ _days_ago = st.integers(min_value=0, max_value=70)
 def test_extremes_bound_every_day_of_the_reported_series(
     migrated_engine: Engine, data: st.DataObject
 ) -> None:
-    """For random brokerage and loan ledgers (postings, snapshots or
-    valuations, sometimes a close inside the window), the extremes are the
+    """For random brokerage ledgers (postings and snapshots, sometimes a
+    close inside the window), the extremes are the
     min and max of the dense reported series over the days with activity —
     earliest date on a tie — and every day of that series from the first
     activity on lies between them, so no day the overlay moves on is
     missed."""
     reset_db(migrated_engine)
     today = clock.ledger_today()
-    kind = data.draw(st.sampled_from(["brokerage", "loan"]), label="kind")
+    kind = "brokerage"
     with get_sessionmaker()() as session:
         token = _token(session)
         account = ledger.create_account(
@@ -322,18 +285,15 @@ def test_extremes_bound_every_day_of_the_reported_series(
         for days in overlay_days:
             on = today - timedelta(days=days)
             value = data.draw(_values)
-            if kind == "brokerage":
-                session.add(
-                    HoldingsSnapshot(
-                        account_id=account.id,
-                        as_of=on,
-                        symbol="VTI",
-                        quantity=Decimal("1"),
-                        market_value=value,
-                    )
+            session.add(
+                HoldingsSnapshot(
+                    account_id=account.id,
+                    as_of=on,
+                    symbol="VTI",
+                    quantity=Decimal("1"),
+                    market_value=value,
                 )
-            else:
-                session.add(Valuation(account_id=account.id, as_of=on, value=-value, source="api"))
+            )
         closed_days_ago = data.draw(st.none() | st.integers(0, 40), label="closed_days_ago")
         closed_on = today - timedelta(days=closed_days_ago) if closed_days_ago is not None else None
         if closed_on is not None:

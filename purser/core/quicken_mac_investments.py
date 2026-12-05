@@ -85,14 +85,18 @@ from purser.core.quicken_mac import (
     QuickenFileError,
     _model_version,
     _open,
+    _shown,
     _text,
     _views,
     _wrong_kind,
     at_noon_utc,
     bounded_decimal,
+    category_paths,
     resolve_path,
+    shared_name,
     table_columns,
     to_date,
+    too_many_categories,
 )
 
 __all__ = ["QuickenFileError", "read", "resolve_path", "to_date"]
@@ -324,6 +328,8 @@ class InvestmentFile:
     quotes: dict[str, list[tuple[date_type, Decimal]]] = field(default_factory=dict)
     cash: dict[str, list[tuple[date_type, Decimal]]] = field(default_factory=dict)
     cash_lines: dict[str, list[CashLine]] = field(default_factory=dict)
+    # Each category path's Quicken type, ``income`` or ``expense`` (#821).
+    category_kinds: dict[str, str] = field(default_factory=dict)
     downloaded_splits: list[DownloadedSplit] = field(default_factory=list)
     notes: set[str] = field(default_factory=set)
     model_version: str | None = None
@@ -582,7 +588,7 @@ def read(path: Path, *, standalone: bool = False) -> InvestmentFile:
         _check_schema(path, columns, version, _views(connection))
         kinds = _entity_kinds(path, connection, version)
         try:
-            result = _read(connection, columns, kinds)
+            result = _read(path, connection, columns, kinds)
         except (ValueError, TypeError, ArithmeticError) as exc:
             raise _wrong_kind(path) from exc
     result.model_version = version
@@ -600,9 +606,12 @@ def _unique_names(raw: Sequence[tuple[int, str | None]], fallback: str) -> dict[
     names: dict[int, str] = {}
     taken: set[str] = set()
     for pk, name in raw:
-        label = name or f"{fallback} {pk}"
+        # The key as shown: a file may store long text where Quicken keeps a
+        # number, and this label is a name rows share (``_NAME_LIMIT``).
+        key = _shown(str(pk), 40)
+        label = name or f"{fallback} {key}"
         if label in taken:
-            label = f"{label} ({pk})"
+            label = f"{label} ({key})"
         taken.add(label)
         names[pk] = label
     return names
@@ -613,7 +622,10 @@ def _lot_table(columns: dict[str, set[str]], table: str) -> bool:
 
 
 def _read(
-    connection: sqlite3.Connection, columns: dict[str, set[str]], kinds: dict[int, str]
+    path: Path,
+    connection: sqlite3.Connection,
+    columns: dict[str, set[str]],
+    kinds: dict[int, str],
 ) -> InvestmentFile:
     stats = {
         "investment_rows": 0,
@@ -634,10 +646,14 @@ def _read(
         for row in connection.execute(_select("ZACCOUNT", columns) + ' ORDER BY "Z_PK"')
         if _live(row[6])
     ]
-    account_names = _unique_names([(row[0], _text(row[1])) for row in account_rows], "Account")
+    account_names = _unique_names(
+        [(row[0], shared_name(path, row[1])) for row in account_rows], "Account"
+    )
     account_types = {row[0]: _text(row[2]) or "" for row in account_rows}
     account_closed = {row[0]: (bool(row[3]), to_date(row[4])) for row in account_rows}
-    account_currency = {row[0]: (_text(row[5]) or "USD").upper() for row in account_rows}
+    account_currency = {
+        row[0]: (shared_name(path, row[5]) or "USD").upper() for row in account_rows
+    }
 
     # Securities and positions.
     security_rows = [
@@ -645,11 +661,13 @@ def _read(
         for row in connection.execute(_select("ZSECURITY", columns) + ' ORDER BY "Z_PK"')
         if _live(row[3])
     ]
-    security_names = _unique_names([(row[0], _text(row[1])) for row in security_rows], "Security")
+    security_names = _unique_names(
+        [(row[0], shared_name(path, row[1])) for row in security_rows], "Security"
+    )
     result = InvestmentFile(stats=stats)
     for row in security_rows:
         name = security_names[row[0]]
-        result.securities[name] = Security(name=name, ticker=_text(row[2]))
+        result.securities[name] = Security(name=name, ticker=shared_name(path, row[2]))
 
     position_keys: dict[int, tuple[str, str]] = {}
     holders: set[int] = set()
@@ -685,12 +703,15 @@ def _read(
     # Category paths, payees and the lines of every row.
     tags: dict[int, tuple[str | None, int | None, str | None, int | None]] = {}
     for pk, name, parent, internal, tag_type in connection.execute(_select("ZTAG", columns)):
+        too_many_categories(path, len(tags) + 1)
         tags[pk] = (
-            _text(name),
+            shared_name(path, name),
             parent if isinstance(parent, int) else None,
-            _text(internal),
+            shared_name(path, internal),
             tag_type if isinstance(tag_type, int) else None,
         )
+
+    paths = category_paths(path, tags)
 
     def tag_path(pk: Any) -> str | None:
         """``Parent:Child`` for a category, None for none or Quicken's own
@@ -700,21 +721,17 @@ def _read(
         label, parent, internal, tag_type = tags[pk]
         if parent is None and tag_type in (0, None) and _UNCATEGORIZED in (internal, label):
             return None
-        parts: list[str] = []
-        seen: set[int] = set()
-        current: int | None = pk
-        while current is not None and current in tags and current not in seen:
-            seen.add(current)
-            label, parent, _internal, _type = tags[current]
-            if label:
-                parts.append(label)
-            current = parent
-        return ":".join(reversed(parts)) or None
+        return paths[pk]
+
+    for pk, (_label, _parent, _internal, tag_type) in tags.items():
+        category = tag_path(pk)
+        if category is not None and tag_type in (1, 2):
+            result.category_kinds[category] = "expense" if tag_type == 1 else "income"
 
     payees: dict[int, tuple[str | None, bool]] = {}
     if _lot_table(columns, "ZUSERPAYEE"):
         for pk, name, internal in connection.execute(_select("ZUSERPAYEE", columns)):
-            payees[pk] = (_text(name), _text(internal) in _OPENING_PAYEES)
+            payees[pk] = (shared_name(path, name), shared_name(path, internal) in _OPENING_PAYEES)
 
     # line pk -> (row pk, quicken id, amount, category tag, transfer text)
     lines: dict[int, tuple[int, str | None, Decimal, Any, str | None]] = {}
