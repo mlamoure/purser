@@ -1,9 +1,9 @@
 [project]
 name = "purser"
-version = "2026.12.1"
+version = "2026.12.2"
 description = "The privately hosted finance back-end, designed for use by your personal AI Agent"
 readme = "README.md"
-license = "AGPL-3.0-only"
+license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [

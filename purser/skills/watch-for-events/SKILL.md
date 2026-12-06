@@ -9,7 +9,7 @@ description: >-
   when the user asks to be told, warned or notified when a payment lands, a
   bill is late, a budget line goes over, an account runs low, a bank login
   needs them or an asset's value goes stale.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: watch for events

@@ -8,7 +8,7 @@ description: >-
   over-budget alerts. Use when the user says "help me make a budget", "am I on
   budget this month?", "what if we cut dining to 200?", or asks about an
   over-budget alert.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: budgets

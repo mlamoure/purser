@@ -207,11 +207,7 @@ class Settings(BaseSettings):
     # returns absolute links when set, site-relative paths when not. Instance
     # identity like public_url — env-only, never a runtime override.
     docs_url: str | None = None
-    # Where this instance's Corresponding Source lives (AGPL-3.0 section 13,
-    # #429): GET /source redirects here, the web UI footer links /source, and
-    # /llms.txt names the URL. An operator running a modified Purser points it at
-    # their own published source. Instance identity like public_url —
-    # env-only, never a runtime override.
+    # Source URL for the public footer, GET /source and /llms.txt.
     source_url: str = "https://github.com/mlamoure/purser"
 
     @field_validator("allowed_hosts", mode="before")

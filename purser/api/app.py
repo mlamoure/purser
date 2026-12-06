@@ -139,7 +139,10 @@ def create_app() -> FastAPI:
         ),
         description=API_DESCRIPTION,
         version=purser.__version__,
-        license_info={"name": "AGPL-3.0-only", "identifier": "AGPL-3.0-only"},
+        license_info={
+            "name": "PolyForm-Noncommercial-1.0.0",
+            "identifier": "PolyForm-Noncommercial-1.0.0",
+        },
         lifespan=lifespan,
     )
 
@@ -290,9 +293,7 @@ def create_app() -> FastAPI:
         responses={307: {"description": "Redirect to the Corresponding Source"}},
     )
     def source() -> RedirectResponse:
-        """Where to get this instance's source code. Purser is AGPL-3.0-only
-        and offers its Corresponding Source to everyone who uses it over a
-        network (section 13); this redirects to `PURSER_SOURCE_URL`. Public."""
+        """Redirect to this instance's configured source code URL."""
         return RedirectResponse(get_settings().source_url, status_code=307)
 
     @app.get("/healthz", tags=["meta"])

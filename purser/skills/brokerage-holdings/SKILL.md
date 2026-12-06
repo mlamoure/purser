@@ -9,7 +9,7 @@ description: >-
   when the user asks
   about their holdings or investments, shares a brokerage statement, holdings
   page, lot list or vest notice, or says a row is a buy or a sale.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: brokerage holdings

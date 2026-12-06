@@ -3467,9 +3467,7 @@ export interface paths {
         };
         /**
          * Source
-         * @description Where to get this instance's source code. Purser is AGPL-3.0-only
-         *     and offers its Corresponding Source to everyone who uses it over a
-         *     network (section 13); this redirects to `PURSER_SOURCE_URL`. Public.
+         * @description Redirect to this instance's configured source code URL.
          */
         get: operations["source_source_get"];
         put?: never;

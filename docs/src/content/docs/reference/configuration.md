@@ -85,7 +85,7 @@ Infrastructure identity and a few server behaviours — never runtime-editable.
 | `PURSER_DOCS_URL` | unset | Base URL of the deployed docs site. `search_docs` returns absolute links when set, site-relative paths when not. |
 | `PURSER_BUILD_COMMIT` | set by the image build | The commit the image was built from, reported by `GET /healthz` (`commit`) and `purser --version`. The image's build argument of the same name sets it (the published images and a CI build pass the commit; a plain `docker build` leaves `unknown`), and so does the image label `org.opencontainers.image.revision`. It describes the build: do not set it yourself. A value that is not a hex commit id reads as `unknown`. |
 | `PURSER_BUILD_TIME` | set by the image build | When the image was built (ISO 8601, UTC), reported by `GET /healthz` (`built_at`) and `purser --version`, set like `PURSER_BUILD_COMMIT`. |
-| `PURSER_SOURCE_URL` | `https://github.com/mlamoure/purser` | Where this instance's source code is published. `GET /source` redirects here, and the web UI footer and `/llms.txt` point to it. If you run a modified Purser, set it to your own published source (see [Licence and notices](#licence-and-notices)). |
+| `PURSER_SOURCE_URL` | `https://github.com/mlamoure/purser` | Where this instance's source code is published. `GET /source` redirects here, and the web UI footer and `/llms.txt` point to it. If you publish a fork, you can link to its source (see [Licence and notices](#licence-and-notices)). |
 
 ## Sign-in throttling
 
@@ -214,14 +214,10 @@ key, the containers start and Purser stops at startup with an `error:` line.
 
 ## Licence and notices
 
-Purser is licensed under the GNU Affero General Public License, version 3 only
-(AGPL-3.0-only). The AGPL asks a network service to offer its source code to
-the people who use it, so every Purser screen, signed in or not, has a
-**Source code** link in its footer. The link opens `GET /source`, a public
-route that redirects to `PURSER_SOURCE_URL`; `/llms.txt` names the same URL
-for agents, and the OpenAPI document carries the licence. Running Purser
-unmodified, the default is correct. If you change the code and let others use
-your instance, publish your changed source and point `PURSER_SOURCE_URL` at it.
+Purser uses the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+Commercial use outside its grant requires separate permission. The **Source code**
+link opens `GET /source`, which redirects to `PURSER_SOURCE_URL`. The agent guide
+at `/llms.txt` includes the same URL.
 
 Third-party licences ship with every build:
 

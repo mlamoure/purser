@@ -143,7 +143,7 @@ describe("App shell", () => {
   });
 });
 
-describe("source offer (AGPL-3.0 section 13, #429)", () => {
+describe("source and licence links", () => {
   // Server routes, not SPA routes: /source redirects to PURSER_SOURCE_URL.
   const expectSourceLinks = () => {
     expect(screen.getByRole("link", { name: "Source code" })).toHaveAttribute("href", "/source");
@@ -151,9 +151,9 @@ describe("source offer (AGPL-3.0 section 13, #429)", () => {
       "href",
       "/third-party-licenses.txt",
     );
-    expect(screen.getByRole("link", { name: "GNU AGPL v3" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "PolyForm Noncommercial 1.0.0" })).toHaveAttribute(
       "href",
-      "https://www.gnu.org/licenses/agpl-3.0.html",
+      "https://polyformproject.org/licenses/noncommercial/1.0.0",
     );
   };
 
