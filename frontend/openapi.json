@@ -30855,12 +30855,12 @@
   "info": {
     "description": "Purser is a privately hosted finance back-end for your personal AI agent.\nIt is mostly headless: use the MCP endpoint at `/mcp` or these REST endpoints\nwith a Bearer token. The Purser UI covers setup, access and looking at your\nrecords.\nPurser stores records and performs calculations; your agent supplies the AI.\n\nConventions: amounts are decimal strings (negative = money out); accounts and\ncategories accept a UUID or an ltree path; posted transactions are immutable\n(edits become linked reversal pairs); writes need the `write` scope and are\naudited and reversible. Aggregate questions (spending, net worth,\nforecasts) have dedicated endpoints \u2014 never sum transaction rows client-side.\n",
     "license": {
-      "identifier": "AGPL-3.0-only",
-      "name": "AGPL-3.0-only"
+      "identifier": "PolyForm-Noncommercial-1.0.0",
+      "name": "PolyForm-Noncommercial-1.0.0"
     },
     "summary": "The privately hosted finance back-end, designed for use by your personal AI Agent.",
     "title": "Purser",
-    "version": "2026.12.1"
+    "version": "2026.12.2"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -42025,7 +42025,7 @@
     },
     "/source": {
       "get": {
-        "description": "Where to get this instance's source code. Purser is AGPL-3.0-only\nand offers its Corresponding Source to everyone who uses it over a\nnetwork (section 13); this redirects to `PURSER_SOURCE_URL`. Public.",
+        "description": "Redirect to this instance's configured source code URL.",
         "operationId": "source_source_get",
         "responses": {
           "307": {

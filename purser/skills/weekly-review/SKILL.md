@@ -8,7 +8,7 @@ description: >-
   optional. Use when the user asks for a weekly review or check-in, "what
   needs my attention?", "anything I should look at?", or to clear Purser's
   inbox.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: weekly review

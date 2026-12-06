@@ -248,7 +248,7 @@ async def build_llms_txt() -> str:
         "",
         "## Source code",
         "",
-        "Purser is free software under the GNU AGPL v3 (AGPL-3.0-only). This",
+        "Purser is licensed under PolyForm-Noncommercial-1.0.0. This",
         f"instance's source code: {get_settings().source_url} (also GET /source).",
         "",
     ]

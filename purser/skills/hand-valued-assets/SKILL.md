@@ -7,7 +7,7 @@ description: >-
   an improvement), link the mortgage or car loan, flag a value that goes stale,
   and record a sale or write-off. Use when the user gives a new value for an
   asset, asks what their house or car is worth in Purser, or sells one.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: hand-valued assets

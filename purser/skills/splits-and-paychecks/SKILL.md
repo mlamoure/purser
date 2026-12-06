@@ -10,7 +10,7 @@ description: >-
   an employer's match and for gifts. Use when the user asks to split a
   transaction, record a paycheck stub, decide a split suggestion, or merge
   split entries.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: splits and paychecks

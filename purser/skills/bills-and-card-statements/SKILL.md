@@ -9,7 +9,7 @@ description: >-
   run low. Use when the user forwards a bill or card statement email, says "always accept X" or "accept it within 5%", asks
   about a subscription's new price, or asks to be warned before an account
   goes under an amount.
-license: AGPL-3.0-only
+license: PolyForm-Noncommercial-1.0.0
 ---
 
 # Purser: bills and card statements

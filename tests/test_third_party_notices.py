@@ -3,10 +3,10 @@
 - THIRD_PARTY_NOTICES.md lists exactly what the lockfiles ship: a dependency
   added, bumped or dropped without regenerating it fails here. Offline and
   fast — it reads only uv.lock, the npm lockfiles and the committed file.
-- Every listed licence is one the generator accepts next to AGPL-3.0-only.
+- Every listed licence is one the generator accepts next to PolyForm-Noncommercial-1.0.0.
 - The image ships the licence and the notices; the SPA build writes its
   bundled licences beside the bundle.
-- AGPL-3.0 section 13: a running instance offers its source to every network
+- A running instance offers its source to every network
   user — GET /source redirects to PURSER_SOURCE_URL, and /llms.txt and the
   OpenAPI metadata say so.
 """
@@ -74,7 +74,7 @@ def test_inventory_covers_the_runtime_and_the_bundles(generator: ModuleType) -> 
     assert inventory[generator.SECTION_DOCS]
 
 
-def test_every_listed_licence_is_agpl_compatible(generator: ModuleType) -> None:
+def test_every_listed_licence_is_approved_for_distribution(generator: ModuleType) -> None:
     licences = generator.parse_licenses(NOTICES.read_text())
     assert licences
     bad = {k: v for k, v in licences.items() if not generator.is_compatible(v)}
@@ -103,7 +103,7 @@ def test_compatibility_rule(generator: ModuleType, expression: str, compatible: 
 def test_image_ships_licence_and_notices() -> None:
     dockerfile = (REPO / "Dockerfile").read_text()
     assert "COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/purser/" in dockerfile
-    assert 'license = "AGPL-3.0-only"' in (REPO / "pyproject.toml").read_text()
+    assert 'license = "PolyForm-Noncommercial-1.0.0"' in (REPO / "pyproject.toml").read_text()
 
 
 def test_spa_build_writes_its_bundled_licences() -> None:
@@ -137,10 +137,13 @@ def test_source_follows_the_operator_setting(source_client: TestClient) -> None:
     assert resp.status_code == 307
     assert resp.headers["location"] == "https://example.com/fork/purser"
     llms = source_client.get("/llms.txt").text
-    assert "AGPL-3.0-only" in llms
+    assert "PolyForm-Noncommercial-1.0.0" in llms
     assert "https://example.com/fork/purser" in llms
 
 
 def test_openapi_names_the_licence(client: TestClient) -> None:
     info = client.get("/openapi.json").json()["info"]
-    assert info["license"] == {"name": "AGPL-3.0-only", "identifier": "AGPL-3.0-only"}
+    assert info["license"] == {
+        "name": "PolyForm-Noncommercial-1.0.0",
+        "identifier": "PolyForm-Noncommercial-1.0.0",
+    }

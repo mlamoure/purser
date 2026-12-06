@@ -2,7 +2,7 @@
 
 Run via:
   uv run --group e2e python tests/e2e/run_upgrade.py \
-      --old-image ghcr.io/mlamoure/purser:v2026.12.0 --new-image purser:dev --backed-splits
+      --old-image ghcr.io/mlamoure/purser:v2026.12.1 --new-image purser:dev
 
 For a pre-write-scope image, add --legacy-scopes to exercise conversion from
 the retired propose scope. Current-release upgrades preserve read/write scopes.
@@ -15,7 +15,7 @@ the retired propose scope. Current-release upgrades preserve read/write scopes.
    database: startup migrations must run once, and both must come up healthy.
 4. The upgraded data must answer exactly as before (balances, rows, decrypted
    narrative); the old agent token keeps working with read/write scopes.
-   From 2026.12.0 on (``--backed-splits``, #1042) the old image also holds
+   For the 2026.12.0 baseline (``--backed-splits``, #1042) the old image also holds
    split backing (decisions 118/180): a posted backer, two pending backers
    of one line, an automatic attach and a rejected card. The upgrade turns
    each backed line into a merge: every account's and every category's total
@@ -265,7 +265,7 @@ def main() -> int:
     parser.add_argument(
         "--backed-splits",
         action="store_true",
-        help="The old image has split backing (2026.12.0 or later): seed backed splits and "
+        help="For the 2026.12.0 baseline, seed backed splits and "
         "check that the upgrade converts them to merges with identical totals (#1042)",
     )
     parser.add_argument(
@@ -361,7 +361,10 @@ def main() -> int:
             new_revision = sql(db, "SELECT version_num FROM alembic_version")
             revisions = sql(db, "SELECT count(*) FROM alembic_version")
             assert revisions == "1", f"alembic_version has {revisions} rows"
-            assert new_revision != old_revision, "the new image did not migrate"
+            # A release may change only application code or licensing. In either
+            # case the database must reach the migration head shipped in the image.
+            head = docker("exec", prefix + "-api", "alembic", "heads").decode().strip()
+            assert head == f"{new_revision} (head)", (new_revision, head)
             logs = "".join(
                 subprocess.run(
                     ["docker", "logs", name], capture_output=True, check=False, text=True

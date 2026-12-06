@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://github.com/mlamoure/purser/releases/latest"><img src="https://img.shields.io/github/v/release/mlamoure/purser?label=release" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue" alt="License: PolyForm Noncommercial 1.0.0"></a>
   <a href="https://github.com/mlamoure/purser/pkgs/container/purser"><img src="https://img.shields.io/badge/image-linux%2Famd64%20%7C%20arm64-blue" alt="Container image for linux/amd64 and linux/arm64"></a>
 </p>
 
@@ -276,5 +276,8 @@ passes.
 
 ## License
 
-[AGPL-3.0-only](LICENSE). Third-party components and their licences are
+Beginning with v2026.12.2, Purser uses the [PolyForm Noncommercial License 1.0.0](LICENSE).
+Individuals can self-host Purser for household finances. Commercial use outside the
+license grant requires separate permission from the copyright holder. Earlier releases
+remain under AGPL-3.0-only. Third-party components and their licences are
 listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

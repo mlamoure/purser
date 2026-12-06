@@ -64,7 +64,7 @@ function appendLicenses(widget) {
   const sections = [...byText].map(([text, names]) => `${names.join("\n")}\n\n${text}`);
   const body = [
     `Third-party software bundled in this widget (${packages.length} packages).`,
-    "Purser itself is AGPL-3.0-only; its server's GET /source links the source code.",
+    "Purser itself is PolyForm-Noncommercial-1.0.0; its server's GET /source links the source code.",
     ...sections,
   ]
     .join("\n\n==========\n\n")
