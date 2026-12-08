@@ -9,7 +9,6 @@ pins the DESIGN §7.2 counts contract in code.
 
 from collections.abc import Mapping
 from datetime import date
-from decimal import Decimal
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -17,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from purser import import_mapping, ledger, qif_import
 from purser.core import import_overrides as core_overrides
 from purser.core.rules import Direction, MatchMode
+from purser.decimals import PlainDecimal
 
 
 class UnclearedOlderThan(BaseModel):
@@ -146,7 +146,7 @@ class CategoryOverride(BaseModel):
             "which are otherwise never touched."
         ),
     )
-    amount_exact: Decimal | None = Field(
+    amount_exact: PlainDecimal | None = Field(
         default=None,
         description=(
             "Only lines of exactly this amount: the line's own signed amount after "
@@ -154,11 +154,11 @@ class CategoryOverride(BaseModel):
             "`amount_min` or `amount_max`."
         ),
     )
-    amount_min: Decimal | None = Field(
+    amount_min: PlainDecimal | None = Field(
         default=None,
         description="Only lines of at least this signed amount (-700.00 is below -500.00).",
     )
-    amount_max: Decimal | None = Field(
+    amount_max: PlainDecimal | None = Field(
         default=None, description="Only lines of at most this signed amount."
     )
     effective_from: date | None = Field(

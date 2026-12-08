@@ -469,8 +469,9 @@ def test_a_rule_widens_its_pair_only_past_the_setting(
     narrows its pair (a 5-day pair with no word is a card), a rule of 6
     links its 6-day pair, and a 7-day pair past it is only a card."""
     out_id, in_id = _pair(client, migrated_engine, "18.00", 1, 1 + gap)
+    # The activation links its confirmed count at once (decision 241).
     _activate(client, _rule(client, seeded, window_days=rule_days))
-    assert _pass()["transfers_auto_linked"] == linked
+    assert _pass()["transfers_auto_linked"] == 0
     assert _linked(migrated_engine, out_id, in_id) == bool(linked)
     assert _card_rows(client) == ([] if linked else [{out_id, in_id}])
 

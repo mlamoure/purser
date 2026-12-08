@@ -217,6 +217,7 @@ describe("BalanceCard summary row (#1144, #1153)", () => {
     ["ytd", "This year"],
     ["1y", "Past year"],
     ["5y", "Past 5 years"],
+    ["10y", "Past 10 years"],
     ["all", "All time"],
   ] as const)("names the %s window %s, alone with the forecast off, on a phone too", async (range, phrase) => {
     mockApi({ "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut({ range })) });
@@ -225,6 +226,24 @@ describe("BalanceCard summary row (#1144, #1153)", () => {
     expect(rowText()).toBe(`${phrase} +$100.00 (+100%)`);
     expect(rowText({ phone: true })).toBe(`${phrase} +$100.00 (+100%)`);
     expect(screen.getByRole("img", { name: new RegExp(`^Balance ${phrase.toLowerCase()}:`) })).toBeInTheDocument();
+  });
+
+  it("offers only the windows the account's history covers, and names a window it answered as all (#1208)", async () => {
+    mockApi({
+      "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut({ range: "all", ranges: ["1m", "3m", "all"] })),
+    });
+    renderWithProviders(<Harness account={accountOut()} initial={{ history: "1y", forecast: "off" }} />);
+    await screen.findByText("All time");
+    const group = screen.getByRole("group", { name: "History" });
+    expect(within(group).getAllByRole("button").map((b) => b.textContent)).toEqual(["1M", "3M", "All"]);
+    expect(within(group).getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows no history switch when the account's history covers one window", async () => {
+    mockApi({ "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut({ range: "all", ranges: ["all"] })) });
+    renderWithProviders(<Harness account={accountOut()} initial={{ history: "3m", forecast: "off" }} />);
+    await screen.findByText("All time");
+    expect(screen.queryByRole("group", { name: "History" })).not.toBeInTheDocument();
   });
 
   it.each([

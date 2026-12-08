@@ -25,6 +25,7 @@ const connection = (over: Partial<Schemas["HealthOut"]> = {}): Schemas["HealthOu
   backfill_cursor: null,
   backfill_complete: true,
   supports_refetch: true,
+  one_login: false,
   ...over,
 });
 
@@ -167,7 +168,8 @@ describe("Settings overview (#827)", () => {
     );
     expect(row("Connections")).toHaveTextContent("Synced 2 hours ago");
     expect(row("Connections")).toHaveAttribute("href", "/settings/connections");
-    await waitFor(() => expect(row("Categories")).toHaveTextContent("2 rules · 1 draft to review · AI off"));
+    await waitFor(() => expect(row("Categories")).toHaveTextContent("AI off"));
+    await waitFor(() => expect(row("Rules")).toHaveTextContent("2 rules · 1 draft to review"));
     await waitFor(() => expect(row("Market data")).toHaveTextContent("2 symbols, prices current"));
     // The browser session is not an API token.
     await waitFor(() => expect(row("Agents & API")).toHaveTextContent("2 tokens · last used 14 minutes ago"));
@@ -191,6 +193,7 @@ describe("Settings overview (#827)", () => {
     expect(screen.getAllByRole("link").map((l) => l.getAttribute("href"))).toEqual([
       "/settings/connections",
       "/settings/categories",
+      "/settings/rules",
       "/settings/market-data",
       "/settings/agents",
     ]);

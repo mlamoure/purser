@@ -8,14 +8,37 @@ import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from 
 import { QueryState } from "../components/QueryState";
 import { Hint } from "../components/Tooltip";
 import type { components } from "../api/schema";
+import { KINDS, storedKind, symbolKey, symbolSettingsQuery, type Kind } from "../lib/symbols";
 
 type PositionOut = components["schemas"]["PositionOut"];
 type LotOut = components["schemas"]["LotOut"];
 
-/** A quantity or price without trailing zeros, as a string (no float). */
+/** A decimal string in exponent notation ("0E-10", "1.000E-7") written out
+ * in plain digits, by moving the decimal point in the text (no float). Any
+ * other string is returned as it is. */
+function withoutExponent(value: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d*))?[eE]([+-]?\d+)$/.exec(value);
+  if (!m) return value;
+  const [, sign, whole, fraction = "", exponent] = m;
+  const digits = whole + fraction;
+  const point = whole.length + Number(exponent);
+  let out: string;
+  if (point <= 0) out = `0.${"0".repeat(-point)}${digits}`;
+  else if (point >= digits.length) out = digits + "0".repeat(point - digits.length);
+  else out = `${digits.slice(0, point)}.${digits.slice(point)}`;
+  return sign + out.replace(/^0+(?=\d)/, "");
+}
+
+/** A quantity or price without trailing zeros, as a string (no float): the
+ * API sends them at ten places (#1211), "0.1234567800" shows "0.12345678"
+ * and "10.0000000000" shows "10"; a figure in exponent notation ("0E-10")
+ * is written out first, and a zero never shows a sign. Every holdings view
+ * formats them here. */
 export function fmtQuantity(value: string | null | undefined): string {
   if (value == null) return "—";
-  return value.includes(".") ? value.replace(/0+$/, "").replace(/\.$/, "") : value;
+  const plain = withoutExponent(value);
+  const trimmed = plain.includes(".") ? plain.replace(/0+$/, "").replace(/\.$/, "") : plain;
+  return trimmed === "-0" ? "0" : trimmed;
 }
 
 /** The Positions tab of a brokerage account whose holdings are tracked by
@@ -174,6 +197,7 @@ function PositionRow({
       <tr>
         <Td>
           <span className="font-mono font-medium">{p.symbol}</span>
+          {p.kind === "crypto" && <Badge className="ml-2">crypto</Badge>}
           {p.name && <span className="ml-2 text-xs text-muted-foreground">{p.name}</span>}
         </Td>
         <Td className="text-right">
@@ -182,7 +206,7 @@ function PositionRow({
               <span className="flex justify-end gap-1">
                 <Input
                   aria-label={`Quantity of ${p.symbol}`}
-                  className="w-28"
+                  className="w-32"
                   value={quantity}
                   onChange={(e) => setQuantity(e.target.value)}
                 />
@@ -493,14 +517,14 @@ function RecordBuy({
       <div className="flex flex-wrap items-end gap-2">
         <Input
           aria-label={`Shares bought of ${p.symbol}`}
-          className="w-28"
+          className="w-32"
           placeholder="Shares"
           value={quantity}
           onChange={(e) => setQuantity(e.target.value)}
         />
         <Input
           aria-label={`Price per share of ${p.symbol}`}
-          className="w-28"
+          className="w-32"
           placeholder="Price"
           value={price}
           onChange={(e) => setPrice(e.target.value)}
@@ -722,6 +746,12 @@ function AddPosition({
   const today = useLedgerToday();
   const [asOf, setAsOf] = useState(""); // empty means "today"
   const [costBasis, setCostBasis] = useState("");
+  // The symbol's type (#1211). Until one is chosen the form follows the
+  // symbol's stored type, and a create that matches it sends no `kind`.
+  const settings = useQuery(symbolSettingsQuery);
+  const [chosenKind, setChosenKind] = useState<Kind | null>(null);
+  const stored = storedKind(symbol, settings.data);
+  const kind = chosenKind ?? stored;
   const [error, setError] = useState<string | null>(null);
   const create = useMutation({
     mutationFn: async () => {
@@ -732,6 +762,7 @@ function AddPosition({
           quantity: quantity.trim(),
           as_of: asOf || today,
           ...(costBasis.trim() ? { cost_basis: costBasis.trim() } : {}),
+          ...(kind !== stored ? { kind } : {}),
         },
       });
       if (err) throw new Error(errorDetail(err));
@@ -750,9 +781,21 @@ function AddPosition({
           value={symbol}
           onChange={(e) => setSymbol(e.target.value)}
         />
+        <select
+          aria-label="Type"
+          className="h-9 rounded-md border border-border bg-card px-2 text-sm"
+          value={kind}
+          onChange={(e) => setChosenKind(e.target.value as Kind)}
+        >
+          {KINDS.map((k) => (
+            <option key={k.value} value={k.value}>
+              {k.label}
+            </option>
+          ))}
+        </select>
         <Input
           aria-label="Quantity"
-          className="w-28"
+          className="w-36"
           placeholder="Quantity"
           value={quantity}
           onChange={(e) => setQuantity(e.target.value)}
@@ -783,6 +826,13 @@ function AddPosition({
           Cancel
         </Button>
       </div>
+      {stored === "crypto" && (
+        <p className="text-xs text-muted-foreground">
+          {kind === "crypto"
+            ? `${symbolKey(symbol)} is already crypto, priced from Coinbase.`
+            : `${symbolKey(symbol)} is crypto: adding it as a stock or fund makes it one for every account that holds it.`}
+        </p>
+      )}
       <ErrorText>{error}</ErrorText>
     </div>
   );

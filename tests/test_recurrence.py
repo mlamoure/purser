@@ -178,3 +178,81 @@ class TestAttentionPatterns:
         dates = _monthly(5, 4)
         occurrences = _occ(dates, ["-100"] * 4) + _occ(dates, ["20"] * 4)
         assert recurrence.detect(occurrences, today=TODAY) is None
+
+
+class TestDraftDay:
+    """#1189 item 3: a month-end pattern is the month's last day
+    (``BYMONTHDAY=-1``); any other day past the 28th keeps the cap; a yearly
+    pattern keeps its own day, except 29 February."""
+
+    def test_last_calendar_day_of_each_month_is_minus_one(self) -> None:
+        dates = [
+            date(2026, 3, 31),
+            date(2026, 4, 30),
+            date(2026, 5, 31),
+            date(2026, 6, 30),
+            date(2026, 7, 31),
+            date(2026, 8, 31),
+        ]
+        detected = recurrence.detect(_occ(dates, ["-60.00"] * 6), today=TODAY)
+        assert detected is not None
+        assert detected.rrule == "FREQ=MONTHLY;BYMONTHDAY=-1"
+
+    def test_last_business_day_is_minus_one(self) -> None:
+        # 31 May 2026 is a Sunday: the bank posts on Friday 29 May.
+        dates = [
+            date(2026, 3, 31),
+            date(2026, 4, 30),
+            date(2026, 5, 29),
+            date(2026, 6, 30),
+            date(2026, 7, 31),
+            date(2026, 8, 31),
+        ]
+        detected = recurrence.detect(_occ(dates, ["2500.00"] * 6), today=TODAY)
+        assert detected is not None
+        assert detected.rrule == "FREQ=MONTHLY;BYMONTHDAY=-1"
+
+    def test_every_three_months_at_month_end(self) -> None:
+        dates = [date(2025, 11, 28), date(2026, 2, 27), date(2026, 5, 29), date(2026, 8, 31)]
+        detected = recurrence.detect(_occ(dates, ["-310.00"] * 4), today=TODAY)
+        assert detected is not None
+        assert detected.rrule == "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1"
+
+    def test_the_thirtieth_is_not_month_end_and_keeps_the_cap(self) -> None:
+        dates = [
+            date(2026, 3, 30),
+            date(2026, 4, 30),
+            date(2026, 5, 30),
+            date(2026, 6, 30),
+            date(2026, 7, 30),
+            date(2026, 8, 30),
+        ]
+        detected = recurrence.detect(_occ(dates, ["-45.00"] * 6), today=TODAY)
+        assert detected is not None
+        assert detected.rrule == "FREQ=MONTHLY;BYMONTHDAY=28"
+
+    def test_yearly_keeps_its_real_day(self) -> None:
+        dates = [date(2025, 1, 31), date(2026, 1, 31)]
+        detected = recurrence.detect(_occ(dates, ["-99.00"] * 2), today=date(2026, 3, 1))
+        assert detected is not None
+        assert detected.rrule == "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=31"
+
+    def test_yearly_on_29_february_stays_28(self) -> None:
+        dates = [date(2027, 2, 28), date(2028, 2, 29)]
+        detected = recurrence.detect(_occ(dates, ["-99.00"] * 2), today=date(2028, 3, 10))
+        assert detected is not None
+        assert detected.rrule == "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28"
+
+
+class TestSeries:
+    """#1189 item 4: the detector reports the per-day occurrences it used, so
+    every figure on a card comes from one set."""
+
+    def test_series_is_the_same_day_totals_uncapped(self) -> None:
+        dates = _monthly(10, 13)
+        occ = _occ(dates, ["-40.00"] * 13) + _occ(dates, ["-5.00"] * 13)
+        detected = recurrence.detect(occ, today=TODAY)
+        assert detected is not None
+        assert [o.date for o in detected.series] == dates
+        assert {o.amount for o in detected.series} == {Decimal("-45.00")}
+        assert detected.occurrences == len(detected.series) == 13

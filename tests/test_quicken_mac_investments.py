@@ -303,7 +303,7 @@ class TestFilesThatCannotBeUsed:
         assert path.read_bytes() == before
 
 
-_units = st.decimals(min_value=D("-500"), max_value=D("500"), places=6).filter(lambda u: u != 0)
+_units = st.decimals(min_value=D("-500"), max_value=D("500"), places=8).filter(lambda u: u != 0)
 _ratios = st.tuples(st.integers(min_value=1, max_value=20), st.integers(min_value=1, max_value=20))
 _rows = st.lists(
     st.tuples(st.integers(min_value=0, max_value=30), _units | _ratios), min_size=1, max_size=40
@@ -316,7 +316,7 @@ def test_the_count_of_every_day_is_the_exact_running_computation(
     rows: list[tuple[int, Decimal | tuple[int, int]]],
 ) -> None:
     """Whatever the rows, the count at the end of each day is the exact
-    running sum, a split multiplying it, rounded to six places where the
+    running sum, a split multiplying it (rounded to six places), rounded to ten places where the
     reader rounds: after every row."""
     ordered = sorted(rows, key=lambda row: row[0])  # stable: file order within a day
     changes = []
@@ -338,7 +338,8 @@ def test_the_count_of_every_day_is_the_exact_running_computation(
         exact = (
             running * change.ratio if change.ratio is not None else running + Fraction(change.units)
         )
-        running = Fraction(round(exact * 10**6), 10**6)
+        places = 10**6 if change.ratio is not None else 10**10
+        running = Fraction(round(exact * places), places)
         expected[change.on] = D(running.numerator) / D(running.denominator)
     for point in series:
         assert point.quantity == expected[point.on]
@@ -517,7 +518,7 @@ class TestSomeoneElsesFile:
         assert document["positions"][0]["changes"] == [
             {"date": DAY.isoformat(), "action": "buy", "units": "0.1", "ratio": None}
         ]
-        assert document["securities"][0]["closes"] == [[DAY.isoformat(), "101.500000"]]
+        assert document["securities"][0]["closes"] == [[DAY.isoformat(), "101.5000000000"]]
         assert document["accounts"][0]["cash"][0]["amount"] == "-10.10"
 
 

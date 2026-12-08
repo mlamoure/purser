@@ -8,10 +8,9 @@ type and its own apply:
 
 - ``schedule`` — a :class:`ScheduleDraft`; accept creates the schedule
   (active, materialized).
-- ``transfer_link`` (#271, decision 67) — a :class:`TransferLinkDraft`
-  proposed by a manual ``confirm_transfer``; accept creates a payee-scoped
-  ``transfer_link`` rule as a DRAFT, which becomes active only through the
-  rules activation path and its projected-link-count confirm (decision 46).
+- ``transfer_link`` (#271, decision 67) — retired by decision 241: a link
+  now creates its rule itself (``link_rules``); its rows stay as history,
+  and nothing files or accepts one.
 - ``match`` (#246, decision 86) — a :class:`MatchDraft` MIRRORING an open
   match proposal (``matches.state = 'proposed'``). The ``matches`` row stays
   the source of truth: the ledger relies on a proposal holding its rows. The
@@ -62,16 +61,17 @@ one row.
 import hashlib
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_value_type
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import appsettings, audit, clock, events
 from purser import ledger as ledger_service
@@ -79,6 +79,7 @@ from purser import lineage as bank_lineage
 from purser import rules as rules_service
 from purser.admin import security
 from purser.core import matching as core_matching
+from purser.core import rules as core_rules
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import (
     Account,
@@ -150,6 +151,9 @@ EVIDENCE_OCCURRENCES_CAP = 12
 AGENT_NOTE_MAX_CHARS = 200
 CONFIRM_DETECTOR = "confirm_transfer"
 
+if TYPE_CHECKING:
+    from purser.link_rules import LinkOutcome
+
 
 class SuggestionError(LedgerError):
     pass
@@ -191,6 +195,10 @@ class ScheduleDraft(BaseModel):
     amount_match: Literal["exact", "within", "any"] | None = None
     within_amount: Decimal | None = None
     within_percent: Decimal | None = None
+    # Decision 224: the bank payee rule a proposal was sent with; none means
+    # automatic.
+    payee_match: Literal["equals", "contains"] | None = None
+    payee_match_text: str | None = Field(default=None, max_length=200)
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
@@ -205,49 +213,6 @@ class ScheduleDraft(BaseModel):
 # A strict whole number of days: 5.5, "5" and true are refused, not coerced —
 # the same contract the rules API holds window_days to (decision 66).
 WindowDays = Annotated[int, Field(strict=True, ge=0, le=core_matching.TRANSFER_WINDOW_MAX_DAYS)]
-
-
-class TransferLinkDraft(BaseModel):
-    """The typed draft a transfer_link suggestion carries (decision 67) —
-    exactly the rule accepting it creates, as a DRAFT: the account pair a
-    human confirmed, scoped to the confirm's payee and every alias of it.
-
-    The pair and the payee are the suggestion's identity (its fingerprint),
-    so only the narrowing fields are editable (:data:`TRANSFER_LINK_EDITABLE`).
-    ``amount_exact``, ``window_days`` and ``effective_from`` start unset: one
-    confirm says who the transfer is with, not how much or how far apart its
-    legs post. Versioned like :class:`ScheduleDraft`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1] = 1
-    from_account: str
-    to_account: str
-    payee: str = Field(min_length=1)
-    payee_id: uuid.UUID
-    amount_exact: Decimal | None = None
-    window_days: WindowDays | None = None
-    effective_from: date_value_type | None = None
-
-    @field_validator("amount_exact", mode="before")
-    @classmethod
-    def _no_float_money(cls, value: object) -> object:
-        # Guardrail 1: a float never touches money — an amount arrives as a
-        # decimal string (or an exact int), never a JSON float.
-        if isinstance(value, float):
-            raise ValueError("amount_exact must be a decimal string, not a float")
-        return value
-
-    def stored(self) -> dict[str, Any]:
-        """JSON-safe form for the encrypted column (money as strings)."""
-        data = self.model_dump()
-        data["payee_id"] = str(self.payee_id)
-        data["amount_exact"] = str(self.amount_exact) if self.amount_exact is not None else None
-        data["effective_from"] = self.effective_from.isoformat() if self.effective_from else None
-        return data
-
-
-TRANSFER_LINK_EDITABLE = frozenset({"amount_exact", "window_days", "effective_from"})
 
 
 class TradeRuleDraft(BaseModel):
@@ -548,11 +513,18 @@ def split_fingerprint(root_id: uuid.UUID) -> str:
 @dataclass(frozen=True)
 class TransferPairConfirmed:
     """What accepting a transfer_pair card produced: the merged transfer,
-    and the transfer_link suggestion the confirm proposed for the pair and
-    its payee (decision 67), when it proposed one."""
+    and what the link answers about its rule (decision 241)."""
 
     merged: Transaction
-    proposed: Suggestion | None
+    outcome: "LinkOutcome"
+
+
+@dataclass(frozen=True)
+class SplitBackingAccepted:
+    """What accepting a split_backing card answers about its rule (decision
+    241)."""
+
+    outcome: "LinkOutcome"
 
 
 def schedule_fingerprint(account_id: uuid.UUID, counterparty_key: str) -> str:
@@ -561,18 +533,6 @@ def schedule_fingerprint(account_id: uuid.UUID, counterparty_key: str) -> str:
     for a one-sided pattern. The same pattern found tomorrow lands on the
     same row; the same pattern rejected last week stays rejected."""
     return hashlib.sha256(f"schedule:{account_id}:{counterparty_key}".encode()).hexdigest()
-
-
-def transfer_link_fingerprint(
-    account_a: uuid.UUID, account_b: uuid.UUID, payee_id: uuid.UUID
-) -> str:
-    """Stable identity of a transfer_link suggestion: the UNORDERED account
-    pair (the rule it drafts is unordered, so a confirm in either direction
-    proposes the same rule) plus the scope payee, resolved through its aliases
-    when the row was created. An alias made later is caught by
-    :func:`_equivalent_rows`, which compares alias groups, not fingerprints."""
-    low, high = sorted((str(account_a), str(account_b)))
-    return hashlib.sha256(f"transfer_link:{low}:{high}:payee:{payee_id}".encode()).hexdigest()
 
 
 def counterparty_key_for(
@@ -921,7 +881,8 @@ def upsert_schedule_suggestion(
 
 
 # --------------------------------------------------------------------------
-# transfer_link — proposed by a manual confirm (#271, decision 67)
+# Rule-card helpers (the trade_rule card; the transfer_link card is retired,
+# decision 241) and the transfer sides a transfer_pair card reads
 # --------------------------------------------------------------------------
 
 
@@ -940,200 +901,69 @@ def _side_leg(tx: Transaction, *, outgoing: bool) -> Posting | None:
     return next((p for p in legs if (Decimal(p.amount) < 0) == outgoing), None)
 
 
-def _pair_clause(column_a: Any, column_b: Any, a: uuid.UUID, b: uuid.UUID) -> Any:
-    """(column_a, column_b) is {a, b} in either order — the pair is unordered."""
-    return or_(and_(column_a == a, column_b == b), and_(column_a == b, column_b == a))
+def _lookback_start() -> date_value_type:
+    """The first day a rule card's repeat must fall on (decision 234): the
+    schedule detector's lookback, so "seen recently" means the same thing
+    for a schedule suggestion and a rule card."""
+    from purser.schedules import DETECTION_LOOKBACK_DAYS
+
+    return clock.ledger_today() - timedelta(days=DETECTION_LOOKBACK_DAYS)
 
 
-def _pair_rows(session: Session, a: uuid.UUID, b: uuid.UUID) -> list[Suggestion]:
-    return list(
-        session.execute(
-            select(Suggestion).where(
-                Suggestion.kind == KIND_TRANSFER_LINK,
-                _pair_clause(
-                    Suggestion.subject_account_id, Suggestion.counterparty_account_id, a, b
-                ),
-            )
-        ).scalars()
+def _leg_on(account_id: uuid.UUID) -> Any:
+    """SQL: the enclosing query's transaction has a posting on ``account_id``."""
+    leg = aliased(Posting)
+    return (
+        select(leg.id)
+        .where(leg.transaction_id == Transaction.id, leg.account_id == account_id)
+        .exists()
     )
 
 
-def _equivalent_rows(
-    session: Session, rows: list[Suggestion], payee_root: uuid.UUID, fingerprint: str
-) -> list[Suggestion]:
-    """The rows for this pair that name the same payee — compared by ALIAS
-    GROUP at read time, so a rename that aliased the payee after a row was
-    created (and changed what its fingerprint would be today) still finds
-    it: a repeat confirm refreshes that row, a rejection of it still
-    holds."""
-    return [
-        row
-        for row in rows
-        if row.fingerprint == fingerprint
-        or (
-            row.subject_payee_id is not None
-            and rules_service.resolve_payee_id(session, row.subject_payee_id) == payee_root
-        )
-    ]
+def _merged_occurrences(
+    existing: list[dict[str, Any]], new: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """A rule card's evidence: the rows it had and the new ones, once per
+    transaction, in date order (an older row found later still reads as the
+    first), capped to the most recent like detection evidence."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for o in [*existing, *new]:
+        if o.get("transaction_id"):
+            by_id.setdefault(str(o["transaction_id"]), o)
+    occurrences = sorted(by_id.values(), key=lambda o: (o["date"], o["transaction_id"]))
+    return occurrences[-EVIDENCE_OCCURRENCES_CAP:]
 
 
-def _rule_covers(session: Session, a: uuid.UUID, b: uuid.UUID, payee_root: uuid.UUID) -> bool:
-    """A transfer_link rule on this pair already says what the suggestion
-    would — the whole pair, or a payee scope in the same alias group. A
-    draft is under review and a disabled one is the user's call about this
-    pair, so both count, like an active one; an archived rule is a deleted
-    one and does not (a suggestion the user accepted still suppresses
-    through its own row)."""
-    rows = session.execute(
-        select(Rule.payee_scope_id).where(
-            Rule.type == rules_service.TYPE_TRANSFER_LINK,
-            Rule.state != rules_service.STATE_ARCHIVED,
-            _pair_clause(Rule.pair_account_a, Rule.pair_account_b, a, b),
-        )
-    ).scalars()
-    return any(
-        scope is None or rules_service.resolve_payee_id(session, scope) == payee_root
-        for scope in rows
-    )
-
-
-def propose_transfer_link(
-    session: Session,
-    *,
-    outgoing: Transaction,
-    incoming: Transaction,
-    merged: Transaction,
-    token: ApiToken,
-) -> Suggestion | None:
-    """After a manual confirm merged ``outgoing``/``incoming`` into
-    ``merged``: upsert the ONE transfer_link suggestion for this account pair
-    and payee, or return None when there is nothing to propose.
-
-    Called by ``matching.confirm_transfer`` for an ordinary (non-split)
-    confirm. It never links anything and never writes a rule: the rule is a
-    draft only once a human accepts the suggestion, and active only once they
-    confirm its projected link count. So an unlink of the confirmed pair has
-    nothing to unlearn — the only trace of the confirm is this visible,
-    rejectable row (the #253 review's objection to a hidden memory).
-
-    Nothing is proposed when:
-
-    - neither row carries a payee — a whole-pair rule is a broader claim than
-      one confirm justifies;
-    - a transfer_link rule (draft, active or disabled) already covers the
-      pair for this payee;
-    - the pair was rejected with ``reject_scope='counterparty'``, or this
-      pair and payee (alias group) were rejected or already accepted.
-
-    The scope payee is the outgoing row's, else the incoming one's, resolved
-    through its aliases; the evidence is the confirmed pairs (dates, amount,
-    the merged transfer), capped like detection evidence.
-    """
-    out_leg, in_leg = _real_leg(outgoing), _real_leg(incoming)
-    if out_leg is None or in_leg is None:
-        return None
-    payee_id = outgoing.payee_id if outgoing.payee_id is not None else incoming.payee_id
-    if payee_id is None:
-        return None
-    payee_root = rules_service.resolve_payee_id(session, payee_id)
-    assert payee_root is not None
-    payee = session.get(Payee, payee_root)
-    if payee is None:
-        return None
-    from_account, to_account = out_leg.account, in_leg.account
-    a, b = from_account.id, to_account.id
-    if _rule_covers(session, a, b, payee_root):
-        return None
-    rows = _pair_rows(session, a, b)
-    if any(r.status == STATUS_REJECTED and r.reject_scope == "counterparty" for r in rows):
-        return None
-    fingerprint = transfer_link_fingerprint(a, b, payee_root)
-    same = _equivalent_rows(session, rows, payee_root, fingerprint)
-    if any(r.status != STATUS_OPEN for r in same):
-        return None  # rejected (remembered) or accepted (its rule covers it)
-
-    occurrence = {
-        "date": outgoing.date.isoformat(),
-        "incoming_date": incoming.date.isoformat(),
-        "amount": str(abs(Decimal(out_leg.amount))),
-        "transaction_id": str(merged.id),
-        "outgoing_id": str(outgoing.id),
-        "incoming_id": str(incoming.id),
-    }
-    open_row = next((r for r in same if r.status == STATUS_OPEN), None)
-    if open_row is not None:
-        _add_confirmed_pair(session, open_row, payee, payee_root, occurrence, token)
-        return open_row
-
-    draft_model = TransferLinkDraft(
-        from_account=from_account.path,
-        to_account=to_account.path,
-        payee=payee.name,
-        payee_id=payee_root,
-    )
-    row, created = _create_once(
-        session,
-        kind=KIND_TRANSFER_LINK,
-        draft=draft_model.stored(),
-        source=SOURCE_CONFIRM,
-        fingerprint=fingerprint,
-        subject_account_id=a,
-        subject_payee_id=payee_root,
-        counterparty_account_id=b,
-        evidence={"occurrences": [occurrence]},
-        confidence=None,
-        detector=CONFIRM_DETECTOR,
-        detector_version=1,
-        actor_token_id=token.id,
-        event_payload={
-            "account": from_account.path,
-            "counterparty_account": to_account.path,
-            "payee": payee.name,
-        },
-    )
-    if not created:
-        # Another confirm created the suggestion first: this pair is one
-        # more piece of its evidence, as when the row already existed (#386
-        # review) — not dropped behind the winner's row.
-        if row.status != STATUS_OPEN:
-            return None
-        _add_confirmed_pair(session, row, payee, payee_root, occurrence, token)
-    return row
-
-
-def _add_confirmed_pair(
+def _reopen_withdrawn(
     session: Session,
     row: Suggestion,
-    payee: Payee,
-    payee_root: uuid.UUID,
-    occurrence: dict[str, str],
+    *,
+    draft: dict[str, Any],
+    evidence: dict[str, Any],
+    subject_account_id: uuid.UUID,
+    subject_payee_id: uuid.UUID | None,
+    counterparty_account_id: uuid.UUID | None,
     token: ApiToken,
-) -> None:
-    """One more confirmed pair on an open transfer_link suggestion: its
-    occurrence joins the evidence (once per merged transaction), and the
-    row counts one more sighting."""
-    occurrences = [
-        o
-        for o in (row.evidence or {}).get("occurrences", [])
-        if o.get("transaction_id") != occurrence["transaction_id"]
-    ]
-    occurrences.append(occurrence)
-    # Date order, as detection evidence is: an older pair confirmed later
-    # still reads as the first, and the cap keeps the most recent pairs.
-    occurrences.sort(key=lambda o: (o["date"], o["transaction_id"]))
-    # The pair and the user's direction stay as first seen; the payee
-    # follows its aliases, so the card names the payee as it is today.
-    draft = {**row.draft, "payee": payee.name, "payee_id": str(payee_root)}
-    _refresh(
+) -> bool:
+    """A rule card withdrawn because its evidence went away (decision 234)
+    opens again when a confirm or mark files it anew: its fingerprint is
+    its identity, so the same row comes back. False when a person decided it
+    meanwhile."""
+    session.refresh(row, with_for_update=True)
+    if row.status != STATUS_WITHDRAWN:
+        return False
+    _reopen(
         session,
         row,
-        draft=TransferLinkDraft.model_validate(draft).stored(),
-        evidence={"occurrences": occurrences[-EVIDENCE_OCCURRENCES_CAP:]},
+        draft=draft,
+        evidence=evidence,
         confidence=None,
-        detector=CONFIRM_DETECTOR,
-        detector_version=1,
+        subject_account_id=subject_account_id,
+        subject_payee_id=subject_payee_id,
+        counterparty_account_id=counterparty_account_id,
         actor_token_id=token.id,
     )
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -1173,7 +1003,6 @@ def draft_trade_rule(tx: Transaction) -> TradeRuleDraft | None:
 def _trade_rule_covers(session: Session, tx: Transaction, account_id: uuid.UUID) -> bool:
     """A securities-trade rule on this account (draft, active or disabled;
     archived is deleted) already matches the marked row."""
-    from purser.core import rules as core_rules
 
     securities = ledger_service.securities_account(session)
     real = _real_leg(tx)
@@ -1200,6 +1029,76 @@ def _trade_rule_covers(session: Session, tx: Transaction, account_id: uuid.UUID)
     )
 
 
+def trade_rule_fields(session: Session, draft: TradeRuleDraft) -> dict[str, object]:
+    """The categorize rule a trade_rule draft describes, targeting
+    "Securities trade" (``equity.securities``): what accepting creates and
+    what the card counts before that (decision 234)."""
+    fields: dict[str, object] = {
+        "type": rules_service.TYPE_CATEGORIZE,
+        "account_ids": [draft.account_id],
+        "match_field": draft.match_field,
+        "match_mode": draft.match_mode,
+        "match_text": draft.match_text,
+        "category_id": ledger_service.securities_account(session).id,
+    }
+    if draft.direction is not None:
+        fields["direction"] = draft.direction
+    return fields
+
+
+def _marked_rows(
+    session: Session,
+    rule: Rule,
+    account_id: uuid.UUID,
+    *,
+    since: date_value_type,
+    exclude: uuid.UUID,
+) -> list[dict[str, str]]:
+    """The other live rows on the account, dated ``since`` or later, that
+    are marked a securities trade and that ``rule`` (unsaved, the card's
+    draft) selects, as evidence occurrences (decision 234). A marked row is
+    no candidate of the rule's own run (its cash leg is on a system
+    account), so this reads them separately."""
+
+    predicate = rules_service._predicate_of(rule)
+    securities = ledger_service.securities_account(session)
+    found: list[dict[str, str]] = []
+    for tx in session.scalars(
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            *rules_service._live_conditions(),
+            Transaction.id != exclude,
+            Transaction.date >= since,
+            _leg_on(account_id),
+            _leg_on(securities.id),
+        )
+        .order_by(Transaction.date, Transaction.id)
+    ):
+        real = _real_leg(tx)
+        if real is None:
+            continue
+        candidate = core_rules.Candidate(
+            account_id=str(account_id),
+            amount=Decimal(real.amount),
+            date=tx.date,
+            payee=tx.payee.name if tx.payee else None,
+            description=tx.description,
+        )
+        if core_rules.matches(predicate, candidate):
+            found.append(
+                {
+                    "date": tx.date.isoformat(),
+                    "amount": str(abs(Decimal(real.amount))),
+                    "transaction_id": str(tx.id),
+                }
+            )
+    return found
+
+
 def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) -> Suggestion | None:
     """After a person or an agent marked ``tx`` a securities trade: upsert
     the trade_rule suggestion for a rule that marks rows like it, or return
@@ -1209,9 +1108,13 @@ def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) ->
 
     Nothing is proposed when the row has no payee or description, a
     securities-trade rule on the account already matches it, the account's
-    trade rules were rejected with ``reject_scope='counterparty'``, or this
-    draft was rejected or accepted before. A repeat mark of a row the same
-    draft covers refreshes the open card (``seen_count``, its evidence)."""
+    trade rules were rejected with ``reject_scope='counterparty'``, this
+    draft was rejected or accepted before, or the rule would have nothing to
+    do (decision 234): it would mark no other row now, and it selects no
+    other marked row on the account dated within the schedule detector's
+    lookback. A repeat mark of a row the same draft covers refreshes the
+    open card (``seen_count``, its evidence, ``projected_matches``); a card
+    withdrawn because its evidence went away opens again."""
     draft = draft_trade_rule(tx)
     if draft is None:
         return None
@@ -1229,6 +1132,17 @@ def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) ->
         return None
     fingerprint = trade_rule_fingerprint(account_id, draft.match_text, draft.direction)
     same = next((r for r in rows if r.fingerprint == fingerprint), None)
+    if same is not None and same.status in (STATUS_REJECTED, STATUS_ACCEPTED):
+        return None  # rejected (remembered) or accepted (its rule covers it)
+
+    # The draft as a rule that is never saved: the same fields accepting
+    # creates, so the count is the one the accept answers with.
+    rule = Rule(**trade_rule_fields(session, draft))
+    others = _marked_rows(session, rule, account_id, since=_lookback_start(), exclude=tx.id)
+    projected = rules_service.project_matches(session, rule)
+    if projected == 0 and not others:
+        return None
+
     real = _real_leg(tx)
     assert real is not None
     occurrence = {
@@ -1236,11 +1150,23 @@ def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) ->
         "amount": str(abs(Decimal(real.amount))),
         "transaction_id": str(tx.id),
     }
-    if same is not None:
-        if same.status != STATUS_OPEN:
-            return None  # rejected (remembered) or accepted (its rule covers it)
-        _add_marked_row(session, same, occurrence, token)
+    found = [*others, occurrence]
+    if same is not None and same.status == STATUS_OPEN:
+        _add_marked_rows(session, same, found, projected, token)
         return same
+    evidence = {"occurrences": _merged_occurrences([], found), "projected_matches": projected}
+    if same is not None:
+        reopened = _reopen_withdrawn(
+            session,
+            same,
+            draft=draft.stored(),
+            evidence=evidence,
+            subject_account_id=account_id,
+            subject_payee_id=tx.payee_id,
+            counterparty_account_id=None,
+            token=token,
+        )
+        return same if reopened else None
     row, created = _create_once(
         session,
         kind=KIND_TRADE_RULE,
@@ -1250,7 +1176,7 @@ def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) ->
         subject_account_id=account_id,
         subject_payee_id=tx.payee_id,
         counterparty_account_id=None,
-        evidence={"occurrences": [occurrence]},
+        evidence=evidence,
         confidence=None,
         detector=TRADE_RULE_DETECTOR,
         detector_version=1,
@@ -1260,29 +1186,75 @@ def propose_trade_rule(session: Session, *, tx: Transaction, token: ApiToken) ->
     if not created:
         if row.status != STATUS_OPEN:
             return None
-        _add_marked_row(session, row, occurrence, token)
+        _add_marked_rows(session, row, found, projected, token)
     return row
 
 
-def _add_marked_row(
-    session: Session, row: Suggestion, occurrence: dict[str, Any], token: ApiToken
+def _add_marked_rows(
+    session: Session,
+    row: Suggestion,
+    occurrences: list[dict[str, str]],
+    projected: int,
+    token: ApiToken,
 ) -> None:
-    """One more marked row on an open trade_rule card: its evidence, capped."""
-    evidence = dict(row.evidence or {})
-    seen = [o for o in evidence.get("occurrences") or [] if o.get("transaction_id")]
-    if all(o["transaction_id"] != occurrence["transaction_id"] for o in seen):
-        seen.append(occurrence)
-    evidence["occurrences"] = seen[-EVIDENCE_OCCURRENCES_CAP:]
+    """More marked rows on an open trade_rule card: its evidence, capped,
+    and this mark's count."""
     _refresh(
         session,
         row,
         draft=row.draft,
-        evidence=evidence,
+        evidence={
+            **(row.evidence or {}),
+            "occurrences": _merged_occurrences(
+                (row.evidence or {}).get("occurrences") or [], occurrences
+            ),
+            "projected_matches": projected,
+        },
         confidence=None,
         detector=TRADE_RULE_DETECTOR,
         detector_version=1,
         actor_token_id=token.id,
     )
+
+
+def _evidence_stands(session: Session, row: Suggestion, ids: list[uuid.UUID]) -> bool:
+    """Whether any of a trade_rule card's evidence rows is still what it
+    was: a live row marked a securities trade. Each row is followed to the
+    row that carries its bank line now (a correction's replacement), so an
+    edit is not a removal; an unlink, a void or a change back is."""
+    heads = set(bank_lineage.current_rows(session, ids).values())
+    stmt = select(Transaction.id).where(
+        Transaction.id.in_(heads), *rules_service._live_conditions()
+    )
+    stmt = stmt.where(_leg_on(ledger_service.securities_account(session).id))
+    return session.execute(stmt.limit(1)).first() is not None
+
+
+def withdraw_rule_cards_without_evidence(
+    session: Session, *, actor_token_id: uuid.UUID | None
+) -> int:
+    """Withdraw every open ``trade_rule`` card whose evidence is all gone
+    (decision 234): each row it names no longer a marked trade. Evidence
+    that is merely old stays evidence. Run by the nightly detection pass;
+    audited ``suggestion.withdraw``. Returns how many were withdrawn."""
+    withdrawn = 0
+    rows = session.scalars(
+        select(Suggestion).where(
+            Suggestion.kind == KIND_TRADE_RULE,
+            Suggestion.status == STATUS_OPEN,
+        )
+    ).all()
+    for row in rows:
+        ids = [
+            uuid.UUID(str(o["transaction_id"]))
+            for o in (row.evidence or {}).get("occurrences") or []
+            if o.get("transaction_id")
+        ]
+        if not ids or _evidence_stands(session, row, ids):
+            continue
+        if _withdraw_orphan(session, row, actor_token_id=actor_token_id, reason="evidence_gone"):
+            withdrawn += 1
+    return withdrawn
 
 
 def draft_from_create_args(
@@ -1304,6 +1276,8 @@ def draft_from_create_args(
     amount_match: str | None = None,
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
+    payee_match: str | None = None,
+    payee_match_text: str | None = None,
 ) -> tuple[ScheduleDraft, Account, Account | None]:
     """The ``propose=True`` path of ``create_schedule``: the same validation
     the direct path runs, captured as a draft instead of a row."""
@@ -1332,6 +1306,8 @@ def draft_from_create_args(
             amount_match=amount_match,
             within_amount=within_amount,
             within_percent=within_percent,
+            payee_match=payee_match,
+            payee_match_text=payee_match_text,
         )
     except ValidationError as exc:
         raise SuggestionError(f"invalid schedule draft: {exc.errors()[0]['msg']}") from exc
@@ -2367,37 +2343,11 @@ def _apply_draft(
         amount_match=draft.amount_match,
         within_amount=draft.within_amount,
         within_percent=draft.within_percent,
+        payee_match=draft.payee_match,
+        payee_match_text=draft.payee_match_text,
     )
     assert isinstance(created, Schedule)  # a commit token never yields a suggestion
     return created
-
-
-def _apply_transfer_link_draft(
-    session: Session, draft: TransferLinkDraft, *, token: ApiToken, suggestion_id: uuid.UUID
-) -> Rule:
-    """The rule the draft describes, created as a DRAFT — never active: a
-    transfer_link rule is retroactive over all posted history and merging is
-    balance-neutral, so it activates only through ``rules.set_state`` with
-    its projected link count confirmed (decision 46)."""
-    pair_a = ledger_service.resolve_account(session, draft.from_account)
-    pair_b = ledger_service.resolve_account(session, draft.to_account)
-    fields: dict[str, object] = {
-        "type": rules_service.TYPE_TRANSFER_LINK,
-        "pair_account_a": pair_a.id,
-        "pair_account_b": pair_b.id,
-        "payee_scope_id": draft.payee_id,
-        "note": f"Accepted from transfer-link suggestion {suggestion_id}",
-    }
-    if draft.amount_exact is not None:
-        fields["amount_exact"] = draft.amount_exact
-    if draft.window_days is not None:
-        fields["window_days"] = draft.window_days
-    if draft.effective_from is not None:
-        fields["effective_from"] = draft.effective_from
-    try:
-        return rules_service.create(session, fields=fields, token=token, activate=False)
-    except rules_service.RuleError as exc:
-        raise SuggestionError(f"invalid transfer_link draft: {exc}") from exc
 
 
 def _accept_trade_rule(
@@ -2419,17 +2369,10 @@ def _accept_trade_rule(
         error = exc.errors()[0]
         where = ".".join(str(part) for part in error["loc"])
         raise SuggestionError(f"invalid trade_rule draft: {where}: {error['msg']}") from exc
-    fields: dict[str, object] = {
-        "type": rules_service.TYPE_CATEGORIZE,
-        "account_ids": [draft.account_id],
-        "match_field": draft.match_field,
-        "match_mode": draft.match_mode,
-        "match_text": draft.match_text,
-        "category_id": ledger_service.securities_account(session).id,
+    fields = {
+        **trade_rule_fields(session, draft),
         "note": f"Accepted from trade-rule suggestion {row.id}",
     }
-    if draft.direction is not None:
-        fields["direction"] = draft.direction
     try:
         created = rules_service.create(session, fields=fields, token=token, activate=False)
     except rules_service.RuleError as exc:
@@ -2448,10 +2391,7 @@ def _edited_draft(
     unknown = set(edits) - editable
     if unknown:
         hint = (
-            f" (a transfer_link suggestion edits only {', '.join(sorted(editable))};"
-            " its pair and payee are what it proposes)"
-            if row.kind == KIND_TRANSFER_LINK
-            else f" (a trade_rule suggestion edits only {', '.join(sorted(editable))};"
+            f" (a trade_rule suggestion edits only {', '.join(sorted(editable))};"
             " its account is what it proposes)"
             if row.kind == KIND_TRADE_RULE
             else ""
@@ -2484,25 +2424,6 @@ def _accept_schedule(
     return created, draft.stored()
 
 
-def _accept_transfer_link(
-    session: Session,
-    row: Suggestion,
-    *,
-    decision: str,
-    edits: dict[str, Any] | None,
-    token: ApiToken,
-) -> tuple[Rule, dict[str, Any]]:
-    stored = _edited_draft(row, decision, edits, TRANSFER_LINK_EDITABLE)
-    try:
-        draft = TransferLinkDraft.model_validate(stored)
-    except ValidationError as exc:
-        error = exc.errors()[0]
-        where = ".".join(str(part) for part in error["loc"])
-        raise SuggestionError(f"invalid transfer_link draft: {where}: {error['msg']}") from exc
-    created = _apply_transfer_link_draft(session, draft, token=token, suggestion_id=row.id)
-    return created, draft.stored()
-
-
 def decide(
     session: Session,
     *,
@@ -2513,22 +2434,37 @@ def decide(
     note: str | None = None,
     reject_scope: str = "exact",
     snooze_until: date_value_type | None = None,
-) -> tuple[Suggestion, Schedule | Rule | Match | TransferPairConfirmed | None]:
+    create_rule: bool = False,
+    link_earlier: bool = False,
+    confirm_links: int | None = None,
+) -> tuple[
+    Suggestion,
+    Schedule | Rule | Match | TransferPairConfirmed | SplitBackingAccepted | None,
+]:
     """accept | edit_then_accept -> what the draft produces: an active
-    schedule (``schedule``), a DRAFT transfer_link rule awaiting its
-    activation confirm (``transfer_link``), the confirmed match (``match``),
-    or the merged transfer plus the transfer_link suggestion its confirm
-    proposed (``transfer_pair``); reject -> durable, scoped (a match card
+    schedule (``schedule``), a DRAFT categorize rule (``trade_rule``), the
+    confirmed match (``match``), the merged transfer and its rule's outcome
+    (``transfer_pair``), or the settled entry's rule outcome
+    (``split_backing``); reject -> durable, scoped (a match card
     rejects exactly, and rejects its proposal; a transfer_pair card rejects
     exactly, and the auto paths remember it); snooze -> back in the inbox on
     the date (a match card's proposal stays live and keeps holding its bank
     row). Write scope for every decision: each one changes what Purser
-    expects or links."""
+    expects or links. ``create_rule`` (with ``link_earlier`` and
+    ``confirm_links``) is a link's (decision 241): accepting a transfer_pair
+    or a split_backing card only."""
     if not security.can_write(token.scopes):
         raise SuggestionError("deciding a suggestion requires write scope")
     if decision not in DECISIONS:
         raise SuggestionError(f"decision must be one of {', '.join(DECISIONS)}")
     row = get_suggestion(session, suggestion_id)
+    if (create_rule or link_earlier or confirm_links is not None) and not (
+        decision == "accept" and row.kind in (KIND_TRANSFER_PAIR, KIND_SPLIT_BACKING)
+    ):
+        raise SuggestionError(
+            "create_rule, link_earlier and confirm_links go with accepting a transfer_pair or a "
+            "split_backing card: the link they automate"
+        )
     if row.status != STATUS_OPEN:
         raise SuggestionError(f"suggestion is already {row.status}")
     before = {
@@ -2536,7 +2472,7 @@ def decide(
         "snooze_until": (row.snooze_until.isoformat() if row.snooze_until else None),
     }
     now = datetime.now(UTC)
-    created: Schedule | Rule | Match | TransferPairConfirmed | None = None
+    created: Schedule | Rule | Match | TransferPairConfirmed | SplitBackingAccepted | None = None
 
     if row.kind == KIND_SPLIT and decision in ("accept", "edit_then_accept"):
         from purser import splits  # function-local: splits imports this module
@@ -2582,14 +2518,34 @@ def decide(
                 " one line and its rows"
             )
         if decision == "accept":
-            from purser import split_backing  # function-local: it imports this module
+            from purser import (
+                link_rules,
+                split_backing,  # function-local: it imports this module
+            )
 
+            link_rules.check_flags(create_rule=create_rule, link_earlier=link_earlier)
+            backing = SplitBackingDraft.model_validate(row.draft)
+            # Drafted before the merge: the rows' categories move with it.
+            link_draft = link_rules.draft(
+                session, [backing.split_transaction_id, *(r.id for r in backing.rows)]
+            )
             # Locks the split, its rows, then this card, and re-reads the
             # card's status under that lock (#627 release review L1).
             backed = split_backing.accept_card(session, row, token=token)
             row.status = STATUS_ACCEPTED
             row.result_entity_type = "transaction"
             row.result_entity_id = backed.id
+            created = SplitBackingAccepted(
+                outcome=link_rules.apply(
+                    session,
+                    link_draft,
+                    linked={"merge_id": str(row.draft.get("merge_id"))},
+                    token=token,
+                    create_rule=create_rule,
+                    link_earlier=link_earlier,
+                    confirm_links=confirm_links,
+                )
+            )
         else:
             # Read under the card's lock: an attach or an accept that holds
             # it is waited for, and a decision made meanwhile stands.
@@ -2625,14 +2581,17 @@ def decide(
                 " corrected or voided; the suggestion is withdrawn"
             )
         if decision == "accept":
-            merged, proposed = matching.confirm_transfer_and_propose(
+            merged, outcome = matching.confirm_transfer_linked(
                 session,
                 outgoing_id=live[1].id,
                 incoming_id=live[2].id,
                 token=token,
                 via_suggestion=row.id,
+                create_rule=create_rule,
+                link_earlier=link_earlier,
+                confirm_links=confirm_links,
             )
-            created = TransferPairConfirmed(merged=merged, proposed=proposed)
+            created = TransferPairConfirmed(merged=merged, outcome=outcome)
             row.status = STATUS_ACCEPTED
             row.result_entity_type = "transaction"
             row.result_entity_id = merged.id
@@ -2685,13 +2644,13 @@ def decide(
             )
             row.status = STATUS_REJECTED
             row.reject_scope = "exact"
+    elif row.kind == KIND_TRANSFER_LINK and decision in ("accept", "edit_then_accept"):
+        raise SuggestionError(
+            "transfer_link suggestions are retired: a rule is made with the link itself "
+            "(create_rule on the link call)"
+        )
     elif decision in ("accept", "edit_then_accept"):
-        if row.kind == KIND_TRANSFER_LINK:
-            created, applied = _accept_transfer_link(
-                session, row, decision=decision, edits=edits, token=token
-            )
-            row.result_entity_type = "rule"
-        elif row.kind == KIND_TRADE_RULE:
+        if row.kind == KIND_TRADE_RULE:
             created, applied = _accept_trade_rule(
                 session, row, decision=decision, edits=edits, token=token
             )
@@ -2723,6 +2682,15 @@ def decide(
         row.decision_note = note
     row.updated_at = now
     session.flush()
+    _record_decision(session, row, decision=decision, before=before, token=token)
+    return row, created
+
+
+def _record_decision(
+    session: Session, row: Suggestion, *, decision: str, before: dict[str, Any], token: ApiToken
+) -> None:
+    """A decision's audit row and its ``suggestion.decided`` event: what
+    ``decide`` records for one card and ``reject_all`` for each."""
     audit.record(
         session,
         actor_token_id=token.id,
@@ -2751,7 +2719,39 @@ def decide(
             "result_entity_id": str(row.result_entity_id) if row.result_entity_id else None,
         },
     )
-    return row, created
+
+
+# The kinds whose reject is decide's plain branch (status rejected, nothing
+# else touched): the kinds a Recommendations type holds, which reject_all
+# rejects together (#1192, decision 235).
+PLAIN_REJECT_KINDS = frozenset({KIND_SCHEDULE, KIND_SPLIT, KIND_TRANSFER_LINK, KIND_TRADE_RULE})
+
+
+def reject_all(session: Session, rows: Sequence[Suggestion], *, token: ApiToken) -> None:
+    """Reject every one of ``rows`` (open cards of ``PLAIN_REJECT_KINDS``,
+    read and locked with ``open_rows``) exactly, as ``decide`` rejects
+    one: durable, remembered by its fingerprint, one ``suggestion.decide``
+    audit row and one ``suggestion.decided`` event each, no undo (#1192,
+    decision 235). One transaction and one flush at the end: one batched
+    update, then an audit row and an event inserted per card. Write scope."""
+    if not security.can_write(token.scopes):
+        raise SuggestionError("deciding a suggestion requires write scope")
+    other = {row.kind for row in rows} - PLAIN_REJECT_KINDS
+    if other:
+        raise SuggestionError(f"cannot reject {', '.join(sorted(other))} cards together")
+    now = datetime.now(UTC)
+    for row in rows:
+        before = {
+            "status": row.status,
+            "snooze_until": (row.snooze_until.isoformat() if row.snooze_until else None),
+        }
+        row.status = STATUS_REJECTED
+        row.reject_scope = "exact"
+        row.decided_at = now
+        row.decided_by = token.id
+        row.updated_at = now
+        _record_decision(session, row, decision="reject", before=before, token=token)
+    session.flush()
 
 
 def undo_match_decision(
@@ -3020,21 +3020,48 @@ def open_counts(session: Session, *, account_ref: str | None = None) -> dict[str
     (#386 review)."""
     counts = dict.fromkeys(KINDS, 0)
     stmt = select(Suggestion.kind, func.count(Suggestion.id)).where(
+        *_open_clauses(session, account_ref)
+    )
+    for kind, count in session.execute(stmt.group_by(Suggestion.kind)):
+        counts[kind] = int(count)
+    return counts
+
+
+def _open_clauses(session: Session, account_ref: str | None) -> list[Any]:
+    """The cards ``open_counts`` counts: open, live, not snoozed, and on
+    ``account_ref`` (either side) when given."""
+    clauses = [
         Suggestion.status == STATUS_OPEN,
         _live_card_clause(session),
         or_(Suggestion.snooze_until.is_(None), Suggestion.snooze_until <= clock.ledger_today()),
-    )
+    ]
     if account_ref is not None:
         account = ledger_service.resolve_account(session, account_ref)
-        stmt = stmt.where(
+        clauses.append(
             or_(
                 Suggestion.subject_account_id == account.id,
                 Suggestion.counterparty_account_id == account.id,
             )
         )
-    for kind, count in session.execute(stmt.group_by(Suggestion.kind)):
-        counts[kind] = int(count)
-    return counts
+    return clauses
+
+
+def open_rows(
+    session: Session, *, kinds: Sequence[str], account_ref: str | None = None
+) -> list[Suggestion]:
+    """Every card of ``kinds`` that ``open_counts`` counts (so their number
+    is the kinds' counts), locked until the transaction ends: a decision
+    made meanwhile is waited for, and its card is then no longer open
+    (#1192)."""
+    for kind in kinds:
+        _check_kind(kind)
+    stmt = (
+        select(Suggestion)
+        .where(Suggestion.kind.in_(kinds), *_open_clauses(session, account_ref))
+        .order_by(Suggestion.created_at, Suggestion.id)
+        .with_for_update()
+    )
+    return list(session.scalars(stmt))
 
 
 def open_count(
@@ -3191,6 +3218,12 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
             " securities trade, with a rule"
         )
     if row.kind == KIND_TRANSFER_LINK:
+        if draft.get("payee_prefix"):
+            return (
+                f"Link transfers between {names(draft.get('from_account'))} and"
+                f" {names(draft.get('to_account'))} when the payee starts with"
+                f" {str(draft.get('payee_prefix')).upper()}"
+            )
         return (
             f"Link transfers between {names(draft.get('from_account'))} and"
             f" {names(draft.get('to_account'))} when the payee is {draft.get('payee')}"
@@ -3212,6 +3245,17 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
         f"{draft.get('name')}: {cadence} {how_much} on {names(draft.get('account'))}"
         f" with {with_whom}"
     )
+
+
+def _range(low: object, high: object) -> dict[str, str] | None:
+    """A schedule card's ``{low, high}`` to the cent, or None without one."""
+    if low is None or high is None:
+        return None
+    cents = Decimal("0.01")
+    return {
+        "low": str(Decimal(str(low)).quantize(cents)),
+        "high": str(Decimal(str(high)).quantize(cents)),
+    }
 
 
 def serialize(
@@ -3252,6 +3296,18 @@ def serialize(
         ),
         "cadence": evidence.get("cadence"),
     }
+    if row.kind == KIND_SCHEDULE and "count" in evidence:
+        # A schedule card's figures are the detector's per-day series,
+        # uncapped (#1189): the listed occurrences are only its latest rows.
+        # Evidence written before that has no figures and keeps its summary.
+        figures = evidence.get("amount") or {}
+        summary["count"] = int(evidence.get("count") or 0)
+        summary["first"] = evidence.get("first")
+        summary["last"] = evidence.get("last")
+        summary["amount_range"] = _range(figures.get("low"), figures.get("high"))
+        summary["earlier_amount_range"] = _range(
+            figures.get("earlier_low"), figures.get("earlier_high")
+        )
     if "amount" in evidence:
         summary["latest_amount"] = evidence["amount"].get("latest")
         summary["price_changed"] = evidence["amount"].get("price_changed", False)
@@ -3260,6 +3316,10 @@ def serialize(
     if evidence.get("note"):
         # An agent's proposal note (#250), kept encrypted with the evidence.
         summary["note"] = evidence["note"]
+    for key in ("projected_links", "projected_matches"):
+        # A rule card's count as of its last confirm or mark (decision 234).
+        if key in evidence:
+            summary[key] = evidence[key]
     out: dict[str, Any] = {
         "id": str(row.id),
         "kind": row.kind,

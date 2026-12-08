@@ -118,4 +118,31 @@ describe("Holdings (#684)", () => {
     renderWithProviders(<Holdings />);
     expect(await screen.findByText("No brokerage accounts yet.")).toBeInTheDocument();
   });
+
+  it("marks a crypto holding and shows a coin's small price in full (#1211)", async () => {
+    const coin = line({
+      symbol: "BAT",
+      kind: "crypto",
+      quantity: "1234.1234567800",
+      price: "0.0412000000",
+      market_value: "50.8400",
+    });
+    mockApi({
+      "GET /holdings/portfolio": ok({
+        ...PORTFOLIO,
+        accounts: [{ ...PORTFOLIO.accounts[0], lines: [line({ kind: "security", quantity: "10.0000000000", price: "50.1250000000" }), coin] }],
+      }),
+    });
+    renderWithProviders(<Holdings />);
+    const account = await screen.findByRole("region", { name: "Synthetic Brokerage" });
+    const rows = within(account).getAllByRole("row");
+    const bat = rows.find((r) => r.textContent?.includes("BAT"))!;
+    expect(within(bat).getByText("crypto")).toBeInTheDocument();
+    expect(within(bat).getByText("1234.12345678")).toBeInTheDocument();
+    expect(within(bat).getByText("$0.0412")).toBeInTheDocument();
+    const acme = rows.find((r) => r.textContent?.includes("ACME"))!;
+    expect(within(acme).queryByText("crypto")).not.toBeInTheDocument();
+    expect(within(acme).getByText("10")).toBeInTheDocument();
+    expect(within(acme).getByText("$50.13")).toBeInTheDocument();
+  });
 });

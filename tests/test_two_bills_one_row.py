@@ -40,20 +40,32 @@ def _session() -> Session:
 
 
 def _bill(amount: str, payee: str, days: int = 0) -> uuid.UUID:
+    """A one-time scheduled bill: the occurrence the scored path decides, and
+    decision 214's subject. (A row no schedule made is not scored and neither
+    stands back nor outranks, decision 222: ``tests/test_entry_matching.py``.)"""
+    from purser import schedules
+
     with _session() as session:
-        tx = ledger.create_flat_transaction(
+        schedule = schedules.create_schedule(
             session,
             account_ref=CHECKING,
-            category_ref=BILLS,
+            rrule=None,
+            once=True,
+            dtstart=today() + timedelta(days=days),
+            amount_type="fixed",
             amount=Decimal(amount),
-            date=today() + timedelta(days=days),
             payee_name=payee,
-            requested_status=core.Status.EXPECTED,
-            origin=core.Origin.SYSTEM,
+            category_path=BILLS,
             token=None,
         )
+        assert isinstance(schedule, schedules.Schedule)
         session.commit()
-        return tx.id
+        bill: uuid.UUID = session.execute(
+            select(Transaction.id).where(
+                Transaction.schedule_id == schedule.id, Transaction.status == "expected"
+            )
+        ).scalar_one()
+        return bill
 
 
 def _bank(amount: str, payee: str, days: int = 0, *, on: date | None = None) -> uuid.UUID:

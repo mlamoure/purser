@@ -5,12 +5,15 @@ import { Plus, Search, X } from "lucide-react";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { categoriesQuery, accountNamesQuery, usePathNames } from "../lib/names";
+import { postingAccountsQuery, readPostingAccounts, writePostingAccounts } from "../lib/postingAccounts";
+import { STATUS_QUERY, statusFromParam, statusToParam, type RegisterStatus } from "../lib/registerViews";
 import { acrossAccountsRow } from "../lib/transfers";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
 import { Explainer } from "../components/Tooltip";
 import { Button, Card, Input } from "../components/ui";
 import { PageHeader } from "../components/PageHeader";
+import { PostingAccountFilters } from "../components/PostingAccountFilters";
 import { QueryState } from "../components/QueryState";
 import { SearchHelp } from "../components/SearchHelp";
 import { AddTransaction } from "../components/register/AddTransaction";
@@ -24,31 +27,9 @@ const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 250;
 const controlClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 
-/** The status filter, as the register's (#824): "live" — the default — is
- * pending and posted rows with the hand entries still waiting for their bank
- * row; "hand" those entries alone; "expected" every upcoming row. The
- * address carries the API's own value (`status=hand_entered`), so a link
- * reads the same here and in a register. */
-type StatusFilter = "live" | "posted" | "pending" | "expected" | "hand";
-
-const STATUS_QUERY: Record<StatusFilter, string[]> = {
-  live: ["pending", "posted", "hand_entered"],
-  posted: ["posted"],
-  pending: ["pending"],
-  expected: ["expected"],
-  hand: ["hand_entered"],
-};
-
-function statusFromParam(value: string | null): StatusFilter {
-  if (value === "posted" || value === "pending" || value === "expected") return value;
-  if (value === "hand_entered") return "hand";
-  return "live";
-}
-
-function statusToParam(value: StatusFilter): string {
-  if (value === "live") return "";
-  return value === "hand" ? "hand_entered" : value;
-}
+// The status filter is the register's views as one select (#1186,
+// lib/registerViews.ts): the address carries the API's own value
+// (`status=unmatched`), so a link reads the same here and in a register.
 
 /** The address keys this page reads; every filter lives in the address so a
  * view can be bookmarked and linked (the Spending page links here, #828). */
@@ -77,6 +58,8 @@ export default function Transactions() {
   const start = params.get("start") ?? "";
   const end = params.get("end") ?? "";
   const reviewOnly = params.get("needs_review") === "true";
+  const postingAccounts = readPostingAccounts(params);
+  const accountQuery = postingAccountsQuery(postingAccounts);
   const offset = Math.max(0, Number(params.get("offset") ?? "0") || 0);
 
   const [adding, setAdding] = useState(false);
@@ -124,11 +107,12 @@ export default function Transactions() {
   const sentQ = urlQ.trim();
 
   const page = useQuery({
-    queryKey: ["transactions", "list", sentQ, account, category, payee, statusFilter, start, end, reviewOnly, offset],
+    queryKey: ["transactions", "list", sentQ, account, category, payee, statusFilter, start, end, reviewOnly, offset, accountQuery],
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
           query: {
+            ...accountQuery,
             status: STATUS_QUERY[statusFilter],
             with_category_provenance: true,
             limit: PAGE_SIZE,
@@ -150,11 +134,11 @@ export default function Transactions() {
   // The "Needs review" toggle's count across every account (or the chosen
   // one), by the same predicate as the filter.
   const reviewCount = useQuery({
-    queryKey: ["transactions", "review-count", account],
+    queryKey: ["transactions", "review-count", account, accountQuery],
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
-          query: { status: ["pending", "posted"], needs_review: true, limit: 1, ...(account ? { account } : {}) },
+          query: { ...accountQuery, status: ["pending", "posted"], needs_review: true, limit: 1, ...(account ? { account } : {}) },
         },
       });
       if (error) throw new Error(errorDetail(error));
@@ -241,6 +225,17 @@ export default function Transactions() {
               </option>
             ))}
           </select>
+          {Object.keys(postingAccounts).length > 0 && (
+            <PostingAccountFilters
+              filters={postingAccounts}
+              onChange={(filters) => setParams((current) => {
+                const next = new URLSearchParams(current);
+                next.delete("offset");
+                writePostingAccounts(next, filters);
+                return next;
+              }, { replace: true })}
+            />
+          )}
           <select
             className={cn(controlClass, "max-w-56")}
             aria-label="Category"
@@ -258,13 +253,13 @@ export default function Transactions() {
             className={controlClass}
             aria-label="Transaction status"
             value={statusFilter}
-            onChange={(e) => update({ status: statusToParam(e.target.value as StatusFilter) })}
+            onChange={(e) => update({ status: statusToParam(e.target.value as RegisterStatus) })}
           >
-            <option value="live">Pending and posted</option>
+            <option value="all">All activity</option>
             <option value="posted">Posted only</option>
             <option value="pending">Pending only</option>
-            <option value="expected">Expected (upcoming)</option>
-            <option value="hand">Manual entry, not matched yet</option>
+            <option value="unmatched">Unmatched</option>
+            <option value="upcoming">Upcoming</option>
           </select>
           <div role="group" aria-label="Dates" className="flex items-center gap-1">
             <Input
@@ -359,7 +354,7 @@ export default function Transactions() {
                   setAdding(false);
                   setSaved(
                     waiting
-                      ? "Saved. It is tagged “Manual entry” and stays out of the balance until the bank's row matches it."
+                      ? "Saved. It is tagged “Manual entry” and stays out of the balance until the bank's row settles it."
                       : "Saved.",
                   );
                 }}

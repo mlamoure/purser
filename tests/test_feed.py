@@ -1074,8 +1074,10 @@ class TestMatchedPendingLifecycle:
         connection_id, schedule = self._setup(harness)
         first = self._instances(harness, schedule["id"])[0]
         harness.use_payload(payload_of([_bill_pending("-80.00")]))
+        # The matching pass that follows the sync settles the bill (decision
+        # 237; the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["auto_matched"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "confirmed"
         pending_id = self._match_of(migrated_engine, first["transaction_id"]).posted_id
         settled = harness.client.get(f"/transactions/{first['transaction_id']}").json()
         assert settled["status"] == "void"
@@ -1111,8 +1113,10 @@ class TestMatchedPendingLifecycle:
         connection_id, schedule = self._setup(harness, amount_type="estimated", amount="-100.00")
         first = self._instances(harness, schedule["id"])[0]
         harness.use_payload(payload_of([_bill_pending("-80.00")]))
+        # The matching pass that follows the sync proposes (decision 237;
+        # the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["proposed"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "proposed"
         proposed = self._match_of(migrated_engine, first["transaction_id"])
         accepted = harness.client.post(f"/matching/{proposed.id}/confirm")
         assert accepted.status_code == 200, accepted.text
@@ -1189,8 +1193,10 @@ class TestMatchedPendingLifecycle:
         # mid-tier score, so the matcher only proposes.
         near = _bill_pending("-95.00", days_ago=3, payee="City Utilities Pmt")
         harness.use_payload(payload_of([near]))
+        # The matching pass that follows the sync proposes (decision 237;
+        # the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["proposed"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "proposed"
 
         harness.use_payload(payload_of([]))
         harness.sync(connection_id)
@@ -1214,8 +1220,10 @@ class TestMatchedPendingLifecycle:
         first = self._instances(harness, schedule["id"])[0]
         near = _bill_pending("-95.00", days_ago=3, payee="City Utilities Pmt")
         harness.use_payload(payload_of([near]))
+        # The matching pass that follows the sync proposes (decision 237;
+        # the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["proposed"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "proposed"
 
         posted = {
             "id": "near-q",
@@ -1251,8 +1259,10 @@ class TestMatchedPendingLifecycle:
         first = self._instances(harness, schedule["id"])[0]
         pending = _bill_pending("-80.00")
         harness.use_payload(payload_of([pending]))
+        # The matching pass that follows the sync settles the bill (decision
+        # 237; the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["auto_matched"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "confirmed"
         pending_id = str(self._match_of(migrated_engine, first["transaction_id"]).posted_id)
 
         posted = {key: value for key, value in pending.items() if key != "pending"}
@@ -1280,8 +1290,10 @@ class TestMatchedPendingLifecycle:
         connection_id, schedule = self._setup(harness, amount_type="estimated", amount="-100.00")
         first = self._instances(harness, schedule["id"])[0]
         harness.use_payload(payload_of([_bill_pending("-80.00")]))
+        # The matching pass that follows the sync proposes (decision 237;
+        # the test client runs the response's background task before it returns).
         harness.sync(connection_id)
-        assert harness.client.post("/matching/run").json()["proposed"] == 1
+        assert self._match_of(migrated_engine, first["transaction_id"]).state == "proposed"
         proposed = self._match_of(migrated_engine, first["transaction_id"])
         accepted = harness.client.post(f"/matching/{proposed.id}/confirm")
         assert accepted.status_code == 200, accepted.text

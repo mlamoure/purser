@@ -202,8 +202,10 @@ class TestClosedIsReadOnly:
         assert resp.status_code == 422
         assert "closed" in resp.json()["detail"]
 
-    def test_edit_of_closed_rows_blocked(self, seeded: dict[str, str], client: TestClient) -> None:
-        """A row on the account can't be edited once the account is closed."""
+    def test_closed_rows_allow_historical_correction(
+        self, seeded: dict[str, str], client: TestClient
+    ) -> None:
+        """Historical corrections keep the account closed for new bookings."""
         tx_id = _post_balance(client, seeded["checking"], seeded["dining"], "-25.00")
         assert (
             client.post(
@@ -213,8 +215,8 @@ class TestClosedIsReadOnly:
             == 200
         )
         resp = client.patch(f"/transactions/{tx_id}", json={"amount": "-30.00"})
-        assert resp.status_code == 422
-        assert "closed" in resp.json()["detail"]
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] != tx_id
 
     def test_status_transition_blocked(self, db_session: Session) -> None:
         """transition_status refuses before anything else once the account is

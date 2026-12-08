@@ -187,11 +187,19 @@ export interface SpendingBaselineResult {
   rows: SpendingBaselineRow[];
   truncated: boolean;
   links?: Record<string, string>;
+  filter?: SpendingAccountFilters & { category: string | null };
+}
+
+interface SpendingAccountFilters {
+  include_accounts?: string[];
+  exclude_accounts?: string[];
+  include_account_types?: string[];
+  exclude_account_types?: string[];
 }
 
 export interface SpendingClassicResult {
   group_by: string;
-  filter: { start: string | null; end: string | null; category: string | null };
+  filter: SpendingAccountFilters & { start: string | null; end: string | null; category: string | null };
   grand_total: string | null;
   truncated: boolean;
   rows: { key: string; total: string | null; transactions: number }[];
@@ -364,6 +372,28 @@ export interface AttentionAction {
   needs?: string[];
 }
 
+/** A supported combination (#1186, decision 227): one unconfirmed bank row
+ * and the waiting split entries of its account that sum exactly to it. An
+ * amount, a payee, a memo or a description the call withheld is absent. */
+export interface AttentionCombination {
+  row: { transaction_id: string; date: string; amount?: string | null; status: string; description?: string };
+  entries: {
+    transaction_id: string;
+    line: number;
+    date: string;
+    payee?: string;
+    memo?: string;
+    amount?: string | null;
+    /** The entry's date less the row's, in days (negative: before it). */
+    days_from_row: number;
+  }[];
+  /** The entries' sum. */
+  total?: string | null;
+  /** The row's amount less the total: 0 for a listed combination. */
+  difference?: string | null;
+  same_payee: boolean;
+}
+
 export interface AttentionItem {
   id: string;
   url: string;
@@ -385,6 +415,12 @@ export interface AttentionItem {
   posted_date?: string;
   posted_amount?: string | null;
   variance?: string | null;
+  /** Split entries to merge: the account's supported combinations (the
+   * first three; `combination_count` when there are more) and how many
+   * merges the bank's change of a pending row took back this week. */
+  combinations?: AttentionCombination[];
+  combination_count?: number;
+  undone?: number;
 }
 
 export type AttentionLevelKey = "problem" | "decide" | "recommended" | "done";
@@ -417,7 +453,7 @@ export interface AttentionGroup {
   kinds?: Record<string, number>;
   /** Uncategorized only: the window, in days. */
   days?: number;
-  /** The review types and agent proposals: accounts with rows, each linked. */
+  /** The review types: accounts with rows, each linked. */
   accounts?: { id: string; name: string; count: number; url: string }[];
   account_count?: number;
 }
@@ -436,5 +472,5 @@ export interface NeedsAttentionResult {
 /** attention_details (#720): an item's withholdable fields, app-only. */
 export type AttentionDetail = Pick<
   AttentionItem,
-  "id" | "headline" | "payee" | "description" | "amount" | "label" | "posted_amount" | "variance"
+  "id" | "headline" | "payee" | "description" | "amount" | "label" | "posted_amount" | "variance" | "combinations"
 >;

@@ -10,8 +10,10 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine
 
 from tests.conftest import today
+from tests.test_matching import _imported
 from tests.test_mcp import LiveServer, _mcp_call
 from tests.test_mcp import live_server as live_server
 
@@ -105,6 +107,195 @@ def _token(client: TestClient, scopes: list[str]) -> str:
     r = client.post("/tokens", json={"name": "reader", "scopes": scopes})
     assert r.status_code == 201, r.text
     return str(r.json()["token"])
+
+
+CARD = "liabilities.card"
+BROKER = "assets.brokerage"
+CHECKING = "assets.checking"
+COFFEE = "expenses.dining.coffee"
+ADJUSTMENTS = "expenses.reconciliation_adjustments"
+
+
+def _post(
+    client: TestClient, account: str, category: str, amount: str, day: date, payee: str
+) -> str:
+    response = client.post(
+        "/transactions",
+        json={
+            "account": account,
+            "category": category,
+            "amount": amount,
+            "date": day.isoformat(),
+            "payee": payee,
+            "status": "posted",
+        },
+    )
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+@pytest.fixture
+def account_ids(ledger: TestClient) -> dict[str, str]:
+    for path, kind, name in [(CARD, "credit_card", "Card"), (BROKER, "brokerage", "Brokerage")]:
+        response = ledger.post("/accounts", json={"name": name, "type": kind, "path": path})
+        assert response.status_code == 201, response.text
+    return {a["path"]: a["id"] for a in ledger.get("/accounts").json()}
+
+
+def test_account_filters_precede_grouping_limit_and_transaction_drill(
+    ledger: TestClient, account_ids: dict[str, str]
+) -> None:
+    day = _month_start(1).replace(day=8)
+    _post(ledger, CARD, "expenses.groceries", "-75", day, "Example Market")
+    refund = _post(ledger, CARD, COFFEE, "15", day, "Example Cafe")
+    for name, path in [
+        ("Balance adjustments", ADJUSTMENTS),
+        ("Brokerage fees", "expenses.brokerage_fees"),
+    ]:
+        category = ledger.post(
+            "/categories", json={"name": name, "type": "category_expense", "path": path}
+        )
+        assert category.status_code == 201, category.text
+    _post(ledger, BROKER, "expenses.brokerage_fees", "-500", day, "Example Desk")
+    _post(ledger, CHECKING, ADJUSTMENTS, "-7", day, "Checking Adjustment")
+    _post(ledger, CARD, ADJUSTMENTS, "-9", day, "Card Adjustment")
+    transfer = ledger.post(
+        "/transactions/transfer",
+        json={
+            "from_account": CHECKING,
+            "to_account": BROKER,
+            "amount": "80",
+            "date": day.isoformat(),
+            "status": "posted",
+        },
+    )
+    assert transfer.status_code == 201, transfer.text
+
+    all_rows = _summary(ledger)
+    assert Decimal(all_rows["grand_total"]) == SPENDING + 560
+    assert all_rows == _summary(ledger, include_accounts=list(account_ids.values()))
+    scoped = _summary(ledger, exclude_account_types="brokerage", limit=1)
+    assert Decimal(scoped["grand_total"]) == SPENDING + 60
+    assert scoped["group_count"] == all_rows["group_count"] - 1 and scoped["truncated"]
+    assert [g["key"] for g in scoped["groups"]] == ["expenses.groceries"]
+
+    # Each inclusion is a constraint. Excluding a match takes precedence.
+    scope = {
+        "include_accounts": [account_ids[CARD], account_ids[BROKER]],
+        "include_account_types": ["checking", "credit_card", "brokerage"],
+        "exclude_account_types": "brokerage",
+        "exclude_accounts": account_ids[CHECKING],
+    }
+    card = _summary(ledger, **scope)
+    assert Decimal(card["grand_total"]) == 60
+    assert card["balance_adjustments"]["transaction_count"] == 1
+    assert Decimal(card["balance_adjustments"]["total"]) == 9
+    drill = _summary(ledger, category="expenses.dining", rollup=True, **scope)
+    assert [g["key"] for g in drill["groups"]] == [COFFEE]
+    assert Decimal(drill["grand_total"]) == -15
+    start, end = _window()
+    rows = ledger.get(
+        "/transactions", params={"category": COFFEE, "start": start, "end": end, **scope}
+    )
+    assert rows.status_code == 200, rows.text
+    assert [row["id"] for row in rows.json()["items"]] == [refund]
+    assert rows.json()["total"] == 1
+
+    for empty in (
+        {"include_accounts": ""},
+        {"include_account_types": ""},
+        {"include_accounts": account_ids[CARD], "exclude_accounts": account_ids[CARD]},
+        {"include_accounts": account_ids[CARD], "include_account_types": "checking"},
+    ):
+        nothing = _summary(ledger, **empty)
+        assert not nothing["groups"] and not nothing["group_count"]
+        assert Decimal(nothing["grand_total"]) == 0 and not nothing["truncated"]
+        assert nothing["balance_adjustments"]["transaction_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "filters", [{"include_accounts": "bad-uuid"}, {"include_account_types": "equity"}]
+)
+def test_invalid_account_filters_are_rejected(ledger: TestClient, filters: dict[str, str]) -> None:
+    response = ledger.get("/spending/summary", params=filters)
+    assert response.status_code == 422, response.text
+
+
+def test_split_categories_stay_on_the_paycheck_account_after_settlement(
+    ledger: TestClient, account_ids: dict[str, str], migrated_engine: Engine
+) -> None:
+    day = _month_start(1).replace(day=18)
+    paycheck = _post(ledger, CHECKING, "income.salary", "700", day, "Example Payroll")
+    split = ledger.put(
+        f"/transactions/{paycheck}/split",
+        json={
+            "lines": [
+                {"category": "income.salary", "amount": "1200"},
+                {"category": COFFEE, "amount": "-200"},
+                {"category": f"[{BROKER}]", "amount": "-300"},
+            ]
+        },
+    )
+    assert split.status_code == 200, split.text
+
+    def totals() -> tuple[Decimal, Decimal, Decimal]:
+        owner = {"include_accounts": account_ids[CHECKING]}
+        destination = {"include_account_types": "brokerage"}
+        return (
+            Decimal(_summary(ledger, **owner)["grand_total"]),
+            Decimal(_summary(ledger, category="income", **owner)["grand_total"]),
+            Decimal(_summary(ledger, **destination)["grand_total"]),
+        )
+
+    expected = (SPENDING + 200, Decimal("-5200"), Decimal(0))
+    assert totals() == expected
+    row = _imported(ledger, migrated_engine, BROKER, "300", day + timedelta(days=1))
+    merged = ledger.post(
+        "/merges",
+        json={"entries": [{"transaction_id": split.json()["transaction_id"]}], "row_ids": [row]},
+    )
+    assert merged.status_code == 200, merged.text
+    assert totals() == expected
+
+
+def test_mcp_filters_apply_to_classic_current_and_baseline(
+    ledger: TestClient, account_ids: dict[str, str], live_server: LiveServer
+) -> None:
+    current, earlier = (_month_start(months).replace(day=5) for months in (1, 2))
+    _post(ledger, CARD, COFFEE, "-90", current, "Example Cafe")
+    _post(ledger, CARD, COFFEE, "-60", earlier, "Example Cafe")
+    _post(ledger, BROKER, COFFEE, "-900", current, "Example Desk")
+    _post(ledger, BROKER, COFFEE, "-300", earlier, "Example Desk")
+    start, end = _window()
+    scope = {
+        "include_accounts": [account_ids[CARD], account_ids[BROKER]],
+        "exclude_account_types": ["brokerage"],
+    }
+    window = {"start": start.isoformat(), "end": end.isoformat()}
+    baseline = {
+        "period": current.isoformat()[:7],
+        "baseline": "avg_3mo",
+        "category": "expenses.dining",
+    }
+    classic, comparison, drill, empty = _mcp_call(
+        live_server.url,
+        _token(ledger, ["read"]),
+        [
+            ("spending_summary", {**window, **scope}),
+            ("spending_summary", {**baseline, **scope}),
+            ("spending_summary", {**baseline, **scope, "group_by": "payee"}),
+            ("spending_summary", {**baseline, "include_account_types": []}),
+        ],
+    )
+    assert (
+        Decimal(classic["grand_total"]) == Decimal(_summary(ledger, **scope)["grand_total"]) == 150
+    )
+    assert comparison["filter"] == {**scope, "category": "expenses.dining"}
+    for report in (comparison, drill):
+        assert report["grand_total"] == "90.00" and report["baseline_total"] == "20.00"
+    assert comparison["rows"][0]["top_payee_mover"]["payee"] == "Example Cafe"
+    assert [row["key"] for row in drill["rows"]] == ["Example Cafe"]
+    assert empty["rows"] == [] and empty["grand_total"] == empty["baseline_total"] == "0.00"
 
 
 class TestSameAnswerAsMcp:

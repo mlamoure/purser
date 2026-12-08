@@ -20,6 +20,7 @@ from purser.ledger.accounts import (
     _assert_accounts_open,
     has_clearing_leg,
     held_by_trade,
+    historical_accounts,
     is_system_account,
     lock_transaction,
     refuse_system_account,
@@ -64,7 +65,10 @@ def update_transaction(
       (``transfers.set_amount_in_place``, decision 78)
     - posted: atomic reversal + replacement pair linked via reverses_id;
       requires write scope (immutability is not proposable-around); a
-      posted transfer is refused — unlink or convert it back instead
+      posted transfer takes a payee or a description here, and its amount
+      or date through the reviewed edit (``historical_edits``: both legs
+      corrected together, decision 230), or an unlink when it carries bank
+      rows; ``transfers.posted_edit_refusal`` names the step
     - a schedule instance is pinned by an amount, date or category edit;
       description and payee are labels and leave it unpinned (decision 79)
 
@@ -82,8 +86,6 @@ def update_transaction(
     category; ``securities_trade=False`` needs that category. A row a
     recorded trade holds (decision 103) stays read-only.
     """
-    from purser import transfers  # function-local: transfers imports purser.ledger
-
     if date is not None and (problem := core.date_range_problem(date)) is not None:
         # A row moved outside the ledger's dates (the day before an account's
         # earliest row would not exist, and no such date is plausible).
@@ -97,6 +99,40 @@ def update_transaction(
             "to change a securities trade back, name the category it should have (category)"
         )
     tx = get_transaction(session, tx_id)
+    accounts = {p.account_id for p in tx.postings} if tx.status == "posted" else set()
+    if tx.status == "posted" and category_ref and (ref := core.parse_transfer_target(category_ref)):
+        accounts.add(resolve_account(session, ref).id)
+    with historical_accounts(session, accounts):
+        return _edit_transaction(
+            session,
+            tx=tx,
+            token=token,
+            date=date,
+            amount=amount,
+            category_ref=category_ref,
+            payee_name=payee_name,
+            description=description,
+            account_ref=account_ref,
+            securities_trade=securities_trade,
+        )
+
+
+def _edit_transaction(
+    session: Session,
+    *,
+    tx: Transaction,
+    token: ApiToken,
+    date: date_type | None,
+    amount: Decimal | None,
+    category_ref: str | None,
+    payee_name: str | None,
+    description: str | None,
+    account_ref: str | None,
+    securities_trade: bool | None,
+) -> Transaction:
+    from purser import historical_edits, matching, transfers
+
+    tx_id = tx.id
     if tx.schedule_id is not None and tx.status == "expected":
         tx = lock_transaction(session, tx_id)
     # Locked before its checks: a concurrent merge or correction of this row
@@ -104,8 +140,7 @@ def update_transaction(
     lock_rows(session, [tx])
     if tx.status == core.Status.VOID:
         raise LedgerError("void transactions are immutable lineage")
-    # A closed account's rows are read-only (in-place edits and reversal-based
-    # corrections alike): reopen the account to correct history (DESIGN §3.4).
+    # Only a scoped historical correction can post on a closed account.
     _assert_accounts_open(session, {p.account_id for p in tx.postings})
     if tx.status == core.Status.POSTED:
         # A posted row is corrected at most once; the correction chain
@@ -114,6 +149,51 @@ def update_transaction(
         # absorb it while its replacement stays live. Backstopped by
         # transactions_reverses_id_uniq.
         refuse_corrected(session, tx)
+    if tx.status == "posted" and not security.can_write(token.scopes):
+        raise LedgerError("editing a posted transaction requires write scope")
+    if tx.status == "posted" and not securities_trade:
+        fields = historical_edits.HistoricalEditIn.model_construct(
+            date=date,
+            amount=amount,
+            account=account_ref,
+            category=category_ref,
+            payee=payee_name,
+            description=description,
+        )
+        complex_row = (
+            transfers.is_transfer(tx) or tx.split_account_id or has_clearing_leg(tx.postings)
+        )
+        # Repointing a transfer through PATCH already validates linkage in
+        # convert_to_transfer, and cannot change it without a register side.
+        repoint = (
+            transfers.is_transfer(tx)
+            and category_ref
+            and core.parse_transfer_target(category_ref)
+            and not account_ref
+        )
+        if (
+            not repoint
+            and (date is not None or amount is not None or category_ref is not None)
+            and (complex_row or matching.holds_a_match(session, tx))
+        ):
+            # The public PATCH has no explicit match-removal consent.
+            impact = historical_edits._inspect(session, tx.id, fields)
+            if impact.remove:
+                raise LedgerError(
+                    "this edit would unlink a transfer, unmerge a split or release a settlement; "
+                    f"preview it with POST /transactions/{tx.id}/edit-preview, then confirm "
+                    "with edit-apply"
+                )
+        if (
+            complex_row
+            and category_ref is None
+            and amount is None
+            and date is None
+            and (payee_name is not None or description is not None)
+        ):
+            return historical_edits._correct(
+                session, tx, token, _specs_of(tx), tx.split_account_id, fields
+            )
     if tx.split_account_id is None and has_clearing_leg(tx.postings):
         # A merge's record row keeps the bank's amount, date and text, and
         # its category is the merge (#1042 A8): unmerge to change it.
@@ -462,6 +542,7 @@ def reverse_and_replace_with_specs(
     audit_extra: dict[str, Any] | None = None,
     split_account_id: uuid.UUID | None = None,
     restoring: bool = False,
+    restore_labels: Transaction | None = None,
 ) -> Transaction:
     """The correction pair for a posted row, with the replacement's postings
     supplied by the caller — shared by flat recategorization, transfer
@@ -486,7 +567,7 @@ def reverse_and_replace_with_specs(
     reversal = _persist_transaction(
         session,
         specs=core.reversal_postings(original_specs),
-        date=date or tx.date,
+        date=tx.date,
         payee_name=None,
         description=f"Reversal of {tx.id}",
         requested_status=core.Status.POSTED,
@@ -500,8 +581,16 @@ def reverse_and_replace_with_specs(
         session,
         specs=replacement_specs,
         date=date or tx.date,
-        payee_name=payee_name or payee,
-        description=description if description is not None else tx.description,
+        payee_name=(restore_labels.payee.name if restore_labels.payee else None)
+        if restore_labels is not None
+        else payee
+        if payee_name is None
+        else payee_name,
+        description=restore_labels.description
+        if restore_labels is not None
+        else description
+        if description is not None
+        else tx.description,
         requested_status=core.Status.POSTED,
         origin=origin if origin is not None else _actor_origin(token),
         token=token,

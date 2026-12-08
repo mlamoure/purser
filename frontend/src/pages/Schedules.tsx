@@ -4,11 +4,13 @@
  * account linking to its forecast, with
  * pause / resume / end, "Detect now" into the suggestions inbox, a
  * per-schedule instance panel (skip / override / reset, a card payment's
- * statement balance) and the create/edit form (payee + memo, #534). The page
- * dogfoods the same REST surface agents use. */
+ * statement balance) and the create/edit form (payee + memo, #534). A row is
+ * named by its payee, else its category, else its account, and its name opens
+ * the form; the memo is shown in the form only (#1186). The page dogfoods the
+ * same REST surface agents use. */
 
-import { useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
 import { overrideBody } from "../lib/utils";
@@ -340,7 +342,14 @@ export function groupByAccount(
 
 export default function Schedules() {
   const qc = useQueryClient();
-  const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">("active");
+  // `?edit=<schedule id>` opens that schedule's form (a late bill's "Edit
+  // schedule", #1188). A paused schedule can have a late bill too, so the
+  // list is read with every status until the form has opened.
+  const [params, setParams] = useSearchParams();
+  const editParam = params.get("edit");
+  const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">(
+    editParam ? "all" : "active",
+  );
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<ScheduleOut | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -373,6 +382,25 @@ export default function Schedules() {
     queryFn: async () => (await api.GET("/suggestions/counts")).data,
   });
   const suggestionsOpen = suggestionCounts.data?.total ?? 0;
+
+  // Once, when the list answers: an ended schedule is not edited, and one
+  // that is not listed opens nothing. The parameter goes either way, so a
+  // reload does not reopen a form the person closed.
+  useEffect(() => {
+    if (!editParam || !schedules.data) return;
+    const found = schedules.data.find((s) => s.id === editParam);
+    if (found && found.status !== "ended") {
+      setCreating(false);
+      setEditing(found);
+    }
+    setParams(
+      (p) => {
+        p.delete("edit");
+        return p;
+      },
+      { replace: true },
+    );
+  }, [editParam, schedules.data, setParams]);
 
   const categoryName = useCategoryNames();
   const allAccounts = accounts.data ?? [];
@@ -527,6 +555,7 @@ export default function Schedules() {
                       categoryName={categoryName}
                       key={key}
                       row={row}
+                      accountName={account.name}
                       cardPayment={
                         !!row.schedule.counterparty_account_id &&
                         accountById.get(row.schedule.counterparty_account_id)?.type === "credit_card"
@@ -546,19 +575,17 @@ export default function Schedules() {
               <div className="hidden lg:block">
                 <Table className="table-fixed">
                   <colgroup>
-                    <col className="w-[16%]" />
-                    <col className="w-[11%]" />
+                    <col className="w-[20%]" />
+                    <col className="w-[12%]" />
                     <col className="w-[13%]" />
-                    <col className="w-[13%]" />
                     <col className="w-[11%]" />
-                    <col className="w-[10%]" />
-                    <col className="w-[7%]" />
-                    <col className="w-[19%]" />
+                    <col className="w-[12%]" />
+                    <col className="w-[8%]" />
+                    <col className="w-[24%]" />
                   </colgroup>
                   <thead>
                     <tr>
-                      <Th>Payee</Th>
-                      <Th>Memo</Th>
+                      <Th>Payee or account</Th>
                       <Th>Category</Th>
                       <Th>Repeats</Th>
                       <Th className="text-right">Amount</Th>
@@ -577,6 +604,7 @@ export default function Schedules() {
                           categoryName={categoryName}
                           key={key}
                           row={row}
+                          accountName={account.name}
                           cardPayment={
                             !!row.schedule.counterparty_account_id &&
                             accountById.get(row.schedule.counterparty_account_id)?.type === "credit_card"
@@ -605,6 +633,8 @@ export default function Schedules() {
 
 type RowProps = {
   row: Row;
+  /** The account the row is listed under. */
+  accountName: string;
   /** Category path -> name (#541): the table shows names, never paths. */
   categoryName: PathName;
   cardPayment: boolean;
@@ -614,14 +644,18 @@ type RowProps = {
   onAction: (verb: "pause" | "resume" | "end") => void;
 };
 
-function rowLabels({ schedule: s, mirror, other }: Row) {
+/** What a row is called (#1186): a transfer by its other account, anything
+ * else by its payee; with no payee by its category, else by its account.
+ * Never the memo, so never the server's `name`, which is the memo when the
+ * schedule has one. */
+function rowLabels({ schedule: s, mirror, other }: Row, accountName: string, categoryName: PathName) {
   const isTransfer = !!s.counterparty_account_id;
   const otherName = other?.name ?? "another account";
   const who = isTransfer
     ? mirror
       ? `Transfer from ${otherName}`
       : `Transfer to ${otherName}`
-    : (s.payee ?? s.name);
+    : s.payee || (s.category_path ? categoryName(s.category_path) : accountName);
   const amount = mirror ? negateAmount(s.amount) : s.amount;
   const estimated = s.amount_type === "estimated";
   // An estimate reads "≈ −$95.00", heard as "estimated −$95.00" (#556).
@@ -646,9 +680,24 @@ function rowLabels({ schedule: s, mirror, other }: Row) {
   return { isTransfer, who, amountText, amountClass, amountTitle };
 }
 
-function RowActions({ s, onEdit, onAction }: { s: ScheduleOut } & Pick<RowProps, "onEdit" | "onAction">) {
+function RowActions({
+  s,
+  who,
+  expanded,
+  onToggle,
+  onEdit,
+  onAction,
+}: { s: ScheduleOut; /** The row's name, as shown. */ who: string } & Pick<
+  RowProps,
+  "expanded" | "onToggle" | "onEdit" | "onAction"
+>) {
   return (
     <span className="flex flex-wrap gap-1">
+      {/* The occurrences panel (skip, override, a card statement): the row's
+          name opens the editor, so the panel has its own button (#1186). */}
+      <Button size="sm" variant="outline" aria-expanded={expanded} onClick={onToggle}>
+        Occurrences
+      </Button>
       {s.status !== "ended" && (
         <Button size="sm" variant="outline" onClick={onEdit}>
           Edit
@@ -669,7 +718,7 @@ function RowActions({ s, onEdit, onAction }: { s: ScheduleOut } & Pick<RowProps,
           size="sm"
           variant="ghost"
           onClick={() => {
-            if (window.confirm(`End ${s.name}? This is permanent; history stays.`)) onAction("end");
+            if (window.confirm(`End ${who}? This is permanent; history stays.`)) onAction("end");
           }}
         >
           End
@@ -685,30 +734,35 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
+/** A row's name: it opens the editor, as the row's Edit button does. An
+ * ended schedule is not edited, so its name is plain text. */
+function RowName({ s, who, onEdit }: { s: ScheduleOut; who: string; onEdit: () => void }) {
+  if (s.status === "ended") return <span className="font-medium">{who}</span>;
+  return (
+    <button type="button" className="text-left font-medium underline-offset-2 hover:underline" onClick={onEdit}>
+      {who}
+    </button>
+  );
+}
+
 /** Phone layout: one stacked item per scheduled transaction. */
-function ScheduleItem({ row, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
+function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
   const s = row.schedule;
-  const { who, amountText, amountClass, amountTitle } = rowLabels(row);
+  const { who, amountText, amountClass, amountTitle } = rowLabels(row, accountName, categoryName);
   return (
     <li className="py-3 text-sm">
       <div className="flex items-baseline justify-between gap-3">
-        <button
-          className="text-left font-medium underline-offset-2 hover:underline"
-          aria-expanded={expanded}
-          onClick={onToggle}
-        >
-          {who}
-        </button>
+        <RowName s={s} who={who} onEdit={onEdit} />
         <Hint focusable text={amountTitle}>
           <span className={amountClass}>{amountText}</span>
         </Hint>
       </div>
       <p className="mt-1 text-muted-foreground">
-        {[s.memo, cadenceLabel(s.rrule, s.dtstart), s.next_due ? `next ${formatDate(s.next_due)}` : null].filter(Boolean).join(" · ")}
+        {[cadenceLabel(s.rrule, s.dtstart), s.next_due ? `next ${formatDate(s.next_due)}` : null].filter(Boolean).join(" · ")}
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <StatusBadge status={s.status} />
-        <RowActions s={s} onEdit={onEdit} onAction={onAction} />
+        <RowActions s={s} who={who} expanded={expanded} onToggle={onToggle} onEdit={onEdit} onAction={onAction} />
       </div>
       {expanded && (
         <div className="mt-2 overflow-x-auto">
@@ -719,22 +773,15 @@ function ScheduleItem({ row, cardPayment, expanded, onToggle, onEdit, onAction }
   );
 }
 
-function ScheduleRow({ row, categoryName, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
+function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
   const s = row.schedule;
-  const { isTransfer, who, amountText, amountClass, amountTitle } = rowLabels(row);
+  const { isTransfer, who, amountText, amountClass, amountTitle } = rowLabels(row, accountName, categoryName);
   return (
     <>
       <tr>
         <Td>
-          <button
-            className="text-left font-medium underline-offset-2 hover:underline"
-            aria-expanded={expanded}
-            onClick={onToggle}
-          >
-            {who}
-          </button>
+          <RowName s={s} who={who} onEdit={onEdit} />
         </Td>
-        <Td className="text-muted-foreground">{s.memo ?? ""}</Td>
         {/* Cut off when long: the Hint shows it whole; the cell's text is whole for a screen reader. */}
         <Hint announced text={isTransfer || !s.category_path ? null : categoryName(s.category_path)}>
           <Td className="truncate text-muted-foreground">{isTransfer ? "Transfer" : categoryName(s.category_path)}</Td>
@@ -750,12 +797,12 @@ function ScheduleRow({ row, categoryName, cardPayment, expanded, onToggle, onEdi
           <StatusBadge status={s.status} />
         </Td>
         <Td>
-          <RowActions s={s} onEdit={onEdit} onAction={onAction} />
+          <RowActions s={s} who={who} expanded={expanded} onToggle={onToggle} onEdit={onEdit} onAction={onAction} />
         </Td>
       </tr>
       {expanded && (
         <tr>
-          <Td colSpan={8}>
+          <Td colSpan={7}>
             <InstancesPanel scheduleId={s.id} cardPayment={cardPayment} />
           </Td>
         </tr>

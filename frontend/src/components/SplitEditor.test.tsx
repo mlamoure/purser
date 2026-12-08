@@ -274,6 +274,28 @@ describe("SplitEditor account line states (#627)", () => {
     });
   const candidates = ok({ account: "assets.retirement", window_days: 7, amount: "600.00", candidates: [] });
 
+  it("reviews a posted split without claiming a shared bank row as new backing", async () => {
+    names();
+    mockApi({
+      "GET /transactions/{tx_id}": detail({ backing_ids: ["bank"], merge_id: "shared", merge_kind: "feed_rows" }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+      "POST /transactions/{tx_id}/edit-preview": ok({ preview_token: "v1", affected: [], remove_matches: [], deltas: [] }),
+    });
+    const { user } = renderWithProviders(
+      <SplitEditor txId="tx-s" isSplit reviewHistoricalEdit accountPath="assets.retirement" onClose={vi.fn()} />,
+    );
+    await user.type(await screen.findByRole("textbox", { name: "Line 1 memo" }), "Wages");
+    await user.click(screen.getByRole("button", { name: "Review split edit" }));
+    expect(await screen.findByRole("button", { name: "Save edit" })).toBeInTheDocument();
+    expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/edit-preview", {
+      params: { path: { tx_id: "tx-s" } }, body: { account: "assets.checking", lines: [
+        { category: "income.salary", amount: "3100.00", memo: "Wages", backing_ids: [] },
+        { category: "[assets.retirement]", amount: "-600.00" },
+      ] },
+    });
+    expect(apiMock.PUT).not.toHaveBeenCalled();
+  });
+
   it("says a line is waiting for its row, and links the card that offers one", async () => {
     names();
     mockApi({

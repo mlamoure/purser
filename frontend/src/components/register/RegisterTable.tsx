@@ -7,13 +7,14 @@
 
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
-import { api } from "../../lib/api";
+import { api, errorDetail } from "../../lib/api";
 import { categorizeStatusQuery, type AskResult } from "../../lib/categorize";
 import { formatMoney } from "../../lib/money";
 import { accountNamesQuery } from "../../lib/names";
-import { Table, Th } from "../ui";
+import { Button, ErrorText, Table, Th } from "../ui";
+import type { EditReceipt } from "./EditPosted";
 import { RegisterRow } from "./RegisterRow";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
@@ -23,6 +24,8 @@ export function RegisterTable({
   accountPath,
   currency,
   brokerageFeed = false,
+  noFeed = false,
+  editing = null,
   prepare,
 }: {
   items: TransactionOut[];
@@ -35,12 +38,31 @@ export function RegisterTable({
   currency?: string | null;
   /** A brokerage register whose holdings come from the feed (#591). */
   brokerageFeed?: boolean;
+  /** The register's account has no bank feed: Mark paid posts an expected
+   * row as entered (#1186). In a list across every account each row's own
+   * account says it. */
+  noFeed?: boolean;
+  /** The row whose own edit form is open when the list is first shown: a
+   * link's `&transaction=<id>&edit=1` (an unmatched entry's "Edit entry",
+   * #1188). Only a row that offers that form opens it. */
+  editing?: string | null;
   /** How a row reads before it is shown. A list read without `account` gets
    * transfers from their outgoing side with a positive amount: pass a
    * function that signs it for `account_path` (lib/transfers.ts,
    * `acrossAccountsRow`, #826 follow-up). */
   prepare?: (t: TransactionOut) => TransactionOut;
 }) {
+  const qc = useQueryClient();
+  const [lastEdit, setLastEdit] = useState<EditReceipt>();
+  const undo = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await api.POST("/transactions/edits/{edit_id}/undo", {
+        params: { path: { edit_id: id } },
+      });
+      if (error) throw new Error(errorDetail(error));
+    },
+    onSuccess: () => { setLastEdit(undefined); qc.invalidateQueries(); },
+  });
   const acrossAccounts = accountPath === undefined;
   // Posted rows recategorized here: replacement id -> the category cell
   // value it replaced, for the row's "Changed from X · Undo" (#541).
@@ -63,6 +85,13 @@ export function RegisterTable({
   const accountByPath = new Map((accounts.data ?? []).map((a) => [a.path, a]));
 
   return (
+    <>
+    {lastEdit && <div className="flex flex-wrap items-center gap-2 px-4 text-sm" role="status">
+      Transaction edit saved.
+      <Button size="sm" variant="ghost" disabled={undo.isPending}
+        onClick={() => undo.mutate(lastEdit.edit_id)}>Undo edit</Button>
+      {undo.error && <ErrorText>{undo.error.message}</ErrorText>}
+    </div>}
     <Table className="min-w-[48rem]">
       <thead>
         <tr className="text-xs">
@@ -95,6 +124,8 @@ export function RegisterTable({
               t={t}
               accountPath={seenFrom}
               brokerageFeed={brokerageFeed}
+              noFeed={acrossAccounts ? !!account && !account.connection_id : noFeed}
+              startEditing={editing === t.id}
               currency={acrossAccounts ? (account?.currency ?? currency) : currency}
               candidates={candidates.data ?? []}
               proposed={proposed.data ?? []}
@@ -102,6 +133,7 @@ export function RegisterTable({
               aiConfigured={aiStatus.data?.configured ?? false}
               aiResult={aiResults[t.id]}
               onAiResult={(id, result) => setAiResults((r) => ({ ...r, [id]: result }))}
+              onEditApplied={(receipt) => { undo.reset(); setLastEdit(receipt); }}
               onCorrected={(id, previous) => setCorrections((c) => ({ ...c, [id]: previous }))}
               onUndone={(id) => setCorrections(({ [id]: _undone, ...rest }) => rest)}
               fifth={
@@ -122,5 +154,6 @@ export function RegisterTable({
         })}
       </tbody>
     </Table>
+    </>
   );
 }

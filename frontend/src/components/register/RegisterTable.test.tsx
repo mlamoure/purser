@@ -1,7 +1,7 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../../api/schema";
-import { mockApi, ok } from "../../test/api";
+import { apiMock, mockApi, ok } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { RegisterTable } from "./RegisterTable";
@@ -22,6 +22,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   transfer_account_path: null,
   is_transfer: false,
   has_linked_originals: false,
+  transfer_editable: false,
   needs_review: false,
   schedule_id: null,
   schedule_pinned: false,
@@ -50,6 +51,25 @@ const routes = () =>
   });
 
 describe("RegisterTable (#824)", () => {
+  it("uses the returned edit receipt to undo a saved transaction edit", async () => {
+    routes();
+    mockApi({
+      "POST /transactions/{tx_id}/edit-preview": ok({ preview_token: "v1", affected: [], remove_matches: [], deltas: [] }),
+      "POST /transactions/{tx_id}/edit-apply": ok({ transaction_id: "replacement", edit_id: "edit-1" }),
+      "POST /transactions/edits/{edit_id}/undo": ok({ transaction_id: "restored", edit_id: "edit-1" }),
+    });
+    const { user } = renderWithProviders(<RegisterTable accountPath="assets.checking" items={[row()]} />);
+    await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
+    await user.type(screen.getByLabelText("Description"), "Weekly groceries");
+    await user.click(screen.getByRole("button", { name: "Review edit" }));
+    await user.click(await screen.findByRole("button", { name: "Save edit" }));
+    await user.click(await screen.findByRole("button", { name: "Undo edit" }));
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/transactions/edits/{edit_id}/undo", {
+      params: { path: { edit_id: "edit-1" } },
+    });
+  });
+
   it("has the register's six columns, the balance fifth; a row with no balance shows none", () => {
     routes();
     renderWithProviders(
@@ -85,5 +105,39 @@ describe("RegisterTable (#824)", () => {
     // `prepare` shapes a row before it is shown.
     expect(screen.getByText("Interest paid")).toBeInTheDocument();
     expect(screen.queryByText("$6,654.00")).not.toBeInTheDocument();
+  });
+
+  it("marks an expected row paid as entered on each row's own account when that account has no feed (#1186)", async () => {
+    routes();
+    mockApi({
+      "GET /accounts": ok([
+        accountOut({ id: "a-1", name: "Checking", path: "assets.checking", connection_id: "conn-1" }),
+        accountOut({ id: "a-3", name: "Wallet", path: "assets.wallet", type: "cash" }),
+      ]),
+      "GET /transactions": ok({ items: [], total: 0, limit: 25, offset: 0 }),
+      "POST /transactions/{tx_id}/post": ok({}),
+    });
+    const { user } = renderWithProviders(
+      <RegisterTable
+        items={[
+          row({ id: "tx-bill", payee: "Example Water Co", status: "expected", schedule_id: "s-1", balance: null }),
+          row({ id: "tx-cash", payee: "Example Allowance", status: "expected", schedule_id: "s-2", balance: null, account_path: "assets.wallet" }),
+        ]}
+      />,
+    );
+    await screen.findByRole("link", { name: "Wallet" });
+    // The fed account still asks which bank row paid.
+    await user.click(screen.getByRole("button", { name: "More actions for Example Water Co" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Mark paid" }));
+    expect(await screen.findByText(/Which bank row paid this/)).toBeInTheDocument();
+    // The account with no feed posts the row as entered.
+    await user.click(screen.getByRole("button", { name: "More actions for Example Allowance" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Mark paid" }));
+    await user.click(
+      within(screen.getByRole("group", { name: "Mark Example Allowance paid" })).getByRole("button", { name: "Paid" }),
+    );
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/post", { params: { path: { tx_id: "tx-cash" } } }),
+    );
   });
 });

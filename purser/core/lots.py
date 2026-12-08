@@ -66,6 +66,9 @@ ACQUISITIONS = (
 UNALLOCATED = "unallocated"
 _PRECISION = 60
 CENT = Decimal("0.01")
+# Units of a split's rounding (``core.SPLIT_QUANT``, six places, decision
+# 239): a split's lots are apportioned in millionths, as they always were.
+SPLIT_UNITS = 10**6  # 1 / core.SPLIT_QUANT
 
 
 class LotError(ValueError):
@@ -267,13 +270,13 @@ class Book:
     def per_share(self, lot: LotFact, day: date | None = None) -> Decimal | None:
         """The lot's basis per share in ``day``'s shares: as acquired,
         divided by the ratio of every split since (six places, half to
-        even). None when the basis is unknown."""
+        even, ``core.SPLIT_QUANT``). None when the basis is unknown."""
         if lot.basis_per_share is None:
             return None
         factor = self.factor(lot, day)
         if factor == 1:
             return lot.basis_per_share
-        return core.round_fraction(Fraction(lot.basis_per_share) / factor, core.PRICE_QUANT)
+        return core.round_fraction(Fraction(lot.basis_per_share) / factor, core.SPLIT_QUANT)
 
     def remaining_basis(self, lot: LotFact, day: date | None = None) -> Decimal | None:
         """The lot's cost basis less its dispositions' basis: conserved by
@@ -337,7 +340,7 @@ def _split_apportioned(
             out[lot_id] = core.split_quantity(left, split.numerator, split.denominator)
     if not held:
         return out
-    scale = 10**6  # NUMERIC(20,6): millionths of a share
+    scale = SPLIT_UNITS
     exact = [Fraction(left) * split.ratio * scale for _id, left in held]
     total = int(
         core.split_quantity(
@@ -396,6 +399,9 @@ def position_basis(book: Book, day: date, quantity: Decimal) -> Basis:
     )
 
 
+_BASIS_MATCH = Decimal("0.0000005")  # as_purchase: half a millionth per share
+
+
 def _next_day(day: date) -> date:
     return date.fromordinal(day.toordinal() + 1)
 
@@ -414,7 +420,10 @@ def as_purchase(lot: LotFact, buy: core.Event) -> LotFact:
         with localcontext() as ctx:
             ctx.prec = _PRECISION
             cost = core.money(buy.quantity * buy.price + (buy.fees or Decimal(0)))
-            if (cost / buy.quantity).quantize(core.PRICE_QUANT) == lot.basis_per_share:
+            # Scale-independent (#1211): the cost per share within half a
+            # millionth of the lot's basis per share, the coarsest scale a
+            # basis was ever stored at (six places), at any quantity.
+            if abs(cost / buy.quantity - lot.basis_per_share) <= _BASIS_MATCH:
                 bought_cost = cost
     return replace(
         lot,
@@ -529,9 +538,9 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
                 raise LotError(
                     "overdrawn",
                     f"lot {lot.id} is the purchase of {lot.purchase.bought} shares; with the "
-                    f"{lot.purchase.captured_quantity} its capture counted, disposals before "
+                    f"{lot.purchase.captured_quantity:f} its capture counted, disposals before "
                     f"{lot.purchase.captured_on.isoformat()} would take "
-                    f"{lot.quantity - lot.purchase.captured_quantity}, more than were bought",
+                    f"{lot.quantity - lot.purchase.captured_quantity:f}, more than were bought",
                     lot.effective_on,
                 )
             left = book.remaining(lot)
@@ -576,7 +585,7 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
                 raise LotError(
                     "coverage",
                     f"on {day.isoformat()} the position's lots would hold {covered} shares "
-                    f"but the position holds {held}; lots never hold more than the position",
+                    f"but the position holds {held:f}; lots never hold more than the position",
                     day,
                 )
     return timeline
@@ -625,8 +634,8 @@ def available(book: Book, lot: LotFact, day: date | None = None) -> Decimal:
             later *= sp.ratio
     if later == 1:
         return left
-    units = int(Fraction(left) / later * 10**6)  # toward zero
-    return (Decimal(units) / 10**6).quantize(core.QUANTITY_QUANT)
+    units = int(Fraction(left) / later * SPLIT_UNITS)  # toward zero
+    return (Decimal(units) / SPLIT_UNITS).quantize(core.QUANTITY_QUANT)
 
 
 def candidates(book: Book, day: date) -> list[LotFact]:
@@ -674,7 +683,7 @@ def select(method: str, book: Book, day: date, quantity: Decimal) -> list[tuple[
         raise LotError(
             "insufficient_lots",
             f"the lots that can be drawn on {day.isoformat()} hold "
-            f"{quantity - left} of the {quantity} shares; name the rest as "
+            f"{quantity - left:f} of the {quantity:f} shares; name the rest as "
             f"'{UNALLOCATED}' (shares outside every lot) or record the missing lots",
             day,
         )
@@ -715,13 +724,15 @@ def specific(
         left = available(book, lot, day)
         if q > left:
             raise LotError(
-                "overdrawn", f"lot {lot_id} has {left} shares left; the allocation takes {q}", day
+                "overdrawn",
+                f"lot {lot_id} has {left:f} shares left; the allocation takes {q:f}",
+                day,
             )
         out.append((lot, q))
     if total != quantity:
         raise LotError(
             "allocation",
-            f"the allocations add up to {total}; the disposal is {quantity} shares",
+            f"the allocations add up to {total:f}; the disposal is {quantity:f} shares",
         )
     return out
 
@@ -849,7 +860,7 @@ def with_lots(book: Book, lots: Iterable[LotFact]) -> Book:
 
 
 def check_basis_per_share(value: Decimal) -> Decimal:
-    """A per-share basis NUMERIC(20,6) holds exactly; zero is a basis (a
+    """A per-share basis NUMERIC(24,10) holds exactly; zero is a basis (a
     gift can carry one), unknown is None."""
     if value == 0:
         return _checked(core.check_quantity, value, "basis_per_share")
@@ -864,19 +875,20 @@ class LotBasisInput:
 
 
 def basis_tolerance(quantity: Decimal) -> Decimal:
-    """How far a per-share basis (6 places) times a quantity may sit from a
-    total stated in cents and still be the same basis."""
+    """How far a per-share basis times a quantity may sit from a total
+    stated in cents and still be the same basis: a millionth a share (a
+    broker shows a per-share figure to six places at most) plus a cent."""
     return quantity * Decimal("0.000001") + CENT
 
 
 def normalize_basis(
     quantity: Decimal, basis_per_share: Decimal | None, cost_basis: Decimal | None
 ) -> LotBasisInput:
-    """A lot's basis from what the broker shows: per share (6 places), a
+    """A lot's basis from what the broker shows: per share (10 places), a
     total (4 places), both (checked to agree), or neither (unknown — never
     0, never an average). A given total is authoritative and kept as given;
     a derived per-share figure or total must fit its column
-    (NUMERIC(20,6) / NUMERIC(20,4)), or the basis is refused."""
+    (NUMERIC(24,10) / NUMERIC(20,4)), or the basis is refused."""
     with localcontext() as ctx:
         ctx.prec = _PRECISION
         if basis_per_share is None and cost_basis is None:
@@ -901,7 +913,7 @@ def normalize_basis(
         if abs(per_share * quantity - total) > basis_tolerance(quantity):
             raise LotError(
                 "basis",
-                f"basis_per_share {per_share} x {quantity} shares is "
+                f"basis_per_share {per_share:f} x {quantity:f} shares is "
                 f"{core.money(per_share * quantity)}, not the cost_basis {total}; give one "
                 "of them, or both that agree",
             )
@@ -1236,7 +1248,7 @@ def plan_capture(
             conflicts.append(
                 Conflict(
                     "quantity_decrease",
-                    f"row {row.index}: the broker shows {row.quantity} shares left in lot "
+                    f"row {row.index}: the broker shows {row.quantity:f} shares left in lot "
                     f"{fact.id}, Purser {left}; record the sale or transfer out that drew "
                     "on it (naming this lot) and capture again, or void the lot if it was "
                     "recorded wrong",
@@ -1249,7 +1261,7 @@ def plan_capture(
             conflicts.append(
                 Conflict(
                     "quantity_increase",
-                    f"row {row.index}: the broker shows {row.quantity} shares left in lot "
+                    f"row {row.index}: the broker shows {row.quantity:f} shares left in lot "
                     f"{fact.id}, Purser {left}; shares do not come back to a lot. Reverse "
                     "the disposal that was wrong, or void the lot and capture it again",
                     row.index,
@@ -1425,7 +1437,7 @@ def plan_capture(
                 Conflict(
                     "unexplained_decrease",
                     f"the broker shows {target} shares on {as_of.isoformat()}, Purser "
-                    f"{held}; record the sale or transfer out that took the difference, "
+                    f"{held:f}; record the sale or transfer out that took the difference, "
                     "then capture again",
                 )
             )

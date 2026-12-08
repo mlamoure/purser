@@ -217,8 +217,10 @@ class TestTheChoiceCarries:
             "payee": "City Utilities Pmt",
             "pending": True,
         }
+        # The matching pass that follows the sync proposes (decision 237;
+        # the test client runs the response's background task before it returns).
         feed.sync([charge])
-        assert feed.client.post("/matching/run").json()["proposed"] == 1
+        assert len(feed.client.get("/matching/proposed").json()) == 1
         feed.categorize(feed.pending_id(), PETS)
 
         feed.sync([posted_as(charge)])

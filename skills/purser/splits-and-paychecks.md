@@ -48,20 +48,29 @@ entry has a `merge_id`.
   human the row and the line before accepting.
 - **One row for several entries** (a regular paycheck and a bonus check paid
   the same day, and the plan sends one contribution row for both). Purser
-  never guesses this: `needs_attention` lists, per account (type
-  `split_entries`), the waiting entries and the rows side by side. Ask the
-  human which entries the row covers, then
-  `merge_split_entries(entries=[{transaction_id}, ...], row_ids=[...],
-  dry_run=true)`, show the result, and call it again without `dry_run`. The
+  never merges this itself. `needs_attention` lists, per account (type
+  `split_entries`), the `combinations` the evidence supports: one bank row
+  and two or more waiting entries, each dated so the row is within 7 days
+  before to 14 days after it, that sum exactly to the row. Each shows the
+  `row`, the `entries` (with `days_from_row`), their `total`, the
+  `difference` (0) and `same_payee`. Show the human that evidence, then
+  `merge_split_entries(entries=[{transaction_id, line}, ...],
+  row_ids=[<the row's transaction_id>], dry_run=true)`, show the result,
+  and call it again without `dry_run`. An account whose entries and rows
+  add up to no combination is not listed: the human can still name the
+  entries a row covers, and the same call merges them. The
   entries and the rows must total exactly the same; a rounding difference
   stays an explicit line on the split.
 - **Undo.** `unmerge(merge_id)` gives the row its category back and the
   entries wait again. An automatic match undone is never made again on its
   own, so only undo when the human says it was wrong.
 - **The row will never come.** When the human says the account's feed does
-  not send these contributions, `keep_split_entries(entries)` stops the
-  entries waiting (needs_attention lists an entry waiting more than 21 days
-  with Keep). Nothing changes in the balances.
+  not send these contributions, or the entry is history from before the
+  feed, `keep_split_entries(entries)` stops the entries waiting. Such an
+  entry is never in `needs_attention`: `get_transaction` marks its line
+  `no_counterpart: true` (more than 14 days old, and no bank row fits it
+  alone or in a combination), and the Purser UI lists it under the
+  account's reconciliation with Keep. Nothing changes in the balances.
 
 ## A paycheck
 

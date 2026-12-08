@@ -22,19 +22,99 @@ really happened.
 before the bank does: a check you wrote, a card payment you just made. On an
 account a bank feed fills it is saved as `expected`, tagged **Manual
 entry**, and stays out of the balance until the matcher settles it against the
-bank's row, exactly as it settles a schedule's instance. The matcher finds
-that row mostly by its payee, so the payee is required for such an entry. On
+bank's row ([how](#how-a-manual-entry-finds-its-bank-row)). The payee is
+optional. On
 an account with no feed there is nothing to wait for, so it is saved as
 `posted`. Until it matches, the row's menu offers Edit, Mark paid (pick the
-bank row yourself) and Delete. The register's status filter **Manual
-entry, not matched yet** lists those rows alone; over REST it is
-`GET /transactions?status=hand_entered`, and with `status=pending` and
-`status=posted` it is the register with them. `POST /transactions` and
+bank row yourself) and Delete. `POST /transactions` and
 `POST /transactions/transfer` both take `"status": "expected"` for an entry of
 your own. Only rows a person or an agent entered count: a manual import's
-uncleared rows are plain expected rows (**Expected (upcoming)**), which also
+uncleared rows are plain expected rows, which also
 offer Mark paid and Delete. When you undo the match of an entry of yours, the
 row that comes back is still yours, tagged **Manual entry** again.
+
+### How a manual entry finds its bank row
+
+A manual entry (and an uncleared row from a file import) is matched by one
+rule: **the same amount, close in date**. A bank row fits when it is on the
+same account, in the same currency, of exactly the entry's amount, and dated
+within the **entry match window** of the entry's date, before or after: 5 days
+unless you change it (Settings, General, Matching; `entry_match_days` in
+[Configuration](../../reference/configuration/#runtime-editable), 0 to 14). The payee
+plays no part, so "Corner Cafe" settles against the bank's
+"SQ *0042 PURCHASE", and an entry with no payee settles too.
+
+- **The only fit both ways** is certain: one bank row fits the entry, and no
+  other open expected transaction could claim that row. It settles on its
+  own, or waits for your approval when matching is set to Recommend.
+- **Anything else that fits** is a review card and never settles on its own:
+  two bank rows of that amount inside the window, two entries of that amount
+  for one bank row, or a scheduled bill that could also be that row. The card
+  proposes the row nearest in date. Rejecting it is remembered, so the other
+  row can then settle. Two purchases of the same amount with two bank rows
+  are two cards, one per entry: you say which row is which purchase (each
+  entry's category goes onto the row it settles against), and once you
+  accept one, the other settles by itself.
+- **No fit**: nothing happens and there is no card. A bank row of a different
+  amount is never proposed for a manual entry, however alike the payee; use
+  Mark paid to pair the two yourself, which records the difference.
+
+A transfer between two of your accounts is never the bank row of a purchase:
+a manual entry with a category does not match a transfer of the same amount,
+on its own or as a card. A transfer you entered by hand matches the transfer
+between the same two accounts, or the bank's row on either side.
+
+Scheduled bills are matched differently, by a score that tolerates a changed
+amount: see [Candidate scoring](#candidate-scoring).
+
+### Register views
+
+An account's register has three views, as tabs above its rows. The view is
+part of the page's address, so a view can be bookmarked or linked.
+
+- **All activity** (the one a register opens on): the pending and posted
+  rows, and your manual entries dated today or earlier. A second filter,
+  **All / Pending / Posted**, narrows it to pending or posted rows.
+- **Unmatched**: what you recorded that the bank has not shown yet. A manual
+  entry dated today or earlier, tagged **Manual entry**, with Edit, Mark paid
+  and Delete in its menu; a pending transfer you (or an agent) typed whose
+  side on this account still waits for the bank's row, tagged **waiting for
+  its bank row**; and a split's line into this account that waits for the
+  account's own row, tagged the same. When nothing is waiting the view says
+  so. Older split entries that no bank row fits are listed at the top under
+  **Account reconciliation**
+  ([Settle an account line](../../how-to/split-transactions/#settle-an-account-line)).
+- **Upcoming**: plans. Schedule occurrences (Override, Mark paid, Skip), a
+  file import's uncleared rows (Mark paid, Delete), and manual entries dated
+  after today (Edit, Mark paid, Delete). A manual entry you date ahead moves
+  to Unmatched on its date.
+
+**Mark paid** asks which bank row paid the expected transaction. On an account
+with no bank feed (cash, say) there is no bank row to pick, so it asks you to
+confirm instead: **Paid** posts the row as entered, and it counts in the
+balance from then on.
+
+The register's header says where the account's transactions come from:
+"Transactions: SimpleFIN" (the provider that fills it, with when it last
+synced) or "Manual account" when no feed does. A brokerage account names its
+holdings separately: "Holdings: SimpleFIN", or "Holdings: entered in Purser".
+
+A transfer to an account with no bank feed (cash you withdrew, say) is
+unmatched only in the register of the account with the feed, because no bank
+row will ever arrive for the other side. A transfer between two accounts you
+keep by hand is never unmatched.
+
+Over REST the views are `status` values of `GET /transactions`:
+`status=pending&status=posted&status=unmatched` is All activity,
+`status=unmatched` is Unmatched and `status=upcoming` is Upcoming. Each row of
+the answer carries `unmatched`, which says why it is waiting: `hand_entry`,
+`transfer_side` or `split_entry` (null on every other row). With `account`
+naming an account the waiting side is on that account; without it you get
+every account's. `status=hand_entered` still lists every manual entry that has
+not matched, whatever its date, and `status=expected` every expected row. The
+MCP tool `search_transactions` takes the same values in `status`. These are
+filter values, not statuses a row can have, so the search syntax's `status:`
+does not take them.
 
 When your entry settles, the bank's row takes the entry's category, so a
 "Utilities, -42.00" you entered does not come back as an uncategorized bank
@@ -73,24 +153,43 @@ settles your entry against it. With a feed on one side only Purser does not
 save it as a waiting entry: neither the register's form, the category picker
 on an entry ("Transfer to" an account), the REST API nor an agent. The
 matcher would settle it against the one bank row there is, and the other
-account would never get its side. Wait for the bank's row on the account with
-the feed and choose **Transfer to** (or **Transfer from**) the other account
-as its category, which makes it the transfer. With no feed on either side the
-transfer is saved `posted`. A schedule's transfers are not affected.
+account would never get its side. Such a transfer (cash you withdrew, say) is
+recorded **pending** instead, which the register's form does for you: it
+counts on both accounts at once, and when the bank's row arrives on the
+account with the feed it joins the transfer rather than counting a second
+time. The row joins on its own when it has exactly the transfer's amount, is
+dated inside the one-off entry match window in Settings and is the only
+row that fits; otherwise (two rows that fit, or matching set to Recommend) it
+waits as a card under **Possible transfers** in Needs attention, and the
+register offers the same link. Accepting it joins the row and posts the
+transfer; **Not a transfer** is remembered.
+Over the API, `"status": "expected"` is refused for this shape with a message
+that says to record it pending. With no feed on either side the
+transfer is saved `posted`. A waiting transfer
+that ends up with a feed on one side only (you connected a bank to one of its
+accounts later, or it came from a file import) does not settle against that
+bank's row either: it stays due, and you delete it and give the bank's row
+the **Transfer to** (or **Transfer from**) category, or match the two with
+Mark paid. A schedule's transfers are not affected.
 
 A purchase you enter after the fact (dated on or before the day you enter it)
-is not a late bill as soon as its date passes: a bank usually posts a
-purchase a day or more after it was made. The entry waits the matcher's date
-window (5 days) plus 2 more days before it counts as late, because a bank row
+is not late as soon as its date passes: a bank usually posts a
+purchase a day or more after it was made. The entry waits the entry match
+window (5 days) plus 2 more days before it counts as late, and then it is
+listed under **Unmatched entries**, not Late bills: nothing is owed, the
+bank's row is what is missing (so a window you
+change moves the wait with it), because a bank row
 dated at the window's edge can still settle it but reaches the feed after its
-own date, and matching runs only after each scheduled sync and once a day. An entry dated after the day you
+own date, and matching runs only after each sync (scheduled or Sync now) and once a day. An entry dated after the day you
 enter it, such as a bill you record ahead, is late from the day after its
 date, like a schedule's instance.
 
 ## Candidate scoring
 
-For each expectation the matcher looks at rows in the **same account** within a
-date **window** (default plus or minus 5 days), scoring normalized-payee
+This is how a **scheduled** bill or income is matched (a manual entry is
+matched by [exact amount](#how-a-manual-entry-finds-its-bank-row) instead).
+For each occurrence the matcher looks at rows in the **same account** within a
+date **window** (plus or minus 5 days), scoring normalized-payee
 similarity and amount closeness. Crucially, **amount is weighted softly**: a row
 whose payee and date agree but whose amount differs is still a confident match —
 it just carries a **variance**. That is deliberate. A subscription that quietly
@@ -139,6 +238,17 @@ certain too, an estimated occurrence's included, when the amount differs by no
 more than it allows (`exact`, the default; `within` an amount or a percent;
 `any` amount) and the dates are within its days. It never makes a pair certain
 when another candidate is as likely or when the payee doesn't agree.
+
+Banks often word a charge in a way that looks nothing like the payee you gave
+the schedule. A schedule can name the bank's text instead (under **Advanced**
+in the schedule editor; `payee_match` and `payee_match_text`):
+`equals` means the text is the bank row's payee or its description, `contains`
+that it appears in either as whole words; case, accents and punctuation are
+ignored. Once you set it, the rule is mandatory: a bank row that fails it is
+never matched or proposed for that schedule, and a row that passes agrees on
+who, so with the date and the amount it settles as a row with the schedule's
+exact payee would. See
+[Name the bank's text](../../how-to/schedules-and-bills/#name-the-banks-text).
 
 Whether a certain match settles on its own is one household option for every
 kind of match (the other side of a transfer, a scheduled bill, a hand entry, a
@@ -202,7 +312,11 @@ than settled by a row that no longer exists.
 ## Unmatched, both directions
 
 The gaps are reported both ways, with aging: **expected-but-missing** rows are
-late bills, and **posted-but-unexpected** rows are new spending to triage. The
+late bills (or unmatched entries, for what you recorded after the fact), and
+**posted-but-unexpected** rows are new spending to triage. Each late row's
+`attention` says which of the two lists it today, and
+[Act on a late bill](../../how-to/schedules-and-bills/#act-on-a-late-bill)
+is what you can do with one where it is listed. The
 `list_unmatched` tool answers each direction, so an agent can ask "what bills
 haven't shown up?" and "what did I spend that I didn't plan?" as one call each.
 

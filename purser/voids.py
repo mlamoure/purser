@@ -908,6 +908,14 @@ def restore(
         if restored is not None:
             raise LedgerError(f"transaction {tx_id} was already restored")
         raise LedgerError(f"transaction {tx_id} is not voided; there is nothing to restore")
+    from purser.models import HistoricalEditFragment
+
+    fragment = session.get(HistoricalEditFragment, record.id)
+    if fragment is not None:
+        raise LedgerError(
+            f"this fragment was absorbed by an edit; restore all its original entries "
+            f"with POST /transactions/edits/{fragment.edit_id}/undo"
+        )
     if record.original_id is None:  # pragma: no cover - a purge NULLs head and original together
         raise LedgerError("this void's rows were purged; replay the archive to bring them back")
     original = ledger.get_transaction(session, record.original_id)

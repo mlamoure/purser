@@ -29,14 +29,16 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
     """Deterministic rules that run on new transactions: categorize, rename,
     transfer links. Returned in EVALUATION order, so which rule wins is
     visible before it fires. state='draft' is the review list for rules an
-    agent proposed or a transfer-link suggestion produced. A transfer_link
+    agent proposed. A transfer_link
     rule also carries window_days: how many days apart its pair's two legs
     may post and still link; and payee_scope when it links only pairs where
-    a leg carries that payee or an alias of it. applied counts the times a
+    a leg carries that payee or an alias of it (a payee prefix shows in its
+    predicate: a leg's payee starts with it). applied counts the times a
     rule fired: once per row a categorize or rename rule shaped (a run over
     history counts once), once per link (confirm or absorb) a transfer_link
     rule made. Previews and the projected link count at activation never
-    count, and an unlink does not take a count back."""
+    count, and an unlink does not take a count back. A transfer_link rule
+    reads as a sentence; last_applied is when it last acted."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.api.rules import (
@@ -66,6 +68,12 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
                     "when": _render_predicate(r, accounts),
                     "then": _render_action(r, accounts),
                     "applied": r.applied_count,
+                    **({"sentence": text} if (text := accounts.sentence(r)) else {}),
+                    **(
+                        {"last_applied": r.last_applied_at.isoformat()}
+                        if r.last_applied_at is not None
+                        else {}
+                    ),
                     # Only a transfer_link rule has a window (decision 66).
                     **({"window_days": window} if (window := window_of(r)) is not None else {}),
                     # ...and maybe a payee scope (decision 67).
@@ -110,10 +118,12 @@ async def preview_rule(
     you whether the predicate is too broad. With pair_accounts (two account
     references) it previews a transfer_link rule instead: links is exactly
     the number of historical pairs activating that rule would link, which is
-    the count its activation asks the user to confirm. A transfer_link takes
-    no text predicate; amount_exact, effective_from (YYYY-MM-DD) and
-    window_days (0 to 14; default the household's transfer window, 5 unless
-    changed: how many days apart the two legs may post) narrow or widen it."""
+    the count its activation asks the user to confirm. amount_exact,
+    effective_from (YYYY-MM-DD), window_days (0 to 14; default the
+    household's transfer window, 5 unless changed: how many days apart the
+    two legs may post) and a payee prefix (match_field='payee',
+    match_mode='prefix', match_text: a leg's payee starts with it) narrow
+    or widen it; split_entries of links are split entries it would settle."""
 
     def op(session: Session) -> dict[str, Any]:
         from datetime import date as date_type
@@ -127,10 +137,10 @@ async def preview_rule(
         if pair_accounts is not None:
             if len(pair_accounts) != 2:
                 return {"error": "pair_accounts needs exactly two account references"}
-            if any((match_field, match_mode, match_text, account, direction)):
+            if any((account, direction)):
                 return {
                     "error": "a transfer_link rule's pair is its scope: only amount_exact, "
-                    "effective_from and window_days narrow or widen it"
+                    "effective_from, window_days and a payee prefix narrow or widen it"
                 }
             try:
                 return rules_service.preview_links(
@@ -140,6 +150,9 @@ async def preview_rule(
                     amount_exact=exact,
                     effective_from=since,
                     window_days=window_days,
+                    match_field=match_field,
+                    match_mode=match_mode,
+                    match_text=match_text,
                     limit=_SAMPLE_CAP,
                 )
             except rules_service.RuleError as exc:
@@ -160,6 +173,41 @@ async def preview_rule(
             effective_from=since,
         )
         return rules_service.preview(session, predicate=predicate, limit=_SAMPLE_CAP)
+
+    return await _run(op)
+
+
+@audited_tool(kind="read", entity="rule", scope="read", emits=Emits(payee=True, rule_text=True))
+async def preview_link_rule(transaction_ids: list[str], counts: bool = False) -> dict[str, Any]:
+    """The rule a link of these rows would make, before you link them: two
+    one-sided rows (or a bank row and the transfer waiting for it) as
+    confirm_transfer takes them, or a split and the bank row(s) settling its
+    entry. Answers the transfer_link rule as a sentence and its fields,
+    covered_by (a rule that already covers the pair), repeats (the pattern
+    repeats: ask the person whether to link it automatically; create_rule on
+    the link call), reason (linked_before, would_link) and earlier: N, the
+    pairs the rule would link now with no start date (link_earlier with
+    confirm_links=N links them). A pair with no payee drafts a rule for
+    the whole pair, counted only with counts=true."""
+
+    def op(session: Session) -> dict[str, Any]:
+        import uuid
+
+        from purser import link_rules
+
+        answer = link_rules.preview(
+            session, [uuid.UUID(str(i)) for i in transaction_ids], counts=counts
+        )
+        if answer["rule"] is not None:
+            fields = answer["rule"]["fields"]
+            answer["rule"]["fields"] = {
+                k: (str(v) if v is not None and not isinstance(v, int) else v)
+                for k, v in fields.items()
+                if v is not None
+            }
+        if answer["start"] is not None:
+            answer["start"] = answer["start"].isoformat()
+        return answer
 
     return await _run(op)
 
@@ -194,8 +242,9 @@ async def propose_rule(
     - categorize: `category` (or securities_trade=true) and a row predicate.
     - rename: `payee_name` (the friendly name to show) and a row predicate.
     - transfer_link: `pair_accounts` (two account references), optionally
-      window_days. No row predicate: only amount_exact and effective_from
-      narrow it.
+      window_days. Only amount_exact, effective_from and a payee prefix
+      (match_field='payee', match_mode='prefix', match_text: a leg's payee
+      starts with it) narrow it.
     A row predicate picks the rows a categorize or rename rule acts on:
     match_field (payee | description | payee_or_description), match_mode
     (equals | prefix | contains) and match_text, the three together, and

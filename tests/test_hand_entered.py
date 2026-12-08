@@ -407,21 +407,30 @@ class TestOnlyPeopleAndAgentsEnterByHand:
         assert _ids(client, ["hand_entered"]) == set()
 
 
+LATE_TYPES = ("late_bills", "unmatched_entries")
+
+
 def _late_ids(client: TestClient) -> tuple[set[str], int, set[str]]:
-    """The three readers of a late bill: the unmatched report's ``late``
-    rows (the Needs attention list), the summary's late-bills count, and the
-    Needs attention picture's late-bills items."""
+    """The three readers of a late row: the unmatched report's ``late``
+    rows, the summary's counts and the Needs attention picture's items, for
+    the two types a late row is listed under (#1188, decision 232: a late
+    bill, or an unmatched entry when it was recorded after the fact)."""
     from purser import attention, db
 
     rows = client.get("/matching/unmatched", params={"direction": "expected"}).json()
     listed = {r["transaction_id"] for r in rows if r["late"] and not r["has_proposed_match"]}
     summary = client.get("/attention/summary").json()
-    (late_type,) = [t for t in summary["types"] if t["key"] == "late_bills"]
+    count = sum(t["count"] for t in summary["types"] if t["key"] in LATE_TYPES)
     with db.get_sessionmaker()() as session:
-        picture = attention.picture(session, kind="late_bills", limit=10)
-    groups = [g for g in picture["groups"] if g["key"] == "late_bills"]
+        picture = attention.picture(session, limit=10)
+    groups = [g for g in picture["groups"] if g["key"] in LATE_TYPES]
     items = {i["id"] for g in groups for i in g["items"]}
-    return listed, late_type["count"], items
+    return listed, count, items
+
+
+def _listed_under(client: TestClient, tx_id: str) -> str | None:
+    rows = client.get("/matching/unmatched", params={"direction": "expected"}).json()
+    return next(r["attention"] for r in rows if r["transaction_id"] == tx_id)
 
 
 def _emit_late() -> set[str]:
@@ -445,26 +454,28 @@ def _emit_late() -> set[str]:
 class TestAHandEntryWaitsForTheBank:
     """#824: a hand entry recorded after the fact (dated on or before the day
     it was entered) is not a late bill until its date is further back than
-    the matcher's date window plus 2 days (round 2, item 3): a bank row dated
+    the household's entry match window plus 2 days (round 2, item 3;
+    decision 222): a bank row dated
     at the window's edge still settles it but reaches the feed later. An
     entry dated ahead of the day it was entered (a bill recorded ahead), a
     schedule's instance and an uncleared import row are late from the next
     day. The count, the Needs attention list and bill.late agree."""
 
-    def test_the_wait_is_the_window_plus_two_days(self) -> None:
-        from purser.core.matching import DATE_WINDOW_DAYS
-        from purser.hand_entries import HAND_ENTRY_GRACE_DAYS
+    def test_the_wait_is_the_window_plus_two_days(self, admin_client: TestClient) -> None:
+        from purser import hand_entries
+        from purser.core.matching import ENTRY_MATCH_DEFAULT_DAYS
 
-        assert DATE_WINDOW_DAYS == 5
-        assert HAND_ENTRY_GRACE_DAYS == DATE_WINDOW_DAYS + 2
+        assert ENTRY_MATCH_DEFAULT_DAYS == 5
+        assert hand_entries.grace_days() == ENTRY_MATCH_DEFAULT_DAYS + 2
 
     def test_inside_the_wait_a_hand_entry_is_not_late(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
-        from purser.hand_entries import HAND_ENTRY_GRACE_DAYS
+        from purser import hand_entries
 
+        grace = hand_entries.grace_days()
         yesterday = _flat(client, "-55.00", "expected", "Book Shop", days=-1)
-        edge = _flat(client, "-21.00", "expected", "Corner Cafe", days=-HAND_ENTRY_GRACE_DAYS)
+        edge = _flat(client, "-21.00", "expected", "Corner Cafe", days=-grace)
         # Other expected rows past their date are late at once, as before.
         uncleared = _imported(
             client,
@@ -480,7 +491,7 @@ class TestAHandEntryWaitsForTheBank:
             for r in client.get("/matching/unmatched", params={"direction": "expected"}).json()
         }
         assert rows[yesterday]["aging_days"] == 1 and rows[yesterday]["late"] is False
-        assert rows[edge]["aging_days"] == HAND_ENTRY_GRACE_DAYS and rows[edge]["late"] is False
+        assert rows[edge]["aging_days"] == grace and rows[edge]["late"] is False
         assert rows[uncleared]["late"] is True
 
         listed, count, items = _late_ids(client)
@@ -489,12 +500,15 @@ class TestAHandEntryWaitsForTheBank:
         assert _emit_late() == {uncleared}
 
     def test_past_the_wait_a_hand_entry_is_late(self, seeded: None, client: TestClient) -> None:
-        from purser.hand_entries import HAND_ENTRY_GRACE_DAYS
+        from purser import hand_entries
 
-        old = _flat(client, "-55.00", "expected", "Book Shop", days=-(HAND_ENTRY_GRACE_DAYS + 1))
-        _flat(client, "-21.00", "expected", "Corner Cafe", days=-HAND_ENTRY_GRACE_DAYS)
+        grace = hand_entries.grace_days()
+        old = _flat(client, "-55.00", "expected", "Book Shop", days=-(grace + 1))
+        _flat(client, "-21.00", "expected", "Corner Cafe", days=-grace)
         listed, count, items = _late_ids(client)
         assert listed == items == {old}
+        # Recorded after the fact: an unmatched entry, not a bill (#1188).
+        assert _listed_under(client, old) == "unmatched_entry"
         assert count == 1
         assert _emit_late() == {old}
 
@@ -515,6 +529,8 @@ class TestAHandEntryWaitsForTheBank:
         listed, count, items = _late_ids(client)
         assert listed == items == {ahead}
         assert count == 1
+        # Planned ahead by hand: a bill like any scheduled one (#1188).
+        assert _listed_under(client, ahead) == "late_bill"
         assert _emit_late() == {ahead}
         rows = {
             r["transaction_id"]: r
@@ -556,11 +572,12 @@ class TestAHandEntryWaitsForTheBank:
 
 
 class TestWhatTheMatcherDoesWithAHandEntry:
-    """#824 review item 3: what the matcher does today with a hand entry
-    against a bank row in the bank's own words, a day or two later. Pins
-    current behaviour (the matcher's scoring is not changed here): the
-    payee is what gets a hand entry settled, which is why the register's
-    form requires one when the entry will wait for the bank."""
+    """What the matcher does with a hand entry against a bank row in the
+    bank's own words, a day or two later (decision 222): the entry fits a
+    bank row of exactly its amount inside the entry match window, and the
+    payee plays no part, so an entry with no payee settles as one with a
+    payee does. (#824 pinned the earlier score here, under which the payee
+    was what got an entry settled.)"""
 
     BANK_TEXT = "POS DEBIT BOOKSHOP #123 SPRINGFIELD"
 
@@ -570,7 +587,7 @@ class TestWhatTheMatcherDoesWithAHandEntry:
         return row
 
     @pytest.mark.parametrize("lag", [0, 1, 2])
-    def test_with_a_payee_the_bank_text_reaches_a_proposal(
+    def test_the_bank_s_own_words_do_not_keep_it_from_settling(
         self, seeded: None, client: TestClient, migrated_engine: Engine, lag: int
     ) -> None:
         entered = _flat(client, "-55.00", "expected", "Book Shop", days=-lag)
@@ -578,13 +595,7 @@ class TestWhatTheMatcherDoesWithAHandEntry:
             client, migrated_engine, "assets.checking", "-55.00", today(), payee=self.BANK_TEXT
         )
         stats = client.post("/matching/run").json()
-        assert stats["auto_matched"] == 0 and stats["proposed"] == 1
-        row = self._unmatched(client, entered)
-        assert row["has_proposed_match"] is True
-        assert row["proposed_posted_id"] == bank
-        # Accepting the proposal settles the entry under the bank row.
-        resp = client.post(f"/matching/{row['proposal_id']}/confirm")
-        assert resp.status_code == 200, resp.text
+        assert stats["auto_matched"] == 1 and stats["proposed"] == 0
         assert client.get(f"/transactions/{entered}").json()["superseded_by"] == bank
 
     def test_with_the_bank_s_own_name_it_settles_on_its_own_after_a_lag(
@@ -612,49 +623,68 @@ class TestWhatTheMatcherDoesWithAHandEntry:
         tx_id: str = resp.json()["id"]
         return tx_id
 
-    def test_without_a_payee_the_same_day_is_a_bare_proposal(
-        self, seeded: None, client: TestClient, migrated_engine: Engine
-    ) -> None:
-        entered = self._no_payee(client, 0)
-        _imported(
-            client, migrated_engine, "assets.checking", "-55.00", today(), payee=self.BANK_TEXT
-        )
-        stats = client.post("/matching/run").json()
-        assert stats["proposed"] == 1
-        assert self._unmatched(client, entered)["has_proposed_match"] is True
-
-    @pytest.mark.parametrize("lag", [1, 2])
-    def test_without_a_payee_any_lag_finds_nothing(
+    @pytest.mark.parametrize("lag", [0, 1, 2])
+    def test_without_a_payee_it_settles_the_same_way(
         self, seeded: None, client: TestClient, migrated_engine: Engine, lag: int
     ) -> None:
         entered = self._no_payee(client, -lag)
-        _imported(
+        bank = _imported(
             client, migrated_engine, "assets.checking", "-55.00", today(), payee=self.BANK_TEXT
         )
         stats = client.post("/matching/run").json()
-        assert stats["auto_matched"] == 0 and stats["proposed"] == 0
+        assert stats["auto_matched"] == 1 and stats["proposed"] == 0
+        assert client.get(f"/transactions/{entered}").json()["superseded_by"] == bank
+
+    def test_under_recommend_it_waits_as_a_proposal_to_accept(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        entered = self._no_payee(client, -1)
+        bank = _imported(
+            client, migrated_engine, "assets.checking", "-55.00", today(), payee=self.BANK_TEXT
+        )
+        stats = client.post("/matching/run").json()
+        assert stats["auto_matched"] == 0 and stats["proposed"] == 1
         row = self._unmatched(client, entered)
-        assert row["has_proposed_match"] is False
+        assert row["has_proposed_match"] is True
+        assert row["proposed_posted_id"] == bank
+        # Accepting the proposal settles the entry under the bank row.
+        resp = client.post(f"/matching/{row['proposal_id']}/confirm")
+        assert resp.status_code == 200, resp.text
+        assert client.get(f"/transactions/{entered}").json()["superseded_by"] == bank
+
+    def test_another_amount_finds_nothing(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        entered = _flat(client, "-55.00", "expected", "Book Shop")
+        _imported(client, migrated_engine, "assets.checking", "-55.10", today(), payee="BOOK SHOP")
+        stats = client.post("/matching/run").json()
+        assert stats["auto_matched"] == 0 and stats["proposed"] == 0
+        assert self._unmatched(client, entered)["has_proposed_match"] is False
         assert client.get(f"/transactions/{entered}").json()["status"] == "expected"
 
 
 # The prose that states the late wait in numbers (docs, served skills, MCP
 # tool descriptions) cannot read the constants; this fails when one changes
 # without the text (#824 round 3). Text built in code derives them instead.
+# Since decision 222 the wait follows a setting: the prose states the default
+# (the entry match window's default plus the lag).
 _LATE_WAIT_PROSE: dict[str, tuple[str, ...]] = {
     "docs/src/content/docs/explanation/matching.md": (
         "window ({window} days) plus {lag} more days",
     ),
     "docs/src/content/docs/how-to/suggestions.md": (
         "waits {grace} days first",
-        "more than {grace} days back (the matcher's {window}-day date window plus {lag} days",
+        "more than {grace} days back (the entry match window, {window} days unless you changed "
+        "it, plus {lag} days",
     ),
     "docs/src/content/docs/how-to/schedules-and-bills.md": (
-        "more than {grace} days back (the matcher's {window}-day date window plus {lag} days",
+        "more than {grace} days back (the entry match window, {window} days unless you changed "
+        "it, plus {lag} days",
     ),
     "docs/src/content/docs/reference/events-webhooks.md": (
-        "waits {grace} days past its date first: the matcher's {window}-day date window "
-        "plus {lag} days",
+        "waits {grace} days past its date first: the entry match window ({window} days unless "
+        "you changed it in Settings) plus {lag} days",
         "{grace} days past it",
     ),
     "purser/skills/weekly-review/SKILL.md": ("only {grace} days past it",),
@@ -671,16 +701,22 @@ def test_the_late_wait_s_numbers_in_prose_follow_the_constants() -> None:
     from purser.mcp import tools_attention, tools_read
 
     numbers = {
-        "grace": hand_entries.HAND_ENTRY_GRACE_DAYS,
-        "window": core_matching.DATE_WINDOW_DAYS,
+        "grace": core_matching.ENTRY_MATCH_DEFAULT_DAYS + hand_entries.HAND_ENTRY_LAG_DAYS,
+        "window": core_matching.ENTRY_MATCH_DEFAULT_DAYS,
         "lag": hand_entries.HAND_ENTRY_LAG_DAYS,
     }
     root = Path(__file__).resolve().parent.parent
     texts = {path: (root / path).read_text() for path in _LATE_WAIT_PROSE}
     phrases = dict(_LATE_WAIT_PROSE)
     for tool, phrase in (
-        (tools_attention.needs_attention, "only {grace} days past it"),
-        (tools_read.list_unmatched, "more than {grace} days back, the matcher's {window}-day"),
+        (
+            tools_attention.needs_attention,
+            "only the entry match window plus {lag} days past it ({grace} by default)",
+        ),
+        (
+            tools_read.list_unmatched,
+            "the household's entry match window, {window} days unless changed, plus {lag}",
+        ),
     ):
         texts[tool.__name__] = inspect.getdoc(tool) or ""
         phrases[tool.__name__] = (phrase,)

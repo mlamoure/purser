@@ -14,6 +14,7 @@ from sqlalchemy.pool import NullPool
 from purser import crypto
 from purser.config import get_settings
 from purser.config_secrets import SecretFileError
+from purser.decimals import json_default
 from purser.logging import configure_logging, get_logger
 
 # pretty_exceptions_show_locals=False whatever typer's default: a traceback
@@ -643,7 +644,7 @@ def merges_preflight() -> None:
             report = merges.preflight(session, upgrade=upgrade_in_transaction)
         finally:
             session.rollback()
-    typer.echo(json.dumps(report, indent=2, default=str))
+    typer.echo(json.dumps(report, indent=2, default=json_default))
 
 
 @admin_app.command("purge-retired-rows")

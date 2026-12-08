@@ -14,11 +14,13 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
 
 import purser.db
 from purser.models import AuditLog, Event
 from tests.conftest import now
 from tests.test_feed import FeedHarness, account_of, multi_payload_of
+from tests.test_migration_merges import Ledger
 from tests.test_splits_feed import CHECKING, PAYROLL, _live, _row
 
 D = Decimal
@@ -149,14 +151,30 @@ class TestManyToOne:
         result = harness.sync(cid)
         assert result.get("split_backing_attached", 0) == 0  # never automatic
         assert _true_ups(migrated_engine) == 0
-        # Needs attention lists both sides, unpaired.
+        # The register's list shows both sides, and the combination the
+        # evidence supports (decision 227): the row and the two entries that
+        # sum exactly to it, nine days before it.
         (item,) = client.get("/merges", params={"account": PLAN}).json()
         assert sorted(D(e["amount"]) for e in item["entries"]) == [D("100.00"), D("200.00")]
+        assert [e["no_counterpart"] for e in item["entries"]] == [False, False]
+        assert item["reconcile_count"] == 0
         (row,) = item["rows"]
         assert D(row["amount"]) == D("300.00")
+        (found,) = item["combinations"]
+        assert found["row"] == row
+        assert sorted(e["transaction_id"] for e in found["entries"]) == sorted([a, b])
+        assert {e["days_from_row"] for e in found["entries"]} == {-9}
+        assert (D(found["total"]), D(found["difference"])) == (D("300.00"), D("0.00"))
+        assert found["same_payee"] is True
+        types = client.get("/attention/summary").json()["types"]
+        assert next(t["count"] for t in types if t["key"] == "split_entries") == 1
+        # Merged as listed: the combination's entries (with their lines)
+        # and its row.
         body = {
-            "entries": [{"transaction_id": a}, {"transaction_id": b}],
-            "row_ids": [row["transaction_id"]],
+            "entries": [
+                {"transaction_id": e["transaction_id"], "line": e["line"]} for e in found["entries"]
+            ],
+            "row_ids": [found["row"]["transaction_id"]],
             "dry_run": True,
         }
         preview = client.post("/merges", json=body)
@@ -422,16 +440,19 @@ class TestWaiting:
         client = harness.client
         result = harness.sync(cid)
         assert result.get("balance_true_ups", []) == []  # held
-        # Waiting longer than 21 days: Needs attention lists it, with Keep.
+        # Thirty days old with no row that fits: history for the account's
+        # reconciliation, with Keep (decision 228), never Needs attention's.
         (item,) = client.get("/merges", params={"account": PLAN}).json()
-        assert item["entries"][0]["long_waiting"] is True
+        assert item["entries"][0]["no_counterpart"] is True
+        assert item["entries"][0]["waiting_days"] == 30
+        assert (item["reconcile_count"], item["combinations"]) == (1, [])
         with purser.db.get_sessionmaker()() as session:
             from purser import attention
 
             picture = attention.picture(session, kind="split_entries")
-        ((group,),) = [picture["groups"]]
-        labels = [a["label"] for a in group["items"][0]["actions"]]
-        assert labels == ["Merge", "Keep"]
+        assert picture["groups"] == []
+        types = client.get("/attention/summary").json()["types"]
+        assert next(t["count"] for t in types if t["key"] == "split_entries") == 0
         resp = client.post("/merges/keep", json={"entries": [{"transaction_id": split_id}]})
         assert resp.status_code == 200, resp.text
         assert resp.json()["kind"] == "kept"
@@ -579,6 +600,40 @@ class TestRecords:
         assert made["date"] == (now().date() - timedelta(days=2)).isoformat()
         assert len(made["rows"]) == 2 and len(made["entries"]) == 2
         assert _balance(harness.client) == D("300.00")
+
+    def test_second_destination_returns_current_paycheck_heads(
+        self, harness: FeedHarness, db_session: Session
+    ) -> None:
+        client = harness.client
+        book = Ledger(db_session)
+        splits = [
+            book.backed_split(pay, 8, [(book.plan, plan, []), (book.hsa, hsa, [])])
+            for pay, plan, hsa in [("700", "-100", "-20"), ("1400", "-200", "-40")]
+        ]
+        source_ids = [str(tx.id) for tx in splits]
+        destinations = [
+            [str(book.row(account, amount, 2).id) for amount in amounts]
+            for account, amounts in [(book.plan, ("120", "180")), (book.hsa, ("25", "35"))]
+        ]
+        db_session.commit()
+
+        current_ids = set(source_ids)
+        for row_ids in destinations:
+            body = {"entries": [{"transaction_id": i} for i in source_ids], "row_ids": row_ids}
+            preview = client.post("/merges", json={**body, "dry_run": True})
+            assert preview.status_code == 200, preview.text
+            assert {e["transaction_id"] for e in preview.json()["entries"]} == current_ids
+            result = client.post("/merges", json=body)
+            assert result.status_code == 200, result.text
+            made = result.json()
+            read = client.get(f"/merges/{made['merge_id']}").json()
+            after = {e["transaction_id"] for e in made["entries"]}
+            assert len(after) == 2 and after.isdisjoint(current_ids)
+            assert after == {e["transaction_id"] for e in read["entries"]}
+            assert {r["transaction_id"] for r in made["rows"]} == {
+                r["transaction_id"] for r in read["rows"]
+            }
+            current_ids = after
 
     def test_a_record_and_a_merged_split_refuse_what_would_strand_the_merge(
         self, harness: FeedHarness

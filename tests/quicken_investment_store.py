@@ -377,7 +377,7 @@ class InvestmentStore:
             if split:
                 self._held[position] = (
                     self._held[position] * Decimal(ratio[0]) / Decimal(ratio[1])
-                ).quantize(Decimal("0.000001"))
+                ).quantize(Decimal("0.000001"))  # a split rounds to six places
             else:
                 self._held[position] += Decimal(units)
             self.db.execute(

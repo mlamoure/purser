@@ -19,7 +19,11 @@ Purser never parses email server-side. Read the email yourself and call:
   takes `once=true` and `dtstart` instead of `rrule`. Never write `UNTIL` or
   `COUNT` into the rule yourself.
 - `create_transaction` with `status="expected"` for a one-off bill you expect
-  to see at the bank.
+  to see at the bank. It settles against the bank's row of exactly that
+  amount on that account, dated within the household's entry match window (5
+  days either way unless changed), whatever either payee says, so record the
+  amount the bank will post; `payee` is optional. A bank row of another amount
+  is never matched to it on its own (`match` pairs the two by hand).
 
 Write directly when the user asked you to record the bill. When you noticed a
 pattern on your own, pass `propose=true` to `create_schedule` so it lands as a
@@ -77,8 +81,20 @@ owed, so "past $4,500 owed" is `"-4500.00"`.
 row; the late ones carry `late=true`. A one-off bill you recorded ahead is late
 from the day after its date. A purchase entered after the fact (dated on or
 before the day it was entered) is late only once its date is more than 7 days
-back, since its bank row can still arrive; go by `late`, not by `aging_days`.
+back (the entry match window plus 2 days), since its bank row can still
+arrive; go by `late`, not by `aging_days`.
 A row with `proposed_posted_id` already has a proposed bank
 row: confirm it with `match(expected_id, posted_id)` (or decide its `match`
 card with `decide_suggestion`). `skip_instance(transaction_id)` is "not this
 month": the occurrence is voided and does not come back.
+
+A late row's `attention` says how `needs_attention` lists it: `late_bill`,
+or `unmatched_entry` for a purchase recorded after the fact. For either,
+`payment_candidates(transaction_id)` lists the bank rows that could settle
+it, best first (`days` = its `wider_days` searches more dates); compare
+payee, date and amount with the user, then `match`. On an account with no
+bank feed no row will come: `settle_expected(transaction_id, amount, date)`
+records what was actually paid. `reschedule_expected(transaction_id, date)`
+moves one payment's expected date and leaves its series, and
+`remind_tomorrow(transaction_id)` takes it off the attention list until the
+next day without changing anything else.

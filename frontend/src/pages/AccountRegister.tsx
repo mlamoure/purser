@@ -4,11 +4,13 @@ import { useQuery } from "@tanstack/react-query";
 import { Plus, Search } from "lucide-react";
 import { readRanges, writeRanges } from "../lib/accountChart";
 import { api, errorDetail } from "../lib/api";
+import { STATUS_QUERY, statusFromParam, statusToParam, type RegisterStatus } from "../lib/registerViews";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
 import { Explainer, Hint } from "../components/Tooltip";
 import { Button, Card, ErrorText, Input } from "../components/ui";
 import { QueryState } from "../components/QueryState";
+import { Segmented } from "../components/Segmented";
 import { SearchHelp } from "../components/SearchHelp";
 import PositionsPanel from "./Positions";
 import { AssetPanel } from "../components/AssetPanel";
@@ -16,7 +18,7 @@ import { BalanceCard } from "../components/BalanceCard";
 import { HoldingsCard } from "../components/HoldingsCard";
 import { AccountHeader } from "../components/register/AccountHeader";
 import { AddTransaction } from "../components/register/AddTransaction";
-import { MergePanel, useSplitEntries } from "../components/register/Merge";
+import { AccountReconciliation, MergePanel, useSplitEntries } from "../components/register/Merge";
 import { RegisterTable } from "../components/register/RegisterTable";
 
 // The register's rows and the pieces it is built from live in
@@ -26,27 +28,35 @@ export { RegisterRow, SplitCell, categoryBody } from "../components/register/Reg
 const PAGE_SIZE = 50;
 // The search box queries once typing pauses this long, not per keystroke (#141).
 const SEARCH_DEBOUNCE_MS = 250;
-const controlClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 
-/** The status filter. "live" — the default — is pending and posted rows
- * with the hand entries still waiting for their bank row (#824); "hand" is
- * those entries alone; "expected" every upcoming row, scheduled or not. */
-type StatusFilter = "live" | "posted" | "pending" | "expected" | "hand";
+/** The register's three views (#1186, decision 229), as tabs: what each
+ * lists is in lib/registerViews.ts. `hint` is the tab's tooltip. */
+type View = "all" | "unmatched" | "upcoming";
 
-const STATUS_QUERY: Record<StatusFilter, string[]> = {
-  live: ["pending", "posted", "hand_entered"],
-  posted: ["posted"],
-  pending: ["pending"],
-  expected: ["expected"],
-  hand: ["hand_entered"],
-};
+const VIEWS: readonly { value: View; label: string; hint: string }[] = [
+  {
+    value: "all",
+    label: "All activity",
+    hint: "Pending and posted transactions, with the entries still waiting for the bank's row",
+  },
+  {
+    value: "unmatched",
+    label: "Unmatched",
+    hint: "Entries made by hand that the bank has not shown yet: each settles when its bank row arrives",
+  },
+  {
+    value: "upcoming",
+    label: "Upcoming",
+    hint: "Plans: scheduled transactions and entries dated ahead. Not in the balance yet",
+  },
+];
 
-/** `?status=` as the page receives it (the API's own values). */
-function statusFromParam(value: string | null): StatusFilter {
-  if (value === "posted" || value === "pending" || value === "expected") return value;
-  if (value === "hand_entered") return "hand";
-  return "live";
-}
+/** All activity's secondary filter. */
+const SHOWN = [
+  { value: "all", label: "All" },
+  { value: "pending", label: "Pending" },
+  { value: "posted", label: "Posted" },
+] as const;
 
 /** The per-account register (issue #112, redesigned in #824): every
  * transaction the account has seen — SimpleFIN imports, hand entries, agent
@@ -61,7 +71,10 @@ export default function AccountRegister() {
   const [showVoided, setShowVoided] = useState(false);
   const [q, setQ] = useState("");
   const searchQ = useDebouncedValue(q, SEARCH_DEBOUNCE_MS);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>(statusFromParam(params.get("status")));
+  // The view, and All activity's Pending or Posted, as one value: read from
+  // the address when the page opens and written back when it changes.
+  const [status, setStatus] = useState<RegisterStatus>(statusFromParam(params.get("status")));
+  const view: View = status === "unmatched" || status === "upcoming" ? status : "all";
   const [start, setStart] = useState(params.get("start") ?? "");
   const [end, setEnd] = useState(params.get("end") ?? "");
   const [offset, setOffset] = useState(0);
@@ -86,13 +99,13 @@ export default function AccountRegister() {
   });
 
   const page = useQuery({
-    queryKey: ["register", accountId, searchQ, statusFilter, start, end, offset, reviewOnly, showVoided],
+    queryKey: ["register", accountId, searchQ, status, start, end, offset, reviewOnly, showVoided],
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
           query: {
             account: accountId!,
-            status: STATUS_QUERY[statusFilter],
+            status: STATUS_QUERY[status],
             with_category_provenance: true,
             limit: PAGE_SIZE,
             offset,
@@ -148,6 +161,23 @@ export default function AccountRegister() {
     setOffset(0);
     setSaved(null);
   };
+  const chooseStatus = (next: RegisterStatus) => {
+    setStatus(next);
+    setParams(
+      (current) => {
+        const address = new URLSearchParams(current);
+        const value = statusToParam(next);
+        if (value) address.set("status", value);
+        else address.delete("status");
+        return address;
+      },
+      { replace: true },
+    );
+    filterChanged();
+  };
+  // The entries no bank row fits (#1186, section K), listed in Unmatched.
+  const reconcile = (waitingHere.data ?? []).find((g) => g.account_id === accountId || g.account === accountId);
+  const filtered = !!searchQ || !!start || !!end || reviewOnly;
 
   return (
     <div className="space-y-6">
@@ -160,10 +190,10 @@ export default function AccountRegister() {
           onRangesChange={(next) => setParams(writeRanges(params, next, account.data!), { replace: true })}
           onPickDate={(day, ahead) => {
             // A day on the chart opens that day in the register (#594): a day
-            // ahead as its expected rows, as the late-bill link does (#1144).
+            // ahead in Upcoming, where its plans are (#1144).
             setTab("register");
-            if (ahead) setStatusFilter("expected");
-            else if (statusFilter === "expected") setStatusFilter("live");
+            if (ahead) chooseStatus("upcoming");
+            else if (status === "upcoming") chooseStatus("all");
             setStart(day);
             setEnd(day);
             filterChanged();
@@ -209,6 +239,26 @@ export default function AccountRegister() {
         <PositionsPanel accountId={accountId} currency={account.data?.currency} />
       ) : (
         <Card role="region" aria-label="Transactions" className="p-0 sm:p-0">
+          <div className="flex gap-1 border-b border-border px-2 sm:px-4" role="tablist" aria-label="View">
+            {VIEWS.map((v) => (
+              <Hint key={v.value} text={v.hint}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === v.value}
+                  className={cn(
+                    "-mb-px border-b-2 border-transparent px-3 py-2.5 text-sm font-medium text-muted-foreground hover:text-foreground",
+                    view === v.value && "border-primary text-foreground",
+                  )}
+                  onClick={() => {
+                    if (view !== v.value) chooseStatus(v.value);
+                  }}
+                >
+                  {v.label}
+                </button>
+              </Hint>
+            ))}
+          </div>
           <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3.5 sm:px-6">
             <div className="flex min-w-60 flex-[1_1_15rem] items-center gap-1">
               <div className="relative grow">
@@ -230,21 +280,14 @@ export default function AccountRegister() {
               </div>
               <SearchHelp />
             </div>
-            <select
-              className={controlClass}
-              aria-label="Transaction status"
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value as StatusFilter);
-                filterChanged();
-              }}
-            >
-              <option value="live">Pending and posted</option>
-              <option value="posted">Posted only</option>
-              <option value="pending">Pending only</option>
-              <option value="expected">Expected (upcoming)</option>
-              <option value="hand">Manual entry, not matched yet</option>
-            </select>
+            {view === "all" && (
+              <Segmented
+                label="Status"
+                options={SHOWN}
+                value={status as (typeof SHOWN)[number]["value"]}
+                onChange={chooseStatus}
+              />
+            )}
             <div role="group" aria-label="Dates" className="flex items-center gap-1">
               <Input
                 type="date"
@@ -340,11 +383,13 @@ export default function AccountRegister() {
             <AddTransaction
               account={account.data}
               onCancel={() => setAdding(false)}
-              onDone={(waiting) => {
+              onDone={(waiting, ahead) => {
                 setAdding(false);
                 setSaved(
                   waiting
-                    ? "Saved. It is tagged “Manual entry” and stays out of the balance until the bank's row matches it."
+                    ? `Saved. It is tagged “Manual entry” and stays out of the balance until the bank's row settles it.${
+                        ahead && view !== "upcoming" ? " Dated ahead, it is listed under Upcoming until its date." : ""
+                      }`
                     : "Saved.",
                 );
               }}
@@ -375,12 +420,17 @@ export default function AccountRegister() {
               <ErrorText>{account.error.message}</ErrorText>
             </div>
           )}
+          {view === "unmatched" && reconcile && <AccountReconciliation group={reconcile} currency={currency} />}
           <QueryState
             query={page}
             what="transactions"
             empty={
               <p className="px-4 py-6 text-sm text-muted-foreground sm:px-6">
-                No transactions match.
+                {view === "unmatched" && !filtered
+                  ? "Nothing is waiting for the bank on this account."
+                  : view === "upcoming" && !filtered
+                    ? "Nothing is planned on this account."
+                    : "No transactions match."}
                 {page.data?.did_you_mean && (
                   <>
                     {" "}
@@ -406,8 +456,10 @@ export default function AccountRegister() {
               <RegisterTable
                 items={data.items}
                 accountPath={account.data?.path ?? ""}
+                editing={params.get("edit") === "1" ? linkedTransaction : null}
                 currency={currency}
                 brokerageFeed={account.data?.type === "brokerage" && account.data?.holdings_source === "feed"}
+                noFeed={!!account.data && !account.data.connection_id}
               />
             )}
           </QueryState>

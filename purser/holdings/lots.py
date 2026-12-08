@@ -28,6 +28,7 @@ from purser import audit, clock, events
 from purser import ledger as ledger_service
 from purser.core import holdings as core
 from purser.core import lots as core_lots
+from purser.decimals import plain
 from purser.holdings import lotbook, projection
 from purser.holdings import service as holdings
 from purser.ledger import LedgerError, NotFoundError
@@ -367,7 +368,7 @@ def void_lot(
         action="lot.void",
         entity_type="lot",
         entity_id=lot.id,
-        before={"status": "live", "quantity": str(lot.quantity)},
+        before={"status": "live", "quantity": plain(lot.quantity)},
         after={"status": "voided", "note": lot.void_note, "position_id": str(position.id)},
     )
     events.emit(
@@ -409,7 +410,7 @@ def correct_basis(
     except (core_lots.LotError, ValueError) as exc:
         raise LedgerError(str(exc)) from exc
     before = {
-        "basis_per_share": str(lot.basis_per_share) if lot.basis_per_share is not None else None,
+        "basis_per_share": plain(lot.basis_per_share) if lot.basis_per_share is not None else None,
         "cost_basis": str(lot.cost_basis) if lot.cost_basis is not None else None,
     }
     start = counted_start(session, position, lot)
@@ -425,7 +426,7 @@ def correct_basis(
         entity_id=lot.id,
         before=before,
         after={
-            "basis_per_share": str(basis.basis_per_share) if basis.basis_per_share else None,
+            "basis_per_share": plain(basis.basis_per_share) if basis.basis_per_share else None,
             "cost_basis": str(basis.cost_basis) if basis.cost_basis is not None else None,
             "note": note or None,
             "change": "correct_basis",

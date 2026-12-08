@@ -95,6 +95,7 @@ class LineInput:
     amount: Decimal
     memo: str | None = None
     backing_ids: tuple[uuid.UUID, ...] = ()
+    backing_supplied: bool = False
 
 
 def check_limits(lines: list[LineInput]) -> None:
@@ -425,7 +426,9 @@ def _resolve_target(session: Session, target: str, own: Posting) -> tuple[Accoun
                 f"a split line cannot be the split's own account ({account.path}); "
                 "lines name a category or another account"
             )
-        if account.closed_at is not None:
+        if account.closed_at is not None and account.id not in session.info.get(
+            "historical_accounts", ()
+        ):
             raise SplitError(f"{account.path} is closed; reopen it to book a split line to it")
         if account.currency.strip() != own.currency.strip():
             raise SplitError("currency mismatch (v1 has no FX)")
@@ -968,14 +971,27 @@ def split_transaction(
     _require_write(token, "splitting a transaction")
     if token is None:
         raise SplitError("a split is written by a person or an agent, never automatically")
-    return _split(
-        session,
-        tx_id=tx_id,
-        lines=lines,
-        token=token,
-        dry_run=dry_run,
-        via_suggestion=via_suggestion,
-    )
+    tx = _load(session, tx_id)
+    ids: set[uuid.UUID] = set()
+    if tx.status == core.Status.POSTED:
+        ids.update(p.account_id for p in tx.postings)
+        for item in lines:
+            if ref := core.parse_transfer_target(item.target):
+                ids.add(ledger_service.resolve_account(session, ref).id)
+    with ledger_service.historical_accounts(session, ids):
+        if tx.status == core.Status.POSTED and tx.split_account_id:
+            from purser import historical_edits, merges
+
+            if merges.merges_of_split(session, tx) or merges.kept_of_split(session, tx):
+                return historical_edits.edit_settled_split(session, tx, lines, token, dry_run)
+        return _split(
+            session,
+            tx_id=tx_id,
+            lines=lines,
+            token=token,
+            dry_run=dry_run,
+            via_suggestion=via_suggestion,
+        )
 
 
 def split_by_schedule(

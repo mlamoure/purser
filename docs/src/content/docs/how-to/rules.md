@@ -36,9 +36,12 @@ previewable, but they do not execute — the loader that feeds the import and
 sweep paths only ever selects active rules. An agent creates rules as drafts
 too, unless you asked it for the rule: then it may create it already active
 (`propose_rule` with `activate=true`). A rule that is the agent's own idea
-stays a draft for you to decide. A pair (`transfer_link`) rule is always
-created as a draft, because its activation confirms how many past pairs it
-will link (see below).
+stays a draft for you to decide. A pair (`transfer_link`) rule written this
+way is always created as a draft, because its activation confirms how many
+pairs it will link (see below). The other way to make one is to tick **Link
+these automatically from now on** as you link two rows: that rule is active at
+once, starting on the linked pair's date (see
+[Link these automatically from now on](../../how-to/transfers/#link-these-automatically-from-now-on)).
 
 Every rule write — creating, activating, editing or reaching back into
 history — needs the `write` scope and is recorded in the audit log.
@@ -121,9 +124,10 @@ they come first. Payee memory and the AI classifier (next section) only fill in
 rows no rule matched, and neither is a mapping you can edit. Nothing in the
 suggestions inbox applies a mapping itself either: the most a suggestion can do
 is propose one as a rule, which you accept through the same activation as a
-rule you write. That includes transfers: confirming a transfer by hand teaches
-Purser no hidden payee-to-account mapping — it proposes a `transfer_link` rule
-(see [A pair scoped to a payee](#a-pair-scoped-to-a-payee)).
+rule you write. That includes transfers: linking a transfer by hand teaches
+Purser no hidden payee-to-account mapping — it offers a `transfer_link` rule,
+made only when you tick the box (see
+[A pair scoped to a payee](#a-pair-scoped-to-a-payee)).
 
 ### Mark securities trades
 
@@ -245,11 +249,11 @@ should not go past 3.
 
 ### A pair scoped to a payee
 
-A pair rule can be narrower than the whole pair. When you confirm a transfer
-by hand, Purser proposes a `transfer_link` rule for those two accounts that
-only applies when one side of a pair carries the confirmed payee — see
-[From a confirm to a rule](../../how-to/transfers/#from-a-confirm-to-a-rule).
-Accepting the suggestion creates that rule as a draft. Its `predicate` then
+A pair rule can be narrower than the whole pair. When you link a transfer by
+hand, the rule the link offers applies only when one side of a pair carries
+the linked payee — see
+[Link these automatically from now on](../../how-to/transfers/#link-these-automatically-from-now-on).
+Its `predicate` then
 reads `a leg's payee is "..." or an alias`, and `GET /rules` and MCP
 `list_rules` show the payee as `payee_scope`. Pairs between the same accounts
 with any other payee still need a name signal or a confirm.
@@ -261,13 +265,46 @@ payee under its current name. A rename only merges payees through
 apply-history, and apply-history only aliases the payees of live rows. A
 payee whose rows have all been merged into transfers is not aliased, and
 neither is one whose rename only ever ran on new rows. Rows under the new name
-then fall outside the scope; confirm one of those pairs and Purser proposes a
+then fall outside the scope; link one of those pairs and Purser offers a
 rule for the new name.
 
-The payee scope is part of what an active rule links, like its window: an
-active rule refuses an edit that would drop or change it. Rules you write
-yourself declare the whole pair; a payee scope comes from an accepted
-suggestion.
+### A pair scoped to the start of a payee
+
+Banks often print a reference that changes with every payment into the payee
+text: `ALEX EXAMPLE IAT **********0817` one month, `ALEX EXAMPLE IAT
+**********3000` the next. Each spelling is its own payee, so a rule scoped to
+one of them would never link the next payment. A pair rule can instead be
+scoped to a **payee prefix**: it applies when one side of a pair has a payee
+that starts with the text, whole words only and ignoring case and
+punctuation. Its `predicate` reads `a leg's payee starts with "..."`.
+
+When you link such a transfer, the rule the link offers is this kind.
+The prefix it drafts is the payee's words before the first word that
+contains a digit: `alex example iat` for the payee above, `example shop` for
+`EXAMPLE SHOP XXXX1009` or `EXAMPLE SHOP 4025550100 CA`. A payee with no
+such word, like `Example Card Payment`, is scoped to the payee and its
+aliases as above. The dialog says "when a side's payee starts with "alex
+example iat"", and **Adjust...** lets you change the text.
+
+The prefix can come out broader than you would like. A digit inside the name
+(`EXAMPLE 24 HOUR 0817` gives `example`) or a reference before it
+(`REF 123456 ALEX EXAMPLE` gives `ref`) makes the rule close to one for the
+whole pair. The dialog shows the text and how many transfers the rule would
+link, so you can lengthen the text or leave the box unticked. Whatever the text,
+the rule only vouches for pairs between its two accounts with exactly
+opposite amounts inside its window, and activating it shows the count first.
+A transfer you type by hand under a friendlier name is not covered by a
+prefix it does not start with.
+
+To write such a rule yourself, send `match_field: "payee"`,
+`match_mode: "prefix"` and `match_text` with the pair (`POST /rules`, MCP
+`propose_rule`). A pair rule takes no other text match, and a prefix and a
+payee scope never go together. Previews take the prefix too.
+
+The payee scope and the prefix are part of what an active rule links, like
+its window: changing them is an edit like any other (see
+[Editing a pair rule](#editing-a-pair-rule)). Rules you write yourself declare
+the whole pair unless you give a prefix or `payee_scope_id`.
 
 Preview a pair before you create the rule:
 
@@ -286,8 +323,8 @@ The answer's `links` is how many historical pairs such a rule would link, and
 
 Because the nightly sweep looks at all of your posted history, activating one
 of these applies it retroactively. Purser therefore tells you how many
-historical pairs it would link — with the rule's own window — and asks you to
-confirm that number:
+pairs it would link now — with the rule's own window — and asks you to
+confirm that number; the confirmed links are made at once:
 
 ```bash
 curl -sX POST https://purser.example.com/rules/$RULE_ID/state \
@@ -296,10 +333,12 @@ curl -sX POST https://purser.example.com/rules/$RULE_ID/state \
   -d '{"state": "active", "confirm_links": 12}'
 ```
 
-The count is computed by the same selection the sweep then runs, so it is the
-number that links: pairs of one-sided rows merged into a transfer, and rows
-absorbed into an existing transfer that was waiting for its other side. It
-matches what the preview above reported for the same history.
+The count is computed by the same selection the sweep runs, so it is the
+number that links: pairs of one-sided rows merged into a transfer, rows
+absorbed into an existing transfer that was waiting for its other side, and
+split entries it settles (below). It matches what the preview above reported
+for the same history (`split_entries` says how many of them are split
+entries).
 
 The confirmation is not ceremony. Merging two rows is balance-neutral, so the
 post-sync balance check that catches most mistakes cannot see a wrong one —
@@ -307,17 +346,48 @@ every balance stays correct while two unrelated rows are silently one. The
 count is your check instead. Use `effective_from` to bound it, or narrow
 `window_days`, if the number looks high.
 
-An active pair rule cannot be edited in a way that changes what it links (the
-pair, `amount_exact`, `effective_from`, `window_days` or its payee scope): the
-edit is refused.
-Disable the rule, edit it, and activate it again, so a wider scope goes
-through the same confirmation.
+### Editing a pair rule
 
-The Rules page (**Settings -> Categories -> Rules**) reads each rule as words
-with account and category names — for
-example *On Checking, payee contains "acme"*, then *Category Fitness* — and keeps
-the stored one-line form, with paths, under **As stored** for matching a rule
-against an audit row.
+An active pair rule is edited directly, on the Rules page or with
+`PATCH /rules/{id}`: its two accounts, who (any payee, a payee and its
+aliases, or a payee that starts with a text), the amount (any or exactly),
+the days apart (0 to 14, blank for the household's window) and the start
+date. The save counts only what the change adds: the pairs the edited rule
+would link now that the rule as it was would not. When that is none (a
+narrowing change, say) it saves at once, and what the rule would link anyway
+waits for the next sync (or stays a card under **Recommend**). When the
+change adds pairs (a wider window, an earlier start) it answers with that
+count, like an activation; send it as `confirm_links` and those pairs are
+linked at once. `POST /rules/preview` with `rule_id` and the edited fields shows the
+count before you save. Pausing (`disabled`) and deleting (`archived`) stop
+the rule at once; the links it made stay.
+
+### Split entries a pair rule covers
+
+A split's `[Account]` line (a split entry) and the bank row that settles it
+on that account are a link too. A pair rule whose two accounts are the
+split's own account and the line's account covers such an entry and a row,
+by its payee test (on the split or the row), amount, start date and window
+(never more than the split entry's own -7 to +14 days). The entry settles on
+its own when the rule covers it and it is the only fit both ways: no other
+row of exactly that amount inside the window, and no other waiting entry the
+row fits there, covered or not. The other checks of a split entry still
+apply (a posted row, no nearer paycheck from the split's payer, no transfer
+reading, nothing rejected). Otherwise the entry and the row wait as a card,
+as before, and an entry no rule covers settles as it always has. See
+[Split a transaction](../../how-to/split-transactions/).
+
+## The Rules page
+
+**Settings -> Rules** groups the rules as **Transfers**, **Categorize** and
+**Rename**. A transfer rule reads as a sentence, says how many times it has
+linked and when it last did, and offers Edit, Pause (or Resume), Delete and
+**Its links**: the links it made that still stand, newest first, each with
+Unlink (or Unmerge, for a split entry); `GET /rules/{id}/links` over REST.
+Categorize and rename rules read as words with account and category names —
+for example *On Checking, payee contains "acme"*, then *Category Fitness* —
+and keep the stored one-line form, with paths, under **As stored** for
+matching a rule against an audit row.
 
 The **Applied** column on the Rules page (`applied_count` on `GET /rules`,
 `applied` in the MCP `list_rules` tool) counts how many times a rule has
@@ -372,8 +442,8 @@ differ from its dry run: when an earlier row of the same run takes the
 counterpart a later row would have paired with, the later row is skipped as
 it is applied and counted there instead.
 
-`transfer_link` rules have no apply-history: the nightly sweep is their
-retroactive application.
+`transfer_link` rules have no apply-history: activating or editing one links
+what it covers now, and the nightly sweep the rest.
 
 ## From an agent
 
@@ -391,10 +461,11 @@ same way.
 For a pair, pass `pair_accounts` (two account paths) to `preview_rule` and
 `propose_rule`, with an optional `window_days`. The preview's `links` is the
 count the activation will ask you to confirm, and `list_rules` shows each
-pair rule's `window_days` and, for a payee-scoped one, its `payee_scope`. An
-agent may also accept a transfer-link suggestion with `decide_suggestion`: that
-creates the rule as a draft; activating it confirms its projected link count,
-on the Rules page or over REST.
+pair rule's `window_days`, its sentence and, for a payee-scoped one, its
+`payee_scope`. When an agent links two rows (`confirm_transfer`, or accepting
+a card with `decide_suggestion`), `preview_link_rule` says first whether the
+pattern repeats; the link's answer says so too (`repeats`), and with the
+person's yes the link takes `create_rule=true`.
 
 ## See also
 

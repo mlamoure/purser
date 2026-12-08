@@ -194,7 +194,7 @@ this month's spending, what is coming up and your newest transactions. The
 sidebar lists every account by kind, with a subtotal for each group.
 
 <p align="center">
-  <img src="docs/public/screenshots/needs-attention.png" width="720" alt="The Needs attention page: chips that filter by type, All with the problems and decisions first, then a Recommendations row and a Done for you row; below, a late bill and a reconciliation adjustment marked as problems, a payment that came in different from its schedule with Confirm and Not this one, an agent proposal to open in its register, a recurring charge Purser detected with Create scheduled transaction, and a bill confirmed automatically with Send to review">
+  <img src="docs/public/screenshots/needs-attention.png" width="720" alt="The Needs attention page: chips that filter by type, All with the problems and decisions first, then a Recommendations row and a Done for you row; below, a late bill with its actions (Mark paid, Change expected date, More), an entry the bank never matched and a reconciliation adjustment marked as problems, a payment that came in different from its schedule with Confirm and Not this one, a recurring charge Purser detected with Create scheduled transaction, and a bill confirmed automatically with Send to review">
 </p>
 
 **Needs attention:** everything that waits for you on one page, problems
@@ -224,9 +224,10 @@ each row editable where it is.
 ![The Spending page for this month: income, spending and what was left over, each against the month before; spending month by month as a bar chart; and where it went by category, each with its share, the change from the month before and a link to its transactions](docs/public/screenshots/spending.png)
 
 **Spending:** where the month's money went, by category or by payee, against
-the months before.
+the months before. Use **Account filters** to include or exclude individual
+accounts and account types across the report and its transaction links.
 
-![Bills and income: the checking account's scheduled transactions with payee, memo, category, how often each repeats, amount, next due date and status, and a link to that account's forecast](docs/public/screenshots/schedules.png)
+![Bills and income: the checking account's scheduled transactions with payee or account, category, how often each repeats, amount, next due date and status, and a link to that account's forecast](docs/public/screenshots/schedules.png)
 
 **Bills & income:** the bills, paychecks and transfers behind each account's
 forecast, each account linking to its forecast.

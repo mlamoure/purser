@@ -23,6 +23,7 @@ from purser import audit, balances, clock, events
 from purser import ledger as ledger_service
 from purser.core import holdings as core
 from purser.core import lots as core_lots
+from purser.decimals import plain
 from purser.holdings import cash as trade_cash
 from purser.holdings import lotbook, projection
 from purser.ledger import LedgerError, NotFoundError
@@ -34,6 +35,7 @@ from purser.models import (
     LotDisposition,
     Position,
     PositionEvent,
+    SecuritySetting,
     Transaction,
 )
 
@@ -438,7 +440,7 @@ def _check_timeline(
         raise LotRuleError(exc.code, f"{position.symbol}: {exc}") from exc
     except core.NegativeQuantity as exc:
         raise LedgerError(
-            f"{position.symbol}: this would leave {exc.quantity} shares on "
+            f"{position.symbol}: this would leave {exc.quantity:f} shares on "
             f"{exc.on.isoformat()}; a position never holds fewer than zero shares"
         ) from exc
     except core.OutOfRange as exc:
@@ -448,7 +450,7 @@ def _check_timeline(
         event, day = stray
         raise BuyLinkConflict(
             "link_not_absorbed",
-            f"{position.symbol}: the buy of {event.quantity} on {event.occurred_on.isoformat()} "
+            f"{position.symbol}: the buy of {event.quantity:f} on {event.occurred_on.isoformat()} "
             f"is the purchase of a lot the capture counted as of {event.absorbed_by}, but no "
             f"count of the position dated from {event.occurred_on.isoformat()} to "
             f"{event.absorbed_by} and ordered after this buy includes its shares, so they would "
@@ -703,8 +705,8 @@ def _record(
             "event_id": str(event.id),
             "kind": kind,
             "occurred_on": occurred_on.isoformat(),
-            "quantity": str(quantity),
-            "price": str(price) if price is not None else None,
+            "quantity": plain(quantity),
+            "price": plain(price) if price is not None else None,
             "fees": str(fees) if fees is not None else None,
             "cost_basis": str(cost_basis) if cost_basis is not None else None,
             "origin": event.origin,
@@ -715,8 +717,8 @@ def _record(
             **({"in_lieu_of": str(in_lieu_of)} if in_lieu_of is not None else {}),
             **(
                 {
-                    "gross_quantity": str(gross_quantity),
-                    "withheld_quantity": str(withheld_quantity),
+                    "gross_quantity": plain(gross_quantity),
+                    "withheld_quantity": plain(withheld_quantity),
                 }
                 if kind == core.VEST
                 else {}
@@ -749,7 +751,7 @@ def _record(
                     "dispositions": [
                         {
                             "lot_id": str(d.lot_id) if d.lot_id else core_lots.UNALLOCATED,
-                            "quantity": str(d.quantity),
+                            "quantity": plain(d.quantity),
                             "cost_basis": str(d.cost_basis) if d.cost_basis is not None else None,
                             "proceeds": str(d.proceeds) if d.proceeds is not None else None,
                             "term": d.term,
@@ -760,7 +762,7 @@ def _record(
                 if disposal_rows
                 else {}
             ),
-            "quantity_held": str(held),
+            "quantity_held": plain(held),
             **(
                 {"opened_on": {"from": opened_before.isoformat(), "to": occurred_on.isoformat()}}
                 if position.opened_on != opened_before
@@ -802,7 +804,7 @@ def _record(
             change="recorded",
             kind=kind,
             occurred_on=occurred_on.isoformat(),
-            quantity_held=str(held),
+            quantity_held=plain(held),
             **({"cash_transaction_id": str(cash_tx.id)} if cash_tx is not None else {}),
             **({"linked_lot_id": str(link.lot.id)} if link is not None else {}),
         ),
@@ -951,7 +953,7 @@ def _buy_link(
             raise LedgerError(
                 f"lot {row.id} holds {held} shares as of {row.effective_on.isoformat()}, after "
                 f"the {sp.numerator}:{sp.denominator} split effective {sp.on.isoformat()}; this "
-                f"buy bought {quantity} before it, and a buy cannot link a lot captured across "
+                f"buy bought {quantity:f} before it, and a buy cannot link a lot captured across "
                 "a split. Void the captured lot (void_lot), record the buy without linking "
                 "(it opens its own lot, which the split carries over), then capture again: the "
                 "capture matches that lot by its date and its shares after the split"
@@ -969,7 +971,7 @@ def _buy_link(
                 raise BuyLinkConflict(
                     "basis_differs",
                     f"lot {row.id}'s basis per share ({row.basis_per_share}) is not this buy's "
-                    f"cost per share ({per_share}, fees included; basis source "
+                    f"cost per share ({per_share:f}, fees included; basis source "
                     f"{row.basis_source}); check the price and fees, or correct the lot's basis "
                     "(correct_lot_basis) if it is the lot's that is wrong",
                     lot_ids=(row.id,),
@@ -1021,7 +1023,7 @@ def _fill_linked_basis(
         entity_id=lot.id,
         before={"basis_per_share": None, "cost_basis": None},
         after={
-            "basis_per_share": str(link.fill.basis_per_share),
+            "basis_per_share": plain(link.fill.basis_per_share),
             "cost_basis": str(link.fill.cost_basis),
             "event_id": str(event.id),
             "change": "buy_link",
@@ -1052,8 +1054,8 @@ def _vest_counts(
         withheld = gross - quantity
     if withheld < 0 or gross != quantity + withheld:
         raise LedgerError(
-            f"a vest's gross units ({gross}) are its net shares ({quantity}) plus those "
-            f"withheld ({withheld})"
+            f"a vest's gross units ({gross:f}) are its net shares ({quantity:f}) plus those "
+            f"withheld ({withheld:f})"
         )
     checked(core.check_quantity, gross, "gross_quantity")
     return gross, withheld
@@ -1918,7 +1920,7 @@ def record_split(
     fraction = after - after.to_integral_value(rounding=ROUND_FLOOR)
     if cash_in_lieu is not None and fraction == 0:
         raise LedgerError(
-            f"the split leaves {after} shares, a whole number: there is no fractional share "
+            f"the split leaves {after:f} shares, a whole number: there is no fractional share "
             "for cash in lieu"
         )
     written = _record(
@@ -1939,11 +1941,11 @@ def record_split(
     in_lieu: PositionEvent | None = None
     if cash_in_lieu is not None:
         # The fraction leaves as a sale whose proceeds are exactly the cash:
-        # a price to six places whose product with the fraction rounds to it.
+        # a price to ten places whose product with the fraction rounds to it.
         price = (cash_in_lieu / fraction).quantize(core.PRICE_QUANT)
         if trade_cash.cash_amount(core.SELL, fraction, price, None) != cash_in_lieu:
             raise LedgerError(  # unreachable for a fraction below 1 and a sum in cents
-                f"cash_in_lieu {cash_in_lieu} cannot be expressed for {fraction} shares"
+                f"cash_in_lieu {cash_in_lieu} cannot be expressed for {fraction:f} shares"
             )
         in_lieu = _record(
             session,
@@ -2181,7 +2183,7 @@ def _reverse(
             "reverses_id": str(original.id),
             "occurred_on": original.occurred_on.isoformat(),
             "note": reversal.note,
-            "quantity_held": str(held),
+            "quantity_held": plain(held),
             **(
                 {
                     "cash_undone_by": str(undone.id),
@@ -2212,7 +2214,7 @@ def _reverse(
             change="reversed",
             kind=original.kind,
             occurred_on=original.occurred_on.isoformat(),
-            quantity_held=str(held),
+            quantity_held=plain(held),
         ),
     )
     return reversal
@@ -2253,7 +2255,7 @@ def _release_linked_basis(
         entity_type="lot",
         entity_id=lot.id,
         before={
-            "basis_per_share": str(lot.basis_per_share),
+            "basis_per_share": plain(lot.basis_per_share),
             "cost_basis": str(lot.cost_basis),
         },
         after={
@@ -2292,7 +2294,7 @@ def _retire_opened_lots(
             action="lot.void",
             entity_type="lot",
             entity_id=lot.id,
-            before={"status": "live", "quantity": str(lot.quantity)},
+            before={"status": "live", "quantity": plain(lot.quantity)},
             after={"status": "reversed", "reverses_event_id": str(original.id)},
         )
     if rows:
@@ -2632,6 +2634,22 @@ class PositionState:
     # cost_basis above is then the lots' (unknown while any share has none).
     lots: core_lots.Basis | None = None
     open_lots: int = 0
+    kind: str = "security"  # the symbol's type: security | crypto (#1211)
+
+
+def symbol_kinds(session: Session, symbols: set[str]) -> dict[str, str]:
+    """The type of each of ``symbols`` that has one stored
+    (``security_settings.kind``, decision 239); a symbol missing here is a
+    security."""
+    if not symbols:
+        return {}
+    return dict(
+        session.execute(
+            select(SecuritySetting.symbol, SecuritySetting.kind).where(
+                SecuritySetting.symbol.in_(sorted(symbols))
+            )
+        ).all()
+    )
 
 
 def _state_of(
@@ -2642,6 +2660,7 @@ def _state_of(
     *,
     stale_days: int,
     today: date,
+    kind: str = "security",
 ) -> PositionState:
     try:
         state = core.Timeline(core.quantity_timeline(facts)).state_on(today)
@@ -2680,6 +2699,7 @@ def _state_of(
         events=len(core.effective_events(facts)),
         lots=lots_basis,
         open_lots=open_lots,
+        kind=kind,
     )
 
 
@@ -2702,6 +2722,7 @@ def position_states(
     books = projection.latest_books(session, {p.symbol for p in positions}, today=today)
     all_facts = {p.id: [projection.event_fact(r) for r in rows.get(p.id, [])] for p in positions}
     lot_books = lotbook.books(session, all_facts)
+    kinds = symbol_kinds(session, {p.symbol for p in positions})
     return [
         _state_of(
             position,
@@ -2710,6 +2731,7 @@ def position_states(
             lot_books.get(position.id),
             stale_days=stale_days,
             today=today,
+            kind=kinds.get(position.symbol, "security"),
         )
         for position in positions
     ]
@@ -2735,6 +2757,7 @@ def position_state(
         lot_books.get(position.id),
         stale_days=stale_days,
         today=today,
+        kind=symbol_kinds(session, {position.symbol}).get(position.symbol, "security"),
     )
 
 

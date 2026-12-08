@@ -42,6 +42,7 @@ import {
   ClosedTargetRulesList,
   useLateBills,
   useReviewSummary,
+  useUnmatchedEntries,
 } from "./AttentionTypes";
 import { listedForAttention, useSplitEntries } from "./register/Merge";
 
@@ -98,7 +99,9 @@ const panelId = (key: string) => `attention-panel-${slug(key)}`;
 
 export default function NeedsAttention() {
   const summary = useAttentionSummary();
+  // Both read the unmatched report: mounted together, they share one fetch.
   const late = useLateBills();
+  const entries = useUnmatchedEntries();
   const review = useReviewSummary();
   const data = summary.data;
   const counts = data ? [levelOf(data, "problem"), levelOf(data, "decide")] : [];
@@ -191,7 +194,7 @@ export default function NeedsAttention() {
                 tabIndex={strip ? 0 : undefined}
                 className="rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-card"
               >
-                <Panel tab={tab} summary={data} late={late} review={review} />
+                <Panel tab={tab} summary={data} late={late} entries={entries} review={review} />
               </div>
             ))}
           </div>
@@ -314,14 +317,17 @@ function Panel({
   tab,
   summary,
   late,
+  entries,
   review,
 }: {
   tab: Tab;
   summary: AttentionSummary;
   late: ReturnType<typeof useLateBills>;
+  entries: ReturnType<typeof useUnmatchedEntries>;
   review: ReturnType<typeof useReviewSummary>;
 }) {
-  if (tab.type) return <TypePanel type={tab.type} summary={summary} late={late} review={review} />;
+  if (tab.type)
+    return <TypePanel type={tab.type} summary={summary} late={late} entries={entries} review={review} />;
   return <RecommendationsPanel level={tab.level} summary={summary} />;
 }
 
@@ -331,11 +337,13 @@ function TypePanel({
   type,
   summary,
   late,
+  entries,
   review,
 }: {
   type: AttentionType;
   summary: AttentionSummary;
   late: ReturnType<typeof useLateBills>;
+  entries: ReturnType<typeof useUnmatchedEntries>;
   review: ReturnType<typeof useReviewSummary>;
 }) {
   const body = bodyOf(type);
@@ -350,7 +358,22 @@ function TypePanel({
           const shown = bills.slice(0, PREVIEW);
           return (
             <>
-              {shown.length ? <LateBillCards bills={shown} /> : <Nothing />}
+              <LateBillCards bills={shown} empty={<Nothing />} />
+              {type.count > shown.length && <SeeAllLink type={type} text={allOf} />}
+            </>
+          );
+        }}
+      </BodyState>
+    );
+  } else if (body === "unmatched_entries") {
+    // The same buttons as the page (#1188).
+    items = (
+      <BodyState query={entries} what="unmatched entries">
+        {(rows) => {
+          const shown = rows.slice(0, PREVIEW);
+          return (
+            <>
+              <LateBillCards bills={shown} entries empty={<Nothing />} />
               {type.count > shown.length && <SeeAllLink type={type} text={allOf} />}
             </>
           );
@@ -370,7 +393,7 @@ function TypePanel({
         {type.count > PREVIEW && <SeeAllLink type={type} text={allOf} />}
       </>
     );
-  } else if (body === "uncategorized" || body === "reconciliation_adjustments" || body === "agent_proposals") {
+  } else if (body === "uncategorized" || body === "reconciliation_adjustments") {
     items = (
       <>
         {body === "uncategorized" && <UncategorizedCounts type={type} days={summary.uncategorized_days} />}

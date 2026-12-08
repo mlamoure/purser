@@ -10,6 +10,7 @@ import { useFormatTimestamp } from "../../lib/clock";
 import { formatTimeOfDay, parseTimeOfDay } from "../../lib/timeOfDay";
 import { QueryState } from "../../components/QueryState";
 import { Hint } from "../../components/Tooltip";
+import { SyncNowButton, connectionScope, useSyncNow } from "../../components/SyncNow";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
 import type { components } from "../../api/schema";
 import { GapRepairNote, RefetchCard, inventoryQuery } from "./FeedStatus";
@@ -30,7 +31,6 @@ type SyncSchedule = components["schemas"]["SyncSchedule"];
 type ConfigOut = components["schemas"]["ConfigOut"];
 type BackfillOut = components["schemas"]["BackfillOut"];
 type DiscoveredOut = components["schemas"]["DiscoveredOut"];
-type GapRepair = components["schemas"]["GapRepairOut"];
 type DriftBasis = NonNullable<DiscoveredOut["drift_basis"]>;
 
 // The ledger basis an account's drift is measured on (issue #283): chosen per
@@ -362,38 +362,17 @@ function ConnectionCard({
   connection: HealthOut;
   inventory: InventoryConnection | undefined;
 }) {
-  const qc = useQueryClient();
   const isAdmin = useIsAdmin();
   // Plaid is not released (#1030): no Plaid control unless the server has it on.
   const plaidEnabled = useQuery({ ...configQuery, enabled: isAdmin }).data?.plaid_enabled === true;
   const formatTimestamp = useFormatTimestamp();
-  const [error, setError] = useState<string | null>(null);
-  const [gapRepair, setGapRepair] = useState<GapRepair | null>(null);
   // A removed connection (decision 207) offers nothing: no accounts to map,
   // no sync, no discovery read.
   const removed = connection.status === "disabled";
   const discovered = useDiscovered(connection.id, isAdmin && !!connection.last_fetch_at && !removed);
-
-  const sync = useMutation({
-    mutationFn: async () => {
-      const { data, error: err } = await api.POST("/connections/{connection_id}/sync", {
-        params: { path: { connection_id: connection.id } },
-      });
-      if (err) throw new Error(errorDetail(err));
-      return data;
-    },
-    onMutate: () => {
-      setError(null);
-      setGapRepair(null);
-    },
-    onSuccess: (data) => setGapRepair(data?.gap_repair ?? null),
-    onError: (e) => setError(e.message),
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["connections"] });
-      qc.invalidateQueries({ queryKey: ["discovered"] });
-      qc.invalidateQueries({ queryKey: ["inventory"] });
-    },
-  });
+  // Sync now (#1203): the shared control; an outage repair it ran is noted.
+  const sync = useSyncNow(connection);
+  const gapRepair = sync.data?.[0]?.gap_repair ?? null;
 
   const groups = bankGroups(inventory, discovered.data ?? []);
   const rows = groups.flatMap((g) => g.rows);
@@ -422,9 +401,7 @@ function ConnectionCard({
     <Card role="region" aria-label={`${providerName(connection.provider)} connection`}>
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <CardTitle as="h3" className="mb-0">Connection</CardTitle>
-        <Button size="sm" variant="outline" disabled={sync.isPending} onClick={() => sync.mutate()}>
-          {sync.isPending ? "Syncing…" : "Sync now"}
-        </Button>
+        <SyncNowButton sync={sync} connections={[connection]} hint={connectionScope(connection)} />
       </div>
       <p className="text-sm text-muted-foreground">
         {connection.last_fetch_at
@@ -500,7 +477,7 @@ function ConnectionCard({
           {isAdmin && plaidEnabled && <PlaidRepairButton connectionId={connection.id} institution={g.name} />}
         </div>
       ))}
-      <ErrorText>{error}</ErrorText>
+      <ErrorText>{sync.error?.message}</ErrorText>
       {gapRepair && <GapRepairNote repair={gapRepair} />}
       {discovered.error && !discovered.data && (
         <div className="mt-3">

@@ -7,11 +7,12 @@ import { api, errorDetail } from "../lib/api";
 import {
   FORECAST_OPTIONS,
   FORECAST_PHRASES,
-  HISTORY_OPTIONS,
   HISTORY_PHRASES,
   eventCount,
+  isHistory,
   joinSeries,
   lowestAhead,
+  offeredOptions,
   type BalancePoint,
   type ChartRanges,
   type ForecastRange,
@@ -143,9 +144,16 @@ export function BalanceCard({
   const hist = shown?.hist;
   const fc = shown?.fc;
   // The windows the drawn chart covers (the chosen ones once it has drawn).
-  const shownRange = shown?.range ?? range;
+  // The server answers a window the account's history does not cover as
+  // all (#1208): the drawn chart's window is its answer.
+  const answered = shown?.hist.range;
+  const shownRange = isHistory(answered) ? answered : (shown?.range ?? range);
   const drawKey = shown?.key ?? rangeKey;
   const stale = shown != null && shown.key !== rangeKey;
+  // Only the windows the account's history covers, the chosen one pressed
+  // at once while it loads.
+  const historyOptions = offeredOptions(hist?.ranges);
+  const historyValue = stale ? range : shownRange;
 
   const view = useMemo(() => {
     if (!hist || hist.first_activity == null) return null;
@@ -260,17 +268,19 @@ export function BalanceCard({
               )}
             </h2>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-              <div className="flex items-center gap-2">
-                <span aria-hidden="true" className="text-xs text-muted-foreground">
-                  History
-                </span>
-                <Segmented
-                  label="History"
-                  options={HISTORY_OPTIONS}
-                  value={range}
-                  onChange={(history) => onRangesChange({ ...ranges, history })}
-                />
-              </div>
+              {historyOptions.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <span aria-hidden="true" className="text-xs text-muted-foreground">
+                    History
+                  </span>
+                  <Segmented
+                    label="History"
+                    options={historyOptions}
+                    value={historyValue}
+                    onChange={(history) => onRangesChange({ ...ranges, history })}
+                  />
+                </div>
+              )}
               {!closed && (
                 <div className="flex items-center gap-2">
                   <span aria-hidden="true" className="text-xs text-muted-foreground">

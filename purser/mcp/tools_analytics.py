@@ -10,13 +10,16 @@ import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any
+from uuid import UUID
 
 from mcp.types import CallToolResult
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from purser import clock
 from purser.core import forecasting as core_forecasting
+from purser.ledger import PostingAccountFilters
 from purser.mcp import presentation
 from purser.mcp._registry import _amount, _run, audited_tool
 from purser.mcp.resources import (
@@ -60,6 +63,19 @@ async def spending_summary(
     category: str | None = None,
     period: str | None = None,
     baseline: str | None = None,
+    include_accounts: Annotated[
+        list[UUID] | None,
+        Field(description="Owning account IDs from list_accounts. [] matches none."),
+    ] = None,
+    exclude_accounts: Annotated[
+        list[UUID] | None, Field(description="Owning account IDs to exclude.")
+    ] = None,
+    include_account_types: Annotated[
+        list[str] | None, Field(description="Real account types to include. [] matches none.")
+    ] = None,
+    exclude_account_types: Annotated[
+        list[str] | None, Field(description="Real account types to exclude, e.g. ['brokerage'].")
+    ] = None,
 ) -> CallToolResult:
     """Server-side spending aggregation — no row paging, no client-side
     arithmetic. Classic mode groups by category | payee | month over an
@@ -72,6 +88,10 @@ async def spending_summary(
     payee rows. grand_total/baseline_total sum ALL matching spending even
     when rows truncate. Totals are positive-for-spend (category-leg
     convention); search_transactions amounts are negative-for-spend.
+    Account filters apply to both modes and all dates. An account must match
+    each supplied inclusion and no exclusion. Omit the filters for all
+    accounts. A paycheck's category lines belong to the account the paycheck
+    is split on. Pass the same filters when drilling into a category.
     Balance adjustments (expenses.reconciliation_adjustments: a reconcile's
     difference, an import's balance-only lines) are never spending: they
     are in no row or total, and classic mode names them on their own
@@ -80,6 +100,30 @@ async def spending_summary(
     def op(session: Session) -> CallToolResult:
         from purser import ledger as ledger_service
 
+        account_filters = PostingAccountFilters(
+            include_accounts=None if include_accounts is None else tuple(include_accounts),
+            exclude_accounts=tuple(exclude_accounts or ()),
+            include_account_types=(
+                None if include_account_types is None else tuple(include_account_types)
+            ),
+            exclude_account_types=tuple(exclude_account_types or ()),
+        )
+        filter_args = {
+            key: values
+            for key, values in (
+                (
+                    "include_accounts",
+                    None if include_accounts is None else [str(id_) for id_ in include_accounts],
+                ),
+                (
+                    "exclude_accounts",
+                    None if exclude_accounts is None else [str(id_) for id_ in exclude_accounts],
+                ),
+                ("include_account_types", include_account_types),
+                ("exclude_account_types", exclude_account_types),
+            )
+            if values is not None
+        }
         if baseline is not None:
             if period is None:
                 raise ValueError("baseline mode needs period='YYYY-MM'")
@@ -89,7 +133,10 @@ async def spending_summary(
                 baseline=baseline,
                 category_subtree=category,
                 group_by="payee" if group_by == "payee" else "category",
+                account_filters=account_filters,
             )
+            if category is not None or filter_args:
+                payload["filter"] = {"category": category, **filter_args}
             links = presentation.grafana_links("cash-flow")
             if links:
                 payload["links"] = links
@@ -120,10 +167,11 @@ async def spending_summary(
             start=date.fromisoformat(start) if start else None,
             end=date.fromisoformat(end) if end else None,
             category_subtree=category,
+            account_filters=account_filters,
         )
         payload = {
             "group_by": group_by,
-            "filter": {"start": start, "end": end, "category": category},
+            "filter": {"start": start, "end": end, "category": category, **filter_args},
             "grand_total": _amount(result["grand_total"]),
             "truncated": result["truncated"],
             "rows": [

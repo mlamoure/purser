@@ -3,7 +3,6 @@ own routes are in ``purser.api.plaid``)."""
 
 import uuid
 from datetime import date, datetime
-from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
@@ -15,6 +14,7 @@ from purser.admin.auth import AdminToken, ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.crypto import EncryptionKeyMissing
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.feed import service
 from purser.feed.simplefin import SimpleFinError
 
@@ -53,9 +53,17 @@ class HealthOut(ConnectionOut):
     # SimpleFIN protocol version of the latest fetch (None before the first).
     protocol_version: int | None = None
     fetches_today: int
+    # When the day's request limit is used (#1203): the moment a request is
+    # available again, as the oldest request of the rolling 24 hours leaves
+    # them. Null while requests remain. The same for every provider.
+    next_fetch_at: datetime | None = None
     # Whether a date-range refetch and a backfill apply (#688: a Plaid link
     # brings its holdings and balances with every sync, and has neither).
     supports_refetch: bool = True
+    # Whether the connection is one bank login (a Plaid link), so a sync of
+    # one account brings every account at that login; false when it may
+    # hold several (SimpleFIN), so a sync brings every account on it.
+    one_login: bool = False
     # Historical backfill progress (issue #126): how far back we've fetched and
     # whether the institution's history is exhausted.
     backfill_cursor: date | None
@@ -268,7 +276,7 @@ class TrueUpOut(BaseModel):
     """A balance true-up this sync posted (#591, decision 119)."""
 
     account_id: uuid.UUID
-    amount: Decimal = Field(
+    amount: PlainDecimal = Field(
         description="Signed, in ledger sign: the cash the account's postings were short (+) or "
         "over (-) against the broker's balance less its holdings."
     )
@@ -290,6 +298,18 @@ class InvestmentHistoryOut(BaseModel):
     # (`no_id`, `no_date`, `nothing_to_record`, `other_currency`), and rows
     # whose shares did not map (`trade_without_shares`): their cash imported.
     skipped: dict[str, int] = {}
+
+
+class SyncAccountOut(BaseModel):
+    """One ledger account the connection feeds, after a sync (#1203)."""
+
+    account_id: uuid.UUID
+    # New rows this sync brought onto the account: every page and an
+    # outage repair included.
+    imported: int
+    # When the bank last reported the account's balance (the account set's
+    # balance date, whatever the provider); null when it does not say.
+    balance_date: date | None = None
 
 
 class SyncOut(BaseModel):
@@ -367,6 +387,27 @@ class SyncOut(BaseModel):
     balance_true_ups: list[TrueUpOut] = []
     # A Plaid sync (#688 slice 2): its investment transactions.
     investment_history: InvestmentHistoryOut | None = None
+    # Every ledger account the connection feeds, in path order (#1203).
+    accounts: list[SyncAccountOut] = []
+
+
+class ConnectionSyncOut(SyncOut):
+    """One connection's sync in ``POST /connections/sync`` (#1203): on
+    success the fields of a single sync, on failure ``error`` and null
+    counts."""
+
+    connection_id: uuid.UUID
+    provider: str
+    ok: bool
+    # The provider's own words when the sync failed; null on success.
+    error: str | None = None
+    # A failed sync has no counts: what a single sync requires is null here.
+    raw_fetch_id: uuid.UUID | None = None  # type: ignore[assignment]
+    imported: int | None = None  # type: ignore[assignment]
+    skipped: int | None = None  # type: ignore[assignment]
+    unmapped_accounts: int | None = None  # type: ignore[assignment]
+    voided_pendings: int | None = None  # type: ignore[assignment]
+    errors: list[str] = []
 
 
 class RefetchRequest(BaseModel):
@@ -488,9 +529,38 @@ def feed_inventory(token: ReadToken, session: DbSession) -> list[InventoryConnec
 def list_connections(token: ReadToken, session: DbSession) -> list[HealthOut]:
     from purser.feed import providers
 
+    out = []
+    for h in service.connection_health(session):
+        provider = providers.get(h["provider"])
+        out.append(
+            HealthOut(**h, supports_refetch=provider.supports_refetch, one_login=provider.one_login)
+        )
+    return out
+
+
+@router.post("/sync")
+def sync_every_connection(
+    token: WriteToken, session: DbSession, background_tasks: BackgroundTasks
+) -> list[ConnectionSyncOut]:
+    """Sync every connection that is not removed, one after another (a
+    failure of one never stops the rest). The answer comes once the imports
+    are done; matching bills and transfers against the new rows, then
+    categorization, follow on their own (decision 237). One entry per
+    connection, in the order they were added; no connection is an empty
+    list."""
+    outcomes = service.sync_connections(
+        session, service.live_connection_ids(session), actor_token_id=token.id
+    )
+    background_tasks.add_task(service.after_sync)
     return [
-        HealthOut(**h, supports_refetch=providers.get(h["provider"]).supports_refetch)
-        for h in service.connection_health(session)
+        ConnectionSyncOut(
+            **(o.result or {}),
+            connection_id=o.connection_id,
+            provider=o.provider or "",
+            ok=o.error is None,
+            error=o.message,
+        )
+        for o in outcomes
     ]
 
 
@@ -501,17 +571,18 @@ def trigger_sync(
     session: DbSession,
     background_tasks: BackgroundTasks,
 ) -> SyncOut:
-    """Fetch now (archive-first, then import). Agents may trigger syncs."""
-    try:
-        result = service.sync_connection(
-            session, connection_id=connection_id, actor_token_id=token.id
-        )
-    except (service.FeedError, EncryptionKeyMissing) as exc:
-        session.commit()  # keep the sync.failed event + status change
-        raise _wrap(exc) from exc
-    session.commit()
-    background_tasks.add_task(networth.consume_watermark)
-    return SyncOut(**result)
+    """Fetch now (archive-first, then import). The answer comes once the
+    import is done; matching bills and transfers against the new rows, then
+    categorization, follow on their own (decision 237). Agents may trigger
+    syncs."""
+    (outcome,) = service.sync_connections(session, [connection_id], actor_token_id=token.id)
+    if isinstance(outcome.error, service.FeedError | EncryptionKeyMissing):
+        raise _wrap(outcome.error) from outcome.error
+    if outcome.error is not None:
+        raise outcome.error
+    assert outcome.result is not None
+    background_tasks.add_task(service.after_sync)
+    return SyncOut(**outcome.result)
 
 
 @router.post("/{connection_id}/backfill")

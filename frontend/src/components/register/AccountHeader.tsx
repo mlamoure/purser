@@ -1,6 +1,9 @@
 /* The register's header (#124, restyled in #824): a breadcrumb, the name, one
- * line saying what the account is (its type, whether a bank feed fills it and
- * when it last synced, its minimum balance), the balance with how it is
+ * line saying what the account is (its type, where its transactions come
+ * from, "Transactions: <provider>" with when it last synced or "Manual
+ * account", a brokerage account's holdings source, its minimum balance;
+ * #1186, decision 229) with "Sync now" beside it and the sync's result line
+ * under it (#1203), the balance with how it is
  * computed, and "Account options": rename, the minimum balance, a card's
  * statement closing day, a brokerage account's holdings source and its
  * switches, the bank feed's sign setting, hide or unhide, close or reopen.
@@ -14,6 +17,7 @@ import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
 import { FLOOR_TYPES, invalidateBalanceChart } from "../../lib/accountChart";
+import { providerName } from "../../lib/feedProviders";
 import { accountTypeLabel } from "../../lib/labels";
 import { formatMoney, moneyEditText, moneySign, negateMoney } from "../../lib/money";
 import { categoriesQuery, namesFrom } from "../../lib/names";
@@ -24,6 +28,7 @@ import { cn } from "../../lib/utils";
 import { AccountIcon, assetKindLabel } from "../AccountIcon";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
 import { QueryState } from "../QueryState";
+import { SyncNowButton, SyncResult, connectionScope, connectionsQuery, isLive, useSyncNow } from "../SyncNow";
 import { Badge, Button, Card, ErrorText, Input } from "../ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -42,23 +47,13 @@ function accountKind(account: AccountOut): string {
   return ["checking", "savings", "cash", "brokerage"].includes(account.type) ? `${label} account` : label;
 }
 
-/** When the account's bank feed last fetched: "synced 2 hours ago". Read
- * only for an account a connection fills. */
-function useFeedLine(account: AccountOut | undefined): string | null {
+/** The connection that fills the account, once GET /connections answers;
+ * null for a manual account. Read only for an account a connection fills. */
+function useFeedConnection(account: AccountOut | undefined) {
   const connectionId = account?.connection_id ?? null;
-  const connections = useQuery({
-    queryKey: ["connections", "register"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/connections");
-      if (error) throw new Error(errorDetail(error));
-      return data ?? [];
-    },
-    enabled: !!connectionId,
-  });
+  const connections = useQuery({ ...connectionsQuery, enabled: !!connectionId });
   if (!connectionId) return null;
-  const fetched = connections.data?.find((c) => c.id === connectionId)?.last_fetch_at;
-  const ago = relativeTime(fetched);
-  return ago ? `from your bank feed, synced ${ago}` : "from your bank feed";
+  return connections.data?.find((c) => c.id === connectionId) ?? null;
 }
 
 export function AccountHeader({ account }: { account: AccountOut | undefined }) {
@@ -69,7 +64,14 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
   // The panels' switches say what they do as help text under them (#1114).
   const helpId = useId();
   const [error, setError] = useState<string | null>(null);
-  const feedLine = useFeedLine(account);
+  const connection = useFeedConnection(account);
+  // When the feed last fetched: "synced 2 hours ago", or nothing when it never has.
+  const ago = relativeTime(connection?.last_fetch_at);
+  const synced = ago ? `synced ${ago}` : null;
+  // Sync now (#1203): the account's connection, while the account is open
+  // and the connection not removed. It syncs every account the connection
+  // fills, which its hint says.
+  const sync = useSyncNow(connection);
   // `?feed_settings=1` (a sign change's link, #638) opens the account's feed
   // settings and marks them.
   const [params] = useSearchParams();
@@ -149,8 +151,16 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
     setEditor(next);
   };
 
+  const brokerage = account.type === "brokerage";
+  // The provider that fills the account, by name; null for a manual account.
+  const provider = account.feed_provider ? providerName(account.feed_provider) : null;
   const facts = [accountKind(account)];
-  if (feedLine) facts.push(feedLine);
+  // Where the transactions come from (#1186): the feed's provider, or nobody.
+  facts.push(provider ? `Transactions: ${provider}${synced ? `, ${synced}` : ""}` : "Manual account");
+  // A brokerage account's holdings have their own source: the same feed, or
+  // entered in Purser.
+  if (brokerage && account.holdings_source === "manual") facts.push("Holdings: entered in Purser");
+  else if (brokerage && provider) facts.push(`Holdings: ${provider}`);
   if (FLOOR_TYPES.has(account.type))
     facts.push(
       account.min_balance != null
@@ -160,8 +170,11 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
   if (account.type === "credit_card" && account.statement_close_day != null)
     facts.push(`statement closes on day ${account.statement_close_day}`);
 
-  const brokerage = account.type === "brokerage";
+  // The holdings switch names the feed: the account's provider, SimpleFIN
+  // when it has none yet.
+  const feedName = provider ?? providerName("simplefin");
   const holdingsOptions = brokerage && !closed && (isAdmin || account.holdings_source === "feed");
+  const syncable = !!connection && isLive(connection) && !closed;
 
   return (
     <header ref={panels} className="space-y-2.5">
@@ -173,7 +186,7 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
         <span aria-current="page">{account.name}</span>
       </nav>
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-        <div className="min-w-0 space-y-1">
+        <div className="min-w-0 flex-1 basis-72 space-y-1">
           <h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
             <span className="text-muted-foreground">
               <AccountIcon type={account.type} kind={account.asset?.kind} className="h-5 w-5" />
@@ -182,7 +195,11 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
             {hidden && <Badge>hidden</Badge>}
             {closed && <Badge variant="amber">closed</Badge>}
           </h1>
-          <p className="text-[13px] text-muted-foreground">{facts.join(" · ")}</p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <p className="text-[13px] text-muted-foreground">{facts.join(" · ")}</p>
+            {syncable && <SyncNowButton sync={sync} connections={[connection]} hint={connectionScope(connection)} />}
+          </div>
+          {syncable && <SyncResult sync={sync} accountId={account.id} />}
         </div>
         <div className="flex items-end gap-5">
           <div className="text-right">
@@ -269,12 +286,12 @@ export function AccountHeader({ account }: { account: AccountOut | undefined }) 
                   const next = e.target.value as "feed" | "manual";
                   const message =
                     next === "manual"
-                      ? "Enter this account's holdings in Purser? Its SimpleFIN snapshots stay as history, and SimpleFIN no longer records holdings for it; its cash still syncs. Market data prices the holdings you enter."
-                      : "Take this account's holdings from SimpleFIN again? The holdings entered in Purser stay in effect until the first sync after this switch, which replaces them from its date: a position SimpleFIN does not report ends there. The positions stay, read-only.";
+                      ? `Enter this account's holdings in Purser? Its ${feedName} snapshots stay as history, and ${feedName} no longer records holdings for it; its cash still syncs. Market data prices the holdings you enter.`
+                      : `Take this account's holdings from ${feedName} again? The holdings entered in Purser stay in effect until the first sync after this switch, which replaces them from its date: a position ${feedName} does not report ends there. The positions stay, read-only.`;
                   if (window.confirm(message)) patch.mutate({ holdings_source: next });
                 }}
               >
-                <option value="feed">from SimpleFIN</option>
+                <option value="feed">from {feedName}</option>
                 <option value="manual">entered in Purser</option>
               </select>
             </label>

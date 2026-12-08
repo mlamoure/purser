@@ -1004,6 +1004,7 @@ class TestWindowDaysSurfaces:
             "type": "transfer_link",
             "window_days": 5,
             "links": 0,
+            "split_entries": 0,
             "sample": [],
         }
 
@@ -1139,8 +1140,13 @@ def _card_payload(
 @pytest.fixture
 def card_feed(clean_db: None, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A checking account and a card, both mapped to one feed, and an active
-    rule ``autopay -> [liabilities.card]``."""
+    rule ``autopay -> [liabilities.card]``. The matching and categorization
+    passes that follow every sync (decision 237) are held back: these tests
+    look at the row as the import left it, then run the pass themselves."""
+    from purser.feed import service
     from tests.test_transfer_pair_suggestions import _categorize_rule
+
+    monkeypatch.setattr(service, "after_sync", lambda: None)
     from tests.test_transfers import SETUP_TOKEN, Harness
 
     harness = Harness(client, monkeypatch)

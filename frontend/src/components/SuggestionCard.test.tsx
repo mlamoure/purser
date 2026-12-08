@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import {
   accountOut,
+  linkPreview,
   matchSuggestion,
   ruleOut,
   splitBackingSuggestion,
@@ -17,6 +18,7 @@ import { confirmableInBulk, matchDifference, SuggestionCard, type SuggestionOut 
 
 const DECIDE = "POST /suggestions/{suggestion_id}/decide";
 const SET_STATE = "POST /rules/{rule_id}/state";
+const PREVIEW = "POST /matching/link-preview";
 
 /** The accounts the cards' drafts name by path: each card reads them by name
  * (#552, the #541 helpers over GET /accounts). */
@@ -28,132 +30,6 @@ const ACCOUNTS = [
   accountOut({ id: "a-5", name: "Example 401(k)", path: "assets.retirement", type: "brokerage" }),
 ];
 beforeEach(() => mockApi({ "GET /accounts": ok(ACCOUNTS) }));
-
-/** What a transfer_link accept returns: the suggestion, now accepted, and
- * the DRAFT rule it created with the count its activation will ask for. */
-const accepted = (projected: number, rule = ruleOut()) =>
-  ok({
-    suggestion: transferLinkSuggestion({
-      status: "accepted",
-      result_entity_type: "rule",
-      result_entity_id: rule.id,
-    }),
-    schedule: null,
-    rule,
-    projected_links: projected,
-  });
-
-describe("SuggestionCard — transfer_link (#271)", () => {
-  it("shows the pair, the payee scope and the window the draft rule would declare", async () => {
-    renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-    expect(screen.getByText(/^Link transfers between Checking and Rainy Day Savings/)).toBeInTheDocument();
-    // The detail line names the accounts too, never by path (#552).
-    expect(await screen.findByText(/Checking and Rainy Day Savings · payee/)).toBeInTheDocument();
-    expect(screen.queryByText(/assets\./)).not.toBeInTheDocument();
-    expect(screen.getByText("your confirm")).toBeInTheDocument();
-    expect(screen.getByText(/or an alias · legs within the transfer window · any amount/)).toBeInTheDocument();
-    expect(screen.getByText(/1 confirmed pair\(s\) on May 4, 2026/)).toBeInTheDocument();
-    expect(screen.queryByText(/% sure/)).not.toBeInTheDocument();
-  });
-
-  it("accepts into a draft rule and activates it only on an explicit confirm of the count", async () => {
-    mockApi({ [DECIDE]: accepted(2), [SET_STATE]: ok(ruleOut({ state: "active" })) });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-
-    await user.click(screen.getByRole("button", { name: "Create draft rule" }));
-    const activate = await screen.findByRole("button", { name: "Activate (links 2)" });
-    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
-      params: { path: { suggestion_id: "s-1" } },
-      body: { decision: "accept", reject_scope: "exact" },
-    });
-    // Accepting created a draft and nothing more.
-    expect(screen.getByText(/Rule created as a/)).toBeInTheDocument();
-    expect(apiMock.POST).toHaveBeenCalledTimes(1);
-    // Rules is a tab of Settings, Categories (#694).
-    expect(screen.getByRole("link", { name: "review on the Rules page" })).toHaveAttribute(
-      "href",
-      "/settings/categories/rules",
-    );
-
-    await user.click(activate);
-    expect(apiMock.POST).toHaveBeenLastCalledWith("/rules/{rule_id}/state", {
-      params: { path: { rule_id: "r-1" } },
-      body: { state: "active", confirm_links: 2 },
-    });
-  });
-
-  it("re-asks with the server's count when history moved before activation", async () => {
-    let attempts = 0;
-    mockApi({
-      [DECIDE]: accepted(1),
-      [SET_STATE]: () =>
-        ++attempts === 1
-          ? fail(
-              422,
-              "activating this transfer_link rule would link 3 historical pair(s) with legs " +
-                "up to 3 days apart; re-send with confirm_links=3 to proceed",
-            )
-          : ok(ruleOut({ state: "active" })),
-    });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-
-    await user.click(screen.getByRole("button", { name: "Create draft rule" }));
-    await user.click(await screen.findByRole("button", { name: "Activate (links 1)" }));
-    expect(await screen.findByText(/would link 3 historical pair/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Activate (links 3)" }));
-    expect(apiMock.POST).toHaveBeenLastCalledWith("/rules/{rule_id}/state", {
-      params: { path: { rule_id: "r-1" } },
-      body: { state: "active", confirm_links: 3 },
-    });
-  });
-
-  it("leaves the rule as a draft when asked", async () => {
-    mockApi({ [DECIDE]: accepted(4) });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Create draft rule" }));
-    await user.click(await screen.findByRole("button", { name: "Leave as draft" }));
-    expect(apiMock.POST).toHaveBeenCalledTimes(1); // the decide; no activation
-  });
-
-  it("edits only the narrowing fields before accepting", async () => {
-    mockApi({ [DECIDE]: accepted(0, ruleOut({ window_days: 5 })) });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-
-    await user.click(screen.getByRole("button", { name: "Edit & accept" }));
-    expect(screen.queryByDisplayValue("ZEPHYR BKG SVC SENT")).not.toBeInTheDocument();
-    await user.type(screen.getByPlaceholderText("standard"), "5");
-    await user.type(screen.getByPlaceholderText("any amount"), "250.00");
-    await user.click(screen.getByRole("button", { name: "Create with edits" }));
-
-    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
-      params: { path: { suggestion_id: "s-1" } },
-      body: {
-        decision: "edit_then_accept",
-        edits: { window_days: 5, amount_exact: "250.00" },
-        reject_scope: "exact",
-      },
-    });
-    expect(await screen.findByRole("button", { name: "Activate (links 0)" })).toBeInTheDocument();
-  });
-
-  it("rejects for the whole account pair", async () => {
-    mockApi({
-      [DECIDE]: ok({
-        suggestion: transferLinkSuggestion({ status: "rejected", reject_scope: "counterparty" }),
-        schedule: null,
-        rule: null,
-        projected_links: null,
-      }),
-    });
-    const { user } = renderWithProviders(<SuggestionCard suggestion={transferLinkSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Reject" }));
-    await user.click(screen.getByRole("button", { name: "Never for this pair" }));
-    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
-      params: { path: { suggestion_id: "s-1" } },
-      body: { decision: "reject", reject_scope: "counterparty" },
-    });
-  });
-});
 
 describe("SuggestionCard — schedule", () => {
   it("accepts a schedule suggestion straight into a schedule, with no activation step", async () => {
@@ -185,7 +61,6 @@ describe("SuggestionCard — schedule", () => {
         suggestion: { ...schedule, status: "accepted" },
         schedule: null,
         rule: null,
-        projected_links: null,
       }),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={schedule} />);
@@ -231,7 +106,7 @@ describe("SuggestionCard — schedule", () => {
         accountOut({ id: "c-1", name: "Fitness", path: "expenses.fitness", type: "category_expense", is_virtual: true }),
         accountOut({ id: "c-2", name: "Health", path: "expenses.health", type: "category_expense", is_virtual: true }),
       ]),
-      [DECIDE]: ok({ suggestion: { ...gym, status: "accepted" }, schedule: null, rule: null, projected_links: null }),
+      [DECIDE]: ok({ suggestion: { ...gym, status: "accepted" }, schedule: null, rule: null }),
     });
 
   it("names the account and picks the category by name, sending its path (#552)", async () => {
@@ -317,7 +192,6 @@ describe("SuggestionCard — schedule", () => {
         suggestion: { ...schedule, status: "accepted" },
         schedule: null,
         rule: null,
-        projected_links: null,
       }),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={schedule} />);
@@ -343,6 +217,86 @@ describe("SuggestionCard — schedule", () => {
   });
 });
 
+describe("SuggestionCard — a detected schedule's figures (#1189)", () => {
+  const membership = (summary: Record<string, unknown>) =>
+    transferLinkSuggestion({
+      id: "s-membership",
+      kind: "schedule",
+      source: "detected",
+      confidence: "0.640",
+      headline: "Example Gym: yearly -126.00 on Checking with Example Gym",
+      draft: {
+        version: 1,
+        name: "Example Gym",
+        account: "assets.checking",
+        rrule: "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=15",
+        dtstart: "2026-03-15",
+        amount_type: "fixed",
+        amount: "-126.00",
+        payee: "Example Gym",
+        category: null,
+      },
+      evidence_summary: {
+        count: 2,
+        first: "2025-03-15",
+        last: "2026-03-15",
+        amount_range: { low: "-126.00", high: "-120.00" },
+        cadence: "yearly",
+        latest_amount: "-126.00",
+        price_changed: false,
+        ...summary,
+      },
+    });
+
+  it("drafts the latest charge and says what it was before", async () => {
+    renderWithProviders(
+      <SuggestionCard suggestion={membership({ earlier_amount_range: { low: "-120.00", high: "-120.00" } })} />,
+    );
+    const note = await screen.findByText(/scheduled transaction on Checking;/);
+    expect(shownText(note)).toMatch(/Amount: [-\u2212]\$126\.00, was [-\u2212]\$120\.00\./);
+  });
+
+  it("names the range when the earlier charges differed among themselves", async () => {
+    renderWithProviders(
+      <SuggestionCard suggestion={membership({ count: 3, earlier_amount_range: { low: "-121.00", high: "-120.00" } })} />,
+    );
+    const note = await screen.findByText(/scheduled transaction on Checking;/);
+    expect(shownText(note)).toMatch(
+      /Amount: [-\u2212]\$126\.00, earlier [-\u2212]\$121\.00 to [-\u2212]\$120\.00\./,
+    );
+  });
+
+  it("says nothing more when every earlier charge was the same", async () => {
+    renderWithProviders(
+      <SuggestionCard suggestion={membership({ earlier_amount_range: { low: "-126.00", high: "-126.00" } })} />,
+    );
+    const note = await screen.findByText(/scheduled transaction on Checking;/);
+    expect(note.textContent).not.toMatch(/was|earlier/);
+  });
+
+  it("counts every occurrence and says the table lists only the latest", async () => {
+    const months = Array.from({ length: 12 }, (_, i) => ({
+      date: `2026-${String(i + 1).padStart(2, "0")}-20`,
+      amount: "-49.49",
+      transaction_id: `t-${i}`,
+    }));
+    const phone = membership({
+      count: 13,
+      first: "2025-12-20",
+      last: "2026-12-20",
+      amount_range: { low: "-49.49", high: "-49.49" },
+      earlier_amount_range: { low: "-49.49", high: "-49.49" },
+    });
+    mockApi({
+      "GET /suggestions/{suggestion_id}": ok({ ...phone, evidence: { occurrences: months, count: 13 } }),
+    });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={phone} />);
+    expect(screen.getByText(/13 occurrences from Dec 20, 2025 to Dec 20, 2026/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "evidence" }));
+    expect(await screen.findByText("The latest 12 of 13 occurrences")).toBeInTheDocument();
+  });
+});
+
 describe("SuggestionCard — match (#246, #705)", () => {
   const UNDO = "POST /suggestions/{suggestion_id}/undo";
   const decided = (status: string, offer: unknown = null) =>
@@ -350,7 +304,6 @@ describe("SuggestionCard — match (#246, #705)", () => {
       suggestion: matchSuggestion({ status }),
       schedule: null,
       rule: null,
-      projected_links: null,
       match: null,
       amount_match_offer: offer,
     });
@@ -561,7 +514,6 @@ describe("SuggestionCard — sign change (#638)", () => {
         suggestion: signChange({ status: "accepted" }),
         schedule: null,
         rule: null,
-        projected_links: null,
         match: null,
       }),
     });
@@ -639,7 +591,6 @@ describe("SuggestionCard — transfer pair (#386)", () => {
       suggestion: transferPairSuggestion({ status }),
       schedule: null,
       rule: null,
-      projected_links: null,
       match: null,
       transfer,
     });
@@ -662,18 +613,34 @@ describe("SuggestionCard — transfer pair (#386)", () => {
     expect(screen.queryByRole("button", { name: /Edit/ })).not.toBeInTheDocument();
   });
 
-  it("accepts by linking the pair as one transfer", async () => {
+  it("links the pair as one transfer, with the rule the link offers (decision 241)", async () => {
     mockApi({
-      [DECIDE]: decided("accepted", { merged_transaction_id: "t-merged", suggestion_id: "s-1" }),
+      [PREVIEW]: ok(linkPreview({ repeats: true, reason: { linked_before: 2, would_link: 0 } })),
+      [DECIDE]: decided("accepted", { merged_transaction_id: "t-merged", rule_id: "r-new", repeats: false }),
     });
     const onDecided = vi.fn();
     const { user } = renderWithProviders(
       <SuggestionCard suggestion={transferPairSuggestion()} onDecided={onDecided} />,
     );
+    // No preview before the person asks to link.
+    expect(apiMock.POST).not.toHaveBeenCalledWith("/matching/link-preview", expect.anything());
+    await user.click(screen.getByRole("button", { name: "Link as transfer…" }));
+    const box = await screen.findByRole("checkbox", { name: /Link these automatically from now on/ });
+    expect(box).toBeChecked();
+    expect(screen.getByText("You've linked this 3 times.")).toBeInTheDocument();
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/link-preview", {
+      body: { transaction_ids: ["t-out", "t-in"], counts: false },
+    });
     await user.click(screen.getByRole("button", { name: "Link as transfer" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-4" } },
-      body: { decision: "accept", reject_scope: "exact" },
+      body: {
+        decision: "accept",
+        reject_scope: "exact",
+        create_rule: true,
+        link_earlier: false,
+        confirm_links: null,
+      },
     });
     await waitFor(() => expect(onDecided).toHaveBeenCalledTimes(1));
   });
@@ -895,16 +862,31 @@ describe("SuggestionCard — split_backing (#627)", () => {
   });
 
   it("matches the row to the split entry on accept, and remembers Not this one exactly", async () => {
-    mockApi({ [DECIDE]: ok({ suggestion: splitBackingSuggestion({ status: "accepted" }) }) });
+    mockApi({
+      [PREVIEW]: ok(linkPreview()),
+      [DECIDE]: ok({ suggestion: splitBackingSuggestion({ status: "accepted" }) }),
+    });
     const onDecided = vi.fn();
     const { user } = renderWithProviders(
       <SuggestionCard suggestion={splitBackingSuggestion()} onDecided={onDecided} />,
     );
+    await user.click(screen.getByRole("button", { name: "Match to the split entry…" }));
+    const box = await screen.findByRole("checkbox", { name: /Link these automatically from now on/ });
+    expect(box).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: "Match to the split entry" }));
     await waitFor(() => expect(onDecided).toHaveBeenCalled());
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/link-preview", {
+      body: { transaction_ids: ["tx-split", "row-1"], counts: false },
+    });
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-sb" } },
-      body: { decision: "accept", reject_scope: "exact" },
+      body: {
+        decision: "accept",
+        reject_scope: "exact",
+        create_rule: false,
+        link_earlier: false,
+        confirm_links: null,
+      },
     });
     await user.click(screen.getByRole("button", { name: "Not this one" }));
     expect(apiMock.POST).toHaveBeenLastCalledWith("/suggestions/{suggestion_id}/decide", {
@@ -930,5 +912,29 @@ describe("SuggestionCard — split_backing (#627)", () => {
       "href",
       "/selection?id=tx-split&id=row-a&id=row-b",
     );
+  });
+});
+
+describe("SuggestionCard — trade_rule (#591)", () => {
+  it("says how many rows the rule would mark now (decision 234)", () => {
+    const card = transferLinkSuggestion({
+      id: "s-trade",
+      kind: "trade_rule",
+      source: "mark",
+      headline: "Mark buy (money out) rows like the one you marked on Example Brokerage",
+      draft: {
+        version: 1,
+        account: "assets.broker",
+        account_id: "a-4",
+        match_field: "payee_or_description",
+        match_mode: "prefix",
+        match_text: "Example Buy",
+        direction: "debit",
+      },
+      evidence_summary: { count: 2, first: "2026-05-04", last: "2026-06-04", projected_matches: 3 },
+    });
+    renderWithProviders(<SuggestionCard suggestion={card} />);
+    expect(screen.getByText("Would mark 3 rows now")).toBeInTheDocument();
+    expect(screen.getByText(/2 marked row\(s\)/)).toBeInTheDocument();
   });
 });

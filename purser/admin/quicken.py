@@ -24,6 +24,7 @@ from sqlalchemy.exc import DataError
 
 from purser import networth, quicken_import, quicken_investments
 from purser.core import quicken_mac
+from purser.decimals import json_default
 from purser.ledger import LedgerError
 
 
@@ -332,7 +333,7 @@ def run_import(
             encoding="utf-8",
         )
     if as_json:
-        typer.echo(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+        typer.echo(json.dumps(result, indent=2, ensure_ascii=False, default=json_default))
         return
     if not apply:
         _print_file(result["file"])

@@ -6,6 +6,7 @@ import { api, errorDetail } from "../../lib/api";
 import { addDays, formatDate } from "../../lib/dates";
 import { compareMoney, formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery, useAccountNames } from "../../lib/names";
+import { expectedRowView } from "../../lib/registerViews";
 import { acrossAccountsRow } from "../../lib/transfers";
 import { cn } from "../../lib/utils";
 import { Card, ErrorText } from "../../components/ui";
@@ -143,7 +144,9 @@ export function ComingUpCard() {
                 <span className="min-w-0 flex-1 truncate">
                   {accountId ? (
                     <Link
-                      to={`/accounts/${accountId}?status=expected&transaction=${t.id}`}
+                      // A hand entry dated today waits for the bank (Unmatched);
+                      // every other expected row is a plan (Upcoming, #1186).
+                      to={`/accounts/${accountId}?status=${expectedRowView(t, today ?? t.date)}&transaction=${t.id}`}
                       className="hover:underline"
                     >
                       {text}

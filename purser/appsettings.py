@@ -88,6 +88,8 @@ OVERLAY_KEYS = (
     "attention_uncategorized_days",
     "price_provider",
     "price_fallback_provider",
+    # The crypto price provider (#1211, decision 239): none | coinbase.
+    "price_crypto_provider",
     "price_stale_days",
     "feed_stale_days",
     # The household time zone (#471, decision 105): the ledger day follows it.
@@ -114,6 +116,12 @@ AUTO_MATCH_KEY = "auto_match"
 # up to 7 days, a pair is only recommended. Standalone like auto_match: no
 # PURSER_* default.
 TRANSFER_WINDOW_KEY = "transfer_window_days"
+# The household's entry match window (#1186, decision 222): how many days a
+# bank row's date may be from a one-off entry's (an expected row no schedule
+# made) and still settle it by exact amount, 0 to 14; absent = 5. The late
+# rule's grace for a hand entry follows it. Standalone like the transfer
+# window: no PURSER_* default.
+ENTRY_MATCH_KEY = "entry_match_days"
 # Retired keys (#1042): no longer read. Migration 0089 removed their rows;
 # PUT /config refuses them by name.
 RETIRED_KEYS = frozenset({"split_backing_auto_attach"})
@@ -127,6 +135,7 @@ ALL_KEYS = (
     ASK_BEFORE_KEY,
     AUTO_MATCH_KEY,
     TRANSFER_WINDOW_KEY,
+    ENTRY_MATCH_KEY,
     UNCATEGORIZED_OTHER_HIDDEN_KEY,
     PRICE_API_KEY,
     PRICE_FALLBACK_API_KEY,
@@ -301,6 +310,20 @@ def transfer_window_days() -> int:
     ):
         return raw
     return core_matching.TRANSFER_WINDOW_DEFAULT_DAYS
+
+
+def entry_match_days() -> int:
+    """The household's entry match window in days (decision 222): the stored
+    choice, or the default 5. A value the API could not have stored reads as
+    the default rather than failing every pass."""
+    raw = overrides().get(ENTRY_MATCH_KEY)
+    if (
+        isinstance(raw, int)
+        and not isinstance(raw, bool)
+        and 0 <= raw <= core_matching.ENTRY_MATCH_MAX_DAYS
+    ):
+        return raw
+    return core_matching.ENTRY_MATCH_DEFAULT_DAYS
 
 
 def _masked(key: str, value: Any) -> Any:

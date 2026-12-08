@@ -23,6 +23,7 @@ import { formatMoney, moneyEditText, negateMoney } from "../lib/money";
 import { usePathNames } from "../lib/names";
 import CategorySelect from "./CategorySelect";
 import { Link } from "react-router-dom";
+import { EditFailure, EditReview, previewEdit, type EditReceipt } from "./register/EditPosted";
 import { Hint } from "./Tooltip";
 import { Button, ErrorText, Input } from "./ui";
 
@@ -273,6 +274,8 @@ export default function SplitEditor({
   currency,
   isSplit,
   initialLines,
+  reviewHistoricalEdit = false,
+  onEditApplied,
   onSave,
   onClose,
   onDone,
@@ -286,6 +289,8 @@ export default function SplitEditor({
   currency?: string | null;
   isSplit: boolean;
   initialLines?: EditorLine[];
+  reviewHistoricalEdit?: boolean;
+  onEditApplied?: (receipt: EditReceipt) => void;
   onSave?: (lines: SplitLineIn[]) => Promise<void>;
   onClose: () => void;
   onDone?: () => void;
@@ -351,7 +356,9 @@ export default function SplitEditor({
     return same ? saved : null;
   };
 
-  const rowAmount = isSplit ? (detail.data?.amount ?? null) : (amount ?? null);
+  const [editedAmount, setEditedAmount] = useState<string | null>(null);
+  const originalAmount = isSplit ? (detail.data?.amount ?? null) : (amount ?? null);
+  const rowAmount = editedAmount ?? originalAmount;
   const ownAccount = isSplit ? (loaded?.account_path ?? accountPath ?? "") : (accountPath ?? "");
   const total = toUnits(rowAmount ?? "");
   const parsed = lines.map((l) => toUnits(l.amount));
@@ -396,6 +403,27 @@ export default function SplitEditor({
     onDone?.();
     onClose();
   };
+  const review = useMutation({
+    mutationFn: async () => {
+      // An existing shared merge may cover other paychecks. Omit its bank
+      // IDs when the user left them selected so the server can preserve it
+      // or explain why the edited amount requires releasing it.
+      const editedLines = body().map((entry, i) => {
+        const saved = loaded?.lines[i];
+        if (saved?.merge_id && entry.category === saved.target &&
+            [...(saved.backing_ids ?? [])].sort().join() === [...(entry.backing_ids ?? [])].sort().join()) {
+          const { backing_ids: _unchanged, ...line } = entry;
+          return line;
+        }
+        return entry;
+      });
+      const edit = {
+        account: ownAccount, lines: editedLines,
+        ...(editedAmount !== null && { amount: editedAmount }),
+      };
+      return { body: edit, preview: await previewEdit(txId, edit) };
+    },
+  });
   const save = useMutation({
     mutationFn: async () => {
       if (onSave) return onSave(body());
@@ -419,6 +447,7 @@ export default function SplitEditor({
     onError: (e: Error) => setError(e.message),
   });
 
+  if (review.data) return <EditReview txId={txId} {...review.data} onBack={review.reset} onReload={finish} onDone={(receipt) => { onEditApplied?.(receipt); finish(); }} />;
   if (isSplit && detail.isPending) return <p role="status">Loading the split…</p>;
   if (isSplit && detail.error) return <ErrorText>{detail.error.message}</ErrorText>;
 
@@ -436,6 +465,11 @@ export default function SplitEditor({
           to that account.
         </span>
       </div>
+      {reviewHistoricalEdit && <label className="mt-2 flex items-center gap-2">
+        Transaction amount
+        <Input className="w-32" inputMode="decimal" value={editedAmount ?? moneyEditText(originalAmount ?? "")}
+          onChange={(e) => setEditedAmount(e.target.value)} />
+      </label>}
       <ul className="mt-2 space-y-2">
         {lines.map((l, i) => (
           <li key={l.key} className="flex flex-col gap-1">
@@ -444,6 +478,7 @@ export default function SplitEditor({
                 <CategorySelect
                   value={l.category}
                   currentAccountPath={ownAccount}
+                  includeClosed={reviewHistoricalEdit}
                   onChange={(category) => update(l.key, { category, backing: [] })}
                   aria-label={`Line ${i + 1} category or account`}
                 />
@@ -517,11 +552,11 @@ export default function SplitEditor({
       <div className="mt-3 flex flex-wrap gap-2">
         <Button
           size="sm"
-          disabled={!canSave || save.isPending}
+          disabled={!canSave || save.isPending || review.isPending}
           disabledReason={canSave ? null : "The lines must add up to the row's amount (two or more)"}
-          onClick={() => save.mutate()}
+          onClick={() => reviewHistoricalEdit ? review.mutate() : save.mutate()}
         >
-          Save split
+          {reviewHistoricalEdit ? "Review split edit" : "Save split"}
         </Button>
         <Button size="sm" variant="ghost" onClick={onClose}>
           Cancel
@@ -570,6 +605,7 @@ export default function SplitEditor({
           </div>
         </div>
       )}
+      {review.error && <EditFailure error={review.error} onReload={finish} />}
       {error && <ErrorText>{error}</ErrorText>}
     </section>
   );

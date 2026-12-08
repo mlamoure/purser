@@ -60,7 +60,10 @@ Every transaction moves through `expected -> pending -> posted -> void`:
   Estimates, consumed by the matcher and forecaster.
 - **pending** — rows the bank feed reports as not yet cleared, and rows an
   agent or an API client creates without a status (`pending` is the default
-  of `POST /transactions` and `create_transaction`). Freely editable.
+  of `POST /transactions` and `create_transaction`). Freely editable. A
+  pending row entered by hand is posted (**Post**) or voided (**Void…**)
+  from its **More actions** menu in the register, whoever entered it; a
+  bank's pending row posts when the bank posts it.
 - **posted** — **immutable**. Any change, including recategorization,
   executes as an atomic reversal + replacement pair linked via
   `reverses_id`. The flat view collapses the chain; the ledger keeps the

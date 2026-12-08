@@ -15,12 +15,17 @@ from purser import audit, balances, ledger, splits
 from purser import history as history_service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
+from purser.api.posting_accounts import PostingAccountsQuery
 from purser.core import ledger as core
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
+from purser.logging import get_logger
 from purser.models import Posting, Transaction
 
 # Why a row needs review (decision 141); review.REASONS.
 ReviewReason = Literal["uncategorized", "reconciliation_adjustment"]
+
+log = get_logger(__name__)
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
 
@@ -29,7 +34,7 @@ class PostingOut(BaseModel):
     id: uuid.UUID
     account_id: uuid.UUID
     account_path: str | None = None
-    amount: Decimal
+    amount: PlainDecimal
     currency: str
     memo: str | None
 
@@ -62,7 +67,7 @@ class VoidOut(BaseModel):
         default=None, description="reason duplicate: the live row this one repeated"
     )
     note: str | None = None
-    amount: Decimal | None = Field(
+    amount: PlainDecimal | None = Field(
         default=None, description="what the void took out: the original row's amount"
     )
     prior_status: Literal["pending", "posted"]
@@ -91,7 +96,7 @@ class MergeCoverOut(BaseModel):
     date: date_type | None
     payee: str | None = None
     line: int
-    amount: Decimal = Field(description="the leg the line books on the record's account")
+    amount: PlainDecimal = Field(description="the leg the line books on the record's account")
     memo: str | None = None
 
 
@@ -110,7 +115,7 @@ class SplitBriefLine(BaseModel):
     the row by its main line and list the others on hover."""
 
     target: str = Field(description="category path, or [account path] for an account line")
-    amount: Decimal = Field(
+    amount: PlainDecimal = Field(
         description="the line's share of the row's amount, in the row's own sign: a line "
         "running the row's way (a paycheck's gross pay) has the bank amount's sign"
     )
@@ -126,7 +131,7 @@ class TransactionOut(BaseModel):
     """Flat view: the real-account delta plus category path.
 
     With a perspective account (the register view: `GET /transactions?account=X`)
-    the amount is that account's signed leg; without one, transfers present
+    the amount is that account's signed net movement; without one, transfers present
     their outgoing side with a positive amount (the historical shape).
 
     A row is a transfer only when its postings are a shape Purser creates
@@ -138,7 +143,7 @@ class TransactionOut(BaseModel):
     `split_lines` set to its line count (category and `[Account]` lines) and
     `split_account_path` set to the account it splits — the real leg that
     keeps the bank's amount. It is never a transfer. Seen from another
-    account one of its lines books to, the row shows that line's leg. The
+    account its lines book to, the row shows their signed net movement. The
     detail's `split` lists the lines; `PUT /transactions/{id}/split` edits
     them and `DELETE /transactions/{id}/split` removes the split.
     """
@@ -149,18 +154,22 @@ class TransactionOut(BaseModel):
     description: str | None
     status: str
     origin: str
-    amount: Decimal | None  # real-account delta; None for multi-leg exotics
+    amount: PlainDecimal | None = Field(
+        description="With an explicit real account, the signed sum of the row's postings "
+        "to that account. Zero means the postings net to zero. Null means no flat amount "
+        "is available."
+    )
     # Stored running balance AFTER this row from the perspective account's
     # register (decision 37); filled only for perspective queries, and only
     # for chain-head pending|posted rows — None otherwise.
-    balance: Decimal | None = None
+    balance: PlainDecimal | None = None
     account_path: str | None
     category_path: str | None
     transfer_account_path: str | None  # transfers: the other real leg
     is_transfer: bool
     # Split loan payment (decision 62): the interest/fee posting booked to
     # category_path (positive = expense). None on every other row.
-    remainder_amount: Decimal | None = None
+    remainder_amount: PlainDecimal | None = None
     split_lines: int = Field(
         default=0,
         description="Lines of a split transaction (category and [Account] lines, decisions "
@@ -204,7 +213,28 @@ class TransactionOut(BaseModel):
         "counts it), before_feed, no_feed or imported. Filled by the "
         "register list; null elsewhere.",
     )
+    unmatched: Literal["hand_entry", "transfer_side", "split_entry"] | None = Field(
+        default=None,
+        description="Why the row is still waiting for the bank's row (decision 225; the rows "
+        "status=unmatched selects): hand_entry, an entry a person or an agent made, dated on "
+        "or before today, that the bank's row has not settled; transfer_side, a pending "
+        "transfer a person or an agent made whose side on a bank-fed account no bank row "
+        "backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for "
+        "that account's own row. With `account` naming a real account, the waiting side or "
+        "line is on that account. Filled by the list (GET /transactions); null elsewhere and "
+        "on every other row.",
+    )
     has_linked_originals: bool = False  # voided bank rows hang off this row (unlink-able)
+    transfer_editable: bool = Field(
+        default=False,
+        description="A transfer a person or an agent made by hand that no bank row backs on "
+        "either side (decision 230): expected, pending or posted, two real legs, no linked "
+        "bank rows and not a bank row converted to a transfer. Its amount, date, payee and "
+        "description are edited from either account and both legs move together: PATCH "
+        "/transactions/{id} while it is expected or pending (`account` names the side an "
+        "amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is "
+        "posted. false on every other row. Filled by the list and the detail.",
+    )
     # 'rule' | 'deterministic' | 'ai' | 'hand_entry' (a settled hand entry gave it,
     # decision 177) | 'person' (a person's choice on the pending row it posted
     # from, #824 round 3) | 'schedule' (a settled schedule occurrence gave it,
@@ -295,6 +325,8 @@ class TransactionOut(BaseModel):
         split_card_id: uuid.UUID | None = None,
         merge: dict[str, Any] | None = None,
         split_entry: str | None = None,
+        unmatched: str | None = None,
+        transfer_editable: bool = False,
     ) -> "TransactionOut":
         """``securities_trade_locked`` None (a caller that did not look):
         a securities trade reads as locked, the safe answer."""
@@ -316,8 +348,8 @@ class TransactionOut(BaseModel):
             # A split is seen through its own leg unless the perspective is
             # one of its [Account] lines (decision 118).
             mine = [own]
-        if len(mine) == 1:
-            amount = mine[0].amount
+        if mine:
+            amount = sum((p.amount for p in mine), Decimal(0))
             account_path = mine[0].account.path
             if is_transfer:
                 other = next(p for p in real if p is not mine[0])
@@ -355,9 +387,11 @@ class TransactionOut(BaseModel):
             split_card_id=split_card_id,
             merge=MergeRecordOut(**merge) if merge is not None else None,
             split_entry=split_entry,
+            unmatched=unmatched,
             # Unlink undoes a transfer; a split's backing rows come back
             # through removing the split.
             has_linked_originals=has_linked_originals and is_transfer,
+            transfer_editable=transfer_editable,
             category_source=category_source,
             needs_review=review_reason is not None,
             review_reason=review_reason,
@@ -383,7 +417,9 @@ class SplitLineOut(BaseModel):
 
     target: str = Field(description="category path, or [account path] for an account line")
     kind: Literal["category", "account"]
-    amount: Decimal = Field(description="the line's share of the row's amount (flat-form sign)")
+    amount: PlainDecimal = Field(
+        description="the line's share of the row's amount (flat-form sign)"
+    )
     memo: str | None = None
     backing_ids: list[uuid.UUID] = Field(
         default_factory=list, description="bank rows backing an account line's leg"
@@ -455,10 +491,12 @@ class TransactionDetail(TransactionOut):
         balance_adjustment: bool = False,
         void: Any = None,
         merge: dict[str, Any] | None = None,
+        transfer_editable: bool = False,
     ) -> "TransactionDetail":
         base = TransactionOut.from_model(
             t,
             has_linked_originals=has_linked_originals,
+            transfer_editable=transfer_editable,
             review_reason=review_reason,
             securities_trade_locked=securities_trade_locked,
             balance_adjustment=balance_adjustment,
@@ -483,12 +521,69 @@ class TransactionDetail(TransactionOut):
         )
 
 
+class SavedTransferCandidateOut(BaseModel):
+    """A row the saved row may be the other side of a transfer with
+    (decision 242): POST /matching/confirm-transfer with `outgoing_id` and
+    `incoming_id` links the two."""
+
+    outgoing_id: uuid.UUID
+    incoming_id: uuid.UUID
+    transaction_id: uuid.UUID = Field(
+        description="the other row (for a transfer still waiting for this side: the transfer)"
+    )
+    account_path: str = Field(description="the other row's account")
+    account_name: str
+    date: date_type = Field(description="the other row's date")
+    days_apart: int
+
+
+class SavedTransactionDetail(TransactionDetail):
+    """A create's or an edit's answer: the row, and its transfer candidates."""
+
+    transfer_candidates: list[SavedTransferCandidateOut] = Field(
+        default_factory=list,
+        description="rows this one may be the other side of a transfer with, nearest first, "
+        "at most 3 (decision 242): the same pairs GET /matching/transfer-candidates lists for "
+        "it. Empty for a transfer, a split, a schedule's occurrence and a row with none",
+    )
+
+
+def _saved(session: Session, tx_id: uuid.UUID) -> SavedTransactionDetail:
+    """``_detail`` plus the row's transfer candidates (decision 242)."""
+    from purser import transfers
+
+    detail = _detail(session, tx_id)
+    try:
+        found = transfers.save_candidates(session, ledger.get_transaction(session, tx_id))
+    except Exception:
+        # The save is committed: a failure reading its hint must not answer
+        # 500 for a row that exists. Logged, and answered without candidates.
+        log.exception("transfer candidates for a saved row failed", transaction_id=str(tx_id))
+        session.rollback()
+        found = []
+    return SavedTransactionDetail(
+        **detail.model_dump(),
+        transfer_candidates=[
+            SavedTransferCandidateOut(
+                outgoing_id=c.outgoing_id,
+                incoming_id=c.incoming_id,
+                transaction_id=c.other.id,
+                account_path=c.account.path,
+                account_name=c.account.name,
+                date=c.other.date,
+                days_apart=c.days_apart,
+            )
+            for c in found
+        ],
+    )
+
+
 class TransactionCreate(BaseModel):
     """The flat form agents and humans submit (DESIGN §3.3)."""
 
     account: str = Field(description="account id or ltree path")
     category: str = Field(description="category id or ltree path, e.g. expenses.dining")
-    amount: Decimal = Field(decimal_places=4, max_digits=20)
+    amount: PlainDecimal = Field(decimal_places=4, max_digits=20)
     date: date_type
     payee: str | None = None
     description: str | None = None
@@ -498,7 +593,7 @@ class TransactionCreate(BaseModel):
 class TransferCreate(BaseModel):
     from_account: str
     to_account: str
-    amount: Decimal = Field(gt=0, decimal_places=4, max_digits=20)
+    amount: PlainDecimal = Field(gt=0, decimal_places=4, max_digits=20)
     date: date_type
     payee: str | None = None
     description: str | None = None
@@ -513,7 +608,7 @@ class TransferCreate(BaseModel):
 
 class TransactionUpdate(BaseModel):
     date: date_type | None = None
-    amount: Decimal | None = Field(default=None, decimal_places=4, max_digits=20)
+    amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
     category: str | None = Field(
         default=None,
         description=(
@@ -580,6 +675,7 @@ def _detail(session: Session, tx_id: uuid.UUID) -> TransactionDetail:
         balance_adjustment=tx.id in adjusted,
         void=voids.describe(session, [tx.id]).get(tx.id),
         merge=_merge_fields(session, [tx], None)[0].get(tx.id),
+        transfer_editable=tx.id in transfers.hand_made_unbacked(session, [tx]),
     )
 
 
@@ -664,7 +760,7 @@ def _split_briefs(
         else set()
     )
     # (target, amount) -> unbacked flags of the detail's lines, for those splits.
-    legacy: dict[uuid.UUID, list[tuple[str, Decimal, bool]]] = {
+    legacy: dict[uuid.UUID, list[tuple[str, PlainDecimal, bool]]] = {
         t.id: [
             (
                 line["target"],
@@ -783,8 +879,10 @@ def _trade_flags(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_transaction(
     body: TransactionCreate, token: WriteToken, session: DbSession
-) -> TransactionDetail:
-    """Create from the flat form, with the requested status (#436)."""
+) -> SavedTransactionDetail:
+    """Create from the flat form, with the requested status (#436). The
+    answer lists the row's transfer candidates (`transfer_candidates`,
+    decision 242)."""
     try:
         tx = ledger.create_flat_transaction(
             session,
@@ -800,7 +898,7 @@ def create_transaction(
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _detail(session, tx.id)
+    return _saved(session, tx.id)
 
 
 @router.post("/transfer", status_code=status.HTTP_201_CREATED)
@@ -856,6 +954,7 @@ def search_transactions(
     request: Request,
     token: ReadToken,
     session: DbSession,
+    posting_accounts: PostingAccountsQuery,
     account: Annotated[str | None, Query()] = None,
     category: Annotated[
         str | None, Query(description="category subtree, e.g. expenses.dining")
@@ -884,12 +983,20 @@ def search_transactions(
             alias="status",
             description=(
                 "statuses to return (default pending and posted): pending, posted, expected, "
-                "void, and hand_entered — the open expected rows no schedule made that a "
-                "person or an agent entered (origin human or agent), waiting for the bank's "
-                "row to match them (a manual import's uncleared rows are not among them). "
-                "status=pending&status=posted&status=hand_entered is the register with its "
-                "hand entries and status=hand_entered those alone. expected already includes "
-                "them."
+                "void, and three values that are views, not stored statuses. hand_entered: "
+                "the open expected rows no schedule made that a person or an agent entered "
+                "(origin human or agent), waiting for the bank's row to match them (a manual "
+                "import's uncleared rows are not among them). unmatched: actual entries "
+                "still waiting for the bank's row (each row's `unmatched` says which): hand "
+                "entries dated today or earlier, pending transfers a person or an agent made "
+                "whose side on a bank-fed account no bank row backs yet, and splits with an "
+                "[Account] line still waiting for that account's row; with `account` naming "
+                "a real account, the waiting side or line is on that account. upcoming: "
+                "plans, every open expected row that is not an actual hand entry (schedule "
+                "occurrences, a file import's uncleared rows, hand entries dated after "
+                "today). status=pending&status=posted&status=unmatched is the register's "
+                "All activity, status=unmatched its Unmatched view and status=upcoming its "
+                "Upcoming view. expected already includes every expected row."
             ),
         ),
     ] = None,
@@ -940,20 +1047,23 @@ def search_transactions(
             include_collapsed=include_collapsed,
             needs_review=needs_review,
             include_voided=include_voided,
+            posting_accounts=posting_accounts,
             limit=limit,
             offset=offset,
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
-    balances_map: dict[uuid.UUID, Decimal] = {}
+    balances_map: dict[uuid.UUID, PlainDecimal] = {}
     if rows and perspective_account_id is not None:
         balances_map = balances.balances_for_transactions(
             session, perspective_account_id, [t.id for t in rows]
         )
     linked: set[uuid.UUID] = set()
+    editable: set[uuid.UUID] = set()
     if rows:
         from purser import transfers
 
+        editable = transfers.hand_made_unbacked(session, rows)
         linked = {
             row_id
             for row_id in session.execute(
@@ -1018,6 +1128,8 @@ def search_transactions(
     records, entry_states = _merge_fields(session, rows, perspective_account_id)
     briefs = _split_briefs(session, rows)
     split_cards = _open_split_cards(session, rows)
+    # Why each of the page's rows is unmatched, by the filter's own tests.
+    waiting_for_bank = ledger.unmatched_kinds(session, rows, perspective_account_id)
     suggestion = None
     disclosure = getattr(request.state, "disclosure", None)
     withheld = disclosure.requested if disclosure is not None else frozenset()
@@ -1042,6 +1154,8 @@ def search_transactions(
                 split_card_id=split_cards.get(t.id),
                 merge=records.get(t.id),
                 split_entry=entry_states.get(t.id),
+                unmatched=waiting_for_bank.get(t.id),
+                transfer_editable=t.id in editable,
             )
             for t in rows
         ],
@@ -1066,7 +1180,10 @@ class ReviewAccountSummary(BaseModel):
         description="of them, reconciliation adjustments nobody has explained or accepted"
     )
     pending: int = Field(description="of them, pending rows")
-    agent_pending: int = Field(description="an agent's pending rows on this account")
+    agent_pending: int = Field(
+        description="legacy count kept for transition (decision 226): pending rows an API "
+        "token wrote; no longer a Needs attention type"
+    )
 
 
 class UncategorizedOther(BaseModel):
@@ -1090,7 +1207,8 @@ class ReviewSummary(BaseModel):
     )
     pending: int = Field(description="of them, pending rows")
     agent_pending: int = Field(
-        description="an agent's pending rows: a separate count, not a review reason"
+        description="legacy count kept for transition (decision 226): pending rows an API "
+        "token wrote; no longer a Needs attention type"
     )
     oldest_date: date_type | None = Field(description="the oldest row that needs review")
     uncategorized_other: UncategorizedOther = Field(
@@ -1120,7 +1238,7 @@ class ReviewBatchRow(BaseModel):
     account: str | None
     payee: str | None
     description: str | None
-    amount: Decimal | None = Field(description="the account leg (negative = money out)")
+    amount: PlainDecimal | None = Field(description="the account leg (negative = money out)")
     status: str
     reason: ReviewReason
     category: str | None = Field(description="the category path; null for a split")
@@ -1392,7 +1510,7 @@ def transaction_history(
 @router.patch("/{tx_id}")
 def update_transaction(
     tx_id: uuid.UUID, body: TransactionUpdate, token: WriteToken, session: DbSession
-) -> TransactionDetail:
+) -> SavedTransactionDetail:
     """pending/expected edit in place; posted becomes an atomic
     reversal + replacement pair. category='[account]'
     converts the row to a transfer; a plain category on a transfer converts
@@ -1402,7 +1520,8 @@ def update_transaction(
     direction; a posted or bank-linked transfer is refused with how to
     correct it. securities_trade=true marks a feed-holdings brokerage row a
     securities trade and proposes a rule for rows like it in the inbox
-    (`suggestion_id`)."""
+    (`suggestion_id`). The answer lists the row's transfer candidates
+    (`transfer_candidates`, decision 242)."""
     from purser import suggestions
 
     try:
@@ -1426,7 +1545,7 @@ def update_transaction(
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    detail = _detail(session, tx.id)
+    detail = _saved(session, tx.id)
     detail.suggestion_id = proposed.id if proposed is not None else None
     return detail
 
@@ -1470,7 +1589,7 @@ class SplitLineIn(BaseModel):
     category: str = Field(
         description="category path or id, or '[account path or id]' for an account line"
     )
-    amount: Decimal = Field(
+    amount: PlainDecimal = Field(
         decimal_places=4,
         max_digits=20,
         description="the line's share of the row's amount, in the flat form's sign (negative ="
@@ -1504,7 +1623,7 @@ class SplitResult(BaseModel):
     dry_run: bool = False
     status: str | None = None
     account: str
-    amount: Decimal
+    amount: PlainDecimal
     category: str | None = None
     lines: list[SplitLineOut] = Field(default_factory=list)
     backing_added: list[uuid.UUID] = Field(default_factory=list)
@@ -1519,7 +1638,7 @@ class SplitResult(BaseModel):
 class BackingCandidate(BaseModel):
     id: uuid.UUID
     date: date_type
-    amount: Decimal
+    amount: PlainDecimal
     status: str = Field(description="pending | posted, or merged for a row backing this split")
     payee: str | None
     description: str | None
@@ -1530,7 +1649,7 @@ class BackingCandidate(BaseModel):
 class BackingCandidates(BaseModel):
     account: str
     window_days: int
-    amount: Decimal | None
+    amount: PlainDecimal | None
     candidates: list[BackingCandidate]
 
 
@@ -1562,6 +1681,7 @@ def split_transaction(
                     amount=line.amount,
                     memo=line.memo,
                     backing_ids=tuple(line.backing_ids),
+                    backing_supplied="backing_ids" in line.model_fields_set,
                 )
                 for line in body.lines
             ],

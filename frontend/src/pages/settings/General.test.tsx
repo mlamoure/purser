@@ -66,7 +66,7 @@ describe("Settings, General: one matching option (#1047)", () => {
     await user.click(within(card).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
-        body: { auto_match: "recommend", transfer_window_days: 5 },
+        body: { auto_match: "recommend", transfer_window_days: 5, entry_match_days: 5 },
       }),
     );
   });
@@ -93,9 +93,53 @@ describe("Settings, General: one matching option (#1047)", () => {
     await user.click(within(card).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
-        body: { auto_match: "when_certain", transfer_window_days: 3 },
+        body: { auto_match: "when_certain", transfer_window_days: 3, entry_match_days: 5 },
       }),
     );
+  });
+
+  it("saves the entry match window on the same card, a whole number of days from 0 to 14 (#1186)", async () => {
+    mockApi({
+      "GET /config": ok(configOut({ entry_match_days: 7 })),
+      "GET /config/network": ok(networkOut()),
+      "PUT /config": ok(CONFIG),
+    });
+    const { user } = renderWithProviders(<General />);
+    const days = await screen.findByLabelText("Match a manual entry to a bank row within (days)");
+    expect(days).toHaveValue(7);
+    // One sentence of visible help, which describes the field.
+    expect(days).toHaveAccessibleDescription(
+      "A manual entry settles against the only bank row on its account with exactly its amount inside this many days (0 to 14; 5 by default).",
+    );
+    const card = screen
+      .getByRole("heading", { name: "When a bank row arrives for something Purser already recorded" })
+      .closest("div")!;
+    const save = within(card).getByRole("button", { name: "Save" });
+
+    // Out of range, or not a number: nothing to save.
+    await user.clear(days);
+    expect(save).toBeDisabled();
+    await user.type(days, "15");
+    expect(days).toBeInvalid();
+    expect(save).toBeDisabled();
+
+    await user.clear(days);
+    await user.type(days, "0");
+    expect(save).toBeEnabled();
+    await user.click(save);
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
+        body: { auto_match: "when_certain", transfer_window_days: 5, entry_match_days: 0 },
+      }),
+    );
+  });
+
+  it("says a hand entry is matched by its amount inside the window, not its payee (#1186)", async () => {
+    mockApi({ "GET /config": ok(CONFIG), "GET /config/network": ok(networkOut()) });
+    renderWithProviders(<General />);
+    await screen.findByLabelText("Matching");
+    expect(screen.getByText(/for a\s+transaction you entered by hand, exactly its amount inside the days set below/)).toBeInTheDocument();
+    expect(screen.queryByText(/entered by hand, the payee, the date and the exact amount/)).not.toBeInTheDocument();
   });
 });
 

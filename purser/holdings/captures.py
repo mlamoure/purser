@@ -36,6 +36,7 @@ from purser import audit, clock, crypto, events
 from purser import ledger as ledger_service
 from purser.core import holdings as core
 from purser.core import lots as core_lots
+from purser.decimals import plain
 from purser.holdings import lotbook, projection
 from purser.holdings import service as holdings
 from purser.ledger import LedgerError
@@ -682,11 +683,11 @@ def _apply_symbol(
                 entity_type="lot",
                 entity_id=lot.id,
                 before={
-                    "basis_per_share": str(lot.basis_per_share) if lot.basis_per_share else None,
+                    "basis_per_share": plain(lot.basis_per_share) if lot.basis_per_share else None,
                     "cost_basis": str(lot.cost_basis) if lot.cost_basis is not None else None,
                 },
                 after={
-                    "basis_per_share": str(basis.basis_per_share),
+                    "basis_per_share": plain(basis.basis_per_share),
                     "cost_basis": str(basis.cost_basis),
                     "capture_id": str(record.id),
                     "change": c.kind,

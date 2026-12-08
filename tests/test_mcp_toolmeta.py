@@ -183,6 +183,7 @@ def _extra_read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]
         ("realized_gains", {"account": "assets.broker", "year": today().year}),
         ("read_skill", {"name": "budgets"}),
         ("get_transaction_history", {"transaction_id": seeded["tx_ids"][0]}),
+        ("preview_link_rule", {"transaction_ids": seeded["tx_ids"][:2]}),
     ]
 
 
@@ -354,7 +355,37 @@ class TestIdempotent:
             },
         )
 
+        # Three planned one-time payments for the late-bill tools (#1188).
+        planned = []
+        for n in range(3):
+            made = admin_client.post(
+                "/schedules",
+                json={
+                    "account": "assets.checking",
+                    "category": "expenses.groceries",
+                    "once": True,
+                    "dtstart": (today() - timedelta(days=2)).isoformat(),
+                    "amount": f"-{n + 11}.00",
+                    "payee": f"Example Planned {n}",
+                },
+            )
+            assert made.status_code == 201, made.text
+            (instance,) = admin_client.get(f"/schedules/{made.json()['id']}").json()["instances"]
+            planned.append(instance["transaction_id"])
+
         steps: list[Step] = [
+            # A repeat is refused: the row is no longer open (decision 231).
+            ("settle_expected", {"transaction_id": planned[0], "amount": "-11.40"}),
+            # A repeat moves nothing: the row already has that date.
+            (
+                "reschedule_expected",
+                {
+                    "transaction_id": planned[1],
+                    "date": (today() + timedelta(days=1)).isoformat(),
+                },
+            ),
+            # A repeat writes nothing: the reminder is already for tomorrow.
+            ("remind_tomorrow", {"transaction_id": planned[2]}),
             (
                 "accept_reconciliation_adjustment",
                 {"transaction_id": reconciled["adjustment_tx_id"]},
@@ -393,6 +424,7 @@ class TestIdempotent:
             ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "resume"}),
             ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "end"}),
             ("update_account", {"account": "assets.checking", "name": "Everyday", "hidden": True}),
+            ("set_symbol_settings", {"symbol": "SYNCOIN", "kind": "crypto", "coinbase": ""}),
             ("reverse_position_event", {"event_id": recount["event_id"]}),
             ("reopen_position", {"position_id": emptied["position_id"]}),
             ("upsert_lots", commit("upsert_lots", lots)),

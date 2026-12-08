@@ -1,10 +1,13 @@
 """Price providers (decision 89). A provider sees ticker symbols only — never
 quantities, accounts or values — and answers daily closes.
 
-Ships with what is implemented: ``tiingo`` and ``eodhd`` (#686, decision
-139). Each takes a per-call ``ticker``: the symbol's alias for it
-(``security_settings``), else its own spelling of the Purser symbol
-(``ticker()``). Another provider is a class here
+Ships with what is implemented: ``tiingo`` and ``eodhd`` for securities
+(#686, decision 139), and ``coinbase`` for crypto symbols (#1211, decision
+239): a symbol's type (``security_settings.kind``) decides which kind of
+provider is ever asked for it. Each takes a per-call ``ticker``: the
+symbol's alias for it (``security_settings``), else its own spelling of the
+Purser symbol (``ticker()``; Coinbase's is the symbol's USD pair,
+``coinbase_pair``). Another provider is a class here
 plus a wider ``security_prices.source`` CHECK and a wider
 ``price_answered.source`` CHECK: the job stores a provider's closes and
 the date ranges it answered for good in one savepoint, so a provider missing
@@ -18,7 +21,10 @@ carrying the symbol and status code).
 """
 
 import json
-from datetime import date
+import re
+import time
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Protocol
 from urllib.parse import quote
@@ -29,7 +35,15 @@ from purser.core import holdings as core
 
 TIINGO = "tiingo"
 EODHD = "eodhd"
-PROVIDERS = (TIINGO, EODHD)
+PROVIDERS = (TIINGO, EODHD)  # the securities providers
+COINBASE = "coinbase"
+CRYPTO_PROVIDERS = (COINBASE,)
+SECURITY = "security"
+CRYPTO = "crypto"
+KINDS = (SECURITY, CRYPTO)  # security_settings.kind
+# The quote currency of every crypto pair this version prices (decision 239).
+CRYPTO_QUOTE = "USD"
+_PAIR = re.compile(r"^[A-Z0-9]{1,15}(-[A-Z0-9]{1,15})?$")
 
 
 class PriceFetchError(Exception):
@@ -46,7 +60,7 @@ class PriceFetchError(Exception):
 
 class Closes(list[tuple[date, Decimal]]):
     """A provider's closes for one window. ``dropped`` counts the rows it left
-    out because their close does not fit a price (NUMERIC(20,6)): one absurd
+    out because their close does not fit a price (NUMERIC(24,10)): one absurd
     row costs that row, never the window (decision 89)."""
 
     def __init__(self, rows: list[tuple[date, Decimal]] | None = None, dropped: int = 0) -> None:
@@ -71,7 +85,7 @@ class PriceProvider(Protocol):
 
 
 def _close(raw: Decimal | int) -> Decimal | None:
-    """A close as Purser stores it (NUMERIC(20,6)), or None when it does not
+    """A close as Purser stores it (NUMERIC(24,10)), or None when it does not
     fit one. Quantized first, in a local decimal context, and checked after:
     a value just under the limit can round up to it."""
     try:
@@ -238,3 +252,147 @@ class EodhdProvider:
         if resp.status_code != 200:
             raise PriceFetchError(symbol, resp.status_code, "refused")
         return _rows(symbol, resp.status_code, resp.text, start, end)
+
+
+def coinbase_pair(symbol: str, alias: str | None = None) -> str:
+    """The Coinbase product a crypto symbol is priced as (decision 239): its
+    ``coinbase`` alias when one is set; else the symbol itself when it
+    already reads as a pair (``BTC-USD``); else ``{SYMBOL}-USD``. Only USD
+    pairs: a pair with another quote currency is a ValueError."""
+    name = (alias or "").strip().upper() or symbol.strip().upper()
+    if not _PAIR.match(name.replace(".", "")):
+        raise ValueError(f"{name!r} is not a Coinbase pair: give the coin and USD, such as BTC-USD")
+    base, dash, quote_currency = name.rpartition("-")
+    if not dash:
+        return f"{name}-{CRYPTO_QUOTE}"
+    if quote_currency != CRYPTO_QUOTE:
+        raise ValueError(
+            f"{name} is priced in {quote_currency}; only USD pairs are priced (such as "
+            f"{base}-{CRYPTO_QUOTE})"
+        )
+    return name
+
+
+def _candle_rows(symbol: str, status: int, text: str, start: date, end: date) -> Closes:
+    """Coinbase's daily candles as closes in [start, end]. Each candle is
+    ``[time, low, high, open, close, volume]``, newest first, ``time`` the
+    UTC midnight (epoch seconds) that opens the day: its close is that
+    date's close. Floats never touch a price (``parse_float=Decimal``); a
+    close that does not fit a price is dropped and counted; a malformed or
+    non-positive row is skipped."""
+    try:
+        body = json.loads(text, parse_float=Decimal)
+    except ValueError:
+        raise PriceFetchError(symbol, status, "not JSON") from None
+    if not isinstance(body, list):
+        raise PriceFetchError(symbol, status, "unexpected response")
+    out = Closes()
+    for row in body:
+        if not isinstance(row, list) or len(row) < 5:
+            continue
+        stamp, raw_close = row[0], row[4]
+        if isinstance(stamp, bool) or not isinstance(stamp, int):
+            continue
+        if isinstance(raw_close, bool) or not isinstance(raw_close, Decimal | int):
+            continue
+        try:
+            day = datetime.fromtimestamp(stamp, UTC).date()
+        except (OverflowError, OSError, ValueError):
+            continue
+        if not start <= day <= end:
+            continue
+        close = _close(raw_close)
+        if close is None:
+            out.dropped += 1
+            continue
+        if close <= 0:
+            continue
+        out.append((day, close))
+    out.sort()
+    return out
+
+
+class CoinbaseProvider:
+    """Coinbase Exchange daily candles for crypto symbols (#1211, decision
+    239): ``GET /products/{PAIR}/candles?granularity=86400&start&end``.
+    Public market data: no key, so nothing secret travels.
+
+    A UTC day's candle closes at the next UTC midnight; the day still open
+    (today's UTC date) and anything later are never asked for, so no
+    unfinished close is stored. A request holds at most 300 candles, so a
+    long window is asked in pages of ``PAGE_DAYS``, oldest first, with a
+    pause between pages: Coinbase asks that historical rates are not polled
+    often (a first backfill of a few years is a handful of pages per coin;
+    after that the daily job asks for a day or two)."""
+
+    name = COINBASE
+    probe_symbol = "BTC-USD"
+    base_url = "https://api.exchange.coinbase.com/products"
+    TIMEOUT = 20.0
+    PAGE_DAYS = 300  # candles per request (Coinbase's limit)
+    PAGE_PAUSE_SECONDS = 1.0
+    USER_AGENT = "Purser (self-hosted personal finance)"
+
+    def __init__(
+        self,
+        *,
+        client: httpx.Client | None = None,
+        timeout: float = TIMEOUT,
+        pause: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._client = client
+        self._timeout = timeout
+        self._pause = pause
+
+    def __repr__(self) -> str:
+        return "CoinbaseProvider()"
+
+    @staticmethod
+    def ticker(symbol: str) -> str:
+        return coinbase_pair(symbol)
+
+    def _get(self, symbol: str, url: str, params: dict[str, str]) -> httpx.Response:
+        headers = {"Accept": "application/json", "User-Agent": self.USER_AGENT}
+        try:
+            if self._client is not None:
+                return self._client.get(url, params=params, headers=headers)
+            with httpx.Client(timeout=self._timeout) as client:
+                return client.get(url, params=params, headers=headers)
+        except httpx.HTTPError as exc:
+            raise PriceFetchError(symbol, None, type(exc).__name__) from None
+
+    def closes(self, symbol: str, start: date, end: date, *, ticker: str | None = None) -> Closes:
+        from purser import clock, inert
+
+        inert.refuse()  # a copy started inert calls out to no one (decision 200)
+        try:
+            pair = coinbase_pair(symbol, ticker)
+        except ValueError:
+            raise PriceFetchError(symbol, None, "not a USD pair") from None
+        end = min(end, clock.utc_today() - timedelta(days=1))  # today's day is still open
+        out = Closes()
+        url = f"{self.base_url}/{quote(pair, safe='-')}/candles"
+        page_start = start
+        first = True
+        while page_start <= end:
+            page_end = min(page_start + timedelta(days=self.PAGE_DAYS - 1), end)
+            if not first:
+                self._pause(self.PAGE_PAUSE_SECONDS)
+            first = False
+            params = {
+                "granularity": "86400",
+                "start": f"{page_start.isoformat()}T00:00:00Z",
+                "end": f"{page_end.isoformat()}T00:00:00Z",
+            }
+            resp = self._get(symbol, url, params)
+            if resp.status_code == 404:
+                raise PriceFetchError(symbol, 404, "not found")
+            if resp.status_code == 429:
+                raise PriceFetchError(symbol, 429, "rate limited")
+            if resp.status_code != 200:
+                raise PriceFetchError(symbol, resp.status_code, "refused")
+            page = _candle_rows(symbol, resp.status_code, resp.text, page_start, page_end)
+            out.extend(page)
+            out.dropped += page.dropped
+            page_start = page_end + timedelta(days=1)
+        return out

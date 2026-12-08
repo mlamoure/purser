@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   absMoney,
   compareMoney,
+  formatCoinPrice,
   formatEstimate,
   formatMoney,
   formatMoneyCompact,
@@ -205,5 +206,24 @@ describe("absMoney and percentOf (#705)", () => {
     expect(percentOf("-3.00", "180.0000")).toBe(2);
     expect(percentOf("5", "0")).toBeNull();
     expect(percentOf("x", "10")).toBeNull();
+  });
+});
+
+describe("formatCoinPrice (#1211)", () => {
+  it("keeps the places a coin's price carries, up to ten", () => {
+    expect(formatCoinPrice("0.0000123400")).toBe("$0.00001234");
+    expect(formatCoinPrice("0.0412000000")).toBe("$0.0412");
+    expect(formatCoinPrice("0.00000000005")).toBe("$0.0000000001"); // past ten, rounded half-up
+  });
+
+  it("never shows fewer than the currency's places", () => {
+    expect(formatCoinPrice("97123.4500000000")).toBe("$97,123.45");
+    expect(formatCoinPrice("97123.0000000000")).toBe("$97,123.00");
+    expect(formatCoinPrice("12.5", { currency: "EUR" })).toBe("€12.50");
+  });
+
+  it("shows a dash for no value and a malformed value as is", () => {
+    expect(formatCoinPrice(null)).toBe("—");
+    expect(formatCoinPrice("abc")).toBe("abc");
   });
 });

@@ -45,6 +45,7 @@ SUGGESTION_AMOUNTS = (
     "items[].draft.rows[].amount",
     "items[].evidence_summary.amount_range",
     "items[].evidence_summary.latest_amount",
+    "items[].evidence_summary.earlier_amount_range",
 )
 
 
@@ -70,9 +71,7 @@ async def list_suggestions(
 ) -> dict[str, Any]:
     """What Purser thinks you should decide. kind='schedule': detected
     recurring bills and transfers, agent-proposed schedules, payments for a
-    newly added card. kind='transfer_link': a transfer_link rule a manual
-    confirm_transfer proposed for that account pair, scoped to the payee and
-    its aliases (evidence = the confirmed pairs). kind='match': an open match
+    newly added card. kind='match': an open match
     proposal — an expected bill paired with a bank row (draft = both rows'
     dates and amounts on `account`, and the variance; confidence = the match
     score). kind='transfer_pair': two bank rows of exactly opposite amounts
@@ -99,13 +98,14 @@ async def list_suggestions(
     one-line headline naming accounts as people know them (the draft keeps
     their paths, which other tools take), the typed draft accept would apply
     unchanged, an
-    evidence summary (count, first/last, amount range, latest amount and
-    possible price change, cadence, and the
-    proposing agent's note if it left one), and a confidence (null for
-    transfer links, transfer pairs and agent proposals, which nothing
-    scored). Snoozed rows are hidden until their date. `open` counts every
-    open row and `open_by_kind` each kind's, so `limit` never hides how
-    many wait; `offset` skips the rows of earlier pages to reach the rest.
+    evidence summary (count, first/last, amount range, a schedule's earlier
+    amount range, latest amount and possible price change, cadence, the
+    proposing agent's note if it left one, and for a trade_rule card
+    projected_matches: how many its rule would mark now), and a confidence
+    (null for transfer pairs and agent proposals, which nothing scored).
+    Snoozed rows are hidden until their date. `open` counts every open row
+    and `open_by_kind` each kind's, so `limit` never hides how many wait;
+    `offset` skips the rows of earlier pages to reach the rest.
     sort: confidence (scored first, the default), oldest (the order of the
     Needs attention page and of needs_attention), or difference (match cards with the
     largest difference from the scheduled amount first).
@@ -148,17 +148,16 @@ async def decide_suggestion(
     note: str | None = None,
     reject_scope: str = "exact",
     snooze_until: str | None = None,
+    create_rule: bool = False,
+    link_earlier: bool = False,
+    confirm_links: int | None = None,
 ) -> dict[str, Any]:
     """Decide a suggestion (write scope). accept applies the draft exactly
-    as shown: a schedule suggestion becomes an active, materialized schedule;
-    a transfer_link suggestion becomes a DRAFT rule (rule.projected_links is
-    how many past pairs it would link) that links nothing until a human
-    activates it on the Rules page, confirming that count. edit_then_accept
-    applies it with `edits` (schedule draft fields: name, rrule, dtstart,
-    amount, amount_type, estimate_basis, payee, category,
-    counterparty_account; transfer_link: amount_exact as a
-    decimal string, window_days 0 to 14, effective_from YYYY-MM-DD;
-    trade_rule: match_field, match_mode, match_text, direction). A trade_rule
+    as shown: a schedule suggestion becomes an active, materialized schedule.
+    edit_then_accept applies it with `edits` (schedule draft fields: name,
+    rrule, dtstart, amount, amount_type, estimate_basis, payee, category,
+    counterparty_account; trade_rule: match_field, match_mode, match_text,
+    direction). A trade_rule
     suggestion becomes a DRAFT categorize rule marking rows as a securities
     trade (rule.projected_matches is how many live rows it selects); it
     marks nothing until activated, and history only through apply-history
@@ -169,9 +168,8 @@ async def decide_suggestion(
     withdraws the suggestion with an error. A transfer_pair suggestion:
     accept confirms the two rows as one transfer (or joins the bank row to the
     transfer waiting for it), as confirm_transfer does
-    (transfer{merged_transaction_id, suggestion_id} — the transfer_link rule
-    the confirm proposed, when it proposed one), and reject means "not a
-    transfer": nothing ever links that pair automatically; it has nothing to
+    (transfer{merged_transaction_id, and its rule or repeats}), and reject
+    means "not a transfer": nothing ever links that pair automatically; it has nothing to
     edit, and a pair whose rows moved on withdraws it with an error. A split
     suggestion: accept splits the row with the draft's lines (as
     split_transaction does; split{transaction_id} in the result) and
@@ -183,13 +181,14 @@ async def decide_suggestion(
     suggestion: accept acknowledges it once the person has seen it (nothing
     else changes; only a newly re-sent row opens it again). A split_backing
     suggestion: accept merges its rows with the split entry (the rows become
-    the record on the account; split_backing{transaction_id, backing_ids});
-    reject means they are not its rows, remembered (exact only); nothing to
-    edit — merge_split_entries chooses other rows. reject
-    is durable — reject_scope=counterparty means never suggest this
-    payee/counterparty on this account again (for a transfer_link: this
-    account pair, any payee; for a trade_rule: any trade rule for this
-    account; a match or transfer_pair rejects exactly);
+    the record on the account; split_backing{transaction_id, backing_ids,
+    and its rule or repeats}); reject means they are not its rows,
+    remembered (exact only); nothing to edit — merge_split_entries chooses
+    other rows. Accepting a transfer_pair or split_backing card takes
+    create_rule, link_earlier and confirm_links as confirm_transfer does.
+    reject is durable — reject_scope=counterparty means never suggest this
+    payee/counterparty on this account again (for a trade_rule: any trade
+    rule for this account; a match or transfer_pair rejects exactly);
     snooze hides it until snooze_until (YYYY-MM-DD, default 30 days).
     Nothing auto-accepts."""
 
@@ -210,6 +209,9 @@ async def decide_suggestion(
                 note=note,
                 reject_scope=reject_scope,
                 snooze_until=date_type.fromisoformat(snooze_until) if snooze_until else None,
+                create_rule=create_rule,
+                link_earlier=link_earlier,
+                confirm_links=confirm_links,
             )
         except service.SuggestionWithdrawn:
             session.commit()  # the withdrawal stands; the card leaves the inbox
@@ -235,17 +237,11 @@ async def decide_suggestion(
                 "when": _render_predicate(created, accounts),
                 "then": _render_action(created, accounts),
             }
-            if created.type == rules_service.TYPE_TRANSFER_LINK:
-                out["rule"]["projected_links"] = rules_service.project_links(session, created)
-                out["rule"]["note"] = (
-                    "draft: a human activates it on the Rules page, confirming projected_links"
-                )
-            else:
-                out["rule"]["projected_matches"] = rules_service.project_matches(session, created)
-                out["rule"]["note"] = (
-                    "draft: marks nothing until a human activates it on the Rules page; "
-                    "apply-history then marks past rows, dry run first"
-                )
+            out["rule"]["projected_matches"] = rules_service.project_matches(session, created)
+            out["rule"]["note"] = (
+                "draft: marks nothing until a human activates it on the Rules page; "
+                "apply-history then marks past rows, dry run first"
+            )
         elif isinstance(created, Match):
             out["match"] = {
                 "id": str(created.id),
@@ -259,10 +255,14 @@ async def decide_suggestion(
                 "transaction_id": str(row.result_entity_id),
                 "backing_ids": [r["id"] for r in (row.draft or {}).get("rows", [])],
             }
+            if isinstance(created, service.SplitBackingAccepted):
+                out["split_backing"].update(created.outcome.fields(session))
         if isinstance(created, service.TransferPairConfirmed):
             from purser import matching
 
-            out["transfer"] = matching.transfer_confirmation(created.merged, created.proposed)
+            out["transfer"] = matching.transfer_confirmation(
+                session, created.merged, created.outcome
+            )
         return out
 
     return await _run(op)

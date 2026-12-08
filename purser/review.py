@@ -314,9 +314,11 @@ def headline(block: dict[str, int]) -> str | None:
 
 
 def agent_draft_clause() -> ColumnElement[bool]:
-    """SQL: the enclosing query's ``transactions`` row is an agent's pending
-    row (an agent proposal), unsuperseded: ``agent_pending``, a count
-    unrelated to the reasons."""
+    """SQL: the enclosing query's ``transactions`` row is a pending row an
+    API token wrote, unsuperseded: ``agent_pending``, a legacy count kept
+    for transition (decision 226), unrelated to the reasons. Nothing records
+    an intent to propose, so the row is a pending row like any other: no
+    Needs attention type reads this."""
     return and_(
         Transaction.origin == "agent",
         Transaction.status == "pending",
@@ -328,8 +330,9 @@ def summary(session: Session) -> dict[str, Any]:
     """Counts and register destinations for the attention panel: global
     totals count each row once; per-account totals count a row on each real
     account it posts to, so they must not be summed. No monetary or merchant
-    data — only where to go. Agent drafts (``agent_pending``: an agent's
-    pending rows) are a separate count, unrelated to the reasons."""
+    data — only where to go. ``agent_pending`` (pending rows an API token
+    wrote) is a separate legacy count, unrelated to the reasons and to Needs
+    attention (decision 226)."""
     flagged = flagged_rows().cte("flagged")
     agent_draft = agent_draft_clause()
     is_flagged = flagged.c.id.is_not(None)

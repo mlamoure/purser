@@ -19,7 +19,9 @@ type ForecastDayOut = ForecastOut["days"][number];
  * open the Balance card at 3 months back and 30 days ahead (#1144). */
 export const FLOOR_TYPES: ReadonlySet<string> = new Set(["checking", "savings", "cash", "credit_card"]);
 
-export const HISTORY_RANGES = ["1m", "3m", "6m", "ytd", "1y", "5y", "all"] as const;
+/** The history windows a chart offers (#1208), shortest first: the server
+ * lists which of them a history covers (`ranges`), and only those show. */
+export const HISTORY_RANGES = ["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"] as const;
 export type HistoryRange = (typeof HISTORY_RANGES)[number];
 
 const HISTORY_LABELS: Record<HistoryRange, string> = {
@@ -29,9 +31,18 @@ const HISTORY_LABELS: Record<HistoryRange, string> = {
   ytd: "YTD",
   "1y": "1Y",
   "5y": "5Y",
+  "10y": "10Y",
   all: "All",
 };
 export const HISTORY_OPTIONS = HISTORY_RANGES.map((value) => ({ value, label: HISTORY_LABELS[value] }));
+
+/** The switch's buttons for the windows a history covers (the server's
+ * `ranges`), in ladder order; none when that is one window or less, where a
+ * switch would have nothing to switch. */
+export function offeredOptions(ranges: readonly string[] | undefined) {
+  const options = HISTORY_OPTIONS.filter((o) => ranges?.includes(o.value));
+  return options.length > 1 ? options : [];
+}
 
 /** The history window in words: the lead of the summary row's first half,
  * before the change chip (#1153). */
@@ -42,6 +53,7 @@ export const HISTORY_PHRASES: Record<HistoryRange, string> = {
   ytd: "This year",
   "1y": "Past year",
   "5y": "Past 5 years",
+  "10y": "Past 10 years",
   all: "All time",
 };
 
@@ -76,7 +88,7 @@ export function chartDefaults(account: { type: string; closed_at?: string | null
   };
 }
 
-const isHistory = (v: string | null): v is HistoryRange => HISTORY_RANGES.includes(v as HistoryRange);
+export const isHistory = (v: string | null | undefined): v is HistoryRange => HISTORY_RANGES.includes(v as HistoryRange);
 const isForecast = (v: string | null): v is ForecastRange => FORECAST_RANGES.includes(v as ForecastRange);
 
 /** The ranges the page's query string asks for (`history`, `forecast`), the

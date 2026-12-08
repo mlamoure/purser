@@ -424,7 +424,7 @@
    "as_of": "2026-06-10",
    "cost_basis": "3500.0000",
    "market_value": "4000.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -433,7 +433,7 @@
    "as_of": "2026-06-10",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   },
@@ -442,7 +442,7 @@
    "as_of": "2026-06-15",
    "cost_basis": "3500.0000",
    "market_value": "4000.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -451,7 +451,7 @@
    "as_of": "2026-06-15",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   },
@@ -460,7 +460,7 @@
    "as_of": "2026-06-25",
    "cost_basis": "3500.0000",
    "market_value": "4100.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -469,7 +469,7 @@
    "as_of": "2026-06-25",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   }
@@ -480,7 +480,7 @@
    "as_of": "2026-06-10",
    "cost_basis": "3500.0000",
    "market_value": "4000.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -489,7 +489,7 @@
    "as_of": "2026-06-10",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   },
@@ -498,7 +498,7 @@
    "as_of": "2026-06-15",
    "cost_basis": "3500.0000",
    "market_value": "4000.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -507,7 +507,7 @@
    "as_of": "2026-06-15",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   },
@@ -516,7 +516,7 @@
    "as_of": "2026-06-25",
    "cost_basis": "3500.0000",
    "market_value": "4100.0000",
-   "quantity": "10.000000",
+   "quantity": "10.0000000000",
    "source": "feed",
    "symbol": "AAAX"
   },
@@ -525,7 +525,7 @@
    "as_of": "2026-06-25",
    "cost_basis": null,
    "market_value": "1000.0000",
-   "quantity": "5.000000",
+   "quantity": "5.0000000000",
    "source": "feed",
    "symbol": "BBBX"
   }
@@ -1305,6 +1305,7 @@
       "msg": "Seam Example Bank needs you to sign in again"
      }
     ],
+    "next_fetch_at": null,
     "protocol_version": 2,
     "provider": "simplefin",
     "status": "active"

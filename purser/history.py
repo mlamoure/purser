@@ -932,6 +932,8 @@ _FIXED: dict[str, tuple[HistoryAction, str]] = {
     "merge.record_back": ("other", "Merge undone: category given back"),
     "transaction.relink": ("other", "Moved to another account"),
     "transaction.import_override": ("edited", "Changed by an import's override"),
+    # Remind me tomorrow on a late row (#1188): the alert only.
+    "transaction.remind": ("other", "Reminder set for the next day"),
     "transfer.confirm": ("transfer_linked", "Linked as a transfer"),
     "transfer.auto_link": ("transfer_linked", "Linked as a transfer automatically"),
     "transfer.absorb": ("transfer_linked", "Took in the other account's bank row"),

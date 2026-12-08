@@ -136,3 +136,40 @@ def matches(predicate: Predicate, candidate: Candidate) -> bool:
         if not text_matches(haystack, normalize_payee(predicate.match_text), predicate.match_mode):
             return False
     return True
+
+
+# A word this long, in letters only, keeps a stem from being a bare initial
+# or a two-letter code (decision 236).
+STEM_MIN_WORD = 3
+
+
+def payee_stem(name: str | None) -> str | None:
+    """The part of a payee that stays the same from one payment to the next
+    (#1191, decision 236): the folded words (``normalize_payee``) before the
+    first word that contains a digit, since a bank's changing reference
+    (``**********0817``, ``XXXX1009``, a phone or store number) always holds
+    one. None when nothing would be dropped (the payee scopes as it is) or
+    when what is left has no word of at least three letters.
+
+    One generic test, no bank's format (#591). A digit inside the name
+    (``EXAMPLE 24 HOUR 0817`` -> ``example``) or a reference before it
+    (``REF 123456 ALEX EXAMPLE`` -> ``ref``) gives a broad stem; the card
+    shows it and its count, and the person decides."""
+    words = normalize_payee(name or "").split()
+    cut = next((i for i, word in enumerate(words) if any(c.isdigit() for c in word)), None)
+    if cut is None:
+        return None
+    kept = words[:cut]
+    if not any(len(word) >= STEM_MIN_WORD and word.isalpha() for word in kept):
+        return None
+    return " ".join(kept)
+
+
+def payee_prefix_matches(prefix: str, payee: str | None) -> bool:
+    """Whether a payee name starts with ``prefix``, both folded, on a word
+    boundary: the one test a transfer_link rule's payee prefix makes, in the
+    auto-link pass and in the count its card shows (decision 236). A missing
+    payee never matches."""
+    return payee is not None and text_matches(
+        normalize_payee(payee), normalize_payee(prefix), MatchMode.PREFIX
+    )

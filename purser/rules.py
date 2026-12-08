@@ -189,6 +189,9 @@ class DeclaredPair:
     # The scope payee's alias group (decision 67): a pair is covered only when
     # either leg's payee is in it. None = the whole pair.
     payees: frozenset[uuid.UUID] | None = None
+    # Or, instead, a payee prefix (decision 236): a pair is covered only when
+    # either leg's own payee name starts with it. Never set with ``payees``.
+    prefix: str | None = None
 
 
 def effective_window_days(window_days: int | None) -> int:
@@ -226,10 +229,28 @@ def declared_pairs(rules: list[LoadedRule]) -> list[DeclaredPair]:
             effective_from=r.effective_from,
             window_days=effective_window_days(r.window_days),
             payees=r.payee_scope,
+            prefix=r.predicate.match_text,
         )
         for r in rules
         if r.type == TYPE_TRANSFER_LINK and r.pair is not None
     ]
+
+
+def _payee_covered(pair: DeclaredPair, legs: tuple[Transaction | None, ...]) -> bool:
+    """Whether the declaration's payee condition holds for these legs: none
+    (the whole pair); a leg's payee in the scope's alias group (decision 67);
+    or a leg's own payee name starting with the prefix (decision 236). A leg
+    with no payee, or no leg given, covers nothing."""
+    if pair.prefix is not None:
+        return any(
+            leg is not None
+            and leg.payee is not None
+            and core_rules.payee_prefix_matches(pair.prefix, leg.payee.name)
+            for leg in legs
+        )
+    if pair.payees is not None:
+        return any(leg is not None and leg.payee_id in pair.payees for leg in legs)
+    return True
 
 
 def _covering(
@@ -238,22 +259,23 @@ def _covering(
     account_b: uuid.UUID,
     amount: Decimal,
     when: date_type,
-    payee_ids: Iterable[uuid.UUID | None],
+    legs: Iterable[Transaction | None],
 ) -> list[DeclaredPair]:
     """Declarations covering this account pair, amount, date and payees —
     every condition except the window. ``amount`` is compared on abs(), a pair
     being inherently ±; ``when`` is the outgoing (or absorbed) row's date;
-    ``payee_ids`` are the two legs' payees, and a payee-scoped declaration
-    covers the pair when either is in its alias group (decision 67)."""
+    ``legs`` are the two rows (a bank row and the waiting transfer, for an
+    absorb), whose payees a scoped declaration reads (:func:`_payee_covered`).
+    A name is read only when a prefix declaration covers the accounts."""
     wanted = frozenset({account_a, account_b})
-    payees = {p for p in payee_ids if p is not None}
+    rows = tuple(legs)
     return [
         pair
         for pair in pairs
         if pair.accounts == wanted
         and (pair.effective_from is None or when >= pair.effective_from)
         and (pair.amount_exact is None or abs(amount) == abs(pair.amount_exact))
-        and (pair.payees is None or not pair.payees.isdisjoint(payees))
+        and _payee_covered(pair, rows)
     ]
 
 
@@ -265,7 +287,7 @@ def pair_declared(
     when: date_type,
     *,
     gap_days: int,
-    payee_ids: Iterable[uuid.UUID | None] = (),
+    legs: Iterable[Transaction | None] = (),
 ) -> uuid.UUID | None:
     """The first rule declaring this account pair for legs ``gap_days`` apart,
     or None.
@@ -273,12 +295,14 @@ def pair_declared(
     Replaces ONLY the name-signal test in ``auto_link_pass``, plus — for its
     own pair — the date window (decision 66): a rule vouches for a gap up to
     its ``window_days``, and a payee-scoped rule only for legs carrying its
-    payee or an alias (decision 67; with no ``payee_ids`` it covers nothing).
+    payee or an alias (decision 67), a prefix rule only for legs whose payee
+    name starts with its prefix (decision 236); with no ``legs`` neither
+    covers anything.
     Every other condition — exact opposite amount, posted-only,
     cross-account, and unlink suppression — still applies and is checked by
     the caller (DESIGN §5).
     """
-    for pair in _covering(pairs, account_a, account_b, amount, when, payee_ids):
+    for pair in _covering(pairs, account_a, account_b, amount, when, legs):
         if gap_days <= pair.window_days:
             return pair.rule_id
     return None
@@ -291,13 +315,11 @@ def declared_window(
     amount: Decimal,
     when: date_type,
     *,
-    payee_ids: Iterable[uuid.UUID | None] = (),
+    legs: Iterable[Transaction | None] = (),
 ) -> int | None:
     """The widest window any declaration grants this pair, or None when no
     rule declares it — the set union, applied to windows."""
-    windows = [
-        p.window_days for p in _covering(pairs, account_a, account_b, amount, when, payee_ids)
-    ]
+    windows = [p.window_days for p in _covering(pairs, account_a, account_b, amount, when, legs)]
     return max(windows) if windows else None
 
 
@@ -545,11 +567,12 @@ _EDITABLE = {
     "note",
 }
 
+_TEXT_MATCH_FIELDS = ("match_field", "match_mode", "match_text")
+
 # What a transfer_link rule links: its pair and everything that narrows or
-# widens it. Frozen while the rule is active (decision 66) — an edit here
-# reaches into history exactly like an activation, so it goes through the
-# activation confirm instead of around it. Dropping a payee scope (decision
-# 67) widens the rule to the whole pair, so the scope is frozen too.
+# widens it. An edit of these on an active rule reaches into history exactly
+# like an activation, so it is projected and, when it links anything now,
+# confirmed like one (decision 241; it was frozen, decision 66).
 _PAIR_SCOPE = (
     "type",
     "pair_account_a",
@@ -558,6 +581,7 @@ _PAIR_SCOPE = (
     "effective_from",
     "window_days",
     "payee_scope_id",
+    *_TEXT_MATCH_FIELDS,
 )
 
 
@@ -573,7 +597,9 @@ _ACTION: dict[str, tuple[str, ...]] = {
 }
 _TEXT_MATCH = ("match_field", "match_mode", "match_text")
 # A transfer_link rule carries none of these: its account pair is its scope.
-_ROW_SCOPE = ("account_ids", *_TEXT_MATCH, "direction", "amount_min", "amount_max")
+# Its one text match is a payee prefix (decision 236), checked in
+# ``validate_shape``.
+_ROW_SCOPE = ("account_ids", "direction", "amount_min", "amount_max")
 _CHOICES: dict[str, tuple[str, ...]] = {
     "match_field": tuple(core_rules.MatchField),
     "match_mode": tuple(core_rules.MatchMode),
@@ -608,8 +634,9 @@ def takes(rule_type: str, names: Mapping[str, str] | None = None) -> str:
     action = _action_words(rule_type, names or {})
     if rule_type == TYPE_TRANSFER_LINK:
         return (
-            f"a transfer_link rule takes {action}, and only amount_exact, effective_from "
-            "and window_days narrow or widen it"
+            f"a transfer_link rule takes {action}, and only amount_exact, effective_from, "
+            "window_days and a payee prefix (match_field='payee', match_mode='prefix', "
+            "match_text) narrow or widen it"
         )
     return (
         f"a {rule_type} rule takes {action} and picks its rows with match_field, match_mode "
@@ -670,11 +697,21 @@ def validate_shape(values: Mapping[str, object]) -> None:
     for field, choices in _CHOICES.items():
         if field in present and values[field] not in choices:
             raise RuleError(f"{field} must be {_one_of(choices)}")
-    if (
-        values.get("type") == TYPE_TRANSFER_LINK
-        and values["pair_account_a"] == values["pair_account_b"]
-    ):
-        raise RuleError("a transfer_link pair needs two different accounts")
+    if values.get("type") == TYPE_TRANSFER_LINK:
+        if values["pair_account_a"] == values["pair_account_b"]:
+            raise RuleError("a transfer_link pair needs two different accounts")
+        if "match_field" in present and (
+            values["match_field"] != core_rules.MatchField.PAYEE
+            or values.get("match_mode") != core_rules.MatchMode.PREFIX
+        ):
+            raise RuleError(
+                "a transfer_link rule matches text only as a payee prefix: "
+                "match_field='payee' and match_mode='prefix'"
+            )
+        if "match_field" in present and "payee_scope_id" in present:
+            raise RuleError(
+                "a transfer_link rule is scoped by a payee prefix or by a payee, not both"
+            )
 
 
 def validate_payee_scope(
@@ -702,6 +739,12 @@ def _shape(rule: Rule) -> dict[str, Any]:
         shape["window_days"] = effective_window_days(rule.window_days)
         if rule.payee_scope_id is not None:
             shape["payee_scope_id"] = str(rule.payee_scope_id)
+        if rule.match_text:
+            shape["payee_prefix"] = rule.match_text
+        if rule.amount_exact is not None:
+            shape["amount_exact"] = str(rule.amount_exact)
+        if rule.effective_from is not None:
+            shape["effective_from"] = rule.effective_from.isoformat()
     return shape
 
 
@@ -766,13 +809,18 @@ def create(
     fields: dict[str, object],
     token: ApiToken | None,
     activate: bool = False,
+    from_link: dict[str, object] | None = None,
 ) -> Rule:
     """Create a rule: a draft unless ``activate``. The caller checks the
-    ``write`` scope (the API dependency), not here."""
+    ``write`` scope (the API dependency), not here. ``from_link`` is the
+    link a person just made with "Link these automatically from now on"
+    (decision 241): that rule is created active, its start the link's date
+    unless the person also confirmed the earlier pairs' count; recorded on
+    the audit row."""
     unknown = set(fields) - _EDITABLE
     if unknown:
         raise RuleError(f"unknown rule fields: {sorted(unknown)}")
-    if activate and fields.get("type") == TYPE_TRANSFER_LINK:
+    if activate and fields.get("type") == TYPE_TRANSFER_LINK and from_link is None:
         # A pair rule links history the moment it is active, and a merge is
         # drift-blind, so its activation always confirms the projected link
         # count (set_state, decision 46 Q2). Creating it active would skip
@@ -792,13 +840,29 @@ def create(
         rule.match_text_bidx = blind_index_for(rule.match_text)
     session.add(rule)
     session.flush()
-    _audit(session, action="rule.create", rule=rule, token=token)
+    after = _shape(rule)
+    if from_link is not None:
+        after["from_link"] = from_link
+    _audit(session, action="rule.create", rule=rule, token=token, after=after)
     return rule
 
 
 def update(
-    session: Session, *, rule_id: uuid.UUID, changes: dict[str, object], token: ApiToken | None
+    session: Session,
+    *,
+    rule_id: uuid.UUID,
+    changes: dict[str, object],
+    token: ApiToken | None,
+    confirmed_links: int | None = None,
 ) -> Rule:
+    """Edit a rule. An active transfer_link rule is edited directly
+    (decision 241, replacing decision 66's freeze): a change to what it
+    links is projected before and after, and when the edit adds links (pairs
+    the edited rule would link now that the rule as it was would not) the
+    save needs that count confirmed (``confirmed_links``), the way
+    activation does; those links are then made at once (:func:`link_now`).
+    An edit that adds none, a narrowing one included, saves directly; what
+    the rule would link anyway stays with the ordinary pass."""
     unknown = set(changes) - _EDITABLE
     if unknown:
         raise RuleError(f"unknown rule fields: {sorted(unknown)}")
@@ -811,27 +875,6 @@ def update(
     # The rule as it would read after the edit: an edit is held to the same
     # shape as a create (#728).
     validate_shape({field: changes.get(field, getattr(rule, field)) for field in _EDITABLE})
-    if rule.state == STATE_ACTIVE and TYPE_TRANSFER_LINK in (rule.type, new_type):
-
-        def scope(key: str, value: object) -> object:
-            # An explicit window equal to the household's and an unset one are
-            # the same window today (an explicit one then stops following the
-            # setting, decision 195).
-            if key == "window_days" and (value is None or isinstance(value, int)):
-                return effective_window_days(value)
-            return value
-
-        moved = [
-            key
-            for key in _PAIR_SCOPE
-            if key in changes and scope(key, changes[key]) != scope(key, getattr(rule, key))
-        ]
-        if moved:
-            raise RuleError(
-                f"this transfer_link rule is active, and changing {', '.join(moved)} would "
-                "link history without the activation confirm; disable it, edit it, then "
-                "activate it again to confirm the projected link count"
-            )
     validate_window_days(changes.get("window_days", rule.window_days), rule_type=new_type)
     validate_payee_scope(
         session, changes.get("payee_scope_id", rule.payee_scope_id), rule_type=new_type
@@ -842,6 +885,15 @@ def update(
             changes.get("category_id", rule.category_id),
             changes.get("account_ids", rule.account_ids),
         )
+    moved = (
+        rule.state == STATE_ACTIVE
+        and new_type == TYPE_TRANSFER_LINK
+        and any(key in changes and changes[key] != getattr(rule, key) for key in _PAIR_SCOPE)
+    )
+    # What the rule links now, before the edit: the confirm counts only what
+    # the edit adds (decision 241).
+    current_decl = _declared_of(session, rule) if moved else None
+    current = _link_keys(session, current_decl) if current_decl is not None else set()
     before = _shape(rule)
     for key, value in changes.items():
         setattr(rule, key, value)
@@ -849,7 +901,21 @@ def update(
         rule.match_text_bidx = blind_index_for(rule.match_text) if rule.match_text else None
     rule.updated_at = datetime.now(UTC)
     session.flush()
-    _audit(session, action="rule.update", rule=rule, token=token, before=before)
+    edited = _declared_of(session, rule) if moved else None
+    added = (_link_keys(session, edited) - current) if edited is not None else set()
+    projected = len(added)
+    if projected and confirmed_links != projected:
+        # The caller's transaction is rolled back with this refusal.
+        raise RuleError(
+            f"this change would link {projected} more pair(s) now; re-send with "
+            f"confirm_links={projected} to proceed"
+        )
+    after = _shape(rule)
+    if projected:
+        after["confirmed_links"] = projected
+    _audit(session, action="rule.update", rule=rule, token=token, before=before, after=after)
+    if projected:
+        link_now(session, rule, only=added)
     return rule
 
 
@@ -871,6 +937,7 @@ def set_state(
     that drift-blind operation applied to all history at once. The count is
     taken with the rule's own ``window_days`` (decision 66): a wider window
     puts more history in scope, which is exactly what the confirm is for.
+    The confirmed links are made at once (decision 241).
     """
     if state not in {STATE_DRAFT, STATE_ACTIVE, STATE_DISABLED, STATE_ARCHIVED}:
         raise RuleError(f"unknown state {state!r}")
@@ -897,6 +964,9 @@ def set_state(
         STATE_DRAFT: "rule.update",
     }[state]
     _audit(session, action=action, rule=rule, token=token, before=before)
+    if state == STATE_ACTIVE and rule.type == TYPE_TRANSFER_LINK and confirmed_links:
+        # The confirmed links are made now, not at the next pass (decision 241).
+        link_now(session, rule)
     return rule
 
 
@@ -974,9 +1044,23 @@ def _text_candidates(session: Session, predicate: core_rules.Predicate) -> list[
     return store.rule_candidates(session, fields, words)
 
 
-def _batches_among(session: Session, ids: list[uuid.UUID]) -> Iterator[list[Transaction]]:
-    """The live rows among ``ids``, newest first (the full walk's order), in
-    batches of ``_HISTORY_BATCH`` with what a predicate reads loaded."""
+def _on_accounts(accounts: Collection[uuid.UUID] | None) -> tuple[Any, ...]:
+    """SQL: the row has a posting on one of ``accounts`` (no condition for
+    None): the only rows a rule scoped to those accounts can select."""
+    if accounts is None:
+        return ()
+    on = select(Posting.id).where(
+        Posting.transaction_id == Transaction.id, Posting.account_id.in_(accounts)
+    )
+    return (on.exists(),)
+
+
+def _batches_among(
+    session: Session, ids: list[uuid.UUID], *, within: Collection[uuid.UUID] | None = None
+) -> Iterator[list[Transaction]]:
+    """The live rows among ``ids`` (on an account of ``within``, when
+    given), newest first (the full walk's order), in batches of
+    ``_HISTORY_BATCH`` with what a predicate reads loaded."""
     if not ids:
         return
     from sqlalchemy import bindparam
@@ -987,7 +1071,7 @@ def _batches_among(session: Session, ids: list[uuid.UUID]) -> Iterator[list[Tran
     ordered = list(
         session.execute(
             select(Transaction.id)
-            .where(*_live_conditions(), Transaction.id == func.any(wanted))
+            .where(*_live_conditions(), Transaction.id == func.any(wanted), *_on_accounts(within))
             .order_by(Transaction.date.desc(), Transaction.id.desc())
         ).scalars()
     )
@@ -1010,8 +1094,11 @@ def _live_rows(session: Session) -> list[Transaction]:
     return list(session.execute(_live_heads().limit(_SCAN_CAP)).scalars())
 
 
-def _live_row_batches(session: Session) -> Iterator[list[Transaction]]:
-    """Every live row, newest first, in keyset batches of ``_HISTORY_BATCH``.
+def _live_row_batches(
+    session: Session, *, within: Collection[uuid.UUID] | None = None
+) -> Iterator[list[Transaction]]:
+    """Every live row (on an account of ``within``, when given), newest
+    first, in keyset batches of ``_HISTORY_BATCH``.
 
     The cursor is the last row's ``(date, id)`` — the sort key itself — so no
     row is read twice or skipped however large the ledger is, and each batch
@@ -1019,7 +1106,7 @@ def _live_row_batches(session: Session) -> Iterator[list[Transaction]]:
     """
     cursor: tuple[date_type, uuid.UUID] | None = None
     while True:
-        stmt = _live_heads().limit(_HISTORY_BATCH)
+        stmt = _live_heads().where(*_on_accounts(within)).limit(_HISTORY_BATCH)
         if cursor is not None:
             stmt = stmt.where(tuple_(Transaction.date, Transaction.id) < cursor)
         batch = list(session.execute(stmt).scalars())
@@ -1095,21 +1182,65 @@ def preview(
     }
 
 
-def _projection(session: Session, candidate: DeclaredPair) -> "list[PlannedAbsorb | PlannedMerge]":
+def _with_others(session: Session, candidate: DeclaredPair) -> list[DeclaredPair]:
+    """The active declarations with ``candidate`` FIRST (replacing a rule of
+    its id), so every link it covers is credited to it."""
+    others = [p for p in declared_pairs(load_active(session)) if p.rule_id != candidate.rule_id]
+    return [candidate, *others]
+
+
+def _projection(
+    session: Session, candidate: DeclaredPair, *, only: Collection[uuid.UUID] | None = None
+) -> "list[PlannedAbsorb | PlannedMerge]":
     """The links the next auto-link pass would make because of ``candidate``.
 
     Runs the pass's own selection (``transfers.plan_auto_links``) — never a
     parallel re-implementation that could drift from it — over the active
     declarations plus ``candidate``, listed FIRST so every link it covers is
     credited to it. Absorbs count as well as merges: a declared pair also
-    claims bank rows into an existing transfer's open side.
+    claims bank rows into an existing transfer's open side. ``only`` narrows
+    the pool (``project_draft``).
     """
     from purser import transfers as transfers_service
 
-    others = [p for p in declared_pairs(load_active(session)) if p.rule_id != candidate.rule_id]
-    plan = transfers_service.plan_auto_links(session, [candidate, *others])
+    plan = transfers_service.plan_auto_links(session, _with_others(session, candidate), only=only)
     ops: list[PlannedAbsorb | PlannedMerge] = [*plan.absorbs, *plan.merges]
     return [op for op in ops if op.rule_id == candidate.rule_id]
+
+
+def _split_projection(
+    session: Session, candidate: DeclaredPair, *, exclude: Collection[uuid.UUID] = ()
+) -> int:
+    """How many split entries ``candidate`` would settle now (decision 241):
+    the automatic step's own selection, over the entries on its accounts."""
+    return len(_split_keys(session, candidate, exclude=exclude))
+
+
+def _split_keys(
+    session: Session, candidate: DeclaredPair, *, exclude: Collection[uuid.UUID] = ()
+) -> set[tuple[str, uuid.UUID, uuid.UUID]]:
+    from purser import split_backing
+
+    return {
+        split_backing.settlement_key(pair)
+        for pair in split_backing.project_rule(
+            session,
+            _with_others(session, candidate),
+            rule_id=candidate.rule_id,
+            accounts=candidate.accounts,
+            exclude=exclude,
+        )
+    }
+
+
+def _link_keys(session: Session, candidate: DeclaredPair) -> set[tuple[str, uuid.UUID, uuid.UUID]]:
+    """Every link ``candidate`` would make now, by identity: what an edit's
+    confirm compares before and after (decision 241)."""
+    from purser import transfers as transfers_service
+
+    return {transfers_service.link_key(op) for op in _projection(session, candidate)} | (
+        _split_keys(session, candidate)
+    )
 
 
 def _declared_of(session: Session, rule: Rule) -> DeclaredPair | None:
@@ -1124,21 +1255,46 @@ def _declared_of(session: Session, rule: Rule) -> DeclaredPair | None:
         effective_from=rule.effective_from,
         window_days=effective_window_days(rule.window_days),
         payees=payee_scope_group(session, rule.payee_scope_id),
+        prefix=rule.match_text if rule.match_field else None,
     )
 
 
 def project_links(session: Session, rule: Rule) -> int:
-    """How many links activating this transfer_link rule would make on the
-    next pass — merges of two one-sided rows and absorbs into an existing
-    transfer — within the rule's own window (decision 66) and payee scope
-    (decision 67).
+    """How many links activating (or saving) this transfer_link rule would
+    make now — merges of two one-sided rows, absorbs into an existing
+    transfer, and split entries it settles (decision 241) — within the
+    rule's own window (decision 66) and payee scope (decisions 67, 236).
 
-    It is the activation confirm's number, and it is computed from the plan
-    the pass then executes, so the number the user confirms is the number
-    they get.
+    It is the confirm's number, computed from the plans the passes then
+    execute, so the number the user confirms is the number they get.
     """
     candidate = _declared_of(session, rule)
-    return 0 if candidate is None else len(_projection(session, candidate))
+    if candidate is None:
+        return 0
+    return len(_projection(session, candidate)) + _split_projection(session, candidate)
+
+
+def link_now(
+    session: Session,
+    rule: Rule,
+    *,
+    only: Collection[tuple[str, uuid.UUID, uuid.UUID]] | None = None,
+) -> int:
+    """Make the links a person just confirmed the count of (decision 241):
+    the active ``rule``'s planned merges, absorbs and split settlements (with
+    ``only``, those of them an edit added), whatever the household option
+    says. Returns how many were made; a row another writer changed or holds
+    meanwhile is left for the next pass."""
+    from purser import split_backing
+    from purser import transfers as transfers_service
+
+    candidate = _declared_of(session, rule)
+    if candidate is None or rule.state != STATE_ACTIVE:
+        return 0
+    plan = transfers_service.plan_auto_links(session, _with_others(session, candidate))
+    stats = transfers_service.execute_link_plan(session, plan, rule_id=rule.id, only=only)
+    settled = split_backing.settle_for_rule(session, rule.id, candidate.accounts, only=only)
+    return stats["transfers_absorbed"] + stats["transfers_auto_linked"] + settled
 
 
 def _link_sample(op: "PlannedAbsorb | PlannedMerge") -> dict[str, object]:
@@ -1174,28 +1330,149 @@ def preview_links(
     amount_exact: Decimal | None = None,
     effective_from: date_type | None = None,
     window_days: int | None = None,
+    match_field: str | None = None,
+    match_mode: str | None = None,
+    match_text: str | None = None,
+    payee_scope_id: uuid.UUID | None = None,
+    rule_id: uuid.UUID | None = None,
     limit: int = _SAMPLE_CAP,
 ) -> dict[str, object]:
-    """A transfer_link rule previewed before it exists: the projection the
-    activation confirm runs, so ``links`` is the number that confirm will ask
-    for over the same history, with a small sample of what would link."""
+    """A transfer_link rule previewed before it exists, or (``rule_id``) an
+    existing one as it would read after an edit: the projection the confirm
+    runs, so ``links`` is the number that confirm will ask for over the same
+    history, with a small sample of what would link (``split_entries`` of it
+    are split entries it would settle, decision 241). A payee prefix
+    (decision 236) or a payee scope (decision 67) narrows it, refused in the
+    same words as on create (:func:`validate_shape`)."""
     validate_window_days(window_days, rule_type=None)
+    if match_field is not None or match_mode is not None or match_text is not None:
+        validate_shape(
+            {
+                "type": TYPE_TRANSFER_LINK,
+                "pair_account_a": pair_account_a,
+                "pair_account_b": pair_account_b,
+                "match_field": match_field,
+                "match_mode": match_mode,
+                "match_text": match_text,
+                "payee_scope_id": payee_scope_id,
+            }
+        )
     if pair_account_a == pair_account_b:
         raise RuleError("a transfer_link pair needs two different accounts")
+    if rule_id is not None:
+        existing = session.get(Rule, rule_id)
+        if existing is None or existing.type != TYPE_TRANSFER_LINK:
+            raise RuleError("rule_id names no transfer_link rule")
     candidate = DeclaredPair(
-        rule_id=uuid.uuid4(),  # a stand-in id: nothing is created
+        rule_id=rule_id or uuid.uuid4(),  # a stand-in id when nothing exists yet
         accounts=frozenset({pair_account_a, pair_account_b}),
         amount_exact=amount_exact,
         effective_from=effective_from,
         window_days=effective_window_days(window_days),
+        payees=payee_scope_group(session, payee_scope_id),
+        prefix=match_text,
     )
     links = _projection(session, candidate)
+    split_entries = _split_projection(session, candidate)
     return {
         "type": TYPE_TRANSFER_LINK,
         "window_days": candidate.window_days,
-        "links": len(links),
+        "links": len(links) + split_entries,
+        "split_entries": split_entries,
         "sample": [_link_sample(op) for op in links[:limit]],
     }
+
+
+def prefix_payees(
+    session: Session, accounts: frozenset[uuid.UUID], prefix: str, *, live: bool = True
+) -> frozenset[uuid.UUID]:
+    """The payees of rows on ``accounts`` (live rows only, unless ``live`` is
+    false: a merged transfer's voided bank rows too) whose name starts with
+    ``prefix`` (``core.rules.payee_prefix_matches``, the pass's own test).
+    The search text cache names the rows whose payee holds the prefix's
+    words; only those rows' payees are decrypted. Without the cache, every
+    payee used on the two accounts is (decision 236)."""
+    from purser.search import textcache
+
+    used = (
+        select(Transaction.payee_id)
+        .join(Posting, Posting.transaction_id == Transaction.id)
+        .where(Transaction.payee_id.is_not(None), Posting.account_id.in_(accounts))
+    )
+    if live:
+        used = used.where(
+            Transaction.status.in_(["pending", "posted"]), Transaction.superseded_by.is_(None)
+        )
+    store = textcache.ready()
+    if store is not None:
+        words = core_ledger.normalize_payee(prefix).split()
+        rows = store.rule_candidates(session, ("payee",), words)
+        if not rows:
+            return frozenset()
+        used = used.where(Transaction.id.in_(rows))
+    ids = set(session.execute(used.distinct()).scalars())
+    return frozenset(
+        payee.id
+        for payee in session.execute(select(Payee).where(Payee.id.in_(ids))).scalars()
+        if core_rules.payee_prefix_matches(prefix, payee.name)
+    )
+
+
+def project_draft(
+    session: Session,
+    candidate: DeclaredPair,
+    *,
+    seeds: frozenset[uuid.UUID] | None,
+    exclude: Collection[uuid.UUID] = (),
+) -> int:
+    """How many links ``candidate`` — a rule not saved yet, drafted from a
+    link (decision 241) — would make now: :func:`project_links`'s number,
+    planned over a narrowed pool instead of every bank row of the household,
+    with the rows and transfers in ``exclude`` left out (the link being made,
+    for a preview before it is made).
+
+    The pass links a row only with a row of exactly the opposite amount, and
+    only when each is the other's only fit (decisions 196, 205), so whether
+    a row links depends on the rows of its absolute amount alone. The rule
+    can be credited only with a pair or an absorb on its two accounts where
+    a row or the waiting transfer carries a payee of ``seeds`` (the scope's
+    alias group, or the payees a prefix matches; None: any row, a whole-pair
+    rule). So the pool is every live row and transfer of an amount (either
+    sign) that such a row or transfer has on the pair's accounts, wherever
+    it is, plus the posted successor of any open pending among them
+    (``transfers._one_per_bank_line`` reads it): the whole of each amount
+    class the count can depend on, the waiting sides of that amount
+    included. Split entries it would settle are counted over the entries on
+    its two accounts."""
+    from purser import lineage
+
+    accounts = candidate.accounts
+    # An open hand entry is a fit in the plan too (decision 242).
+    live = (
+        Transaction.status.in_(["pending", "posted", "expected"]),
+        Transaction.superseded_by.is_(None),
+    )
+    on_pair = [Posting.account_id.in_(accounts), *live]
+    if seeds is not None:
+        on_pair.append(Transaction.payee_id.in_(seeds or ()))
+    amounts = (
+        select(func.abs(Posting.amount))
+        .join(Transaction, Transaction.id == Posting.transaction_id)
+        .where(*on_pair)
+    )
+    rows = session.execute(
+        select(Transaction.id, Transaction.status)
+        .join(Posting, Posting.transaction_id == Transaction.id)
+        .where(func.abs(Posting.amount).in_(amounts), *live)
+        .distinct()
+    ).all()
+    excluded = set(exclude)
+    only = {row_id for row_id, _ in rows if row_id not in excluded}
+    pendings = [row_id for row_id, status in rows if status == "pending"]
+    if pendings:
+        only |= set(lineage.open_pending_successors(session, pendings).values()) - excluded
+    transfers = len(_projection(session, candidate, only=only)) if only else 0
+    return transfers + _split_projection(session, candidate, exclude=excluded)
 
 
 def _automation_categorized(session: Session, tx_ids: list[uuid.UUID]) -> set[uuid.UUID]:
@@ -1278,6 +1555,31 @@ def apply_history(
     rule = session.get(Rule, rule_id)
     if rule is None:
         raise RuleError("rule not found")
+    return _apply_history(
+        session,
+        rule,
+        token=token,
+        dry_run=dry_run,
+        posted=posted,
+        include_user_categorized=include_user_categorized,
+    )
+
+
+def _apply_history(
+    session: Session,
+    rule: Rule,
+    *,
+    token: ApiToken | None,
+    dry_run: bool,
+    posted: str,
+    include_user_categorized: bool,
+    within: Collection[uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """:func:`apply_history` for a loaded ``rule``. A dry run reads nothing
+    but the rule's attributes, so it also takes a rule that was never saved
+    (a suggestion's draft, :func:`project_matches`). ``within`` reads only
+    the rows on those accounts: exact for a rule scoped to them, which
+    selects no other row, though ``scanned`` then counts only those."""
     if rule.type == TYPE_TRANSFER_LINK:
         raise RuleError(
             "transfer_link rules are retroactive via the nightly sweep; "
@@ -1320,9 +1622,9 @@ def apply_history(
     # other live row cannot match it, so it is counted as scanned unread.
     text_candidates = _text_candidates(session, loaded.predicate)
     if text_candidates is None:
-        batches = _live_row_batches(session)
+        batches = _live_row_batches(session, within=within)
     else:
-        batches = _batches_among(session, text_candidates)
+        batches = _batches_among(session, text_candidates, within=within)
         scanned = _live_count(session)
     for batch in batches:
         if text_candidates is None:
@@ -1473,13 +1775,186 @@ def apply_history(
 def project_matches(session: Session, rule: Rule) -> int:
     """How many live rows a categorize rule's apply-history would select
     (its dry run's ``matched``): the projected count a trade_rule accept
-    answers with (decision 119), before the rule is activated or applied."""
-    result = apply_history(
+    answers with (decision 119), before the rule is activated or applied.
+    ``rule`` may be one never saved: a trade_rule card counts its draft so
+    (decision 234)."""
+    result = _apply_history(
         session,
-        rule_id=rule.id,
+        rule,
+        # A rule scoped to accounts selects rows on them only: read only
+        # those, so the count costs that account's rows, not the ledger's.
+        within=rule.account_ids or None,
         token=None,
         dry_run=True,
         posted="correct",
         include_user_categorized=True,
     )
     return int(result["matched"])
+
+
+# --------------------------------------------------------------------------
+# transfer_link rules as a person reads them (decision 241)
+# --------------------------------------------------------------------------
+
+
+def transfer_sentence(
+    session: Session,
+    *,
+    pair_account_a: uuid.UUID,
+    pair_account_b: uuid.UUID,
+    payee_scope_id: uuid.UUID | None = None,
+    prefix: str | None = None,
+    amount_exact: Decimal | None = None,
+    window_days: int | None = None,
+    effective_from: date_type | None = None,
+) -> str:
+    """A transfer_link rule in one sentence: its two accounts (by name, in
+    either direction), who, how much, how many days apart, from when. The one
+    renderer the link preview, the rule list and an agent's answer share."""
+    names = {
+        account.id: account.name
+        for account in session.scalars(
+            select(Account).where(Account.id.in_([pair_account_a, pair_account_b]))
+        )
+    }
+    if prefix:
+        who = f'when a side\'s payee starts with "{prefix}"'
+    elif payee_scope_id is not None:
+        root = resolve_payee_id(session, payee_scope_id)
+        payee = session.get(Payee, root) if root is not None else None
+        who = f'when a side\'s payee is "{payee.name if payee else "?"}" or an alias'
+    else:
+        who = "for any payee"
+    amount = f"of exactly {abs(amount_exact)}" if amount_exact is not None else "of any amount"
+    days = effective_window_days(window_days)
+    start = f", from {effective_from.isoformat()}" if effective_from is not None else ""
+    return (
+        f"Link transfers between {names.get(pair_account_a, '?')} and "
+        f"{names.get(pair_account_b, '?')} {who}, {amount}, up to {days} "
+        f"day{'' if days == 1 else 's'} apart{start}"
+    )
+
+
+def rule_sentence(session: Session, rule: Rule) -> str | None:
+    """:func:`transfer_sentence` for a stored rule; None for other types."""
+    if rule.type != TYPE_TRANSFER_LINK or rule.pair_account_a is None:
+        return None
+    assert rule.pair_account_b is not None
+    return transfer_sentence(
+        session,
+        pair_account_a=rule.pair_account_a,
+        pair_account_b=rule.pair_account_b,
+        payee_scope_id=rule.payee_scope_id,
+        prefix=rule.match_text if rule.match_field else None,
+        amount_exact=rule.amount_exact,
+        window_days=rule.window_days,
+        effective_from=rule.effective_from,
+    )
+
+
+def covering_rule(
+    session: Session,
+    a: uuid.UUID,
+    b: uuid.UUID,
+    payee_root: uuid.UUID | None,
+    payee_name: str | None,
+) -> Rule | None:
+    """A transfer_link rule on this pair that already says what a link's
+    drafted rule would (decision 241, as decision 67's cards read it): the
+    whole pair, a payee scope in the same alias group, or a payee prefix
+    the payee starts with. Any state but archived (a draft or a paused rule
+    is the person's call about the pair); an active one first. Its window,
+    amount and start are not compared."""
+    rows = session.scalars(
+        select(Rule)
+        .where(
+            Rule.type == TYPE_TRANSFER_LINK,
+            Rule.state != STATE_ARCHIVED,
+            or_(
+                (Rule.pair_account_a == a) & (Rule.pair_account_b == b),
+                (Rule.pair_account_a == b) & (Rule.pair_account_b == a),
+            ),
+        )
+        .order_by(Rule.state != STATE_ACTIVE, Rule.created_at, Rule.id)
+    )
+
+    def covers(rule: Rule) -> bool:
+        if rule.match_text:
+            return payee_name is not None and core_rules.payee_prefix_matches(
+                rule.match_text, payee_name
+            )
+        if rule.payee_scope_id is None:
+            return True
+        return (
+            payee_root is not None and resolve_payee_id(session, rule.payee_scope_id) == payee_root
+        )
+
+    return next((rule for rule in rows if covers(rule)), None)
+
+
+_LINK_ACTIONS = ("transfer.auto_link", "transfer.absorb", "merge.create")
+
+
+def rule_links(session: Session, rule: Rule, *, limit: int = 50) -> list[dict[str, Any]]:
+    """The links this transfer_link rule made that still stand, newest
+    first (decision 241): read from the audit rows the links already write
+    (``signal`` ``rule:<id>`` on ``transfer.auto_link``, ``transfer.absorb``
+    and ``merge.create``) since the rule was created. A transfer since
+    unlinked, an absorbed row since taken back and an unmerged split entry
+    are left out."""
+    from purser.models import AuditLog, Merge
+
+    signal = f"rule:{rule.id}"
+    found: list[dict[str, Any]] = []
+    rows = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.action.in_(_LINK_ACTIONS),
+            AuditLog.at >= rule.created_at,
+            AuditLog.kind == "change",
+        )
+        .order_by(AuditLog.seq.desc().nulls_last(), AuditLog.at.desc())
+    )
+    for row in rows:
+        after = (row.before_after or {}).get("after") or {}
+        if after.get("signal") != signal or row.entity_id is None:
+            continue
+        if row.action == "merge.create":
+            merge = session.get(Merge, row.entity_id)
+            if merge is None or merge.unmerged_at is not None:
+                continue
+            record_ids = [uuid.UUID(str(i)) for i in after.get("row_ids") or []]
+            record = session.get(Transaction, record_ids[0]) if record_ids else None
+            found.append(
+                {
+                    "kind": "split",
+                    "merge_id": str(merge.id),
+                    "transaction_id": str(record.id) if record else None,
+                    "date": record.date.isoformat() if record else None,
+                    "amount": after.get("amount"),
+                    "linked_at": row.at.isoformat(),
+                }
+            )
+        else:
+            transfer = session.get(Transaction, row.entity_id)
+            if transfer is None or transfer.status not in ("pending", "posted"):
+                continue
+            if transfer.superseded_by is not None:
+                continue
+            if row.action == "transfer.absorb":
+                absorbed = session.get(Transaction, uuid.UUID(str(after.get("absorbed_id"))))
+                if absorbed is None or absorbed.superseded_by != transfer.id:
+                    continue
+            found.append(
+                {
+                    "kind": "absorb" if row.action == "transfer.absorb" else "merge",
+                    "transaction_id": str(transfer.id),
+                    "merge_id": None,
+                    "date": transfer.date.isoformat(),
+                    "amount": after.get("amount"),
+                    "linked_at": row.at.isoformat(),
+                }
+            )
+        if len(found) >= limit:
+            break
+    return found

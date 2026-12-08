@@ -179,8 +179,8 @@ starting balance the account header shows, so the line is continuous; the
 events due today or overdue are the step at Today.
 
 Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
-All) is how far back to look and **Forecast** (Off, 30d, 90d, 1Y) how far
-ahead. Checking, savings, cash and credit-card accounts open at 3M and 30d;
+10Y, All; only the windows the account's history covers) is how far back to
+look and **Forecast** (Off, 30d, 90d, 1Y) how far ahead. Checking, savings, cash and credit-card accounts open at 3M and 30d;
 every other account opens at 1Y with the forecast off, and a closed account
 has no forecast. Both ranges are in the page's address (`?history=6m&forecast=90`),
 so a link can open an account with its forecast on: **View forecast** beside

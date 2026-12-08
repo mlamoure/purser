@@ -36,7 +36,7 @@ describe("Dashboard — layout (#826)", () => {
   it("shows empty states on an instance with nothing in it, never empty charts", async () => {
     quietDashboard();
     renderWithProviders(<Dashboard />);
-    expect(await screen.findByText("Not enough history yet to draw a trend.")).toBeInTheDocument();
+    expect(await screen.findByText("No transactions yet: net worth history starts with the first one.")).toBeInTheDocument();
     expect(await screen.findByText("No spending yet this month.")).toBeInTheDocument();
     expect(await screen.findByText(/Nothing expected in the next 30 days/)).toBeInTheDocument();
     expect(await screen.findByText(/No transactions yet\. Connect a bank feed/)).toBeInTheDocument();
@@ -51,12 +51,12 @@ describe("Dashboard — layout (#826)", () => {
     expect(screen.getByTestId("overview-accounts")).toHaveClass("lg:hidden");
   });
 
-  it("gives a member the bank feed line but no Sync now and no setup reads", async () => {
+  it("gives a member the bank feed line and Sync now (decision 237), but no setup reads", async () => {
     routeOverview({ connections: [connectionOut()] });
     const view = renderWithProviders(<Dashboard />);
     view.queryClient.setQueryData(meQuery.queryKey, { scopes: ["read", "write"] } as never);
     expect(await screen.findByRole("link", { name: /Bank feed synced/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Finish setting up" })).not.toBeInTheDocument();
   });
 });

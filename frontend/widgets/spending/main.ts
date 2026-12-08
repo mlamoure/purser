@@ -94,10 +94,11 @@ function renderBaseline(data: SpendingBaselineResult, host: WidgetHost): void {
 
   async function recall(period: string, category?: string, groupBy?: string): Promise<void> {
     const next = await host.callTool<SpendingResult>("spending_summary", {
+      ...data.filter,
       period,
       baseline: data.baseline,
+      group_by: groupBy ?? data.group_by,
       ...(category ? { category } : {}),
-      ...(groupBy ? { group_by: groupBy } : {}),
     });
     if (next && isBaseline(next)) {
       renderBaseline(next, host);

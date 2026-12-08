@@ -1108,6 +1108,14 @@ def test_a_proposal_left_on_a_merged_original_is_swept_by_the_next_pass(
             .where(Match.state.in_(matching.LIVE_MATCH_STATES), Transaction.status == "void")
         ).all()
         assert on_void == []
+        # Decided afresh, and due again: the merge the row went into is a
+        # transfer, which is no fit for a flat bill (decision 222).
+        live = session.execute(
+            select(Match.id).where(
+                Match.expected_id == bill, Match.state.in_(matching.LIVE_MATCH_STATES)
+            )
+        ).all()
+        assert live == []
     assert _open_bills() == 1
 
 

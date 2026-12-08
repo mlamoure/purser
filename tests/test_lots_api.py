@@ -117,9 +117,9 @@ def test_capture_end_to_end_and_redaction(admin_client: TestClient, broker: str)
 
     positions = admin_client.get(f"/accounts/{broker}/positions", headers=reader).json()
     [acme] = positions
-    assert acme["quantity"] == "19.500000" and acme["tracks_lots"]
+    assert acme["quantity"] == "19.5000000000" and acme["tracks_lots"]
     assert acme["cost_basis"] is None  # LOT-B has no basis
-    assert acme["basis_unknown_quantity"] == "3.000000"
+    assert acme["basis_unknown_quantity"] == "3.0000000000"
     page = admin_client.get(f"/positions/{acme['id']}/lots", headers=reader).json()
     assert page["summary"]["capture"]["as_of"] == _as_of().isoformat()
     assert page["total"] == 3
@@ -128,7 +128,11 @@ def test_capture_end_to_end_and_redaction(admin_client: TestClient, broker: str)
     mine = admin_client.get(f"/positions/{acme['id']}/lots").json()
     assert {lot["external_ref"] for lot in mine["lots"]} == {"LOT-A", "LOT-B", "LOT-C"}
     # Same-day, same-plan lots stay separate.
-    assert sorted(lot["remaining"] for lot in mine["lots"]) == ["12.500000", "3.000000", "4.000000"]
+    assert sorted(lot["remaining"] for lot in mine["lots"]) == [
+        "12.5000000000",
+        "3.0000000000",
+        "4.0000000000",
+    ]
 
 
 def test_allocated_sale_and_realized_gains(admin_client: TestClient, broker: str) -> None:
@@ -221,7 +225,7 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
     listing = admin_client.get(f"/accounts/{broker}/awards", headers=writer).json()
     [award] = listing["awards"]
     assert award["grant_ref"] is None and award["grant_ref_withheld"]
-    assert award["unvested_quantity"] == "20.000000"
+    assert award["unvested_quantity"] == "20.0000000000"
     vest = {
         "vest_date": (_as_of() + timedelta(days=3)).isoformat(),
         "gross_quantity": "10",
@@ -248,7 +252,7 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
     assert admin_client.get(f"/accounts/{broker}/positions").json() == []
     first = admin_client.post(f"/awards/{award['id']}/vests", json=vest, headers=writer)
     assert first.status_code == 200, first.text
-    assert first.json()["net_quantity"] == "6.000000"
+    assert first.json()["net_quantity"] == "6.0000000000"
     again = admin_client.post(f"/awards/{award['id']}/vests", json=vest, headers=writer)
     assert again.json()["already_recorded"] is True
     other = admin_client.post(
@@ -256,9 +260,9 @@ def test_awards_and_vest(admin_client: TestClient, broker: str) -> None:
     )
     assert other.status_code == 409 and other.json()["detail"]["code"] == "vest_conflict"
     [position] = admin_client.get(f"/accounts/{broker}/positions").json()
-    assert position["quantity"] == "6.000000" and position["cost_basis"] == "720.0000"
+    assert position["quantity"] == "6.0000000000" and position["cost_basis"] == "720.0000"
     listing = admin_client.get(f"/accounts/{broker}/awards").json()
-    assert listing["awards"][0]["unvested_quantity"] == "10.000000"
+    assert listing["awards"][0]["unvested_quantity"] == "10.0000000000"
     assert listing["awards"][0]["grant_ref"] == "GRANT-1"  # the owner's session sees it
 
 
@@ -306,7 +310,7 @@ def test_a_buy_links_the_captured_lot_over_rest(admin_client: TestClient, broker
     assert linked.status_code == 201, linked.text
     event = linked.json()["event"]
     assert event["links_lot_id"] == lot_id
-    assert linked.json()["position"]["quantity"] == "4.000000"
+    assert linked.json()["position"]["quantity"] == "4.0000000000"
     lots = admin_client.get(f"/positions/{position_id}/lots").json()
     [lot] = lots["lots"]
     assert lot["linked_by"] == {

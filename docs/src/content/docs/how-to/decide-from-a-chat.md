@@ -14,11 +14,11 @@ person is in
 
 `needs_attention` answers in three parts, like Purser's other summary tools:
 
-- a one-sentence headline of counts, what counts first ("8 items need
-  attention (3 problems, 5 to decide): Late bills 2; Reconciliation
+- a one-sentence headline of counts, what counts first ("7 items need
+  attention (3 problems, 4 to decide): Late bills 2; Reconciliation
   adjustments 1; Payment variations 2; Possible transfers 1; Uncategorized
-  transactions 1; Agent proposals 1. Recommendations: Recommended scheduled
-  transactions 1; Category rules 3."),
+  transactions 1. Recommendations: Recommended scheduled transactions 1;
+  Category rules 3."),
 - `structuredContent` with the levels, the types and their items,
 - the `attention` widget, for chat apps that show MCP Apps (see below).
 
@@ -40,18 +40,18 @@ only when they hold something (`groups` in the answer):
 
 | `key` | Title | Level | What is in it |
 | --- | --- | --- | --- |
-| `late_bills` | Late bills | `problem` | expected transactions past their date with no bank transaction yet (and none proposed for them) |
+| `late_bills` | Late bills | `problem` | planned payments, deposits and transfers past their date with nothing recorded for them yet (and no bank transaction proposed for them) |
+| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact that no bank transaction has matched, past their wait (7 days by default) |
 | `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
 | `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
 | `bank_connections` | Bank connections | `problem` | a bank login that needs the person: for SimpleFIN, they sign in again at SimpleFIN Bridge; code `con.access` (with `institution` null) means the Bridge refused Purser's own access, which they renew there. Each item carries `institution`, `provider`, the issue's `code` and a `url` to the Needs attention page; no tool signs in for them |
 | `rules_to_closed_accounts` | Rules to closed accounts | `problem` | an active rule whose target account is closed, so it files nothing. Each item carries the rule's condition (`rule`), the `account` and a `message` to show; no actions: the person reopens the account or changes the rule |
 | `payment_variations` | Payment variations | `decide` | suggestion kind `match` (a bank transaction the matcher thinks paid a scheduled one; `draft.reason` `price_changed` when only its amount differs) |
 | `possible_transfers` | Possible transfers | `decide` | suggestion kinds `transfer_pair` (two bank transactions that may be one transfer) and `split_backing` (a bank transaction, or one day's rows from one sync, that may settle a split entry: an account line of a split still waiting for that account's bank row; accepting merges them) |
-| `split_entries` | Split entries to merge | `decide` | one item per account: the split entries waiting for the account's bank row (`entries`) and the rows that could settle them (`bank_rows`), side by side and never paired. Actions **Merge** (`merge_split_entries`; the person picks the entries and rows) and, for an entry waiting more than 21 days, **Keep** (`keep_split_entries`) |
+| `split_entries` | Split entries to merge | `decide` | one item per account whose bank rows support a merge of several split entries. Its `combinations` (the first three; `combination_count` when there are more) each hold the evidence for one merge: the unconfirmed bank `row`, the two or more waiting `entries` dated so the row is inside their window (each with `days_from_row`) that sum exactly to it, their `total`, the `difference` (0) and `same_payee`. One action, **Merge** (`merge_split_entries`), which needs the `entries` and the row's id of the combination the person chooses. Purser never merges one by itself |
 | `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
-| `agent_proposals` | Agent proposals | `decide` | transactions an agent proposed, pending in their account's register (accounts and counts, no items) |
 | `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
-| `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `transfer_link` (a rule to link transfers like one you confirmed), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
+| `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
 | `uncategorized_other` | Other uncategorized transactions | `recommended` | transactions with no category that need no review, such as imported history: `count` 1, and one item with `rows`, `oldest_date`, `newest_date` and `q` (the `search_transactions` query that lists them); actions **Snooze 30d** and **Don't show this again** (`dismiss_recommendation`) |
 | `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own, and the bank rows merged on their own with the split entry they settle (`kind` `split_backing`), in the last 7 days |
 
@@ -93,22 +93,21 @@ recommendations and what was confirmed automatically can follow it.
 Pass `kind` (a type key from the table, or a newer kind's own key) to read
 one type, and `account` (an id or path) to narrow every type to one account.
 An older group key that became exactly one type is read as that type: `match`
-answers as `payment_variations`. `review` became three types and is refused
-with their keys (`uncategorized`, `reconciliation_adjustments`,
-`agent_proposals`); pass one. Any other key that names no type is refused
-with the list of type keys. With `kind`,
+answers as `payment_variations`. `review` became two types and is refused
+with their keys (`uncategorized`, `reconciliation_adjustments`); pass one.
+Any other key that names no type is refused with the list of type keys. With `kind`,
 only `groups` narrows: `total` and `levels` stay those of the whole picture.
 The headline names the type first, with its level and counts, then the whole
 picture, labelled as such: "Uncategorized transactions (to decide): 4, 1 of
-them in the last 90 days. Everything together: 8 items need attention (3
-problems, 5 to decide)." A type that never counts says so: "Category rules
+them in the last 90 days. Everything together: 7 items need attention (3
+problems, 4 to decide)." A type that never counts says so: "Category rules
 (recommendations, not counted): 3. Everything together: …".
 
 Each group lists its first items (`limit`, 1 to 10, default 3). The answer is
-kept to 13,000 characters of compact JSON, enough for every busy type's first
-item at the default limit. When a long answer would go past that, every type
-gets its first item before any gets a second, `truncated` is `true`, and the
-counts stay exact.
+kept to 15,000 characters of compact JSON. When a long answer would go past
+that, every type gets its first item before any gets a second, `truncated`
+is `true`, and the counts stay exact. With every type busy at once, the last
+one, Confirmed automatically, may list nothing.
 When a group has more than it lists, `more` is the existing call that lists
 the rest, `{tool, arguments}`:
 
@@ -120,10 +119,13 @@ the rest, `{tool, arguments}`:
   `offset` until that kind is done, then call `list_suggestions` for each
   later kind in `kinds` from `offset: 0`. A type of one kind works the same
   way.
-- **Late bills**: `more` is `list_unmatched` with `direction: "expected"`;
-  keep the rows with `late` true and no `has_proposed_match`. A row past its
-  date is not always late: a purchase entered by hand after the fact waits 7
-  days for its bank row first, and `late` already says so.
+- **Late bills** and **Unmatched entries**: `more` is `list_unmatched` with
+  `direction: "expected"`; keep the rows whose `attention` is `late_bill` or
+  `unmatched_entry`. A row past its date is not always listed: a purchase
+  entered by hand after the fact waits for its bank row first (7 days by
+  default), a row the matcher proposed a bank transaction for is a Payment
+  variations card, and one the person asked to be reminded of tomorrow
+  carries `remind_on` instead.
 - **Uncategorized transactions** and **Reconciliation adjustments**: `more`
   is `review_batch` with the type's `reason` (`uncategorized` or
   `reconciliation_adjustment`) and `offset` set past the rows already listed,
@@ -133,10 +135,11 @@ the rest, `{tool, arguments}`:
   `accounts`: the first three accounts with their count and a link to the
   account's register filtered to the rows that need review, and
   `account_count` when there are more.
-- **Agent proposals** lists no items: its `accounts` link each account's
-  register filtered to the pending rows. **Confirmed automatically** lists
-  what was confirmed (a schedule's with its `variance`) and has nothing to
-  decide.
+- **Split entries to merge** lists accounts, not rows: an item's `url` opens
+  the account's combinations, and `combination_count` says how many there
+  are when the item lists only the first three.
+- **Confirmed automatically** lists what was confirmed (a schedule's with its
+  `variance`) and has nothing to decide.
 
 An abridged answer with `limit: 1` (two of its eight types shown):
 
@@ -217,15 +220,36 @@ Every item has a `url` and `actions`, as above.
   given. The call goes through the usual tool, so it needs a token with write
   scope and lands in the audit log like any other decision.
 - An action with `needs` wants one more value before the call: `category` (a
-  category path, for a transaction with no category) or `posted_id` (the id
-  of the bank transaction that paid a late bill). Ask the person, add the
-  value to `arguments` and call.
+  category path, for a transaction with no category), `posted_id` (the id
+  of the bank transaction that paid a late bill: `payment_candidates` lists
+  the ones to choose from, best first, and its `wider_days` searches more
+  dates; show the person payee, date and amount beside the bill's before
+  calling `match`), `amount` and `date` (what was actually paid, for **Mark
+  paid** on an account with no bank feed) or `date` (**Change expected
+  date**). Ask the person, add the value to `arguments` and call. A late
+  bill settled since the list was read (a sync matched it, the person acted
+  in Purser) is refused, saying what settled it: read the list again. **Merge** on a split entries item needs
+  two, both read from the combination the person chooses: `entries` (each
+  entry's `transaction_id` and `line`) and `row_ids` (the `row`'s
+  `transaction_id`). Show the combination's evidence first, and call
+  `merge_split_entries` with `dry_run: true` to preview it.
 - Offer the `url` as "Open in Purser". It opens Purser on that item:
   the Needs attention page with the type selected and the card in view, or
   the account's register filtered to the transactions that need review. It
   carries ids only. Links an older Purser sent
   (`/?attention=<group>&card=<id>`) still open the type that now holds the
   item.
+
+A whole Recommendations type of cards, `recommended_schedules` or
+`category_rules`, can be dismissed at once when the person wants none of it:
+`dismiss_recommendation` with that `kind`, `decision` `reject` and
+`confirm_count`, the group's `count` you read (with the same `account`, if
+you narrowed to one). It rejects every open card of the type that is not
+snoozed, exactly and for good, as `decide_suggestion` rejects one: nothing
+suggests them again and there is no undo. Tell the person the count and that
+it is for good, and call it only when they agree. A count that differs from
+the current one changes nothing, and the error gives the current one: read
+the type again and ask. No other type is dismissed this way.
 
 Some decisions have no button because no MCP tool makes them, or because they
 need more than a tap: editing a suggestion's draft before accepting it,
@@ -243,8 +267,18 @@ person's token, the audit log and disclosure are unchanged; four decisions
 take four clicks and no model turns.
 
 - **Set category** opens a category picker (from `list_categories`) on the
-  card; the other value an action can need, the bank transaction that paid a
-  late bill, is chosen in Purser, so **Mark paid** opens the item there.
+  card; the other values an action can need (the bank transaction that paid
+  a late bill, the amount and date actually paid, a new expected date) are
+  chosen in Purser, so **Find payment**, **Mark paid** and **Change expected
+  date** open the item there. **Skip this payment**, **Cancel planned
+  payment** and **Remind me tomorrow** act on the card.
+- A **Split entries to merge** card is named by its account and shows each
+  combination's evidence: the bank row, the entries that add up to it with
+  how many days each is dated from the row, their total, the difference and
+  "same payee". Each combination has its own **Merge**, which calls
+  `merge_split_entries` with that combination's entries and row. There is no
+  Keep in the widget: an entry no bank row fits is kept in the account's
+  register.
 - A decided card stays in place, marked with what was decided. Only a
   category set in the widget offers **Undo** (it puts the row's category
   back); everything else is changed in Purser.

@@ -28,6 +28,7 @@ from purser import ledger as ledger_service
 from purser.core import awards as core_awards
 from purser.core import holdings as core
 from purser.core import lots as core_lots
+from purser.decimals import plain
 from purser.holdings import captures, lotbook, projection
 from purser.holdings import service as holdings
 from purser.ledger import LedgerError, NotFoundError
@@ -504,8 +505,8 @@ def commit_awards(
                         c.award_id or (created[c.award].id if c.award in created else "")
                     ),
                     "vest_date": c.vest_date.isoformat() if c.vest_date else None,
-                    "quantity": str(c.quantity) if c.quantity is not None else None,
-                    "before": str(c.before) if c.before is not None else None,
+                    "quantity": plain(c.quantity) if c.quantity is not None else None,
+                    "before": plain(c.before) if c.before is not None else None,
                 }
                 for c in planned.plan.changes
             ],
@@ -639,7 +640,7 @@ def record_vest(
     net = gross - withheld
     if net_quantity is not None and holdings.checked(core.check_quantity, net_quantity) != net:
         raise LedgerError(
-            f"net_quantity {net_quantity} is not gross {gross} less withheld {withheld}"
+            f"net_quantity {net_quantity:f} is not gross {gross:f} less withheld {withheld:f}"
         )
     if gross <= 0 or net < 0:
         raise LedgerError(
@@ -771,10 +772,10 @@ def record_vest(
             after={
                 "award_id": str(found.id),
                 "vest_date": vest_date.isoformat(),
-                "gross": str(gross),
-                "withheld": str(withheld),
-                "net": str(net),
-                "fmv": str(fmv) if fmv is not None else None,
+                "gross": plain(gross),
+                "withheld": plain(withheld),
+                "net": plain(net),
+                "fmv": plain(fmv) if fmv is not None else None,
                 "lot_id": str(lot_id) if lot_id else None,
                 "vest_event_id": str(event_id) if event_id else None,
                 "linked": lot is not None,
@@ -792,7 +793,7 @@ def record_vest(
                 "symbol": found.symbol,
                 "change": "vested",
                 "vest_date": vest_date.isoformat(),
-                "net_quantity": str(net),
+                "net_quantity": plain(net),
                 "linked": lot is not None,
             },
         )
@@ -872,8 +873,8 @@ def check_entitlement(
     if out.over:
         raise LedgerError(
             f"the award's vested ({out.vested}, counting the broker's reported baseline), "
-            f"scheduled ({out.scheduled}) and cancelled ({out.cancelled}) units would exceed "
-            f"the {out.granted} granted"
+            f"scheduled ({out.scheduled:f}) and cancelled ({out.cancelled:f}) units would exceed "
+            f"the {out.granted:f} granted"
         )
     return out
 
@@ -1016,8 +1017,8 @@ def update_award(
     projection.lock_account(session, award.account_id)
     session.refresh(award)
     before = {
-        "granted_quantity": str(award.granted_quantity),
-        "cancelled_quantity": str(award.cancelled_quantity),
+        "granted_quantity": plain(award.granted_quantity),
+        "cancelled_quantity": plain(award.cancelled_quantity),
     }
     granted = Decimal(award.granted_quantity)
     cancelled = Decimal(award.cancelled_quantity)
@@ -1044,8 +1045,8 @@ def update_award(
         entity_id=award.id,
         before=before,
         after={
-            "granted_quantity": str(granted),
-            "cancelled_quantity": str(cancelled),
+            "granted_quantity": plain(granted),
+            "cancelled_quantity": plain(cancelled),
             "note": award.note,
         },
     )

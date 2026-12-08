@@ -2,6 +2,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { accountOut } from "../test/fixtures";
+import { connectionOut, syncEntry, syncFailure } from "../test/overview";
+import { hoverTip } from "../test/tooltip";
 import { renderWithProviders } from "../test/render";
 import Accounts from "./Accounts";
 
@@ -9,6 +11,10 @@ const accountQueries = () =>
   apiMock.GET.mock.calls
     .filter(([path]) => path === "/accounts")
     .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
+
+// No bank connection unless a test routes its own: the page reads them for
+// Sync now (#1203).
+beforeEach(() => mockApi({ "GET /connections": ok([]) }));
 
 describe("Accounts page (#542)", () => {
   it("leads with the account name and a type in words, the path second (#541)", async () => {
@@ -207,5 +213,84 @@ describe("Accounts page — grouped like the Dashboard (#617)", () => {
     const closed = (await within(banking).findByRole("link", { name: "Closed Savings" })).closest("tr")!;
     expect(within(closed).getByText("closed")).toBeInTheDocument();
     expect(within(banking).getByText("$100.25")).toBeInTheDocument();
+  });
+});
+
+describe("Accounts page — Sync now (#1203)", () => {
+  const routes = (connections: ReturnType<typeof connectionOut>[]) =>
+    mockApi({ "GET /accounts": ok([accountOut({ id: "a-1", name: "Everyday Checking" })]), "GET /connections": ok(connections) });
+
+  it("syncs every connection with one request and says what came in", async () => {
+    routes([connectionOut({ id: "c-1" }), connectionOut({ id: "c-2", provider: "plaid", one_login: true })]);
+    mockApi({
+      "POST /connections/sync": ok([
+        syncEntry({ connection_id: "c-1", accounts: [{ account_id: "a-1", imported: 4, balance_date: "2026-11-16" }] }),
+        syncEntry({ connection_id: "c-2", provider: "plaid", accounts: [{ account_id: "a-2", imported: 0, balance_date: null }] }),
+      ]),
+    });
+    const { user } = renderWithProviders(<Accounts />);
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect((await hoverTip(button)).textContent).toBe("Syncs every connected account");
+    await user.click(button);
+    expect(await screen.findByRole("status")).toHaveTextContent("4 new transactions · 2 connections synced");
+    expect(apiMock.POST).toHaveBeenCalledTimes(1);
+    expect(apiMock.POST).toHaveBeenCalledWith("/connections/sync");
+  });
+
+  it("says Syncing… and is switched off while the request runs", async () => {
+    routes([connectionOut()]);
+    let finish: (reply: ReturnType<typeof ok>) => void = () => {};
+    mockApi({ "POST /connections/sync": () => new Promise((resolve) => (finish = resolve)) });
+    const { user } = renderWithProviders(<Accounts />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("button", { name: "Syncing…" })).toBeDisabled();
+    finish(ok([syncEntry()]));
+    expect(await screen.findByRole("status")).toHaveTextContent("No new transactions · 1 connection synced");
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeEnabled();
+  });
+
+  it("names a connection that failed by its provider, with the server's words, and counts the rest", async () => {
+    routes([connectionOut({ id: "c-1" }), connectionOut({ id: "c-2" })]);
+    mockApi({
+      "POST /connections/sync": ok([
+        syncFailure("c-1", "simplefin", "Bridge rate limit reached (24 fetches/day); try later"),
+        syncEntry({ connection_id: "c-2", accounts: [{ account_id: "a-2", imported: 1, balance_date: null }] }),
+      ]),
+    });
+    const { user } = renderWithProviders(<Accounts />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "1 new transaction · 1 of 2 connections synced · SimpleFIN did not sync: Bridge rate limit reached (24 fetches/day); try later",
+    );
+  });
+
+  it("links to Connections when a provider reported something with the sync", async () => {
+    routes([connectionOut()]);
+    mockApi({
+      "POST /connections/sync": ok([syncEntry({ issues: [{ code: "con.auth", msg: "Example Bank needs a new login" }] })]),
+    });
+    const { user } = renderWithProviders(<Accounts />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    const line = await screen.findByRole("status");
+    expect(line).toHaveTextContent("No new transactions · 1 connection synced · SimpleFIN reported with the latest sync: see Connections");
+    expect(within(line).getByRole("link", { name: "see Connections" })).toHaveAttribute("href", "/settings/connections");
+  });
+
+  it("is switched off, saying when, once every connection has used the day's requests", async () => {
+    const later = new Date(Date.now() + 3 * 3_600_000);
+    routes([connectionOut({ next_fetch_at: later.toISOString() })]);
+    renderWithProviders(<Accounts />);
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect((await hoverTip(button)).textContent).toMatch(/^Today's requests are used\. Next request available .+\d{4}, .+\.$/);
+  });
+
+  it("offers no Sync now without a connection, or when every one is removed", async () => {
+    routes([connectionOut({ status: "disabled" })]);
+    renderWithProviders(<Accounts />);
+    await screen.findByRole("link", { name: "Everyday Checking" });
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/connections"));
+    expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add asset" })).toBeInTheDocument();
   });
 });

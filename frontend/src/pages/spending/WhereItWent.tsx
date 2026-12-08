@@ -10,8 +10,8 @@ import {
   EXPENSES,
   changeText,
   shareOf,
-  transactionsLink,
-  useSpendingSummary,
+  useFilteredSpendingSummary,
+  useSpendingTransactionsLink,
   type SpendingGroup,
   type SpendingSummary,
 } from "./summary";
@@ -109,7 +109,7 @@ function previousTotal(previous: SpendingSummary | undefined, key: string): stri
 /** A category's sub-categories, opened in place: the same call with the
  * category's path (#819). Rows with sub-categories of their own open too. */
 function SubCategories({ parent, range }: { parent: SpendingGroup; range: DayRange }) {
-  const query = useSpendingSummary({
+  const query = useFilteredSpendingSummary({
     group_by: "category",
     rollup: true,
     category: parent.key,
@@ -139,6 +139,7 @@ function SubCategories({ parent, range }: { parent: SpendingGroup; range: DayRan
 
 function SubCategoryRow({ group, parent, range }: { group: SpendingGroup; parent: SpendingGroup; range: DayRange }) {
   const [open, setOpen] = useState(false);
+  const transactionsLink = useSpendingTransactionsLink();
   // Rows posted to the parent itself come back under the parent's own path;
   // a Transactions link to that path would list the whole subtree, so the
   // row has none.
@@ -195,6 +196,7 @@ function CategoryRow({
   range: DayRange;
 }) {
   const [open, setOpen] = useState(false);
+  const transactionsLink = useSpendingTransactionsLink();
   const before = previousTotal(previous, group.key);
   return (
     <li className="border-t border-border">
@@ -212,6 +214,7 @@ function CategoryRow({
 }
 
 function TotalRow({ total, range }: { total: string; range: DayRange }) {
+  const transactionsLink = useSpendingTransactionsLink();
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-border pt-3.5">
       <span className="min-w-0 flex-[1_1_20rem] font-semibold">Total</span>
@@ -227,14 +230,14 @@ function TotalRow({ total, range }: { total: string; range: DayRange }) {
 const noGroups = (d: SpendingSummary) => d.groups.length === 0;
 
 function Categories({ range, previous, previousName }: { range: DayRange; previous: DayRange; previousName: string }) {
-  const summary = useSpendingSummary({
+  const summary = useFilteredSpendingSummary({
     group_by: "category",
     rollup: true,
     start: range.start,
     end: range.end,
     limit: CATEGORY_LIMIT,
   });
-  const before = useSpendingSummary({
+  const before = useFilteredSpendingSummary({
     group_by: "category",
     rollup: true,
     start: previous.start,
@@ -270,7 +273,8 @@ function Categories({ range, previous, previousName }: { range: DayRange; previo
 }
 
 function Payees({ range, previous, previousName }: { range: DayRange; previous: DayRange; previousName: string }) {
-  const summary = useSpendingSummary({
+  const transactionsLink = useSpendingTransactionsLink();
+  const summary = useFilteredSpendingSummary({
     group_by: "payee",
     start: range.start,
     end: range.end,
@@ -278,7 +282,7 @@ function Payees({ range, previous, previousName }: { range: DayRange; previous: 
   });
   // The previous period's list is asked for at the route's largest limit, so
   // most listed payees find their earlier total.
-  const before = useSpendingSummary({ group_by: "payee", start: previous.start, end: previous.end, limit: 200 });
+  const before = useFilteredSpendingSummary({ group_by: "payee", start: previous.start, end: previous.end, limit: 200 });
   return (
     <QueryState
       query={summary}

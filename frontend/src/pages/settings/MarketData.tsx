@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
@@ -8,12 +8,21 @@ import { useFormatTimestamp } from "../../lib/clock";
 import { QueryState } from "../../components/QueryState";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
 import type { components } from "../../api/schema";
+import {
+  KINDS,
+  defaultCoinbasePair,
+  storedKind,
+  symbolSettingsQuery,
+  type Kind,
+  type SymbolSetting,
+} from "../../lib/symbols";
 
 type ConfigOut = components["schemas"]["ConfigOut"];
 type ConfigUpdate = components["schemas"]["ConfigUpdate"];
 type FetchOut = components["schemas"]["FetchOut"];
 type PriceTestOut = components["schemas"]["PriceTestOut"];
 type Provider = NonNullable<ConfigUpdate["price_provider"]>;
+type CryptoProvider = NonNullable<ConfigUpdate["price_crypto_provider"]>;
 
 const selectClass = "h-9 w-full rounded-md border border-border bg-card px-2 text-sm";
 
@@ -78,11 +87,80 @@ function KeyField({
   );
 }
 
-/** The daily-close provider, a fallback for what it cannot answer (#686),
- * and the staleness threshold (issue #390, decision 89). Keys are
- * write-only: only their presence is shown, and a new one is tested before
- * it is saved (#682). */
-function ProviderCard({ initial }: { initial: ConfigOut }) {
+/** Each provider's condition of use, in its own words, with a link to its
+ * own page (#1216, decision 240). Purser makes no promise of its own about a
+ * licence: the line says what the provider's page says, and nothing more. */
+const TERMS: Record<Exclude<Provider | CryptoProvider, "none">, { link: string; href: string; after: string; before?: string }> = {
+  tiingo: {
+    link: "Tiingo's pricing page",
+    href: "https://www.tiingo.com/about/pricing",
+    after: " says its free plan is for your own personal use only.",
+  },
+  eodhd: {
+    link: "EODHD's terms",
+    href: "https://eodhd.com/financial-apis/terms-conditions",
+    after: " apply.",
+  },
+  coinbase: {
+    before: "No key. ",
+    link: "Coinbase's Market Data Terms",
+    href: "https://www.coinbase.com/legal/market_data",
+    after: " apply and allow personal use.",
+  },
+};
+
+function Terms({ name }: { name: Provider | CryptoProvider }) {
+  if (name === "none") return null;
+  const t = TERMS[name];
+  return (
+    <p className="text-xs text-muted-foreground">
+      {t.before}
+      <a className="underline" href={t.href} target="_blank" rel="noreferrer">
+        {t.link}
+      </a>
+      {t.after}
+    </p>
+  );
+}
+
+/** Test connection (#682): asks the provider with its saved key (Coinbase
+ * takes none) and says what it answered. */
+function useProviderTest() {
+  const [error, setError] = useState<string | null>(null);
+  const [tested, setTested] = useState<string | null>(null);
+  const test = useMutation({
+    mutationFn: (name: Exclude<Provider | CryptoProvider, "none">) => testProvider({ provider: name }),
+    onSuccess: (t) => {
+      setError(null);
+      const answered =
+        t.provider === "coinbase" ? "coinbase answered." : `${t.provider} answered with the saved key.`;
+      setTested(t.ok ? `Connection OK: ${answered}` : null);
+      if (!t.ok) setError(`Connection test failed: ${testFailure(t)}.`);
+    },
+    onError: (e) => {
+      setTested(null);
+      setError(e.message);
+    },
+  });
+  return { test, tested, setTested, error, setError };
+}
+
+/** A settings card the page's tests and screen readers find by its title. */
+function SectionCard({ heading, children }: { heading: string; children: React.ReactNode }) {
+  const id = useId();
+  return (
+    <Card role="region" aria-labelledby={id}>
+      <CardTitle id={id}>{heading}</CardTitle>
+      {children}
+    </Card>
+  );
+}
+
+/** Stocks and funds (#1216): the daily-close provider, a fallback for what
+ * it cannot answer (#686), and the staleness threshold (issue #390,
+ * decision 89), which every holding shares. Keys are write-only: only their
+ * presence is shown, and a new one is tested before it is saved (#682). */
+function StocksCard({ initial }: { initial: ConfigOut }) {
   const qc = useQueryClient();
   const [provider, setProvider] = useState<Provider>(
     (initial.values.price_provider as Provider) ?? "none",
@@ -93,8 +171,7 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
   const [apiKey, setApiKey] = useState("");
   const [fallbackKey, setFallbackKey] = useState("");
   const [staleDays, setStaleDays] = useState(String(initial.values.price_stale_days));
-  const [error, setError] = useState<string | null>(null);
-  const [tested, setTested] = useState<string | null>(null);
+  const { test, tested, setTested, error, setError } = useProviderTest();
   const save = useMutation({
     mutationFn: async (body: ConfigUpdate) => {
       // A new key is tested first: a refused key is never saved (#682).
@@ -118,28 +195,16 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
     },
     onError: (e) => setError(e.message),
   });
-  const test = useMutation({
-    mutationFn: (name: Exclude<Provider, "none">) => testProvider({ provider: name }),
-    onSuccess: (t) => {
-      setError(null);
-      setTested(t.ok ? `Connection OK: ${t.provider} answered with the saved key.` : null);
-      if (!t.ok) setError(`Connection test failed: ${testFailure(t)}.`);
-    },
-    onError: (e) => {
-      setTested(null);
-      setError(e.message);
-    },
-  });
   const help = (name: Provider) => PROVIDERS.find((p) => p.value === name)?.help;
   const savedProvider = initial.values.price_provider as Provider;
   const savedFallback = (initial.values.price_fallback_provider ?? "none") as Provider;
 
   return (
-    <Card>
-      <CardTitle>Price provider</CardTitle>
+    <SectionCard heading="Stocks and funds">
       <p className="mb-4 text-sm text-muted-foreground">
-        The provider sees ticker symbols only, never share counts, accounts or values. If it
-        doesn&apos;t carry a symbol, the fallback provider is asked.
+        The provider is asked for the daily closes of your stocks, ETFs and funds. It sees ticker
+        symbols only, never share counts, accounts or values. If it doesn&apos;t carry a symbol, the
+        fallback provider is asked.
       </p>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="space-y-1">
@@ -161,6 +226,7 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
             ))}
           </select>
           {help(provider) && <p className="text-xs text-muted-foreground">{help(provider)}</p>}
+          <Terms name={provider} />
         </div>
         {provider !== "none" && (
           <KeyField
@@ -179,6 +245,7 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
             value={staleDays}
             onChange={(e) => setStaleDays(e.target.value)}
           />
+          <p className="text-xs text-muted-foreground">For every holding, coins included.</p>
         </div>
         {provider !== "none" && (
           <div className="space-y-1">
@@ -198,6 +265,7 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
             {fallback !== "none" && help(fallback) && (
               <p className="text-xs text-muted-foreground">{help(fallback)}</p>
             )}
+            <Terms name={fallback} />
           </div>
         )}
         {provider !== "none" && fallback !== "none" && (
@@ -253,7 +321,76 @@ function ProviderCard({ initial }: { initial: ConfigOut }) {
         </p>
       )}
       <ErrorText>{error}</ErrorText>
-    </Card>
+    </SectionCard>
+  );
+}
+
+/** Crypto (#1211, #1216): the provider of the daily closes of the symbols
+ * typed crypto, off by default. Coinbase takes no key, so its choice is
+ * saved as it is and tested with its saved setting. */
+function CryptoCard({ initial }: { initial: ConfigOut }) {
+  const qc = useQueryClient();
+  const savedCrypto = (initial.values.price_crypto_provider ?? "none") as CryptoProvider;
+  const [crypto, setCrypto] = useState<CryptoProvider>(savedCrypto);
+  const { test, tested, setTested, error, setError } = useProviderTest();
+  const save = useMutation({
+    mutationFn: async (body: ConfigUpdate) => {
+      const { error: err } = await api.PUT("/config", { body });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["config"] });
+      qc.invalidateQueries({ queryKey: ["price-status"] });
+    },
+    onError: (e) => setError(e.message),
+  });
+
+  return (
+    <SectionCard heading="Crypto">
+      <p className="mb-4 text-sm text-muted-foreground">
+        The provider is asked for the daily US dollar price of each coin you hold, by its ticker
+        only. Only symbols typed crypto are sent to it, and never to the stocks and funds provider.
+      </p>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="space-y-1">
+          <Label htmlFor="price-crypto">Provider</Label>
+          <select
+            id="price-crypto"
+            className={selectClass}
+            value={crypto}
+            onChange={(e) => setCrypto(e.target.value as CryptoProvider)}
+          >
+            <option value="none">Off</option>
+            <option value="coinbase">Coinbase</option>
+          </select>
+          <Terms name={crypto} />
+        </div>
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button
+          disabled={save.isPending || crypto === savedCrypto}
+          onClick={() => {
+            setError(null);
+            setTested(null);
+            save.mutate({ price_crypto_provider: crypto });
+          }}
+        >
+          {save.isPending ? "Saving…" : "Save"}
+        </Button>
+        {savedCrypto !== "none" && (
+          <Button variant="outline" disabled={test.isPending} onClick={() => test.mutate(savedCrypto)}>
+            {test.isPending ? "Testing…" : "Test crypto prices"}
+          </Button>
+        )}
+      </div>
+      {save.isSuccess && <p className="mt-2 text-sm text-success">Saved.</p>}
+      {tested && (
+        <p className="mt-2 text-sm text-success" role="status">
+          {tested}
+        </p>
+      )}
+      <ErrorText>{error}</ErrorText>
+    </SectionCard>
   );
 }
 
@@ -320,9 +457,7 @@ function StatusCard({ canFetch }: { canFetch: boolean }) {
       )}
       {result && (
         <p className="mt-2 text-sm" role="status">
-          {result.skipped
-            ? `Nothing fetched: ${result.skipped}.`
-            : `Fetched ${result.fetched} close(s) for ${result.symbols} symbol(s).`}
+          {fetchHeadline(result)}
           {result.failed.length > 0 &&
             ` ${result.failed.length} symbol(s) failed: ${result.failed
               .map((f) => `${f.symbol}${failureDetail(f.status, f.reason)}`)
@@ -331,6 +466,7 @@ function StatusCard({ canFetch }: { canFetch: boolean }) {
         </p>
       )}
       {s && <SymbolSummary symbols={s.symbols} />}
+      {s && <CryptoOff cryptoProvider={s.crypto_provider} symbols={s.symbols} />}
       <QueryState query={status} what="the price status" />
       <ErrorText>{error}</ErrorText>
     </Card>
@@ -364,6 +500,30 @@ function SymbolSummary({ symbols }: { symbols: SymbolPrice[] }) {
   );
 }
 
+/** What Fetch now did. `skipped` says why the stock provider was not asked
+ * and `crypto_skipped` why the crypto symbols were not (#1211): either can be
+ * set while the other provider fetched closes. */
+function fetchHeadline(result: FetchOut): string {
+  const reasons = [result.skipped, result.crypto_skipped].filter(Boolean).join("; ");
+  if (reasons && result.fetched === 0) return `Nothing fetched: ${reasons}.`;
+  const fetched = `Fetched ${result.fetched} close(s) for ${result.symbols} symbol(s).`;
+  return reasons ? `${fetched} Not asked: ${reasons}.` : fetched;
+}
+
+/** Why crypto symbols have no price while crypto prices are off (#1211),
+ * shown to every session: the provider choice itself is admin-only. */
+function CryptoOff({ cryptoProvider, symbols }: { cryptoProvider: string; symbols: SymbolPrice[] }) {
+  const coins = symbols.filter((r) => r.kind === "crypto").map((r) => r.symbol);
+  if (cryptoProvider !== "none" || coins.length === 0) return null;
+  return (
+    <p className="mt-2 text-sm text-muted-foreground" role="note">
+      Crypto prices are off, so Purser fetches no price for{" "}
+      <span className="font-mono">{coins.join(", ")}</span>. Choose a provider under Crypto, or enter
+      their prices by hand.
+    </p>
+  );
+}
+
 /** " (HTTP 404, not found)": the status and the reason a fetch failed. */
 function failureDetail(status: number | null | undefined, reason: string | null | undefined) {
   const parts = [status != null ? `HTTP ${status}` : null, reason ?? null].filter(Boolean);
@@ -380,27 +540,21 @@ function Scope() {
   );
 }
 
-type SymbolSetting = components["schemas"]["SymbolSettingOut"];
-
-const symbolSettingsQuery = {
-  queryKey: ["price-symbols"],
-  queryFn: async (): Promise<SymbolSetting[]> => {
-    const { data, error: err } = await api.GET("/prices/symbols");
-    if (err || !data) throw new Error(errorDetail(err));
-    return data;
-  },
-};
-
 /** Per-symbol price settings (#686): the symbol's ticker at each provider
- * (a London listing at EODHD is VOD.LSE, say), and symbols never sent to a
- * provider, whose prices are entered by hand (a plan-only fund). Write
- * scope. */
+ * (a London listing at EODHD is VOD.LSE, say), its type (#1211: a crypto
+ * symbol is priced from Coinbase, as its Coinbase pair, and takes no Tiingo
+ * or EODHD ticker), and symbols never sent to a provider, whose prices are
+ * entered by hand (a plan-only fund). Write scope. */
 function SymbolSettingsCard() {
   const qc = useQueryClient();
   const settings = useQuery(symbolSettingsQuery);
   const [symbol, setSymbol] = useState("");
   const [tiingo, setTiingo] = useState("");
   const [eodhd, setEodhd] = useState("");
+  const [coinbase, setCoinbase] = useState("");
+  // null until chosen: the typed symbol's stored type shows, and the save
+  // leaves the type as it is (the server keeps it when `kind` is omitted).
+  const [chosenKind, setChosenKind] = useState<Kind | null>(null);
   const [skip, setSkip] = useState(false);
   const [dropFetched, setDropFetched] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -418,7 +572,11 @@ function SymbolSettingsCard() {
       const path = { symbol: symbol.trim() };
       const { error: err } = await api.PUT("/prices/symbols/{symbol}", {
         params: { path },
-        body: { skip_providers: skip, aliases: { tiingo: tiingo.trim(), eodhd: eodhd.trim() } },
+        body: {
+          skip_providers: skip,
+          aliases: { tiingo: tiingo.trim(), eodhd: eodhd.trim(), coinbase: coinbase.trim() },
+          ...(chosenKind ? { kind: chosenKind } : {}),
+        },
       });
       if (err) throw new Error(errorDetail(err));
       if (!(skip && dropFetched)) return null;
@@ -434,6 +592,8 @@ function SymbolSettingsCard() {
       setSymbol("");
       setTiingo("");
       setEodhd("");
+      setCoinbase("");
+      setChosenKind(null);
       setSkip(false);
       setDropFetched(false);
       setDropped(
@@ -461,17 +621,22 @@ function SymbolSettingsCard() {
     setSymbol(row.symbol);
     setTiingo(row.aliases.tiingo ?? "");
     setEodhd(row.aliases.eodhd ?? "");
+    setCoinbase(row.aliases.coinbase ?? "");
+    setChosenKind(row.kind);
     setSkip(row.skip_providers);
     setDropFetched(false);
   };
+  const kind = chosenKind ?? storedKind(symbol, settings.data);
+  const pairHelp = useId();
 
   return (
     <Card>
       <CardTitle>Symbol settings</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
         Use this when a provider spells a ticker differently (EODHD lists Vodafone in London as{" "}
-        <span className="font-mono">VOD.LSE</span>), or to stop Purser asking providers for a
-        symbol none of them carry. Changing a ticker asks the provider again.
+        <span className="font-mono">VOD.LSE</span>), to make a symbol crypto, or to stop Purser
+        asking providers for a symbol none of them carry. Changing a ticker or the type asks the
+        provider again.
       </p>
       {settings.data && settings.data.length > 0 && (
         <Table className="mb-4">
@@ -480,6 +645,7 @@ function SymbolSettingsCard() {
               <Th>Symbol</Th>
               <Th>Tiingo ticker</Th>
               <Th>EODHD ticker</Th>
+              <Th>Coinbase pair</Th>
               <Th>Fetched</Th>
               <Th />
             </tr>
@@ -487,9 +653,15 @@ function SymbolSettingsCard() {
           <tbody>
             {settings.data.map((row) => (
               <tr key={row.symbol}>
-                <Td className="font-mono">{row.symbol}</Td>
+                <Td>
+                  <span className="font-mono">{row.symbol}</span>
+                  {row.kind === "crypto" && <Badge className="ml-2">crypto</Badge>}
+                </Td>
                 <Td className="font-mono">{row.aliases.tiingo ?? "—"}</Td>
                 <Td className="font-mono">{row.aliases.eodhd ?? "—"}</Td>
+                <Td className="font-mono">
+                  {row.kind === "crypto" ? (row.aliases.coinbase ?? defaultCoinbasePair(row.symbol)) : "—"}
+                </Td>
                 <Td>{row.skip_providers ? "no" : "yes"}</Td>
                 <Td className="text-right">
                   <Button size="sm" variant="outline" onClick={() => edit(row)}>
@@ -510,19 +682,54 @@ function SymbolSettingsCard() {
           </tbody>
         </Table>
       )}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-3 lg:grid-cols-5">
         <div className="space-y-1">
           <Label htmlFor="sym-symbol">Symbol</Label>
           <Input id="sym-symbol" value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="VOD" />
         </div>
         <div className="space-y-1">
-          <Label htmlFor="sym-tiingo">Tiingo ticker</Label>
-          <Input id="sym-tiingo" value={tiingo} onChange={(e) => setTiingo(e.target.value)} placeholder="its own spelling" />
+          <Label htmlFor="sym-kind">Type</Label>
+          <select
+            id="sym-kind"
+            className={selectClass}
+            value={kind}
+            onChange={(e) => setChosenKind(e.target.value as Kind)}
+          >
+            {KINDS.map((k) => (
+              <option key={k.value} value={k.value}>
+                {k.label}
+              </option>
+            ))}
+          </select>
         </div>
-        <div className="space-y-1">
-          <Label htmlFor="sym-eodhd">EODHD ticker</Label>
-          <Input id="sym-eodhd" value={eodhd} onChange={(e) => setEodhd(e.target.value)} placeholder="e.g. VOD.LSE" />
-        </div>
+        {kind === "crypto" ? (
+          <div className="space-y-1">
+            <Label htmlFor="sym-coinbase">Coinbase pair</Label>
+            <Input
+              id="sym-coinbase"
+              value={coinbase}
+              onChange={(e) => setCoinbase(e.target.value)}
+              placeholder={defaultCoinbasePair(symbol) || "e.g. BTC-USD"}
+              aria-describedby={pairHelp}
+            />
+            <p id={pairHelp} className="text-xs text-muted-foreground">
+              {symbol.trim()
+                ? `Left empty, Purser asks for ${defaultCoinbasePair(symbol)}.`
+                : "A US dollar pair. Left empty, the symbol is asked as its own pair."}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1">
+              <Label htmlFor="sym-tiingo">Tiingo ticker</Label>
+              <Input id="sym-tiingo" value={tiingo} onChange={(e) => setTiingo(e.target.value)} placeholder="its own spelling" />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="sym-eodhd">EODHD ticker</Label>
+              <Input id="sym-eodhd" value={eodhd} onChange={(e) => setEodhd(e.target.value)} placeholder="e.g. VOD.LSE" />
+            </div>
+          </>
+        )}
         <label className="flex items-end gap-2 pb-2 text-sm">
           <input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} />
           <span>
@@ -565,5 +772,10 @@ export default function MarketData() {
 function Provider() {
   const config = useQuery(configQuery);
   if (!config.data) return <QueryState query={config} what="settings" />;
-  return <ProviderCard initial={config.data} />;
+  return (
+    <>
+      <StocksCard initial={config.data} />
+      <CryptoCard initial={config.data} />
+    </>
+  );
 }

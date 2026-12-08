@@ -294,7 +294,7 @@ class TestUnpricedEvent:
         assert event.payload == {
             "account": path,
             "symbol": fund,
-            "quantity": "548.100000",
+            "quantity": "548.1000000000",
             "as_of": _ago(1).isoformat(),
             "unpriceable": False,
         }
@@ -304,7 +304,7 @@ class TestUnpricedEvent:
             {
                 "account": path,
                 "symbol": fund,
-                "quantity": "548.100000",
+                "quantity": "548.1000000000",
                 "as_of": _ago(1).isoformat(),
             }
         ]

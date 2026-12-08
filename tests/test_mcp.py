@@ -73,6 +73,7 @@ EXPECTED_TOOLS = {
     "list_holdings",
     "record_position",
     "record_price",
+    "set_symbol_settings",
     "record_sale",
     "record_buy",
     "record_split",
@@ -97,6 +98,7 @@ EXPECTED_TOOLS = {
     # tools_rules
     "list_rules",
     "preview_rule",
+    "preview_link_rule",
     "propose_rule",
     # tools_suggestions
     "list_suggestions",
@@ -114,6 +116,11 @@ EXPECTED_TOOLS = {
     "record_statement_balance",
     "get_schedule_occurrence",
     "update_occurrence_certainty",
+    # tools_expected (#1188)
+    "payment_candidates",
+    "settle_expected",
+    "reschedule_expected",
+    "remind_tomorrow",
     "match",
     "confirm_transfer",
     "split_transaction",
@@ -707,7 +714,7 @@ class TestMcpServer:
         )
         assert "error" in refused, refused
         assert "Only Checking has a bank feed" in refused["error"]
-        assert "“Transfer to Savings”" in refused["error"]
+        assert "Record it as pending" in refused["error"]  # decision 223
         assert client.get(f"/transactions/{resp.json()['id']}").json()["is_transfer"] is False
 
     def test_bracket_category_converts_to_transfer(
@@ -815,7 +822,14 @@ class TestMcpServer:
             live_server.url, seeded_tokens["operator"], [("confirm_transfer", args)]
         )
         assert "error" not in confirmed, confirmed
-        assert set(confirmed) == {"merged_transaction_id", "remainder", "remainder_category"}
+        # A split loan payment offers no rule (decision 241): it never repeats.
+        assert set(confirmed) == {
+            "merged_transaction_id",
+            "remainder",
+            "remainder_category",
+            "repeats",
+        }
+        assert confirmed["repeats"] is False
         assert Decimal(confirmed["remainder"]) == Decimal("72.25")
         assert confirmed["remainder_category"] == "expenses.fees.interest"
         merged_id = confirmed["merged_transaction_id"]

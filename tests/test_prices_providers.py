@@ -235,6 +235,7 @@ class TestSymbolSettings:
             "symbol": symbol,
             "skip_providers": False,
             "aliases": {"eodhd": "ZZZ.LSE"},
+            "kind": "security",
         }
         fixed = Routed(tiingo=500, eodhd="7.25")
         prices.run_fetch(today=today(), client=_client(fixed))

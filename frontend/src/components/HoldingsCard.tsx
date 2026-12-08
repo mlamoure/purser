@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { formatDate } from "../lib/dates";
-import { compareMoney, formatMoney, moneySign } from "../lib/money";
+import { compareMoney, formatCoinPrice, formatMoney, moneySign } from "../lib/money";
 import { plotCoordinate } from "../lib/plot";
 import { cn } from "../lib/utils";
 import { fmtQuantity } from "../pages/Positions";
@@ -213,6 +213,7 @@ function HoldingRow({ line, currency }: { line: Line; currency: string }) {
         <div className="font-medium">{line.symbol}</div>
         {line.name && <div className="text-xs text-muted-foreground">{line.name}</div>}
         <div className="mt-0.5 flex flex-wrap gap-1">
+          {line.kind === "crypto" && <Badge>crypto</Badge>}
           {line.stale_price && <Badge variant="amber">stale price</Badge>}
           {line.no_price && <Badge variant="amber">no price</Badge>}
           {line.unpriceable && <Badge variant="amber">no ticker</Badge>}
@@ -222,7 +223,11 @@ function HoldingRow({ line, currency }: { line: Line; currency: string }) {
       </Td>
       <Td className={cn("text-right", WIDE)}>{fmtQuantity(line.quantity)}</Td>
       <Td className={cn("text-right", WIDE)}>
-        {line.price != null ? money(line.price) : "—"}
+        {line.price == null
+          ? "—"
+          : line.kind === "crypto"
+            ? formatCoinPrice(line.price, { currency })
+            : money(line.price)}
         {line.price_as_of && <div className="text-xs text-muted-foreground">{formatDate(line.price_as_of)}</div>}
       </Td>
       <Td className="text-right">{money(line.market_value)}</Td>

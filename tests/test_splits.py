@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (pytest fixtures re-exported from sibling modules)
 """Editable split transactions — category and [Account] lines, the Quicken
 model (issue #590, DESIGN §3.3, decision 118).
 
@@ -25,6 +26,11 @@ from sqlalchemy.orm import Session
 
 import purser.db
 from tests.test_matching import _imported
+from tests.test_mcp import (
+    LiveServer,
+    _mcp_call,
+    live_server,  # noqa: F401 (fixture re-export)
+)
 
 D = Decimal
 ON = date(2026, 7, 15)
@@ -116,6 +122,15 @@ def _contribution(client: TestClient, engine: Engine, amount: str = "600.00", **
     return _imported(
         client, engine, RETIREMENT, amount, ON + timedelta(days=1), payee="CONTRIBUTION", **kw
     )
+
+
+def _two_plan_lines(second_line: str) -> list[dict[str, Any]]:
+    return [
+        PAYCHECK_LINES[0],
+        {**PAYCHECK_LINES[1], "amount": str(D("-900.00") - D(second_line))},
+        PAYCHECK_LINES[2],
+        {"category": f"[{RETIREMENT}]", "amount": second_line, "memo": "plan correction"},
+    ]
 
 
 def _head(tx_id: str) -> str:
@@ -222,6 +237,58 @@ class TestSplitPostedRow:
         assert row["split_account_path"] == CHECKING and row["is_transfer"] is False
         assert row["has_linked_originals"] is False
 
+    @pytest.mark.parametrize(
+        ("second_line", "net"),
+        [("75.0012", "524.9988"), ("-75.00", "675.00"), ("600.00", "0"), ("650.00", "-50.00")],
+    )
+    def test_register_and_search_use_the_destination_net(
+        self,
+        seeded: None,
+        client: TestClient,
+        migrated_engine: Engine,
+        live_server: LiveServer,
+        second_line: str,
+        net: str,
+    ) -> None:
+        head = _ok(
+            _split(client, _paycheck(client, migrated_engine), _two_plan_lines(second_line))
+        )["transaction_id"]
+        account = {"account": RETIREMENT}
+        (row,) = _ok(client.get("/transactions", params=account))["items"]
+        assert row["id"] == head and row["account_path"] == RETIREMENT
+        assert D(row["amount"]) == D(row["balance"]) == D(net)
+        for q, matches in [
+            (f"amount:{abs(D(net))}", True),
+            ("amount:600", False),
+            ("is:credit", D(net) > 0),
+            ("is:debit", D(net) < 0),
+        ]:
+            page = _ok(client.get("/transactions", params={**account, "q": q}))
+            assert page["total"] == int(matches)
+            assert [i["id"] for i in page["items"]] == ([head] if matches else [])
+
+        detail = _ok(client.get(f"/transactions/{head}"))
+        assert D(detail["amount"]) == D("2500.00")
+        assert [
+            D(line["amount"]) for line in detail["split"]["lines"] if line["kind"] == "account"
+        ] == [
+            D("-600.00"),
+            D(second_line),
+        ]
+        q = "account:retirement amount:2500 is:credit"
+        (unscoped,) = _ok(client.get("/transactions", params={"q": q}))["items"]
+        assert unscoped["id"] == head and D(unscoped["amount"]) == D("2500.00")
+
+        token = client.post("/tokens", json={"name": "register reader", "scopes": ["read"]})
+        assert token.status_code == 201, token.text
+        (mcp_page,) = _mcp_call(
+            live_server.url,
+            token.json()["token"],
+            [("search_transactions", {**account, "q": f"amount:{abs(D(net))}"})],
+        )
+        (mcp_row,) = mcp_page["items"]
+        assert mcp_row["id"] == head and mcp_row["amount"] == row["amount"]
+
     def test_a_loan_payment_shaped_split_is_not_a_transfer(
         self, seeded: None, client: TestClient, migrated_engine: Engine, db_session: Session
     ) -> None:
@@ -293,6 +360,43 @@ class TestSplitPostedRow:
 
 
 class TestBacking:
+    def test_register_net_only_counts_split_legs_still_on_the_account(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        head = _ok(_split(client, _paycheck(client, migrated_engine), _two_plan_lines("75.00")))[
+            "transaction_id"
+        ]
+        contribution = _contribution(client, migrated_engine)
+        _ok(
+            client.post(
+                "/merges",
+                json={"entries": [{"transaction_id": head, "line": 3}], "row_ids": [contribution]},
+            )
+        )
+        params = {"account": RETIREMENT, "q": "amount:75 is:debit"}
+        (remaining,) = _ok(client.get("/transactions", params=params))["items"]
+        assert remaining["id"] == _head(head)
+        assert D(remaining["amount"]) == D("-75.00")
+        (record,) = _ok(
+            client.get("/transactions", params={"account": RETIREMENT, "q": "amount:600 is:credit"})
+        )["items"]
+        assert record["id"] == _head(contribution)
+        assert D(record["amount"]) == D(record["merge"]["covers"][0]["amount"]) == D("600.00")
+
+        refund = _contribution(client, migrated_engine, "-75.00")
+        _ok(
+            client.post(
+                "/merges",
+                json={"entries": [{"transaction_id": head, "line": 4}], "row_ids": [refund]},
+            )
+        )
+        (recorded_refund,) = _ok(client.get("/transactions", params=params))["items"]
+        assert recorded_refund["id"] == _head(refund)
+        assert D(recorded_refund["amount"]) == D("-75.00")
+        page = _ok(client.get("/transactions", params={"account": RETIREMENT}))
+        assert {i["id"] for i in page["items"]} == {_head(contribution), _head(refund)}
+        assert _balances(client)[RETIREMENT] == D("525.00")
+
     def test_a_backed_line_counts_the_money_once(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
@@ -543,7 +647,7 @@ class TestRefusals:
         resp = _split(client, posted, PAYCHECK_LINES)  # the corrected original
         assert resp.status_code == 422 and "corrected" in resp.json()["detail"]
 
-    def test_closed_line_account_is_refused(
+    def test_posted_split_can_correct_a_closed_line(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         tx_id = _paycheck(client, migrated_engine)
@@ -557,7 +661,10 @@ class TestRefusals:
                 {"category": f"[{SAVINGS}]", "amount": "-100"},
             ],
         )
-        assert resp.status_code == 422 and "closed" in resp.json()["detail"]
+        assert resp.status_code == 200, resp.text
+        assert (
+            _postings(migrated_engine, resp.json()["transaction_id"]).count((SAVINGS, D(100))) == 1
+        )
 
     def test_a_flat_edit_of_a_split_points_at_the_split_path(
         self, seeded: None, client: TestClient, migrated_engine: Engine

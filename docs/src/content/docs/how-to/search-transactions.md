@@ -13,8 +13,12 @@ MCP tool `search_transactions` all read the same syntax. Every part of a search 
 **Add transaction** on the page enters a row in an account you choose,
 before the bank reports it. On an account a bank feed fills, it is tagged
 **Manual entry** and stays out of the balance until the bank's row
-matches it; the status filter **Manual entry, not matched yet** finds
-those rows. How it settles: [Manual entry](../../explanation/matching/#manual-entry).
+matches it. The page's status filter has the register's views: **All
+activity** (the default), **Posted only**, **Pending only**, **Unmatched**
+(what you recorded that the bank has not shown yet, across every account) and
+**Upcoming** (plans: scheduled transactions and entries dated ahead). What each
+lists: [Register views](../../explanation/matching/#register-views). How a
+manual entry settles: [Manual entry](../../explanation/matching/#manual-entry).
 
 ## Words and phrases
 
@@ -79,10 +83,14 @@ in quotes (`"paye:x"`) to search the text itself.
 | `is:needs-review` | rows that [need review](../../how-to/review-new-transactions/): a bank-sync row with no category, or a reconciliation adjustment |
 | `-is:needs-review` | every row that does not need review; `category:uncategorized -is:needs-review status:pending,posted` lists the [imported rows with no category](../../how-to/review-new-transactions/#imported-rows-with-no-category) |
 
-`amount:` compares the size of the amount, so it takes no minus sign; combine
-it with `is:debit` or `is:credit` for the direction. In a register (or with
-the `account` parameter) the amount is that account's side of the row; a
-transfer searched across all accounts counts as both money out and money in.
+`amount:` compares the size of the amount, so it takes no minus sign. Combine
+it with `is:debit` or `is:credit` for the direction. In an account register,
+or when the `account` parameter names a real account, the returned `amount`
+and both search filters use the signed net movement on that account. Two
+split lines that add up to zero match `amount:0` and have neither direction.
+Open the split to see the individual lines. When bank rows settle split
+lines, those movements appear on the bank rows. A transfer searched across
+all accounts counts as both money out and money in.
 Amounts may be written with a currency sign and thousands separators
 (`amount:$1,200`).
 

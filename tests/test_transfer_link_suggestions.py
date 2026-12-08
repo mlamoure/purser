@@ -1,18 +1,17 @@
-"""A manual transfer confirm proposes a payee-scoped transfer_link rule in the
-suggestions inbox (issue #271, DESIGN decision 67).
+"""Transfer-link rules a link makes, scoped to a payee (issue #271,
+DESIGN decision 67; the card retired by decision 241, issue #1228).
 
-Replaces the hidden payee memory #253 proposed. The review of #253 found four
-problems with that memory — it learned from one confirm, applied
-retroactively without decision 46's projected-count gate, was never unlearned
-on unlink, and broke when a rename aliased the payee. Each has a test here:
+The hidden payee memory #253 proposed learned from one confirm, applied
+retroactively without a count confirm, was never unlearned on unlink, and
+broke when a rename aliased the payee. A rule is made only when the person
+asks with the link ("Link these automatically from now on"), and:
 
-- a confirm proposes exactly one suggestion, and repeat confirms refresh it;
-- accepting creates the rule as a DRAFT, and only the activation confirm
-  makes it link — past pairs inside its scope, then future ones;
-- a rejection is remembered;
 - the payee scope follows rename aliases;
-- unlinking leaves nothing that links by itself.
+- unlinking a plain link leaves nothing that links by itself;
+- the surfaces (REST, MCP) take ``create_rule`` and file no card;
+- the scope and the prefix only ever narrow a declared pair.
 
+The helpers here are shared by the other transfer-link test files.
 Synthetic data only. Every seeded date is a fixed day (offsets from DAY0), so
 nothing here depends on today or on where it falls in the month (#262).
 """
@@ -23,6 +22,7 @@ from collections.abc import Iterator
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -38,9 +38,8 @@ import purser.config
 import purser.db
 from purser import crypto
 from purser import rules as rules_service
-from purser import suggestions as service
 from purser.core import ledger as core_ledger
-from tests.conftest import TEST_ENCRYPTION_KEY, today
+from tests.conftest import TEST_ENCRYPTION_KEY
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
     _mcp_call,
@@ -140,9 +139,23 @@ def _pair(
     return out_id, in_id
 
 
-def _confirm(client: TestClient, out_id: str, in_id: str) -> dict[str, Any]:
+def _reachable(
+    engine: Engine,
+    *,
+    out_text: str | None = OUT_TEXT,
+    in_text: str | None = IN_TEXT,
+    amount: str = "11.00",
+) -> tuple[str, str]:
+    """An older unlinked pair from the same payees that nothing links on its
+    own. The rule a confirm drafts would link it, so the confirm files its
+    card (decision 234: a card only for a rule with something to do)."""
+    return _pair(engine, amount, -60, -60, out_text=out_text, in_text=in_text)
+
+
+def _confirm(client: TestClient, out_id: str, in_id: str, **flags: Any) -> dict[str, Any]:
     resp = client.post(
-        "/matching/confirm-transfer", json={"outgoing_id": out_id, "incoming_id": in_id}
+        "/matching/confirm-transfer",
+        json={"outgoing_id": out_id, "incoming_id": in_id, **flags},
     )
     assert resp.status_code == 200, resp.text
     return dict(resp.json())
@@ -152,10 +165,6 @@ def _links(client: TestClient, status: str = "open") -> list[dict[str, Any]]:
     resp = client.get("/suggestions", params={"kind": "transfer_link", "status": status})
     assert resp.status_code == 200, resp.text
     return list(resp.json())
-
-
-def _decide(client: TestClient, sid: str, **body: Any) -> Any:
-    return client.post(f"/suggestions/{sid}/decide", json=body)
 
 
 def _sweep() -> dict[str, int]:
@@ -178,369 +187,9 @@ def _merged_into(engine: Engine, tx_id: str) -> str | None:
     return str(superseded_by) if status == "void" else None
 
 
-def _projected(client: TestClient, rule_id: str) -> int:
-    """The activation confirm's number, read off its refusal."""
-    refused = client.post(f"/rules/{rule_id}/state", json={"state": "active"})
-    assert refused.status_code == 422, refused.text
-    return int(refused.json()["detail"].split("would link ")[1].split(" ")[0])
-
-
 def _count(engine: Engine, sql: str, **params: Any) -> int:
     with engine.connect() as conn:
         return int(conn.execute(text(sql), params).scalar_one())
-
-
-# --------------------------------------------------------------------------
-# A confirm proposes; repeats refresh
-# --------------------------------------------------------------------------
-
-
-class TestConfirmProposes:
-    def test_a_confirm_proposes_exactly_one_payee_scoped_rule(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        out_id, in_id = _pair(migrated_engine, "250.00", 0, 2)
-        result = _confirm(client, out_id, in_id)
-
-        (row,) = _links(client)
-        assert result["suggestion_id"] == row["id"]
-        assert (row["kind"], row["source"], row["status"]) == ("transfer_link", "confirm", "open")
-        assert row["confidence"] is None
-        draft = row["draft"]
-        assert (draft["from_account"], draft["to_account"]) == (CHECKING, SAVINGS)
-        # The outgoing row's payee is the scope; nothing narrows it by default.
-        assert draft["payee"] == OUT_TEXT
-        assert (draft["amount_exact"], draft["window_days"], draft["effective_from"]) == (
-            None,
-            None,
-            None,
-        )
-        # The headline reads the accounts by name (#552); the draft keeps the paths.
-        assert row["headline"] == (
-            "Link transfers between Checking and Reserve "
-            f"when the payee is {OUT_TEXT} (or an alias)"
-        )
-        assert row["evidence_summary"]["count"] == 1
-        assert row["evidence_summary"]["amount_range"] == {"low": "250.00", "high": "250.00"}
-        evidence = client.get(f"/suggestions/{row['id']}").json()["evidence"]
-        (pair,) = evidence["occurrences"]
-        assert pair["transaction_id"] == result["merged_transaction_id"]
-        assert (pair["outgoing_id"], pair["incoming_id"]) == (out_id, in_id)
-        assert (pair["date"], pair["incoming_date"]) == (_day(0).isoformat(), _day(2).isoformat())
-
-        # Proposed, audited, evented — and nothing else: no rule exists, so
-        # nothing can link because of this confirm.
-        assert client.get("/rules").json() == []
-        assert (
-            _count(migrated_engine, "SELECT COUNT(*) FROM events WHERE type = 'suggestion.created'")
-            == 1
-        )
-        assert (
-            _count(
-                migrated_engine,
-                "SELECT COUNT(*) FROM audit_log WHERE action = 'suggestion.create'"
-                " AND entity_id = :id",
-                id=row["id"],
-            )
-            == 1
-        )
-        with migrated_engine.connect() as conn:
-            fingerprint = conn.execute(
-                text("SELECT fingerprint FROM suggestions WHERE id = :id"), {"id": row["id"]}
-            ).scalar_one()
-            dedup = conn.execute(
-                text("SELECT dedup_key FROM events WHERE type = 'suggestion.created'")
-            ).scalar_one()
-        assert dedup == fingerprint
-
-    def test_repeat_confirms_keep_one_fingerprint(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        first = _confirm(client, *_pair(migrated_engine, "275.00", 30, 31))
-        # An older pair confirmed later still reads as the first.
-        second = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))
-        # The other direction proposes the same (unordered) rule when its
-        # outgoing row carries the same payee.
-        third = _confirm(
-            client, *_pair(migrated_engine, "90.00", 60, 60, source=SAVINGS, to=CHECKING)
-        )
-        assert first["suggestion_id"] == second["suggestion_id"] == third["suggestion_id"]
-        (row,) = _links(client)
-        assert row["seen_count"] == 3
-        summary = row["evidence_summary"]
-        assert summary["count"] == 3
-        assert (summary["first"], summary["last"]) == (_day(0).isoformat(), _day(60).isoformat())
-        assert summary["amount_range"] == {"low": "90.00", "high": "275.00"}
-        assert row["draft"]["from_account"] == CHECKING  # as first seen
-        assert _count(migrated_engine, "SELECT COUNT(*) FROM suggestions") == 1
-        assert (
-            _count(migrated_engine, "SELECT COUNT(*) FROM events WHERE type = 'suggestion.created'")
-            == 1
-        )
-        assert (
-            _count(
-                migrated_engine,
-                "SELECT COUNT(*) FROM audit_log WHERE action = 'suggestion.refresh'",
-            )
-            == 2
-        )
-
-        # Another payee on the same pair is another rule: a second suggestion.
-        other = _confirm(
-            client, *_pair(migrated_engine, "40.00", 70, 70, out_text=OTHER_OUT, in_text=OTHER_IN)
-        )
-        assert other["suggestion_id"] != first["suggestion_id"]
-        assert {r["draft"]["payee"] for r in _links(client)} == {OUT_TEXT, OTHER_OUT}
-
-    def test_the_incoming_payee_scopes_when_the_outgoing_row_has_none(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        _confirm(client, *_pair(migrated_engine, "60.00", 0, 0, out_text=None))
-        (row,) = _links(client)
-        assert row["draft"]["payee"] == IN_TEXT
-
-    def test_nothing_to_scope_on_proposes_nothing(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        """A whole-pair rule is a broader claim than one confirm justifies."""
-        result = _confirm(
-            client, *_pair(migrated_engine, "60.00", 0, 0, out_text=None, in_text=None)
-        )
-        assert "suggestion_id" not in result
-        assert _links(client, "all") == []
-
-    def test_an_existing_rule_for_the_pair_suppresses_the_proposal(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        created = client.post(
-            "/rules",
-            json={
-                "type": "transfer_link",
-                "pair_account_a": seeded[SAVINGS],
-                "pair_account_b": seeded[CHECKING],
-            },
-        )
-        assert created.status_code == 201, created.text
-        result = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))
-        assert "suggestion_id" not in result
-        assert _links(client, "all") == []
-
-        # A disabled rule is still the user's call about the pair...
-        rule_id = created.json()["id"]
-        assert client.post(f"/rules/{rule_id}/state", json={"state": "disabled"}).status_code == 200
-        assert "suggestion_id" not in _confirm(client, *_pair(migrated_engine, "251.00", 10, 10))
-        # ...an archived (deleted) one is not.
-        assert client.delete(f"/rules/{rule_id}").status_code == 200
-        proposed = _confirm(client, *_pair(migrated_engine, "252.00", 20, 20))
-        assert [r["id"] for r in _links(client)] == [proposed["suggestion_id"]]
-
-
-# --------------------------------------------------------------------------
-# Accept: a draft rule, then the activation gate
-# --------------------------------------------------------------------------
-
-
-class TestAccept:
-    def test_accept_creates_a_draft_that_only_the_gate_activates(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        # History the rule could reach: one pair from the same payee, and one
-        # on the same accounts from someone else. Neither carries a signal,
-        # so the sweep leaves both alone while there is no rule.
-        same_out, same_in = _pair(migrated_engine, "310.00", 30, 31)
-        other_out, other_in = _pair(
-            migrated_engine, "45.00", 40, 40, out_text=OTHER_OUT, in_text=OTHER_IN
-        )
-        assert _sweep()["transfers_auto_linked"] == 0
-
-        accepted = _decide(client, sid, decision="accept")
-        assert accepted.status_code == 200, accepted.text
-        body = accepted.json()
-        assert body["schedule"] is None
-        rule = body["rule"]
-        assert rule["state"] == "draft"
-        assert rule["type"] == "transfer_link"
-        assert rule["payee_scope"] == OUT_TEXT
-        assert f'a leg\'s payee is "{OUT_TEXT}" or an alias' in rule["predicate"]
-        assert rule["action"] == f"link {CHECKING} <-> {SAVINGS}"
-        assert rule["window_days"] == 5  # the household window (decision 195)
-        # Inside the scope: the same payee's pair. Not the other payee's.
-        assert body["projected_links"] == 1
-        suggestion = body["suggestion"]
-        assert suggestion["status"] == "accepted"
-        assert (suggestion["result_entity_type"], suggestion["result_entity_id"]) == (
-            "rule",
-            rule["id"],
-        )
-
-        # A draft never runs.
-        assert _sweep()["transfers_auto_linked"] == 0
-        assert _merged_into(migrated_engine, same_out) is None
-
-        # The existing activation path, with decision 46's confirm.
-        assert _projected(client, rule["id"]) == body["projected_links"]
-        active = client.post(
-            f"/rules/{rule['id']}/state", json={"state": "active", "confirm_links": 1}
-        )
-        assert active.status_code == 200, active.text
-        assert _sweep()["transfers_auto_linked"] == 1
-        merged = _merged_into(migrated_engine, same_out)
-        assert merged is not None and merged == _merged_into(migrated_engine, same_in)
-        assert _merged_into(migrated_engine, other_out) is None
-        assert _merged_into(migrated_engine, other_in) is None
-
-        # Future pairs from the payee link as they post; the other payee's
-        # pairs still need a confirm.
-        next_out, next_in = _pair(migrated_engine, "260.00", 61, 62)
-        stray_out, stray_in = _pair(
-            migrated_engine, "70.00", 61, 61, out_text=OTHER_OUT, in_text=OTHER_IN
-        )
-        assert _sweep()["transfers_auto_linked"] == 1
-        assert _merged_into(migrated_engine, next_out) is not None
-        assert _merged_into(migrated_engine, next_out) == _merged_into(migrated_engine, next_in)
-        assert _merged_into(migrated_engine, stray_out) is None
-        assert _merged_into(migrated_engine, stray_in) is None
-
-        # Accepted means decided: further confirms propose nothing new.
-        again = _confirm(client, *_pair(migrated_engine, "15.00", 90, 90))
-        assert "suggestion_id" not in again
-        assert len(_links(client, "all")) == 1
-
-    def test_the_rule_audit_carries_the_scope(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        rule_id = _decide(client, sid, decision="accept").json()["rule"]["id"]
-        with migrated_engine.connect() as conn:
-            payee_scope_id, created_by = conn.execute(
-                text("SELECT payee_scope_id::text, created_by FROM rules WHERE id = :id"),
-                {"id": rule_id},
-            ).one()
-            audit_enc = conn.execute(
-                text("SELECT before_after_enc FROM audit_log WHERE action = 'rule.create'")
-            ).scalar_one()
-        assert created_by is not None
-        after = crypto.decrypt_json(bytes(audit_enc))["after"]
-        assert after["state"] == "draft"
-        assert after["payee_scope_id"] == payee_scope_id
-
-    def test_edit_then_accept_narrows_and_refuses_identity_edits(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        for edits, message in (
-            ({"payee": "SOMEONE ELSE"}, "unknown draft fields: payee"),
-            ({"to_account": CHECKING}, "unknown draft fields: to_account"),
-            ({"window_days": 15}, "window_days"),
-            ({"window_days": "5"}, "window_days"),
-            ({"window_days": True}, "window_days"),
-            ({"amount_exact": 250.5}, "decimal string"),
-            ({"effective_from": "not-a-date"}, "effective_from"),
-        ):
-            refused = _decide(client, sid, decision="edit_then_accept", edits=edits)
-            assert refused.status_code == 422, (edits, refused.text)
-            assert message in refused.json()["detail"], (edits, refused.text)
-        assert client.get("/rules").json() == []
-        assert _links(client)[0]["status"] == "open"
-
-        good = _decide(
-            client,
-            sid,
-            decision="edit_then_accept",
-            edits={"window_days": 5, "amount_exact": "250.00", "effective_from": "2026-05-01"},
-        )
-        assert good.status_code == 200, good.text
-        rule = good.json()["rule"]
-        assert rule["window_days"] == 5
-        assert "amount = 250.00" in rule["predicate"]
-        assert "on or after 2026-05-01" in rule["predicate"]
-        assert rule["state"] == "draft"
-        applied = good.json()["suggestion"]["draft"]
-        assert (applied["window_days"], applied["amount_exact"]) == (5, "250.00")
-
-    def test_write_scope_decides(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        agent = client.post("/tokens", json={"name": "agent", "scopes": ["read"]})
-        headers = {"Authorization": f"Bearer {agent.json()['token']}"}
-        denied = client.post(
-            f"/suggestions/{sid}/decide", json={"decision": "accept"}, headers=headers
-        )
-        assert denied.status_code == 403
-        assert client.get("/rules").json() == []
-
-
-# --------------------------------------------------------------------------
-# Reject and snooze
-# --------------------------------------------------------------------------
-
-
-class TestRejectAndSnooze:
-    def test_reject_is_remembered(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        rejected = _decide(client, sid, decision="reject", note="not a standing transfer")
-        assert rejected.status_code == 200, rejected.text
-        assert rejected.json()["suggestion"]["status"] == "rejected"
-        assert rejected.json()["rule"] is None
-
-        # The same pair and payee, in either direction: never again.
-        for source, to in ((CHECKING, SAVINGS), (SAVINGS, CHECKING)):
-            again = _confirm(client, *_pair(migrated_engine, "80.00", 30, 30, source=source, to=to))
-            assert "suggestion_id" not in again
-        assert _links(client) == []
-        (row,) = _links(client, "all")
-        assert (row["id"], row["status"], row["seen_count"]) == (sid, "rejected", 1)
-        assert (
-            _count(migrated_engine, "SELECT COUNT(*) FROM events WHERE type = 'suggestion.created'")
-            == 1
-        )
-
-        # exact scope rejects this payee only; counterparty scope the pair.
-        other = _confirm(
-            client, *_pair(migrated_engine, "40.00", 40, 40, out_text=OTHER_OUT, in_text=OTHER_IN)
-        )["suggestion_id"]
-        assert (
-            _decide(client, other, decision="reject", reject_scope="counterparty").status_code
-            == 200
-        )
-        third = _confirm(
-            client,
-            *_pair(
-                migrated_engine, "41.00", 50, 50, out_text="QUILLON DEBIT", in_text="QUILLON IN"
-            ),
-        )
-        assert "suggestion_id" not in third
-        assert len(_links(client, "all")) == 2
-
-    def test_snooze_works_as_for_schedules(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        snoozed = _decide(client, sid, decision="snooze")
-        assert snoozed.status_code == 200, snoozed.text
-        assert snoozed.json()["suggestion"]["status"] == "open"
-        until = date.fromisoformat(snoozed.json()["suggestion"]["snooze_until"])
-        assert until == today() + timedelta(days=service.DEFAULT_SNOOZE_DAYS)
-        assert _links(client) == []
-        listed = client.get(
-            "/suggestions", params={"kind": "transfer_link", "include_snoozed": True}
-        ).json()
-        assert [r["id"] for r in listed] == [sid]
-        # A repeat confirm refreshes the snoozed row; it stays snoozed, and
-        # nothing ever auto-accepts.
-        assert _confirm(client, *_pair(migrated_engine, "90.00", 30, 30))["suggestion_id"] == sid
-        assert _links(client) == []
-        assert client.get(f"/suggestions/{sid}").json()["seen_count"] == 2
-        assert client.get("/rules").json() == []
-
-
-# --------------------------------------------------------------------------
-# The scope follows aliases; unlink leaves nothing behind
-# --------------------------------------------------------------------------
 
 
 class TestAliasesAndUnlink:
@@ -549,18 +198,18 @@ class TestAliasesAndUnlink:
     ) -> None:
         """#253's memory keyed on the exact payee_id, so a rename that merged
         payees silently disabled it. The scope resolves the alias group."""
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
+        _reachable(migrated_engine)
+        made = _confirm(
+            client,
+            *_pair(migrated_engine, "250.00", 0, 2),
+            create_rule=True,
+            link_earlier=True,
+            confirm_links=1,
+        )
+        assert made["linked_by_rule"] == 1
         # A live row still carrying the raw payee, so a rename's
         # apply-history has something to alias.
         _bank_row(migrated_engine, CHECKING, "-12.34", _day(5), OUT_TEXT)
-        rule = _decide(client, sid, decision="accept").json()["rule"]
-        assert _projected(client, rule["id"]) == 0
-        assert (
-            client.post(
-                f"/rules/{rule['id']}/state", json={"state": "active", "confirm_links": 0}
-            ).status_code
-            == 200
-        )
 
         rename = client.post(
             "/rules",
@@ -589,47 +238,39 @@ class TestAliasesAndUnlink:
         (listed,) = [r for r in client.get("/rules").json() if r["type"] == "transfer_link"]
         assert listed["payee_scope"] == "Zephyr Brokerage"
 
-    def test_alias_drift_keeps_one_suggestion_and_its_rejection(
+    def test_an_aliased_payee_is_covered_by_the_rule_it_already_has(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
+        _confirm(client, *_pair(migrated_engine, "250.00", 0, 2), create_rule=True)
+        (rule,) = [r for r in client.get("/rules").json() if r["type"] == "transfer_link"]
         friendly = _bank_row(migrated_engine, CHECKING, "-1.00", _day(3), "Zephyr Brokerage")
         # What a rename's apply-history does: alias the raw payee onto the
-        # friendly one. The suggestion's fingerprint was taken before it.
+        # friendly one.
         with purser.db.get_sessionmaker()() as session:
             raw = session.execute(
-                text("SELECT subject_payee_id FROM suggestions WHERE id = :id"), {"id": sid}
+                text("SELECT payee_scope_id FROM rules WHERE id = :id"), {"id": rule["id"]}
             ).scalar_one()
             target = session.execute(
                 text("SELECT payee_id FROM transactions WHERE id = :id"), {"id": friendly}
             ).scalar_one()
             rules_service.alias_payee(session, source_id=raw, target_id=target, token=None)
             session.commit()
-
-        # A confirm under the friendly payee is the same suggestion.
-        repeat = _confirm(
-            client, *_pair(migrated_engine, "75.00", 30, 30, out_text="Zephyr Brokerage")
-        )
-        assert repeat["suggestion_id"] == sid
-        (row,) = _links(client)
-        assert row["seen_count"] == 2
-        assert row["draft"]["payee"] == "Zephyr Brokerage"
-
-        # ...and rejecting it holds for every payee in the group.
-        assert _decide(client, sid, decision="reject").status_code == 200
-        for text_ in (OUT_TEXT, "Zephyr Brokerage"):
-            again = _confirm(client, *_pair(migrated_engine, "76.00", 40, 40, out_text=text_))
-            assert "suggestion_id" not in again
-        assert len(_links(client, "all")) == 1
+        ids = _pair(migrated_engine, "75.00", 30, 30, out_text="Zephyr Brokerage")
+        preview = client.post("/matching/link-preview", json={"transaction_ids": list(ids)})
+        assert preview.json()["covered_by"]["id"] == rule["id"]
+        again = _confirm(client, *ids, create_rule=True)
+        assert again["covered_by"]["id"] == rule["id"] and "rule_id" not in again
 
     def test_unlink_leaves_no_hidden_auto_link(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
         """#253's reproduction: confirm, unlink, and the next pair from the
-        same payee still auto-linked. Now a confirm leaves only a visible
-        suggestion — nothing that links by itself."""
+        same payee still auto-linked. A plain link leaves nothing that links
+        by itself — no rule, no card."""
+        _reachable(migrated_engine)
         out_id, in_id = _pair(migrated_engine, "250.00", 0, 2)
         confirmed = _confirm(client, out_id, in_id)
+        assert confirmed["repeats"] is True  # the older pair: the agent may ask
         unlinked = client.post(
             f"/transactions/{confirmed['merged_transaction_id']}/unlink-transfer"
         )
@@ -640,13 +281,11 @@ class TestAliasesAndUnlink:
         assert _merged_into(migrated_engine, next_out) is None
         assert _merged_into(migrated_engine, next_in) is None
         assert client.get("/rules").json() == []
-        # The proposal is still there to see and reject — never applied.
-        (row,) = _links(client)
-        assert row["id"] == confirmed["suggestion_id"]
+        assert _links(client, "all") == []
 
 
 # --------------------------------------------------------------------------
-# Kind-aware surfaces: REST filters, retired schedule routes, MCP
+# Surfaces: REST filters, MCP
 # --------------------------------------------------------------------------
 
 
@@ -659,22 +298,15 @@ def live_server(migrated_engine: Engine) -> Iterator[LiveServer]:
 
 
 class TestSurfaces:
-    def test_rest_kind_filter_and_retired_schedule_routes(
+    def test_rest_kind_filter_and_no_card(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        sid = _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))["suggestion_id"]
-        assert client.get("/suggestions", params={"kind": "schedule"}).json() == []
-        assert [r["id"] for r in client.get("/suggestions").json()] == [sid]
+        _reachable(migrated_engine)
+        _confirm(client, *_pair(migrated_engine, "250.00", 0, 2))
+        assert _links(client, "all") == []
         assert client.get("/suggestions", params={"kind": "bogus"}).status_code == 422
-        # The schedule wrappers are retired (#347): nothing decides a link there.
-        # The installed SPA has a GET catch-all (405 for unknown POSTs);
-        # an API-only build has no catch-all (404). Neither can decide a link.
-        assert client.post(f"/schedules/{sid}/reject").status_code in (404, 405)
-        assert client.post(f"/schedules/{sid}/activate").status_code in (404, 405)
-        assert _links(client)[0]["status"] == "open"
-        assert client.get("/rules").json() == []
 
-    def test_mcp_confirm_list_and_decide(
+    def test_mcp_preview_and_confirm_with_create_rule(
         self,
         seeded_tokens: dict[str, str],  # noqa: F811
         live_server: LiveServer,
@@ -688,50 +320,43 @@ class TestSurfaces:
         out_id, in_id = _pair(migrated_engine, "250.00", 0, 2)
         same_out, _ = _pair(migrated_engine, "125.00", 30, 30)
 
-        confirmed, listed, schedules_only, bogus = _mcp_call(
-            live_server.url,
-            seeded_tokens["operator"],
-            [
-                ("confirm_transfer", {"outgoing_id": out_id, "incoming_id": in_id}),
-                ("list_suggestions", {"kind": "transfer_link"}),
-                ("list_suggestions", {"kind": "schedule"}),
-                ("list_suggestions", {"kind": "bogus"}),
-            ],
-        )
-        sid = confirmed["suggestion_id"]
-        assert listed["returned"] == 1
-        (item,) = listed["items"]
-        assert item["id"] == sid and item["kind"] == "transfer_link"
-        assert item["draft"]["payee"] == OUT_TEXT
-        assert schedules_only["returned"] == 0
-        assert "kind must be one of" in bogus["error"]
-
-        # A read-only token cannot decide; a write token can, and gets a
-        # DRAFT rule plus the count its activation will ask for.
-        (denied,) = _mcp_call(
+        # A read-only token previews but cannot link.
+        preview, denied = _mcp_call(
             live_server.url,
             seeded_tokens["reader"],
-            [("decide_suggestion", {"suggestion_id": sid, "decision": "accept"})],
+            [
+                ("preview_link_rule", {"transaction_ids": [out_id, in_id]}),
+                ("confirm_transfer", {"outgoing_id": out_id, "incoming_id": in_id}),
+            ],
         )
+        assert preview["repeats"] is True and preview["earlier"] == 1
+        assert OUT_TEXT in preview["rule"]["sentence"]
         assert "error" in denied
-        decided, rules = _mcp_call(
+        confirmed, listed, rules = _mcp_call(
             live_server.url,
             seeded_tokens["operator"],
             [
-                ("decide_suggestion", {"suggestion_id": sid, "decision": "accept"}),
+                (
+                    "confirm_transfer",
+                    {
+                        "outgoing_id": out_id,
+                        "incoming_id": in_id,
+                        "create_rule": True,
+                        "link_earlier": True,
+                        "confirm_links": 1,
+                    },
+                ),
+                ("list_suggestions", {"kind": "transfer_link"}),
                 ("list_rules", {"type": "transfer_link"}),
             ],
         )
-        assert decided["status"] == "accepted" and decided["kind"] == "transfer_link"
-        rule = decided["rule"]
-        assert rule["state"] == "draft"
-        assert rule["projected_links"] == 1
-        assert rule["then"] == f"link {CHECKING} <-> {SAVINGS}"
-        (listed_rule,) = rules["rules"]
-        assert listed_rule["id"] == rule["id"]
-        assert listed_rule["payee_scope"] == OUT_TEXT
-        assert listed_rule["state"] == "draft"
-        assert _merged_into(migrated_engine, same_out) is None  # a draft links nothing
+        assert confirmed["linked_by_rule"] == 1
+        assert listed["returned"] == 0
+        (rule,) = rules["rules"]
+        assert rule["id"] == confirmed["rule_id"]
+        assert rule["state"] == "active" and rule["payee_scope"] == OUT_TEXT
+        assert "Reserve" in rule["sentence"]
+        assert _merged_into(migrated_engine, same_out) is not None
 
 
 # --------------------------------------------------------------------------
@@ -739,6 +364,7 @@ class TestSurfaces:
 # --------------------------------------------------------------------------
 
 PAYEES = [uuid.UUID(int=n) for n in range(1, 6)]
+NAMES = ["EXAMPLE PAYEE 0817", "Example Payee 3000 CA", "EXAMPLE PAYEES 12", "OTHER 0817"]
 A, B = uuid.UUID(int=101), uuid.UUID(int=102)
 
 
@@ -772,10 +398,12 @@ class TestScopeProperty:
                 )
             ]
 
+        rows = tuple(SimpleNamespace(payee_id=leg, payee=None) for leg in legs)
+
         def covered(payees: frozenset[uuid.UUID] | None) -> bool:
             return (
                 rules_service.pair_declared(
-                    declared(payees), A, B, Decimal("10.00"), DAY0, gap_days=gap, payee_ids=legs
+                    declared(payees), A, B, Decimal("10.00"), DAY0, gap_days=gap, legs=rows
                 )
                 is not None
             )
@@ -786,9 +414,52 @@ class TestScopeProperty:
         assert scoped == (whole_pair and any(leg in group for leg in legs if leg is not None))
         # The same holds for the widened stage's window lookup.
         widest = rules_service.declared_window(
-            declared(group), A, B, Decimal("10.00"), DAY0, payee_ids=legs
+            declared(group), A, B, Decimal("10.00"), DAY0, legs=rows
         )
         assert (widest is not None) == any(leg in group for leg in legs if leg is not None)
+
+    @given(
+        names=st.tuples(
+            st.one_of(st.none(), st.sampled_from(NAMES)),
+            st.one_of(st.none(), st.sampled_from(NAMES)),
+        ),
+        gap=st.integers(min_value=0, max_value=6),
+        window=st.integers(min_value=0, max_value=14),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_a_payee_prefix_narrows_and_never_widens(
+        self, names: tuple[str | None, str | None], gap: int, window: int
+    ) -> None:
+        """Decision 236: a prefix covers a pair when a leg's own payee name
+        starts with it; a leg with no payee covers nothing."""
+
+        def declared(prefix: str | None) -> list[rules_service.DeclaredPair]:
+            return [
+                rules_service.DeclaredPair(
+                    rule_id=uuid.UUID(int=7),
+                    accounts=frozenset({A, B}),
+                    amount_exact=None,
+                    effective_from=None,
+                    window_days=window,
+                    prefix=prefix,
+                )
+            ]
+
+        rows = tuple(
+            SimpleNamespace(
+                payee_id=None if name is None else uuid.UUID(int=9),
+                payee=None if name is None else SimpleNamespace(name=name),
+            )
+            for name in names
+        )
+        whole_pair = rules_service.pair_declared(
+            declared(None), A, B, Decimal("10.00"), DAY0, gap_days=gap, legs=rows
+        )
+        scoped = rules_service.pair_declared(
+            declared("example payee"), A, B, Decimal("10.00"), DAY0, gap_days=gap, legs=rows
+        )
+        starts = any(n is not None and n.upper().startswith("EXAMPLE PAYEE ") for n in names)
+        assert (scoped is not None) == (whole_pair is not None and starts)
 
 
 # --------------------------------------------------------------------------

@@ -416,8 +416,6 @@ class TestAfterTheSyncsOwnSteps:
         """Review of #1095, round 3: a schedule's [Loan] split line lands on
         the loan when the matching after the sync settles the checking row,
         after that sync's row. The next sync brings it back to the lender."""
-        from purser import matching
-
         client = harness.client
         bank = TwoAccounts("-200000.00")
         harness.use_transport(bank.transport())
@@ -448,10 +446,11 @@ class TestAfterTheSyncsOwnSteps:
         assert resp.status_code == 201, resp.text
         bank.balance = "-199200.00"
         bank.checking = [_lender_row(0, "-1200.00") | {"description": "MORTGAGE CO"}]
+        # The matching pass that follows the sync runs after its row (decision
+        # 237; the test client runs the response's background task before it returns), as after
+        # the scheduled sync: the line lands on top.
         harness.sync(connection)
-        assert _balance(client, LOAN) == Decimal("-199200.00")
-        matching.run_matching_job()  # as the daily sync job runs it, right after
-        assert _balance(client, LOAN) == Decimal("-198400.00")  # the line, on top
+        assert _balance(client, LOAN) == Decimal("-198400.00")
         harness.sync(connection)  # nothing new from the lender
         assert _balance(client, LOAN) == Decimal("-199200.00")
 

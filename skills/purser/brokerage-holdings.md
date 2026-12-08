@@ -45,7 +45,8 @@ those are.
   `update_transaction(transaction_id, securities_trade=true)` (never
   `category="equity.securities"`, which is refused).
 - The answer's `suggestion_id` is a `trade_rule` card the mark proposed (a
-  draft rule marking rows like it on that account). Point the human at it, or
+  draft rule marking rows like it on that account; null when the rule would
+  have nothing to do yet). Point the human at it, or
   accept it with `decide_suggestion` when they ask: it lands as a draft that a
   person activates.
 - To write such a rule directly: `propose_rule(type="categorize",
@@ -80,6 +81,13 @@ statement and call:
   the basis, a changed count makes it unknown, and 0 shares have none.
 - `record_price(symbol, date, close)` when a close is shown and no provider
   supplies one.
+- A coin (bitcoin, ether): `record_position(..., kind="crypto")`, the
+  quantity up to 10 decimal places (round ether's 18 to 10). A crypto symbol
+  is priced only from Coinbase, as its USD pair. To hold both the ETF `BTC`
+  and bitcoin, record bitcoin as `BTC-USD`. A coin already held under another
+  name (`BITCOIN`) is made crypto with `set_symbol_settings(symbol,
+  kind="crypto", coinbase="BTC-USD")`; its history stays. A coin Coinbase
+  does not list is priced with `record_price`.
 
 A `warning` in the answer means the position adds nothing yet: no price yet,
 or, with `value_out_of_range`, a share count to check. A conflict error means

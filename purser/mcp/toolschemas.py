@@ -549,6 +549,9 @@ class HoldingPosition(TypedDict):
     # Present only when true: a close, but the value does not fit an amount
     # (market_value null). Check the share count; no close fixes it.
     value_out_of_range: NotRequired[bool]
+    # Present only when true: the symbol is a coin (#1211), priced by the
+    # crypto provider; its quantity is in coins.
+    crypto: NotRequired[bool]
     # Present only when true: a feed row with no value whose symbol is no
     # ticker (a description); never record a price for it.
     unpriceable: NotRequired[bool]
@@ -632,6 +635,7 @@ class RecordPositionResult(TypedDict):
     price_as_of: str | None
     market_value: str | None  # today's value; null without a price
     stale_price: bool
+    kind: str  # the symbol's type: security | crypto (#1211)
     # Present when the position adds nothing to net worth: no price yet
     # (until a close arrives: record_price, or the daily provider fetch), or
     # a value that does not fit an amount (value_out_of_range: check the

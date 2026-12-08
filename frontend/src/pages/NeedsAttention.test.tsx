@@ -5,13 +5,14 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
-import { apiMock, mockApi, ok } from "../test/api";
+import { apiMock, fail, mockApi, ok } from "../test/api";
 import {
   accountOut,
   attentionSummaryOut,
   matchSuggestion,
   mergeOut,
   splitEntriesOut,
+  combinationOut,
   splitSuggestion,
   transferLinkSuggestion,
   splitBackingSuggestion,
@@ -106,8 +107,8 @@ describe("Needs attention page — chips", () => {
       "Recommended scheduled transactions 1",
       "Category rules 1",
     ]);
-    // Empty types have no chip: no agent proposals, nothing confirmed automatically.
-    expect(within(chips()).queryByRole("button", { name: /Agent proposals/ })).not.toBeInTheDocument();
+    // Empty types have no chip: nothing confirmed automatically.
+    expect(within(chips()).queryByRole("button", { name: /Confirmed automatically/ })).not.toBeInTheDocument();
     // The quieter chips are their own row, named by their level's title.
     const row = within(chips()).getByRole("group", { name: "Recommendations" });
     expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual([
@@ -142,7 +143,7 @@ describe("Needs attention page — chips", () => {
     expect(screen.getByTestId("where").textContent).toBe("/needs-attention?type=possible_transfers");
     expect(within(chips()).getByRole("button", { name: /^Possible transfers/ })).toHaveAttribute("aria-pressed", "true");
     expect(sections()).toEqual(["Possible transfers"]);
-    expect(await screen.findByRole("button", { name: "Link as transfer" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Link as transfer…" })).toBeInTheDocument();
     await user.click(within(chips()).getByRole("button", { name: /^All/ }));
     expect(screen.getByTestId("where").textContent).toBe("/needs-attention");
     expect(sections()).toHaveLength(7);
@@ -235,17 +236,17 @@ describe("Needs attention page — types", () => {
 
   it("shows a merged type's cards kind by kind, in the summary's order", async () => {
     routeAttention({
-      open: [tradeRule(), transferLinkSuggestion(), splitSuggestion()],
+      open: [tradeRule(), splitSuggestion()],
       over: { "GET /categories": ok([]), "GET /accounts": ok([accountOut({ id: "acct-b", name: "Example Brokerage", path: "assets.broker", type: "brokerage" })]) },
     });
     page("/needs-attention?type=category_rules");
     const section = await screen.findByRole("region", { name: "Category rules" });
     expect(await within(section).findByRole("button", { name: "Split like this" })).toBeInTheDocument();
-    expect(await within(section).findAllByRole("button", { name: "Create draft rule" })).toHaveLength(2);
-    expect(suggestionCalls(apiMock.GET).map((q) => q.kind)).toEqual(["split", "transfer_link", "trade_rule"]);
+    expect(await within(section).findAllByRole("button", { name: "Create draft rule" })).toHaveLength(1);
+    expect(suggestionCalls(apiMock.GET).map((q) => q.kind)).toEqual(["split", "trade_rule"]);
     // Cards stand in kind order on the page.
     const ids = [...section.querySelectorAll("[id^=attention-card-]")].map((e) => e.id);
-    expect(ids).toEqual(["attention-card-s-5", "attention-card-s-1", "attention-card-s-trade"]);
+    expect(ids).toEqual(["attention-card-s-5", "attention-card-s-trade"]);
     expect(within(section).getByText(/^Ways to file incoming transactions like ones you filed before\./)).toBeInTheDocument();
   });
 
@@ -263,15 +264,16 @@ describe("Needs attention page — types", () => {
     );
   });
 
-  it("splits review into three types, each linking its accounts' registers", async () => {
+  it("splits review into two types, each linking its accounts' registers", async () => {
     routeAttention({
-      counts: { uncategorized: 371, reconciliation_adjustments: 2, agent_proposals: 3 },
+      counts: { uncategorized: 371, reconciliation_adjustments: 2 },
       recent: 25,
       review: {
         ...emptyReview,
         accounts: [
           reviewAccount({ name: "Example Card", uncategorized: 300, reconciliation_adjustments: 2, total: 302 }),
-          reviewAccount({ account_id: "a2", name: "Rewards Card", uncategorized: 71, total: 71, agent_pending: 3 }),
+          // Its pending rows from an API token are no type of their own (#1186).
+          reviewAccount({ account_id: "a2", name: "Rewards Card", uncategorized: 71, total: 71, pending: 3, agent_pending: 3 }),
         ],
       },
     });
@@ -293,16 +295,12 @@ describe("Needs attention page — types", () => {
     expect(within(adjustments).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       "Example Card · 2 reconciliation adjustmentsOpen in register",
     ]);
-    const proposals = screen.getByRole("region", { name: "Agent proposals" });
-    expect(within(proposals).getByText("· 3 proposals")).toBeInTheDocument();
-    expect(within(proposals).getByRole("link", { name: "Open in register: Rewards Card" })).toHaveAttribute(
-      "href",
-      "/accounts/a2?status=pending",
-    );
+    expect(screen.queryByRole("region", { name: /proposal/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/proposal/i)).not.toBeInTheDocument();
     // The chip shows what counts, as the Dashboard's tab does (#770); the
     // section keeps both numbers.
     expect(within(chips()).getByRole("button", { name: "Uncategorized transactions 25" })).toBeInTheDocument();
-    expect(within(chips()).getByRole("button", { name: "All 30" })).toBeInTheDocument();
+    expect(within(chips()).getByRole("button", { name: "All 27" })).toBeInTheDocument();
   });
 
   it("shows other uncategorized transactions as one recommendation with a link to them (#796)", async () => {
@@ -516,7 +514,7 @@ describe("Needs attention page — types", () => {
       ),
     ).toBeInTheDocument();
     expect(within(section).getAllByRole("listitem")).toHaveLength(1);
-    expect(within(section).getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/settings/categories/rules");
+    expect(within(section).getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/settings/rules");
   });
 
   it("shows a type a newer server adds, counted, with its own words", async () => {
@@ -565,6 +563,122 @@ describe("Needs attention page — types", () => {
     ]);
     const ids = [...document.querySelectorAll("[id^=attention-card-]")].map((e) => e.id);
     expect(ids.slice(0, 3)).toEqual(["attention-card-sched-0", "attention-card-sched-1", "attention-card-sched-2"]);
+  });
+
+  it("dismisses every card of a Recommendations type after one confirmation that names the count (#1192)", async () => {
+    let open: SuggestionOut[] = [
+      ...Array.from({ length: 18 }, (_, n) => schedule(n)),
+      splitSuggestion(),
+      matchSuggestion({ id: "m-1" }),
+    ];
+    const kinds = () => {
+      const out: Record<string, number> = {};
+      for (const s of open) out[s.kind] = (out[s.kind] ?? 0) + 1;
+      return out;
+    };
+    routeAttention({
+      open,
+      counts: { uncategorized_other: 1 },
+      review: { ...emptyReview, uncategorized_other: { ...emptyReview.uncategorized_other, count: 3 } },
+      over: {
+        "GET /attention/summary": () => ok(attentionSummaryOut({ kinds: kinds(), counts: { uncategorized_other: 1 } })),
+        "GET /suggestions": (init) => ok(open.filter((s) => s.kind === init.params?.query?.kind).slice(0, 10)),
+        "POST /attention/dismiss": () => {
+          open = open.filter((s) => s.kind !== "schedule");
+          return ok({ kind: "recommended_schedules", dismissed: 18 });
+        },
+        "GET /categories": ok([]),
+      },
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { user } = page("/needs-attention");
+    const schedules = await screen.findByRole("region", { name: "Recommended scheduled transactions" });
+    await within(schedules).findByText(/Bill 0: monthly/);
+
+    // Only the two Recommendations types of cards offer it.
+    const rules = screen.getByRole("region", { name: "Category rules" });
+    expect(within(rules).getByRole("button", { name: "Dismiss all" })).toBeInTheDocument();
+    for (const name of ["Payment variations", "Other uncategorized transactions"])
+      expect(within(screen.getByRole("region", { name })).queryByRole("button", { name: "Dismiss all" })).toBeNull();
+
+    // One confirmation names the count and what it means; cancelling sends nothing.
+    await user.click(within(schedules).getByRole("button", { name: "Dismiss all" }));
+    expect(confirm).toHaveBeenLastCalledWith(
+      "Dismiss all 18 recommended scheduled transactions? Purser won't suggest them again; " +
+        "you can still add any of them yourself.",
+    );
+    expect(apiMock.POST).not.toHaveBeenCalled();
+
+    confirm.mockReturnValue(true);
+    await user.click(within(schedules).getByRole("button", { name: "Dismiss all" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/attention/dismiss", {
+      body: { kind: "recommended_schedules", decision: "reject", confirm_count: 18 },
+    });
+    // The type shows empty, and says what was done.
+    await waitFor(() => expect(schedules).toHaveTextContent("Dismissed 18."));
+    expect(within(schedules).queryByText(/Bill 0: monthly/)).toBeNull();
+    expect(within(schedules).queryByRole("button", { name: "Dismiss all" })).toBeNull();
+
+    // The other type's words, for one card.
+    confirm.mockReturnValue(false);
+    await user.click(within(rules).getByRole("button", { name: "Dismiss all" }));
+    expect(confirm).toHaveBeenLastCalledWith(
+      "Dismiss 1 category rule recommendation? Purser won't suggest it again; " +
+        "you can still create that rule yourself.",
+    );
+    confirm.mockRestore();
+  });
+
+  it("says in plain words when the list changed before Dismiss all, and reads the count again (#1192)", async () => {
+    let open: SuggestionOut[] = Array.from({ length: 18 }, (_, n) => schedule(n));
+    const kinds = () => ({ schedule: open.length });
+    routeAttention({
+      open,
+      over: {
+        "GET /attention/summary": () => ok(attentionSummaryOut({ kinds: kinds() })),
+        "GET /suggestions": (init) => ok(open.filter((s) => s.kind === init.params?.query?.kind).slice(0, 10)),
+        "POST /attention/dismiss": (init) => {
+          const sent = (init.body as { confirm_count: number }).confirm_count;
+          if (sent !== open.length)
+            return fail(
+              422,
+              `Recommended scheduled transactions: ${open.length} open now; re-send with ` +
+                `confirm_count=${open.length} to reject them all for good`,
+            );
+          const n = open.length;
+          open = [];
+          return ok({ kind: "recommended_schedules", dismissed: n });
+        },
+      },
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { user } = page("/needs-attention?type=recommended_schedules");
+    const schedules = await screen.findByRole("region", { name: "Recommended scheduled transactions" });
+    await within(schedules).findByText(/Bill 0: monthly/);
+
+    // A card is filed after the page read 18.
+    open = [...open, schedule(18)];
+    await user.click(within(schedules).getByRole("button", { name: "Dismiss all" }));
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/attention/dismiss", {
+      body: { kind: "recommended_schedules", decision: "reject", confirm_count: 18 },
+    });
+    expect(
+      await within(schedules).findByText("The list changed since this page loaded. Check it and dismiss again."),
+    ).toBeInTheDocument();
+    expect(schedules).not.toHaveTextContent("confirm_count");
+
+    // The count is read again, so the next try names and confirms 19.
+    await waitFor(() => expect(within(schedules).getByText("19")).toBeInTheDocument());
+    await user.click(within(schedules).getByRole("button", { name: "Dismiss all" }));
+    expect(confirm).toHaveBeenLastCalledWith(
+      "Dismiss all 19 recommended scheduled transactions? Purser won't suggest them again; " +
+        "you can still add any of them yourself.",
+    );
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/attention/dismiss", {
+      body: { kind: "recommended_schedules", decision: "reject", confirm_count: 19 },
+    });
+    await waitFor(() => expect(schedules).toHaveTextContent("Dismissed 19."));
+    confirm.mockRestore();
   });
 
   it("keeps a decided confirmation, with its Undo, when the counts drop to zero", async () => {
@@ -632,6 +746,16 @@ describe("Needs attention page — types", () => {
     expect(await screen.findByRole("region", { name: "Late bills" })).toBeInTheDocument();
   });
 
+  it("tags a late bill whose amount or date is an estimate Estimate (#1186)", async () => {
+    routeAttention({
+      bills: [lateBill(1), lateBill(2, { amount_estimated: true }), lateBill(3, { date_estimated: true })],
+    });
+    page();
+    const bills = within(await screen.findByRole("region", { name: "Late bills" })).getAllByRole("listitem");
+    expect(bills.map((li) => within(li).queryByText("Estimate") !== null)).toEqual([false, true, true]);
+    expect(screen.queryByText(/verify details/)).not.toBeInTheDocument();
+  });
+
   it("keeps a link to Bills & income", async () => {
     routeAttention();
     page();
@@ -641,11 +765,13 @@ describe("Needs attention page — types", () => {
 });
 
 describe("Needs attention page — split entries to merge (#1042)", () => {
-  it("lists each account's entries and rows, with Merge opening the merge panel", async () => {
+  it("lists each account's supported combinations, with Review opening the merge with them ticked", async () => {
+    // An account whose entries and rows form no combination is the register's, not listed (#1186).
+    const waitingOnly = splitEntriesOut({ account_id: "acct-quiet", account_name: "Quiet Plan" });
     routeAttention({
       counts: { split_entries: 1 },
       over: {
-        "GET /merges": ok([splitEntriesOut()]),
+        "GET /merges": ok([splitEntriesOut({ combinations: [combinationOut()] }), waitingOnly]),
         "POST /merges": ok(mergeOut()),
       },
     });
@@ -653,9 +779,15 @@ describe("Needs attention page — split entries to merge (#1042)", () => {
     const region = await screen.findByRole("region", { name: "Split entries to merge" });
     expect(await within(region).findByText("EXAMPLE PLAN CONTRIBUTION")).toBeInTheDocument();
     expect(within(region).getByText("EXAMPLE PAYROLL")).toBeInTheDocument();
+    expect(within(region).getByText("2 days before the row")).toBeInTheDocument();
+    expect(within(region).queryByText("Quiet Plan")).not.toBeInTheDocument();
     expect(document.getElementById("attention-card-acct-401k")).toBeInTheDocument();
-    await user.click(within(region).getByRole("button", { name: "Merge: Example 401(k)" }));
+    // Nothing is merged, and nothing kept, from here without the review.
+    expect(within(region).queryByRole("button", { name: /^(Merge|Keep)/ })).not.toBeInTheDocument();
+    await user.click(within(region).getByRole("button", { name: "Review: Example 401(k), Nov 16, 2026 $600.00" }));
     expect(await within(region).findByRole("heading", { name: "Merge split entries on Example 401(k)" })).toBeInTheDocument();
+    expect(await within(region).findByRole("checkbox", { name: /EXAMPLE PLAN CONTRIBUTION/ })).toBeChecked();
+    expect(apiMock.POST).not.toHaveBeenCalled();
   });
 
   it("passes the account filter to the read", async () => {

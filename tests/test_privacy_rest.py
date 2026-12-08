@@ -302,17 +302,18 @@ def evidence_cards(
     r = admin_client.post("/schedules/detect")
     assert r.status_code == 200, r.text
     # Bills and bank rows the matcher proposes but does not auto-match:
-    # close payee and date, far-off amount.
+    # close payee and date, far-off amount. One-time scheduled bills: a row
+    # no schedule made matches by exact amount only (decision 222).
     for i, (bill_payee, bank_payee, expected, posted, _) in enumerate(MATCH_PAIRS):
         r = admin_client.post(
-            "/transactions",
+            "/schedules",
             json={
                 "account": "assets.checking",
                 "category": "expenses.groceries",
+                "once": True,
+                "dtstart": (today() - timedelta(days=i)).isoformat(),
                 "amount": expected,
-                "date": (today() - timedelta(days=i)).isoformat(),
                 "payee": bill_payee,
-                "status": "expected",
             },
         )
         assert r.status_code == 201, r.text
@@ -670,6 +671,16 @@ def _urls(
     tx = seeded["tx_ids"][0]
     schedule = seeded["schedules"][0]
     instance = admin_client.get(f"/transactions/{seeded['instance']}").json()
+    # A transfer rule's standing links (decision 241): their amounts.
+    pair_rule = admin_client.post(
+        "/rules",
+        json={
+            "type": "transfer_link",
+            "pair_account_a": checking,
+            "pair_account_b": accounts["liabilities.card"],
+        },
+    )
+    assert pair_rule.status_code == 201, pair_rule.text
     return {
         "/transactions": "/transactions",
         "/transactions/review-batch": "/transactions/review-batch",
@@ -687,10 +698,21 @@ def _urls(
         ),
         "/matching/proposed": "/matching/proposed",
         "/matching/unmatched": "/matching/unmatched",
+        # A late bill as its actions read it, and the bank rows that could
+        # settle it (#1188).
+        "/expected/{transaction_id}": f"/expected/{seeded['late_bill']}",
+        "/expected/{transaction_id}/candidates": (
+            f"/expected/{seeded['late_bill']}/candidates?days=365"
+        ),
         "/matching/transfer-candidates": "/matching/transfer-candidates",
         "/matching/auto-confirmed": "/matching/auto-confirmed",
         "/suggestions/attached-automatically": "/suggestions/attached-automatically",
         "/schedules": "/schedules",
+        # The account's bank descriptions and what a payee rule takes
+        # (decision 224): payees and descriptions of bank rows.
+        "/schedules/payee-match-preview": (
+            "/schedules/payee-match-preview?account=assets.checking&mode=contains&text=canary"
+        ),
         "/schedules/{schedule_id}": f"/schedules/{schedule}",
         "/schedules/instances/{transaction_id}/certainty": (
             f"/schedules/instances/{seeded['instance']}/certainty"
@@ -702,6 +724,7 @@ def _urls(
         "/suggestions": "/suggestions",
         "/suggestions/{suggestion_id}": f"/suggestions/{seeded['suggestion']}",
         "/rules": "/rules",
+        "/rules/{rule_id}/links": f"/rules/{pair_rule.json()['id']}/links",
         # Every seeded event in one page, the sign change included (#638).
         "/events": "/events?limit=500",
         # The seeded position, lot and award (#667): each route answers 200
@@ -752,10 +775,12 @@ def _without_aggregates(path: str, body: str) -> str:
 
 
 # Withholdable routes the seed leaves empty, so the canary proves nothing for
-# them yet: no transfer candidate pair is seeded. Every other route must
+# them yet: no transfer candidate pair is seeded, and no rule-made link (a
+# rule's links list it, decision 241; test_transfer_rule_edits covers the
+# shape). Every other route must
 # answer with seeded data (a row attached to a split line automatically is,
 # #627 release review M1).
-UNSEEDED = {"/matching/transfer-candidates"}
+UNSEEDED = {"/matching/transfer-candidates", "/rules/{rule_id}/links"}
 
 
 class TestCanary:
@@ -1158,7 +1183,10 @@ class TestCanary:
             assert not {"price", "fees", "cost_basis"} & set(after), after
             assert after["quantity"] == before["quantity"]
         vest = next(e for e in private if e["kind"] == "vest")
-        assert (vest["gross_quantity"], vest["withheld_quantity"]) == ("5.000000", "2.000000")
+        assert (vest["gross_quantity"], vest["withheld_quantity"]) == (
+            "5.0000000000",
+            "2.0000000000",
+        )
 
     def test_award_vests_drop_their_fair_market_value(
         self, seeded: dict[str, Any], holdings: dict[str, Any], admin_client: TestClient

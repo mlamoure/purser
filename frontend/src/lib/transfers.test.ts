@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { namesFrom } from "./names";
-import { acrossAccountsRow } from "./transfers";
+import { acrossAccountsRow, transferSecondLine } from "./transfers";
 import { accountOut } from "../test/fixtures";
 
 const names = namesFrom([
@@ -60,5 +60,24 @@ describe("acrossAccountsRow", () => {
 
   it("does not turn a zero into minus zero", () => {
     expect(acrossAccountsRow(row({ is_transfer: true, transfer_account_path: "assets.savings", amount: "0.00" }), names).amount).toBe("0.00");
+  });
+});
+
+describe("transferSecondLine (#1186)", () => {
+  const under = (payee: string | null, description: string | null) =>
+    transferSecondLine({ payee, description }, "Transfer to Savings");
+
+  it("gives the payee and the description, each once", () => {
+    expect(under("Example Bank", "ONLINE TRANSFER 4471")).toBe("Example Bank · ONLINE TRANSFER 4471");
+    expect(under(null, "Monthly saving")).toBe("Monthly saving");
+    expect(under("Monthly saving", "monthly saving")).toBe("Monthly saving");
+  });
+
+  it("leaves out the description Purser writes and text that repeats the name", () => {
+    expect(under(null, "Transfer Checking -> Savings")).toBeNull();
+    expect(under("Transfer to Savings", " transfer to savings ")).toBeNull();
+    expect(under("Example Bank", "Transfer Checking -> Savings")).toBe("Example Bank");
+    expect(under(null, null)).toBeNull();
+    expect(under("", "")).toBeNull();
   });
 });

@@ -42,6 +42,7 @@ const schedule = (instances: InstanceOut[]): ScheduleDetail => ({
   autopost_policy: "wait_for_match",
   amount_match: "exact",
   match_days: 3,
+  payee_match: "automatic",
   on_difference: "line",
   lines: [],
   source: "manual",
@@ -211,7 +212,8 @@ describe("Schedules page — suggestions awaiting a decision (#386)", () => {
 });
 
 /* -------------------------------------------------------------------------
- * The page (#535, #1144): grouped by account, payee + memo (#534)
+ * The page (#535, #1144): grouped by account; payee + memo in the form
+ * (#534), never the memo in the overview (#1186)
  * ----------------------------------------------------------------------- */
 
 const acct = (id: string, name: string, path: string, type = "checking") => ({
@@ -268,7 +270,157 @@ describe("Scheduled transactions page (#535)", () => {
     expect(within(card).getByText("Transfer from Checking")).toBeInTheDocument();
     expect(within(card).getByText("$250.00")).toBeInTheDocument();
     expect(within(card).queryByText("Acme Gym")).not.toBeInTheDocument();
-    expect(within(card).getByText("Autopay")).toBeInTheDocument();
+    // The memo is the form's: no Memo column, and its text nowhere (#1186).
+    expect(within(checking).getAllByRole("columnheader").map((th) => th.textContent)).toEqual([
+      "Payee or account",
+      "Category",
+      "Repeats",
+      "Amount",
+      "Next due",
+      "Status",
+      "Actions",
+    ]);
+    expect(screen.queryByText(/Autopay/)).not.toBeInTheDocument();
+  });
+
+  it("names a schedule with no payee by its category, else its account, never its memo (#1186)", async () => {
+    mockApi(
+      pageRoutes([
+        // The server's `name` is the memo when the schedule has one.
+        listed({
+          id: "s-2",
+          name: "Family plan",
+          payee: null,
+          memo: "Family plan",
+          counterparty_account_id: null,
+          category_path: "expenses.fitness",
+          amount_type: "fixed",
+          amount: "-60.0000",
+          estimate_basis: null,
+        }),
+        listed({
+          id: "s-3",
+          name: "Odds and ends",
+          payee: null,
+          memo: "Odds and ends",
+          counterparty_account_id: null,
+          category_path: null,
+          amount_type: "fixed",
+          amount: "-15.0000",
+          estimate_basis: null,
+        }),
+      ]),
+    );
+    renderWithProviders(<Schedules />);
+
+    const region = await screen.findByRole("region", { name: "Checking" });
+    const table = within(region).getByRole("table");
+    await within(table).findByRole("button", { name: "Fitness" });
+    expect(within(table).getByRole("button", { name: "Checking" })).toBeInTheDocument();
+    // The phone list names them the same way.
+    const items = within(region).getAllByRole("listitem");
+    expect(within(items[0]).getByRole("button", { name: "Fitness" })).toBeInTheDocument();
+    expect(within(items[1]).getByRole("button", { name: "Checking" })).toBeInTheDocument();
+    expect(screen.queryByText(/Family plan|Odds and ends/)).not.toBeInTheDocument();
+  });
+
+  it("opens the editor from a row's name, and the occurrences from their own button (#1186)", async () => {
+    mockApi({
+      ...pageRoutes([
+        listed({
+          id: "s-2",
+          name: "Family plan",
+          payee: "Acme Gym",
+          memo: "Family plan",
+          counterparty_account_id: null,
+          category_path: "expenses.fitness",
+          amount_type: "fixed",
+          amount: "-60.0000",
+          estimate_basis: null,
+        }),
+      ]),
+      "GET /schedules/{schedule_id}": ok({ ...schedule([instance()]), id: "s-2" }),
+    });
+    const { user } = renderWithProviders(<Schedules />);
+    const region = await screen.findByRole("region", { name: "Checking" });
+
+    for (const scope of [within(region).getByRole("table"), within(region).getByRole("listitem")]) {
+      // The occurrences: closed until asked for, behind a button Tab reaches.
+      const toggle = within(scope).getByRole("button", { name: "Occurrences" });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      toggle.focus();
+      await user.keyboard("{Enter}");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(await within(scope).findByRole("button", { name: "Override" })).toBeInTheDocument();
+      await user.click(toggle);
+      expect(within(scope).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
+
+      // The name opens the form, where the memo is still edited.
+      const name = within(scope).getByRole("button", { name: "Acme Gym" });
+      expect(name).not.toHaveAttribute("aria-expanded");
+      await user.click(name);
+      expect(screen.getByLabelText("Payee")).toHaveValue("Acme Gym");
+      expect(screen.getByLabelText("Memo")).toHaveValue("Family plan");
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByLabelText("Memo")).not.toBeInTheDocument();
+    }
+  });
+
+  it("opens a schedule's form from a late bill's Edit schedule link (?edit=), a paused one too (#1188)", async () => {
+    const paused = listed({
+      id: "s-9",
+      name: "Acme Gym",
+      payee: "Acme Gym",
+      memo: null,
+      counterparty_account_id: null,
+      category_path: "expenses.fitness",
+      amount_type: "fixed",
+      amount: "-60.0000",
+      estimate_basis: null,
+      status: "paused",
+    });
+    mockApi(pageRoutes([paused]));
+    const { user } = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-9" });
+    expect(await screen.findByLabelText("Payee")).toHaveValue("Acme Gym");
+    // Every status is read, so a paused schedule is found.
+    expect(apiMock.GET).toHaveBeenCalledWith("/schedules", { params: { query: {} } });
+    expect(screen.getByLabelText("Show status")).toHaveValue("all");
+    // Closed, it stays closed: the parameter was used once.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Payee")).not.toBeInTheDocument();
+  });
+
+  it("opens no form for an ended schedule or one that is not listed (?edit=)", async () => {
+    mockApi(pageRoutes([listed({ id: "s-8", status: "ended", ended_at: "2026-11-01T00:00:00Z" })]));
+    const first = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-8" });
+    await screen.findByRole("region", { name: "Checking" });
+    expect(screen.queryByLabelText("Payee")).not.toBeInTheDocument();
+    first.unmount();
+    renderWithProviders(<Schedules />, { route: "/schedules?edit=s-unknown" });
+    await screen.findByRole("region", { name: "Checking" });
+    expect(screen.queryByLabelText("Payee")).not.toBeInTheDocument();
+  });
+
+  it("names an ended schedule in plain text: it is not edited", async () => {
+    mockApi(
+      pageRoutes([
+        listed({
+          id: "s-2",
+          payee: "Acme Gym",
+          counterparty_account_id: null,
+          category_path: "expenses.fitness",
+          amount_type: "fixed",
+          amount: "-60.0000",
+          estimate_basis: null,
+          status: "ended",
+        }),
+      ]),
+    );
+    renderWithProviders(<Schedules />);
+    const table = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    expect(within(table).getByText("Acme Gym")).toBeInTheDocument();
+    expect(within(table).queryByRole("button", { name: /Acme Gym|Edit/ })).not.toBeInTheDocument();
+    expect(within(table).getByRole("button", { name: "Occurrences" })).toBeInTheDocument();
   });
 
   it("renders a stacked list for phones beside the table", async () => {
@@ -278,7 +430,9 @@ describe("Scheduled transactions page (#535)", () => {
     const item = within(card).getByRole("listitem");
     expect(within(item).getByText("Transfer from Checking")).toBeInTheDocument();
     expect(within(item).getByText("$250.00")).toBeInTheDocument();
-    expect(within(item).getByText(/Autopay · monthly on the 5/)).toBeInTheDocument();
+    // Its second line is the cadence and the next date, without the memo (#1186).
+    expect(within(item).getByText(/^monthly on the 5/)).toBeInTheDocument();
+    expect(within(item).queryByText(/Autopay/)).not.toBeInTheDocument();
   });
 
   it("draws no chart and links each account group to its forecast (#1144)", async () => {
@@ -527,6 +681,9 @@ describe("cadenceLabel (#541)", () => {
   it("says a cadence in words and never shows a raw rule", () => {
     expect(cadenceLabel("FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=15")).toBe("yearly in March on the 15");
     expect(cadenceLabel("FREQ=MONTHLY;BYMONTHDAY=6,20")).toBe("semi-monthly on the 6 & 20");
+    // The month's last day (#1189: detection drafts it for a month-end bill).
+    expect(cadenceLabel("FREQ=MONTHLY;BYMONTHDAY=-1")).toBe("monthly on the last day");
+    expect(cadenceLabel("FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-1")).toBe("every 3 months on the last day");
     expect(cadenceLabel("FREQ=HOURLY;INTERVAL=6")).toBe("custom schedule");
     // An end and a one-time schedule (decision 211).
     expect(cadenceLabel("FREQ=MONTHLY;BYMONTHDAY=2;UNTIL=20261231")).toBe("monthly on the 2, until Dec 31, 2026");

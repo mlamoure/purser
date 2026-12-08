@@ -23,6 +23,7 @@ export const txRow = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   transfer_account_path: null,
   is_transfer: false,
   has_linked_originals: false,
+  transfer_editable: false,
   needs_review: false,
   schedule_id: null,
   schedule_pinned: false,
@@ -53,8 +54,43 @@ export const connectionOut = (over: Partial<Schemas["HealthOut"]> = {}): Schemas
   backfill_cursor: null,
   protocol_version: 2,
   supports_refetch: true,
+  one_login: false,
   ...over,
 });
+
+/** One connection's sync as POST /connections/sync answers it (#1203); a
+ * single connection's POST /connections/{id}/sync answer is the same less
+ * `connection_id`, `provider`, `ok` and `error`. Nothing new by default. */
+export const syncEntry = (over: Partial<Schemas["ConnectionSyncOut"]> = {}): Schemas["ConnectionSyncOut"] =>
+  ({
+    connection_id: "c-1",
+    provider: "simplefin",
+    ok: true,
+    error: null,
+    raw_fetch_id: "rf-1",
+    imported: 0,
+    skipped: 0,
+    unmapped_accounts: 0,
+    voided_pendings: 0,
+    errors: [],
+    issues: [],
+    accounts: [],
+    ...over,
+  }) as Schemas["ConnectionSyncOut"];
+
+/** A connection that failed in POST /connections/sync: its counts are null. */
+export const syncFailure = (connection_id: string, provider: string, error: string) =>
+  syncEntry({
+    connection_id,
+    provider,
+    ok: false,
+    error,
+    raw_fetch_id: null,
+    imported: null,
+    skipped: null,
+    unmapped_accounts: null,
+    voided_pendings: null,
+  });
 
 /** A spending summary; `groups` are [name, total] pairs, largest first. */
 export const spendingSummary = (
@@ -113,7 +149,8 @@ export type OverviewData = {
   accounts?: Schemas["AccountOut"][];
   categories?: Schemas["AccountOut"][];
   networth?: Schemas["NetWorthOut"];
-  series?: Schemas["SeriesPoint"][];
+  /** The net worth history's answer; by default an empty ledger's. */
+  history?: Schemas["NetWorthHistoryOut"];
   connections?: Schemas["HealthOut"][];
   spending?: Schemas["SpendingSummaryOut"];
   income?: Schemas["SpendingSummaryOut"];
@@ -134,7 +171,10 @@ export function routeOverview(data: OverviewData = {}) {
     accounts = [],
     categories = [],
     networth = { as_of: "2026-11-17", breakdown: [], net_worth: "0.00", assets: "0.00", liabilities: "0.00" },
-    series = [],
+    history = {
+      range: "all", start: "2026-11-17", end: "2026-11-17", interval_days: 0, history_start: null,
+      ranges: [], points: [{ date: "2026-11-17", net_worth: "0" }], current: "0", change: "0", change_pct: null,
+    },
     connections = [],
     spending = spendingSummary(),
     income = spendingSummary([], { category: "income", rollup: false }),
@@ -156,7 +196,7 @@ export function routeOverview(data: OverviewData = {}) {
       unknown_quantity_awards: 0, unsupported_currency_awards: 0, unpriced_symbols: [],
       stale_price_symbols: [], oldest_price_as_of: null, next_vest_date: null,
     }),
-    "GET /networth/series": ok(series),
+    "GET /networth/history": ok(history),
     "GET /connections": ok(connections),
     "GET /spending/summary": (init) => ok(query(init).category === "income" ? income : spending),
     "GET /budgets": ok(budgets),

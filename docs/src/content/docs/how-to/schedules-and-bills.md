@@ -38,6 +38,13 @@ yourself; send `""` to clear either one. Clients written before payee and memo
 existed may still send `name`: without a memo it becomes a transfer's memo, a
 flat schedule's payee when no payee is sent, and otherwise its memo.
 
+The Bills & income page lists each schedule under its account, in a column
+headed **Payee or account**: a transfer reads "Transfer to" or "Transfer
+from" its other account, anything else its payee, and a schedule with no
+payee its category, or its account when it has no category either. The memo
+is not shown in the list; it is edited in the schedule's form, which the
+schedule's name opens.
+
 Amounts are decimal strings; negative is money out. `amount_type` defaults to
 `fixed` for a bill that is the same every period; `estimated` schedules take
 their amount from confirmed matches (`estimate_basis`: `last`, `rolling_avg_3`,
@@ -265,7 +272,7 @@ terminal and keeps history (`POST /schedules/{id}/pause`, `/resume`, `/end`;
 MCP `end_schedule` with `action` set to `pause`, `resume` or `end`). `GET /schedules/{id}` lists the live instances with
 their slot, pinned and overdue flags; `next_due` is always the earliest live
 instance — an overdue one counts, because it is still due. In the Purser UI the
-same actions live on the Bills & income page (expand a schedule for its instances;
+same actions live on the Bills & income page (**Occurrences** on a schedule opens its instances;
 pinned rows carry Reset) and on the account register, where a materialized row is marked `scheduled`
 and its more-actions menu (**⋯**) offers Override, Mark paid and Skip.
 
@@ -381,7 +388,9 @@ fixed and estimated (or turning statement sizing on or off) moves it to the new
 kind's default unless you choose another. A bank row whose payee and date are
 certain but whose amount the option does not allow waits as a card in **Needs
 attention** that says the amount changed (a transaction you entered by hand
-counts as `exact` too). With **Any amount**, a different charge from the same
+has no such option or card: it matches a bank row of exactly its amount, see
+[How a manual entry finds its bank row](../../explanation/matching/#how-a-manual-entry-finds-its-bank-row)).
+With **Any amount**, a different charge from the same
 payee that arrives inside the date window before the real one can settle the
 bill: for a payee that also sends other amounts (an employer that pays a bonus,
 a shop you also buy from), choose **Within an amount or percent**.
@@ -414,14 +423,55 @@ nor the rule confirms that occurrence again; it is yours to decide. It stays
 yours when the bank replaces the row: a pending charge that posts, or a row
 merged into a transfer, moves the card to the posted row or the transfer.
 
+## Name the bank's text
+
+Purser decides who a bank row is from by comparing its payee with the
+schedule's. A bank that prints "ACH DEBIT 0042 XSTRM MEDIA" for the
+subscription you called "Example Streaming" never looks alike, so that bill
+comes back as a card every month. Under **Advanced** in the schedule editor
+(closed until you open it, or the schedule has a rule), **Match the bank's
+payee** names the bank's own text instead: **Automatic**, **Bank payee
+equals** or **Bank payee contains**, with the text, which the last two
+require (`payee_match` and `payee_match_text`). A transfer schedule has the
+same control.
+
+| `payee_match` | A bank row is this schedule's when |
+| --- | --- |
+| `automatic` | Its payee is similar enough to the schedule's. The default. |
+| `equals` | The text is the bank row's payee, or its description. |
+| `contains` | The text appears in the payee or the description as whole words: `xstrm media` is in "ACH DEBIT 0042 XSTRM MEDIA", and `ridge` is not in "BRIDGE TOLL". |
+
+Upper and lower case, accents and punctuation are ignored on both sides. Once
+you set a rule it is **mandatory**: a bank row that fails it is never matched
+or proposed for this schedule, even one that carries the schedule's exact
+payee, so write the text the bank really prints. A row that passes agrees on
+who, and then the date and the amount decide as above
+(`match_days`, `amount_match`). For a linked transfer, Purser also checks the original bank rows.
+A transfer without matching text leaves the payment open.
+
+Under the rule the editor lists the account's bank descriptions from the last
+180 days (the payee, the description when it differs, the last date and how
+many rows carry it), says how many of the rows your rule takes and marks
+those descriptions **matches**, so you can check it before saving
+(`GET /schedules/payee-match-preview?account=...&mode=contains&text=...`
+answers `rows` of `payee`, `description`, `last_date`, `count` and `matches`,
+with `scanned` and `matched` counts). Saving or changing the rule withdraws
+this schedule's waiting cards whose bank row fails it and decides those
+occurrences again at once; a card you sent back to review stays. Over REST the
+two fields are on `POST /schedules` and `PATCH /schedules/{id}`
+(`"payee_match": "automatic"` clears the text); agents pass them to
+`create_schedule` and `update_schedule`, and `list_schedules` shows a rule
+that is set.
+
 ## Late bills
 
 When an expected instance passes its date unmatched, Purser emits a
 `bill.late` event. A purchase you (or an agent) entered in a register after
 the fact, dated on or before the day it was entered, is the exception: the
 bank usually posts it a day or more later, so it is late only once its date
-is more than 7 days back (the matcher's 5-day date window plus 2 days for the
-bank row to reach the feed) and its bank row has still not settled it. An
+is more than 7 days back (the entry match window, 5 days unless you changed it,
+plus 2 days for the bank row to reach the feed) and its bank row has still not
+settled it. An
 entry dated ahead of the day it was entered, such as a one-off bill recorded
 in advance, and a manual import's uncleared rows are late from the day after
 their date, like a schedule's instance. Late bills surface three ways: the event stream (and any
@@ -430,7 +480,56 @@ webhook), the `whats_new` MCP digest, and **Late bills** at the top of the
 (and its preview on the Overview), where they count as problems. A late bill
 the matcher has proposed a bank row for shows as that proposal's match card
 under **Payment variations** instead: accept it to mark the bill paid, or reject it
-so that row is never proposed for the bill again.
+so that row is never proposed for the bill again. A purchase you entered
+after the fact that has waited out those days is not a bill: it is listed
+under **Unmatched entries**, with **Find transaction** and **Edit entry**.
+
+### Act on a late bill
+
+Each late bill's name opens it in its account's register, and the bill
+carries its actions where it is listed:
+
+- **Find payment** (**Find deposit** for income, **Find transfer** for a
+  transfer), on an account with a bank feed. It lists that account's posted
+  bank transactions that nothing else has matched, in the same direction, best
+  first: one of exactly the amount, then those whose payee, amount and date
+  agree best. It starts with the dates Purser checks on its own (the
+  schedule's match window); **Search more dates** widens it to 30, 90 and
+  365 days. Pick one to compare payee, date and amount with the bill, then
+  **Link this payment**: your own link settles the bill however late the
+  transaction is or however different its amount, and records the
+  difference. What Purser matches on its own does not change.
+- **Mark paid** (**Mark received**, **Record transfer**), on an account with
+  no bank feed, where no bank transaction will come. Confirm the amount and
+  the date it was actually paid; the planned occurrence becomes that posted
+  transaction, both sides of a transfer together. The date is today or
+  earlier. An account with a bank feed does not take it: the bank's own
+  transaction would count the payment twice, so there you find and link it.
+- **Change expected date**: Today, Tomorrow, In one week or a date you
+  choose, counted from the ledger day. It changes this payment only: the
+  rest of the series keeps its dates, and the forecast and the dates Purser
+  checks for a matching bank transaction follow the new one.
+- **More**: **Skip this payment** (a repeating schedule; the confirmation
+  names the next date in the series), **Cancel planned payment** (a
+  one-time payment), **Edit schedule**, and **Remind me tomorrow**, which
+  takes the bill off the list for the rest of the day and changes nothing
+  else: its date, the forecast and matching are as before, and it is listed
+  again tomorrow if it is still open.
+
+If the bill was settled while the page was open (a sync matched it, or
+someone else acted first), the action changes nothing and the page says what
+settled it.
+
+Over REST these are `GET /expected/{transaction_id}` (the row, the next
+date in its series, and what settled it once it is no longer open), `GET
+/expected/{transaction_id}/candidates` (`days` widens the search; the
+answer's `wider_days` is the next value) and `POST
+/expected/{transaction_id}/link`, `/settle`, `/reschedule`, `/skip` and
+`/remind`. A request for a row that is no longer open answers `409` with
+`detail.code` `expected_settled` and a `resolution`. An agent uses
+`payment_candidates` and `match`, `settle_expected`, `reschedule_expected`,
+`skip_instance` and `remind_tomorrow`; `needs_attention` names the call for
+each item.
 
 ## Low-balance warnings
 
@@ -460,7 +559,9 @@ regular the gaps were, and how steady the amount was. A varying amount is not a
 veto — card payments that swing threefold are still monthly; they come through
 as `estimated` (paying the card's balance when the counterparty is a card). A
 single skipped month is tolerated; a pattern that stopped is not proposed.
-Lapsed detector cards are hidden and withdrawn on the next scan. A changed
+The draft is an amount and a day the bill had: a steady amount is the latest
+charge, a varying one the average of the last three, and a month-end bill the
+last day of the month. Lapsed detector cards are hidden and withdrawn on the next scan. A changed
 latest amount after a stable history is shown explicitly for verification;
 opposite-sign histories do not form a single schedule. See the
 [safeguards](../../how-to/suggestions/#detection-safeguards) for the evidence rules.

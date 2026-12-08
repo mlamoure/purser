@@ -89,6 +89,13 @@ def broker(admin_client: TestClient) -> dict[str, str]:
     return ids
 
 
+def _like_it(client: TestClient, payee: str = "YOU BOUGHT", amount: str = "-5.00") -> None:
+    """An older unmarked row the rule a mark drafts would mark, so the mark
+    files its card (decision 234: a card only for a rule with something to
+    do)."""
+    _post(client, BROKER, amount, payee=payee, on=today() - timedelta(days=500))
+
+
 def _mark(client: TestClient, tx_id: str, **extra: Any) -> Any:
     return client.patch(f"/transactions/{tx_id}", json={"securities_trade": True, **extra})
 
@@ -97,6 +104,7 @@ class TestMarkAndUnmark:
     def test_a_pending_row_is_marked_in_place_and_changed_back(
         self, broker: dict[str, str], admin_client: TestClient
     ) -> None:
+        _like_it(admin_client)
         row = _post(admin_client, BROKER, "-250.00", payee="YOU BOUGHT", status="pending")
         resp = _mark(admin_client, row["id"])
         assert resp.status_code == 200, resp.text
@@ -333,6 +341,7 @@ class TestSuggestion:
     def test_a_mark_proposes_one_card_refreshed_by_repeat_marks(
         self, broker: dict[str, str], admin_client: TestClient
     ) -> None:
+        _like_it(admin_client)
         first = _mark(admin_client, _post(admin_client, BROKER, "-10.00", payee="YOU BOUGHT")["id"])
         second = _mark(
             admin_client, _post(admin_client, BROKER, "-20.00", payee="YOU BOUGHT")["id"]
@@ -364,7 +373,8 @@ class TestSuggestion:
         body = out.json()
         assert body["rule"]["state"] == "draft" and body["rule"]["securities_trade"] is True
         assert body["projected_matches"] == 1  # the unmarked row; the marked one is a trade
-        assert body["projected_links"] is None
+        # A transfer rule's count left the decide answer (decision 241).
+        assert "projected_links" not in body
         assert body["suggestion"]["status"] == "accepted"
         # The accepted rule covers the next mark: no new card.
         again = _mark(admin_client, _post(admin_client, BROKER, "-12.00", payee="YOU BOUGHT")["id"])
@@ -376,6 +386,7 @@ class TestSuggestion:
     def test_an_edit_outside_the_draft_is_refused(
         self, broker: dict[str, str], admin_client: TestClient
     ) -> None:
+        _like_it(admin_client)
         sid = _mark(
             admin_client, _post(admin_client, BROKER, "-10.00", payee="YOU BOUGHT")["id"]
         ).json()["suggestion_id"]
@@ -388,6 +399,8 @@ class TestSuggestion:
     def test_rejection_is_remembered(
         self, broker: dict[str, str], admin_client: TestClient
     ) -> None:
+        _like_it(admin_client)
+        _like_it(admin_client, "YOU SOLD", "5.00")
         sid = _mark(
             admin_client, _post(admin_client, BROKER, "-10.00", payee="YOU BOUGHT")["id"]
         ).json()["suggestion_id"]
@@ -856,14 +869,14 @@ class TestTrueUpMidDay:
             "balance": "600.00",
             "balance-date": int(now().timestamp()),
             "holdings": [
-                {"symbol": "S0", "shares": "12.3456789", "market_value": "250.12345"},
+                {"symbol": "S0", "shares": "12.345678912345", "market_value": "250.12345"},
                 {"description": "PLAN FUND", "shares": "3", "market_value": "49.87645"},
             ],
         }
         self._import(db_session, account, raw, sf)
         stored = {r.symbol: r for r in db_session.execute(select(HoldingsSnapshot)).scalars()}
         # Postgres rounds half away from zero to the columns' scales.
-        assert stored["S0"].quantity == Decimal("12.345679")
+        assert stored["S0"].quantity == Decimal("12.3456789123")
         assert stored["S0"].market_value == Decimal("250.1235")
         assert stored["PLAN FUND"].market_value == Decimal("49.8765")
         out = trueup.true_up(
@@ -985,6 +998,7 @@ class TestMcp:
         token = admin_client.post(
             "/tokens", json={"name": "agent", "scopes": ["read", "write"]}
         ).json()["token"]
+        _like_it(admin_client)
         row = _post(admin_client, BROKER, "-40.00", payee="YOU BOUGHT", status="pending")
         checking = _post(admin_client, "assets.checking", "-4.00", payee="SHOP")
         marked, refused, switched, proposed = _mcp_call(

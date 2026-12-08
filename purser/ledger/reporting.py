@@ -3,6 +3,7 @@ summaries and spending baselines."""
 
 import calendar
 import uuid
+from dataclasses import dataclass
 from datetime import date as date_type
 from decimal import Decimal
 from typing import Any
@@ -11,7 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from purser import clock
-from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, CATEGORY_TYPES
+from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, CATEGORY_TYPES, REAL_TYPES
 from purser.ledger.errors import LedgerError, check_path
 from purser.models import Payee, Posting, Transaction
 
@@ -28,6 +29,59 @@ _CATEGORY_ONLY = "a.type IN ({})".format(", ".join(f"'{t}'" for t in sorted(CATE
 # the ones a person reads it beside show it on its own line
 # (``balance_adjustments``), never silently dropped.
 _NOT_BALANCE = f"NOT (a.path <@ CAST('{BALANCE_ADJUSTMENTS_PATH}' AS ltree))"
+
+
+@dataclass(frozen=True)
+class PostingAccountFilters:
+    """The real account that owns a category posting. None leaves an inclusion
+    unrestricted. An empty inclusion matches nothing, and exclusions win."""
+
+    include_accounts: tuple[uuid.UUID, ...] | None = None
+    exclude_accounts: tuple[uuid.UUID, ...] = ()
+    include_account_types: tuple[str, ...] | None = None
+    exclude_account_types: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        invalid = set((self.include_account_types or ()) + self.exclude_account_types) - REAL_TYPES
+        if invalid:
+            raise LedgerError(f"Unknown real account types: {', '.join(sorted(invalid))}")
+
+    @property
+    def active(self) -> bool:
+        return (
+            self.include_accounts is not None
+            or self.include_account_types is not None
+            or bool(self.exclude_accounts or self.exclude_account_types)
+        )
+
+    def add_conditions(self, conditions: list[str], params: dict[str, Any]) -> None:
+        if not self.active:
+            return
+        if self.include_accounts == () or self.include_account_types == ():
+            conditions.append("FALSE")
+            return
+
+        # A split's own account survives reversal and settlement. Every other
+        # categorized row has one real leg, except a loan payment with a
+        # categorized remainder, whose larger cash leg paid that expense.
+        owner = (
+            "COALESCE(t.split_account_id, ("
+            "SELECT bank.account_id FROM postings bank "
+            "JOIN accounts real ON real.id = bank.account_id AND NOT real.is_virtual "
+            "WHERE bank.transaction_id = t.id AND bank.currency = p.currency "
+            "ORDER BY abs(bank.amount) DESC, bank.account_id LIMIT 1))"
+        )
+        matches = ["NOT owner.is_virtual", f"owner.id = {owner}"]
+        for key, values, column, cast_as, operator in (
+            ("include_accounts", self.include_accounts, "id", "uuid[]", "= ANY"),
+            ("exclude_accounts", self.exclude_accounts, "id", "uuid[]", "<> ALL"),
+            ("include_account_types", self.include_account_types, "type", "text[]", "= ANY"),
+            ("exclude_account_types", self.exclude_account_types, "type", "text[]", "<> ALL"),
+        ):
+            if values:
+                matches.append(f"owner.{column} {operator}(CAST(:{key} AS {cast_as}))")
+                params[key] = list(values)
+        conditions.append(f"EXISTS (SELECT 1 FROM accounts owner WHERE {' AND '.join(matches)})")
 
 
 def _within_balance(subtree: str | None) -> bool:
@@ -50,6 +104,7 @@ def balance_adjustments(
     start: date_type | None = None,
     end: date_type | None = None,
     subtree: str | None = None,
+    account_filters: PostingAccountFilters = PostingAccountFilters(),
 ) -> dict[str, Any] | None:
     """The balance-adjustments category's own line beside a report over
     ``subtree`` (None: spending as a whole) in [start, end]: ``category``,
@@ -71,6 +126,7 @@ def balance_adjustments(
     if end is not None:
         conditions.append("t.date <= :end")
         params["end"] = end
+    account_filters.add_conditions(conditions, params)
     row = session.execute(
         text(
             "SELECT COALESCE(SUM(p.amount), 0) AS total, COUNT(DISTINCT t.id) AS tx_count "
@@ -108,6 +164,7 @@ def category_legs(
     start: date_type | None = None,
     end: date_type | None = None,
     expense_only: bool = False,
+    account_filters: PostingAccountFilters = PostingAccountFilters(),
 ) -> tuple[str, dict[str, Any]]:
     """The ONE definition of "category activity" every spending report reads
     (``category_rollup``, ``spending_summary``, budget actuals, #706): the
@@ -139,6 +196,7 @@ def category_legs(
     if end is not None:
         conditions.append("t.date <= :end")
         params["end"] = end
+    account_filters.add_conditions(conditions, params)
     from_where = (
         "FROM postings p "
         "JOIN accounts a ON a.id = p.account_id "
@@ -227,6 +285,7 @@ def spending_summary(
     category_subtree: str | None = None,
     limit: int = 20,
     rollup: bool = False,
+    account_filters: PostingAccountFilters = PostingAccountFilters(),
 ) -> dict[str, Any]:
     """Server-side group-by so agents never sum rows in-context (DESIGN §10).
 
@@ -268,6 +327,7 @@ def spending_summary(
         start=start,
         end=end,
         expense_only=category_subtree is None,
+        account_filters=account_filters,
     )
     # Grand total over ALL matching postings — same conditions, no limit — so
     # a truncated group list never yields a wrong "how much did I spend" sum.
@@ -307,7 +367,7 @@ def spending_summary(
         "truncated": grand.group_count > len(groups),
         # Not spending (decision 182): on its own line, outside grand_total.
         "balance_adjustments": balance_adjustments(
-            session, start=start, end=end, subtree=category_subtree
+            session, start=start, end=end, subtree=category_subtree, account_filters=account_filters
         ),
     }
 
@@ -369,6 +429,7 @@ def spending_baseline(
     group_by: str = "category",
     limit: int = _BASELINE_ROW_CAP,
     today: date_type | None = None,
+    account_filters: PostingAccountFilters = PostingAccountFilters(),
 ) -> dict[str, Any]:
     """Spending for one month against the user's own baseline (issue #76).
 
@@ -407,21 +468,10 @@ def spending_baseline(
     # Payee: regroup on the payee_id skeleton; labels decrypted app-side (#137).
     key_expr = "t.payee_id" if group_by == "payee" else _child_key_expr(session, category_subtree)
 
-    conditions = ["a.is_virtual", "t.status IN ('pending', 'posted')"]
-    if not _within_balance(category_subtree):
-        conditions.append(_NOT_BALANCE)  # never spending (decision 182)
-    params: dict[str, Any] = {}
-    if category_subtree is not None:
-        conditions.append("a.path <@ CAST(:subtree AS ltree)")
-        conditions.append(_CATEGORY_ONLY)
-        params["subtree"] = category_subtree
-    else:
-        conditions.append("a.type = 'category_expense'")
-    from_where = (
-        "FROM postings p "
-        "JOIN accounts a ON a.id = p.account_id "
-        "JOIN transactions t ON t.id = p.transaction_id "
-        f"WHERE {' AND '.join(conditions)}"
+    from_where, params = category_legs(
+        subtree=category_subtree,
+        expense_only=category_subtree is None,
+        account_filters=account_filters,
     )
 
     def window_conditions(*, is_baseline: bool) -> tuple[str, dict[str, Any]]:

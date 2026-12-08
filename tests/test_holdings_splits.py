@@ -44,7 +44,12 @@ from tests.test_mcp import LiveServer, _mcp_call
 BASE = date(2026, 3, 2)
 
 _ratios = st.tuples(st.integers(min_value=1, max_value=40), st.integers(min_value=1, max_value=40))
-_quantities = st.decimals(min_value=Decimal("0.000001"), max_value=Decimal("100000"), places=6)
+_quantities = st.one_of(
+    *(
+        st.decimals(min_value=Decimal("0.0000000001"), max_value=Decimal("100000"), places=p)
+        for p in (8, 10)
+    )
+)
 _money = st.decimals(min_value=Decimal("0"), max_value=Decimal("100000"), places=4)
 
 
@@ -121,9 +126,9 @@ def _lot_books(draw: st.DrawFn) -> tuple[list[core_lots.LotFact], list[core_lots
     lots = []
     disposals = []
     for index in range(draw(st.integers(min_value=1, max_value=6))):
-        quantity = draw(st.decimals(min_value=Decimal("1"), max_value=Decimal("500"), places=6))
+        quantity = draw(st.decimals(min_value=Decimal("1"), max_value=Decimal("500"), places=10))
         known = draw(st.booleans())
-        per_share = draw(st.decimals(min_value=Decimal("0.5"), max_value=Decimal("900"), places=6))
+        per_share = draw(st.decimals(min_value=Decimal("0.5"), max_value=Decimal("900"), places=10))
         lot = core_lots.LotFact(
             id=uuid.UUID(int=index + 1),
             acquired_on=BASE - timedelta(days=400 - index),
@@ -187,8 +192,12 @@ def test_lots_split_together_keeping_basis_and_term(
         assert after.remaining_basis(lot, split_day) == before.remaining_basis(lot, day_before)
         # Its basis per share is divided by the ratio (six places).
         if lot.basis_per_share is not None:
-            assert after.per_share(lot, split_day) == core.round_fraction(
-                Fraction(lot.basis_per_share) * denominator / numerator, core.PRICE_QUANT
+            assert after.per_share(lot, split_day) == (
+                lot.basis_per_share
+                if numerator == denominator  # no split at all (refused when recorded)
+                else core.round_fraction(
+                    Fraction(lot.basis_per_share) * denominator / numerator, core.SPLIT_QUANT
+                )
             )
         # Acquisition date and term are the lot's own.
         assert core_lots.term(lot.acquired_on, split_day) == core_lots.term(

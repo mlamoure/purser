@@ -11,9 +11,12 @@ running cost basis is a total carried at average cost; a position that
 tracks lots (``purser.core.lots``) takes its basis from its lots instead,
 through ``PositionFacts.lots`` (decision 107).
 
-Arithmetic runs in a 60-digit decimal context: a NUMERIC(20,6) quantity
-times a NUMERIC(20,6) price has 40 significant digits, more than the default
-28, and the default context would round the product before it is quantized.
+Quantities and prices are NUMERIC(24,10) (#1211, decision 239): below 10^14
+in magnitude, to ten places, so a coin's eight places fit. Arithmetic runs in
+a 60-digit decimal context: a quantity times a price has up to 48
+significant digits (24 + 24), more than the default 28, and the default
+context would round the product before it is quantized; a sum of such
+products, or a basis plus one, needs no more than 50.
 """
 
 import re
@@ -37,8 +40,13 @@ MAX_SPLIT_TERM = 1_000_000  # a split ratio's numerator and denominator (CHECK)
 ADDS = (BUY, VEST)  # kinds that add their quantity
 REMOVES = (SELL, TRANSFER_OUT)  # kinds that remove theirs (lot dispositions)
 
-QUANTITY_QUANT = Decimal("0.000001")  # position_events.quantity, NUMERIC(20,6)
-PRICE_QUANT = Decimal("0.000001")  # prices, NUMERIC(20,6)
+QUANTITY_QUANT = Decimal("0.0000000001")  # position_events.quantity, NUMERIC(24,10)
+PRICE_QUANT = Decimal("0.0000000001")  # prices, NUMERIC(24,10)
+# A split's own rounding stays at six places (#1211, decision 239): every
+# history stored before quantities took ten places replays exactly as it was
+# recorded (the events after a split were entered against its six-place
+# result), and a coin does not split.
+SPLIT_QUANT = Decimal("0.000001")
 MONEY_QUANT = Decimal("0.0001")  # basis and market value, NUMERIC(20,4)
 MAX_MONEY = Decimal("1e16")  # NUMERIC(20,4) holds |x| < 10^16
 
@@ -53,9 +61,9 @@ _PRECISION = 60
 SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9.-]{0,14}$"
 _SYMBOL_RE = re.compile(SYMBOL_PATTERN)
 
-# What NUMERIC(20,6) and NUMERIC(20,4) hold: |x| < 10^14 and |x| < 10^16.
+# What NUMERIC(24,10) and NUMERIC(20,4) hold: |x| < 10^14 and |x| < 10^16.
 _MAX_QUANTITY = Decimal("1e14")
-MAX_PRICE = _MAX_QUANTITY  # a close is NUMERIC(20,6) too
+MAX_PRICE = _MAX_QUANTITY  # a close is NUMERIC(24,10) too
 
 
 def normalize_symbol(raw: str) -> str:
@@ -83,7 +91,7 @@ def _fits(value: Decimal, quant: Decimal, limit: Decimal, field: str) -> Decimal
 
 
 def check_quantity(value: Decimal, field: str = "quantity") -> Decimal:
-    """A share count NUMERIC(20,6) holds exactly, and not negative."""
+    """A share count NUMERIC(24,10) holds exactly, and not negative."""
     _fits(value, QUANTITY_QUANT, _MAX_QUANTITY, field)
     if value < 0:
         raise ValueError(f"{field} must not be negative")
@@ -91,7 +99,7 @@ def check_quantity(value: Decimal, field: str = "quantity") -> Decimal:
 
 
 def check_price(value: Decimal, field: str = "price") -> Decimal:
-    """A per-share price NUMERIC(20,6) holds exactly, above zero."""
+    """A per-share price NUMERIC(24,10) holds exactly, above zero."""
     _fits(value, PRICE_QUANT, _MAX_QUANTITY, field)
     if value <= 0:
         raise ValueError(f"{field} must be greater than zero")
@@ -167,14 +175,14 @@ class NegativeQuantity(ValueError):
     point. ``on`` names the first such date."""
 
     def __init__(self, on: date, quantity: Decimal) -> None:
-        super().__init__(f"the position would hold {quantity} shares on {on.isoformat()}")
+        super().__init__(f"the position would hold {quantity:f} shares on {on.isoformat()}")
         self.on = on
         self.quantity = quantity
 
 
 class OutOfRange(ValueError):
     """A share count, cost basis or market value the ledger's columns cannot
-    hold (NUMERIC(20,6) / NUMERIC(20,4)): each event's own fields are
+    hold (NUMERIC(24,10) / NUMERIC(20,4)): each event's own fields are
     checked on entry, and so is what they add up to."""
 
 
@@ -268,8 +276,8 @@ def round_fraction(value: Fraction, quant: Decimal) -> Decimal:
 
 def split_quantity(quantity: Decimal, numerator: int, denominator: int) -> Decimal:
     """The shares ``quantity`` becomes in a ``numerator:denominator`` split:
-    the exact product rounded to six places (NUMERIC(20,6)), half to even."""
-    return round_fraction(Fraction(quantity) * numerator / denominator, QUANTITY_QUANT)
+    the exact product rounded to six places (``SPLIT_QUANT``), half to even."""
+    return round_fraction(Fraction(quantity) * numerator / denominator, SPLIT_QUANT)
 
 
 def split_points(events: Iterable[Event]) -> list[tuple[date, Fraction]]:
@@ -345,7 +353,7 @@ def quantity_timeline(events: Iterable[Event]) -> list[Point]:
                 raise NegativeQuantity(event.occurred_on, quantity)
             if quantity >= _MAX_QUANTITY:
                 raise OutOfRange(
-                    f"the position would hold {quantity} shares on "
+                    f"the position would hold {quantity:f} shares on "
                     f"{event.occurred_on.isoformat()}: out of range for a share count"
                 )
             if quantity == 0:
@@ -527,7 +535,7 @@ def market_value(quantity: Decimal, close: Decimal) -> Decimal:
         ctx.prec = _PRECISION
         value = money(quantity * close)
     if abs(value) >= MAX_MONEY:
-        raise MarketValueOutOfRange(f"{quantity} shares at {close} is out of range")
+        raise MarketValueOutOfRange(f"{quantity:f} shares at {close:f} is out of range")
     return value
 
 
@@ -592,7 +600,8 @@ def adjusted_close(
     close not published yet, a weekend, a price recorded weeks earlier) is
     divided by the ratio of every such split, so post-split shares times it
     are worth what the pre-split shares were: no jump or dip on the
-    effective date. Rounded to six places half to even; None when that does
+    effective date. Rounded to six places half to even (``SPLIT_QUANT``:
+    existing values do not move, and a coin does not split); None when that does
     not fit a price."""
     if point is None:
         return None
@@ -602,7 +611,7 @@ def adjusted_close(
             factor *= ratio
     if factor == 1:
         return point
-    close = round_fraction(Fraction(point.close) / factor, PRICE_QUANT)
+    close = round_fraction(Fraction(point.close) / factor, SPLIT_QUANT)
     if not 0 < close < MAX_PRICE:
         return None
     return PricePoint(point.price_date, close, point.source)
@@ -1001,6 +1010,7 @@ __all__ = [
     "SOURCE_FEED",
     "SOURCE_MANUAL",
     "SPLIT",
+    "SPLIT_QUANT",
     "SYMBOL_PATTERN",
     "Event",
     "MarketValueOutOfRange",

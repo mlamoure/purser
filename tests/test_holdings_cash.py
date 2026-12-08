@@ -609,16 +609,20 @@ class TestDoubleCountGuardAndLink:
         position = _hold(db_session, account, _symbol(), "50", today() - timedelta(days=40))
         trade = _weekday_before(12)
         row = _feed_row(db_session, account, "100.00", trade, "SOLD")
-        ledger.create_flat_transaction(
-            db_session,
-            account_ref=str(account.id),
-            category_ref=str(importer._uncategorized(db_session, income=True).id),
-            amount=Decimal("100.00"),
-            date=trade,
-            description="Monthly contribution",
-            requested_status=core.Status.EXPECTED,
-            token=None,
-        )
+        # Two expected rows of the row's amount: the row could be either's,
+        # so the matcher proposes it (ambiguous) rather than settle it
+        # (decision 222: only the only fit both ways is certain).
+        for description in ("Monthly contribution", "Gift from a relative"):
+            ledger.create_flat_transaction(
+                db_session,
+                account_ref=str(account.id),
+                category_ref=str(importer._uncategorized(db_session, income=True).id),
+                amount=Decimal("100.00"),
+                date=trade,
+                description=description,
+                requested_status=core.Status.EXPECTED,
+                token=None,
+            )
         matching.run_matching(db_session)
         proposal = db_session.execute(select(Match).where(Match.posted_id == row.id)).scalar_one()
         assert proposal.state == "proposed"
@@ -1956,10 +1960,14 @@ def test_a_bills_match_is_never_carried_onto_sale_cash(
 
     (p_row,) = rows("pending")
     (b_row,) = [r for r in rows("posted") if r["description"] == "SOLD 1 XYZ"]
-    paid = h.client.post(
-        "/matching/match", json={"expected_id": expected_id, "posted_id": p_row["id"]}
-    )
-    assert paid.status_code == 200, paid.text
+    # The matching pass that follows the sync marks the bill paid against P
+    # (decision 237; the test client runs the response's background task before it returns),
+    # as matching by hand did before.
+    with migrated_engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT posted_id FROM matches WHERE expected_id = :e AND state = 'confirmed'"),
+            {"e": expected_id},
+        ).scalar_one() == uuid.UUID(p_row["id"])
     sale = h.client.post(
         f"/positions/{position}/events",
         json={

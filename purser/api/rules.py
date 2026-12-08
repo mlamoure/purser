@@ -7,11 +7,10 @@ agent acting on its own initiative leaves it a draft for the user to decide.
 """
 
 import uuid
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,6 +21,7 @@ from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.ledger import SECURITIES_PATH
 from purser.models import Rule
 
@@ -73,6 +73,10 @@ class _Accounts:
             self._payees[payee_id] = row.name if row is not None else str(payee_id)
         return self._payees[payee_id]
 
+    def sentence(self, rule: Rule) -> str | None:
+        """A transfer_link rule in one sentence (decision 241)."""
+        return rules_service.rule_sentence(self._session, rule)
+
 
 router = APIRouter(prefix="/rules", tags=["rules"])
 
@@ -88,9 +92,9 @@ class RulePredicate(BaseModel):
     match_field: Literal["payee", "description", "payee_or_description"] | None = None
     match_mode: Literal["equals", "prefix", "contains"] | None = None
     match_text: str | None = None
-    amount_exact: Decimal | None = None
-    amount_min: Decimal | None = None
-    amount_max: Decimal | None = None
+    amount_exact: PlainDecimal | None = None
+    amount_min: PlainDecimal | None = None
+    amount_max: PlainDecimal | None = None
     direction: Literal["debit", "credit"] | None = None
     effective_from: date | None = None
     window_days: WindowDays | None = Field(default=None, description=_WINDOW_DAYS_DOC)
@@ -112,6 +116,11 @@ class RuleCreate(RulePredicate):
     payee_name: str | None = None
     pair_account_a: uuid.UUID | None = None
     pair_account_b: uuid.UUID | None = None
+    payee_scope_id: uuid.UUID | None = Field(
+        default=None,
+        description="transfer_link rules: link only pairs where a side's payee is this payee "
+        "or an alias of it (decision 67); not with a payee prefix",
+    )
     note: str | None = None
     # Draft by default; a write principal carrying out the user's request may
     # create the rule already active (#436).
@@ -120,6 +129,17 @@ class RuleCreate(RulePredicate):
 
 class RuleUpdate(RulePredicate):
     priority: int | None = None
+    payee_scope_id: uuid.UUID | None = Field(
+        default=None,
+        description="transfer_link rules: link only pairs where a side's payee is this payee "
+        "or an alias of it (decision 67); null for none. Not with a payee prefix",
+    )
+    confirm_links: int | None = Field(
+        default=None,
+        description="an active transfer_link rule's edit that would link pairs now: that count, "
+        "as the refusal (or POST /rules/preview with rule_id) states it; the links are made "
+        "at once (decision 241)",
+    )
     category_id: uuid.UUID | None = None
     securities_trade: bool | None = Field(
         default=None,
@@ -164,6 +184,25 @@ class RuleOut(BaseModel):
         description="a categorize rule whose target account is closed: it files nothing until "
         "the account is reopened or the rule changed (Needs attention warns, decision 201).",
     )
+    sentence: str | None = Field(
+        default=None, description="transfer_link rules: what the rule links, in one sentence"
+    )
+    last_applied_at: datetime | None = Field(
+        default=None, description="when the rule last acted (a link, for a transfer_link rule)"
+    )
+    pair_account_a: uuid.UUID | None = None
+    pair_account_b: uuid.UUID | None = None
+    payee_scope_id: uuid.UUID | None = None
+    payee_prefix: str | None = Field(
+        default=None, description="transfer_link rules: the payee prefix a side's payee starts with"
+    )
+    amount_exact: PlainDecimal | None = None
+    effective_from: date | None = None
+    own_window_days: int | None = Field(
+        default=None,
+        description="transfer_link rules: the rule's own window; null = the household's "
+        "transfer window (`window_days` is the one in effect)",
+    )
 
     @classmethod
     def from_model(cls, rule: Rule, paths: _Accounts) -> "RuleOut":
@@ -181,6 +220,17 @@ class RuleOut(BaseModel):
             securities_trade=is_securities_rule(rule, paths),
             target_closed=rule.type == rules_service.TYPE_CATEGORIZE
             and rule.category_id in paths.closed,
+            sentence=paths.sentence(rule),
+            last_applied_at=rule.last_applied_at,
+            pair_account_a=rule.pair_account_a,
+            pair_account_b=rule.pair_account_b,
+            payee_scope_id=rule.payee_scope_id,
+            payee_prefix=rule.match_text
+            if rule.type == rules_service.TYPE_TRANSFER_LINK and rule.match_field
+            else None,
+            amount_exact=rule.amount_exact,
+            effective_from=rule.effective_from,
+            own_window_days=rule.window_days,
         )
 
 
@@ -217,7 +267,10 @@ def _render_predicate(rule: Rule, paths: _Accounts) -> str:
     parts: list[str] = []
     if rule.account_ids:
         parts.append("account in " + ", ".join(paths.get(a) for a in rule.account_ids))
-    if rule.match_field and rule.match_mode and rule.match_text:
+    if rule.type == rules_service.TYPE_TRANSFER_LINK and rule.match_text:
+        # The prefix is tested on each leg's own payee name (decision 236).
+        parts.append(f'a leg\'s payee starts with "{rule.match_text}"')
+    elif rule.match_field and rule.match_mode and rule.match_text:
         parts.append(f'{rule.match_field} {rule.match_mode} "{rule.match_text}"')
     if rule.amount_exact is not None:
         parts.append(f"amount = {rule.amount_exact}")
@@ -256,7 +309,10 @@ def _render_action(rule: Rule, paths: _Accounts) -> str:
     return f"link {a} <-> {b}"
 
 
-@router.get("", dependencies=[disclose(Emits(payee=True, rule_text=True))])
+@router.get(
+    "",
+    dependencies=[disclose(Emits(payee=True, rule_text=True, amount=("[].amount_exact",)))],
+)
 def list_rules(
     session: DbSession,
     _: ReadToken,
@@ -294,7 +350,7 @@ def create_rule(body: RuleCreate, token: WriteToken, session: DbSession) -> Rule
 def update_rule(
     rule_id: uuid.UUID, body: RuleUpdate, token: WriteToken, session: DbSession
 ) -> RuleOut:
-    changes = body.model_dump(exclude_unset=True, exclude={"securities_trade"})
+    changes = body.model_dump(exclude_unset=True, exclude={"securities_trade", "confirm_links"})
     try:
         if body.securities_trade:
             changes["category_id"] = _securities_target(session, None, body.category_id)
@@ -302,7 +358,13 @@ def update_rule(
             raise rules_service.RuleError(
                 "to change a securities-trade rule back, send the category_id it should book to"
             )
-        rule = rules_service.update(session, rule_id=rule_id, changes=changes, token=token)
+        rule = rules_service.update(
+            session,
+            rule_id=rule_id,
+            changes=changes,
+            token=token,
+            confirmed_links=body.confirm_links,
+        )
     except rules_service.RuleError as exc:
         raise _handle(exc) from exc
     session.commit()
@@ -369,6 +431,12 @@ class RulePreview(RulePredicate):
     # predicate — the projected link count the activation confirm asks for.
     pair_account_a: uuid.UUID | None = None
     pair_account_b: uuid.UUID | None = None
+    payee_scope_id: uuid.UUID | None = None
+    rule_id: uuid.UUID | None = Field(
+        default=None,
+        description="a transfer_link rule to preview as edited: `links` is the count saving "
+        "the edit asks to confirm",
+    )
 
 
 @router.post("/preview")
@@ -378,8 +446,10 @@ def preview_rule(body: RulePreview, _: ReadToken, session: DbSession) -> dict[st
     With a predicate: how many live rows it matches, plus a small sample.
     With `pair_account_a` and `pair_account_b`: a transfer_link rule for that
     pair (`amount_exact`, `effective_from` and `window_days` narrow or widen
-    it) — `links` is exactly the count activating such a rule would ask you
-    to confirm, with a sample of the pairs it would link."""
+    it, or `payee_scope_id` / a payee prefix narrow it) — `links` is exactly
+    the count activating such a rule (or, with `rule_id`, saving that rule as
+    edited) would ask you to confirm, with a sample of the pairs it would
+    link; `split_entries` of them are split entries it would settle."""
     pair = (body.pair_account_a, body.pair_account_b)
     if any(account is not None for account in pair):
         if body.pair_account_a is None or body.pair_account_b is None:
@@ -387,21 +457,14 @@ def preview_rule(body: RulePreview, _: ReadToken, session: DbSession) -> dict[st
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="a transfer_link preview needs both pair_account_a and pair_account_b",
             )
-        text_scope = (
-            body.account_ids,
-            body.match_field,
-            body.match_mode,
-            body.match_text,
-            body.amount_min,
-            body.amount_max,
-            body.direction,
-        )
-        if any(field is not None for field in text_scope):
+        row_scope = (body.account_ids, body.amount_min, body.amount_max, body.direction)
+        if any(field is not None for field in row_scope):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "a transfer_link rule's pair is its scope: only amount_exact, "
-                    "effective_from and window_days narrow or widen it"
+                    "effective_from, window_days and a payee prefix (match_field='payee', "
+                    "match_mode='prefix', match_text) narrow or widen it"
                 ),
             )
         try:
@@ -412,6 +475,11 @@ def preview_rule(body: RulePreview, _: ReadToken, session: DbSession) -> dict[st
                 amount_exact=body.amount_exact,
                 effective_from=body.effective_from,
                 window_days=body.window_days,
+                match_field=body.match_field,
+                match_mode=body.match_mode,
+                match_text=body.match_text,
+                payee_scope_id=body.payee_scope_id,
+                rule_id=body.rule_id,
             )
         except rules_service.RuleError as exc:
             raise _handle(exc) from exc
@@ -462,3 +530,36 @@ def apply_history(
         raise _handle(exc) from exc
     session.commit()
     return result
+
+
+class RuleLinkOut(BaseModel):
+    kind: Literal["merge", "absorb", "split"] = Field(
+        description="merge: two one-sided rows became one transfer; absorb: a bank row joined a "
+        "transfer waiting for it; split: a bank row settled a split entry"
+    )
+    transaction_id: uuid.UUID | None = Field(
+        description="the transfer (unlink: POST /transactions/{id}/unlink-transfer), or the "
+        "split entry's bank row"
+    )
+    merge_id: uuid.UUID | None = Field(description="split: undo with DELETE /merges/{merge_id}")
+    date: date | None
+    amount: PlainDecimal | None
+    linked_at: datetime
+
+
+@router.get("/{rule_id}/links", dependencies=[disclose(Emits(amount=("[].amount",)))])
+def rule_links(
+    rule_id: uuid.UUID,
+    _: ReadToken,
+    session: DbSession,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[RuleLinkOut]:
+    """The links a transfer_link rule made that still stand, newest first
+    (decision 241): read from the links' own audit rows."""
+    rule = session.get(Rule, rule_id)
+    if rule is None or rule.type != rules_service.TYPE_TRANSFER_LINK:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no such transfer rule")
+    return [
+        RuleLinkOut.model_validate(link)
+        for link in rules_service.rule_links(session, rule, limit=limit)
+    ]

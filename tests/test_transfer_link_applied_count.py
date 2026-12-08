@@ -97,10 +97,11 @@ class TestTransferLinkAppliedCount:
         rule_id = _rule(client, seeded, window_days=5)
 
         assert _activate(client, rule_id) == 5
-        # The activation confirm projects the plan; it applies nothing.
-        assert _applied(migrated_engine, rule_id) == (0, None)
+        # The activation links its confirmed count at once (decision 241):
+        # the rule's five; the pass then links the undeclared name pair.
+        assert _applied(migrated_engine, rule_id)[0] == 5
 
-        assert _sweep() == {"transfers_absorbed": 2, "transfers_auto_linked": 4}
+        assert _sweep() == {"transfers_absorbed": 0, "transfers_auto_linked": 1}
         for out_id in (near_out, far_out, named_out, undeclared_out):
             assert _merged_into(migrated_engine, out_id) is not None
         assert _merged_into(migrated_engine, near_card) == near_transfer
@@ -130,7 +131,6 @@ class TestTransferLinkAppliedCount:
         out_id, _ = _pair(client, migrated_engine, "184.50", 0, 4)
         rule_id = _rule(client, seeded, window_days=5)
         assert _activate(client, rule_id) == 1
-        assert _applied(migrated_engine, rule_id) == (0, None)
         _sweep()
         merged = _merged_into(migrated_engine, out_id)
         assert merged is not None

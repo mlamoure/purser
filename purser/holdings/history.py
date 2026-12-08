@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from purser import audit, events
 from purser.core import holdings as core
+from purser.decimals import plain
 from purser.holdings import projection, service
 from purser.models import Account, ApiToken, Position, PositionEvent
 
@@ -149,7 +150,7 @@ def plan(
     except core.NegativeQuantity as exc:
         out.writes = []
         out.conflict = (
-            f"{symbol}: with this history the position would hold {exc.quantity} shares on "
+            f"{symbol}: with this history the position would hold {exc.quantity:f} shares on "
             f"{exc.on.isoformat()}, because of an event recorded after it; reverse that event "
             "first"
         )
@@ -238,7 +239,7 @@ def apply(
                 "last": latest.isoformat(),
                 "origin": "import",
                 "source_note": source_note,
-                "quantity_held": str(held),
+                "quantity_held": plain(held),
             },
         )
         events.emit(
@@ -253,7 +254,7 @@ def apply(
                 events=len(item.writes),
                 first=earliest.isoformat(),
                 last=latest.isoformat(),
-                quantity_held=str(held),
+                quantity_held=plain(held),
             ),
         )
         if first is None or earliest < first:

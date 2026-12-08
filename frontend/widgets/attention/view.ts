@@ -6,7 +6,10 @@
  * (callServerTool, guardrail 11), so scope, audit and disclosure are the
  * tool's own. An action that needs a category shows a picker fed by
  * list_categories; one that needs something the widget cannot offer (the
- * bank row that paid a bill) opens the item in Purser instead. A decided
+ * bank row that paid a bill) opens the item in Purser instead. A split
+ * entries item shows each supported combination's evidence (the bank row,
+ * the entries that sum to it, their total and the difference) with its own
+ * Merge, which sends that combination's entries and row (#1186). A decided
  * card stays in place, marked with what was decided, with Undo only where
  * an existing tool undoes it (a category set here). After each decision the
  * model is told what was decided by group, id and label: never a payee, a
@@ -17,6 +20,7 @@
 
 import type {
   AttentionAction,
+  AttentionCombination,
   AttentionDetail,
   AttentionGroup,
   AttentionItem,
@@ -98,7 +102,24 @@ function itemWithDetails(item: AttentionItem): AttentionItem {
   return extra ? { ...item, ...extra } : item;
 }
 
+/** "2 days before the row", "the same day as the row". */
+function daysFromRow(days: number): string {
+  if (days === 0) return "the same day as the row";
+  const n = Math.abs(days);
+  return `${n} day${n === 1 ? "" : "s"} ${days < 0 ? "before" : "after"} the row`;
+}
+
+/** The two values a combination's merge needs: its entries and its row. */
+function mergeArguments(c: AttentionCombination): Record<string, unknown> {
+  return {
+    entries: c.entries.map((e) => ({ transaction_id: e.transaction_id, line: e.line })),
+    row_ids: [c.row.transaction_id],
+  };
+}
+
 function title(item: AttentionItem, withheld: boolean): string {
+  // A split entries item is named by its account.
+  if (item.combinations) return item.account ?? "Split entries to merge";
   const text = item.headline ?? item.description ?? item.payee ?? item.label;
   if (text) return text;
   return withheld ? "Details withheld from the agent" : "Expected payment";
@@ -106,6 +127,14 @@ function title(item: AttentionItem, withheld: boolean): string {
 
 function metaLine(item: AttentionItem, group: string): string {
   const parts: string[] = [];
+  if (item.combinations) {
+    const n = item.combination_count ?? item.combinations.length;
+    if (n) parts.push(`${n} combined match${n === 1 ? "" : "es"}`);
+    if (item.combination_count) parts.push(`the first ${item.combinations.length} shown`);
+    if (item.undone)
+      parts.push(`${item.undone} merge${item.undone === 1 ? "" : "s"} undone by the bank's change of a pending row`);
+    return parts.join(" · ");
+  }
   if (item.headline === undefined && item.payee && item.description) parts.push(item.payee);
   if (item.account) parts.push(item.account);
   if (group === "confirmed_automatically") {
@@ -304,7 +333,7 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
               h(
                 "button",
                 { class: "pill", onclick: () => open(a.url) },
-                `${a.name}: ${a.count} ${group.key === "agent_proposals" ? (a.count === 1 ? "proposal" : "proposals") : "to review"}`,
+                `${a.name}: ${a.count} to review`,
               ),
             ),
             otherAccounts > 0
@@ -370,6 +399,9 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
     } else {
       item.actions.forEach((action, index) => {
         const needs = action.needs ?? [];
+        // A merge is offered on each combination, with that combination's
+        // entries and row (below).
+        if (item.combinations?.length && needs.includes("entries")) return;
         // The first action is the card's main decision, as on the Dashboard.
         const cls = `pill attention-action${index === 0 ? " active" : ""}`;
         if (needs.length === 0) {
@@ -379,8 +411,9 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
         } else if (needs.length === 1 && needs[0] === "category") {
           controls.push(h("button", { class: cls, disabled: busy, onclick: () => void pick(item) }, `${action.label}…`));
         } else {
-          // A value the widget cannot offer (the bank row that paid a bill):
-          // the Purser UI has the picker for it.
+          // A value the widget cannot offer (the bank row that paid a bill,
+          // the amount and date that were paid, a new expected date): the
+          // Purser UI has the picker or the form for it.
           controls.push(
             h(
               "button",
@@ -405,8 +438,61 @@ export function render(data: NeedsAttentionResult, host: WidgetHost): void {
       metaLine(item, group)
         ? h("p", { style: "margin:2px 0 0;font-size:12px;color:var(--text-secondary);" }, metaLine(item, group))
         : null,
+      ...(item.combinations ?? []).map((c) => combinationCard(group, item, c, !!decision, busy)),
       h("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center;" }, ...controls),
       error ? h("p", { role: "alert", style: "margin:6px 0 0;font-size:12px;color:var(--text-danger);" }, error) : null,
+    );
+  }
+
+  /** One combination's evidence: the bank row, the entries that sum to it
+   * with how far each is dated from the row, their total and the
+   * difference, and Merge. The click is the person's decision: it calls the
+   * item's merge tool with this combination's entries and row. */
+  function combinationCard(
+    group: string,
+    item: AttentionItem,
+    c: AttentionCombination,
+    decided: boolean,
+    busy: boolean,
+  ): HTMLElement {
+    const merge = item.actions.find((a) => a.needs?.includes("entries"));
+    const line = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" · ");
+    return h(
+      "div",
+      {
+        class: "attention-combination",
+        "data-row": c.row.transaction_id,
+        style: "margin-top:8px;padding:8px;border:0.5px solid var(--border);border-radius:8px;font-size:12px;",
+      },
+      h(
+        "p",
+        { style: "margin:0;color:var(--text-primary);" },
+        line(`Bank row ${shortDate(c.row.date)}`, c.row.description, money(c.row.amount), c.row.status),
+      ),
+      h(
+        "ul",
+        { style: "margin:4px 0 0;padding-left:16px;color:var(--text-secondary);" },
+        ...c.entries.map((e) =>
+          h("li", {}, line(shortDate(e.date), e.payee ?? e.memo, money(e.amount), daysFromRow(e.days_from_row))),
+        ),
+      ),
+      h(
+        "p",
+        { style: "margin:4px 0 0;color:var(--text-secondary);" },
+        line(`Entries total ${money(c.total)}`, `difference ${money(c.difference)}`, c.same_payee ? "same payee" : undefined),
+      ),
+      merge && !decided
+        ? h(
+            "button",
+            {
+              class: "pill attention-action active",
+              style: "margin-top:6px;",
+              disabled: busy,
+              onclick: () => void decide(group, item, merge, { ...merge.arguments, ...mergeArguments(c) }),
+            },
+            merge.label,
+          )
+        : null,
     );
   }
 

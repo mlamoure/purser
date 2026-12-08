@@ -5,7 +5,7 @@ import uuid
 from datetime import date as date_type
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -17,6 +17,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Match, Posting, Suggestion, Transaction
 
@@ -28,13 +29,13 @@ class MatchOut(BaseModel):
     expected_id: uuid.UUID
     posted_id: uuid.UUID
     score: float
-    variance: Decimal | None
-    variance_ratio: Decimal | None
+    variance: PlainDecimal | None
+    variance_ratio: PlainDecimal | None
     state: str
     # Context of the expected side, so proposal surfaces (register badges,
     # dashboard) can render without a second query per match.
     expected_date: date_type | None = None
-    expected_amount: Decimal | None = None
+    expected_amount: PlainDecimal | None = None
     expected_payee: str | None = None
     expected_description: str | None = None
 
@@ -86,7 +87,7 @@ class UnmatchedOut(BaseModel):
     amount_estimated: bool | None = None
     date_estimated: bool | None = None
     date: date_type
-    amount: Decimal | None
+    amount: PlainDecimal | None
     payee: str | None
     description: str | None
     aging_days: int
@@ -95,9 +96,50 @@ class UnmatchedOut(BaseModel):
         description=(
             "a late bill: past its date (aging_days > 0), except that a hand entry (an "
             "expected row a person or an agent entered, with no schedule) dated on or "
-            f"before the day it was entered waits {hand_entries.HAND_ENTRY_GRACE_DAYS} days "
-            f"(the matcher's {core_matching.DATE_WINDOW_DAYS}-day date window plus "
-            f"{hand_entries.HAND_ENTRY_LAG_DAYS}) for its bank row first; always false for posted"
+            "before the day it was entered waits the household's entry match window "
+            f"(entry_match_days, {core_matching.ENTRY_MATCH_DEFAULT_DAYS} by default) plus "
+            f"{hand_entries.HAND_ENTRY_LAG_DAYS} days for its bank row first; always false "
+            "for posted"
+        ),
+    )
+    hand_entry: bool = Field(
+        default=False,
+        description=(
+            "an expected row a person or an agent entered, with no schedule: dated today or "
+            "earlier it is listed in the register's Unmatched view (status=unmatched), every "
+            "other expected row in Upcoming (status=upcoming)"
+        ),
+    )
+    attention: Literal["late_bill", "unmatched_entry"] | None = Field(
+        default=None,
+        description=(
+            "the Needs attention type that lists the row today (#1188): `unmatched_entry` "
+            "for a late entry a person or an agent recorded after the fact (dated on or "
+            "before the day it was entered), `late_bill` for every other late row; null "
+            "when it is not late, a proposal holds it (its review card lists it) or it "
+            "waits for `remind_on`; always null for posted"
+        ),
+    )
+    flow: Literal["payment", "income", "transfer"] | None = Field(
+        default=None, description="what the money does, seen from `account_id` (expected only)"
+    )
+    connected: bool | None = Field(
+        default=None,
+        description=(
+            "one of the row's accounts has a bank feed, so a bank row can come for it "
+            "(GET /expected/{transaction_id}/candidates); false: POST "
+            "/expected/{transaction_id}/settle records what was paid (expected only)"
+        ),
+    )
+    one_time: bool | None = Field(
+        default=None,
+        description="no series behind it: no schedule, or a one-time one (expected only)",
+    )
+    remind_on: date_type | None = Field(
+        default=None,
+        description=(
+            "the ledger day Needs attention lists the row again, while that day is ahead "
+            "(POST /expected/{transaction_id}/remind)"
         ),
     )
     has_proposed_match: bool
@@ -120,10 +162,18 @@ class UnmatchedOut(BaseModel):
 class TransferCandidateOut(BaseModel):
     outgoing_id: uuid.UUID
     incoming_id: uuid.UUID
-    amount: Decimal
+    amount: PlainDecimal
     date_gap_days: int
     outgoing_description: str | None
     incoming_description: str | None
+    outgoing_account_name: str | None = Field(
+        default=None,
+        description="the account the outgoing side stands for (a transfer waiting for a row: "
+        "its account other than the row's)",
+    )
+    incoming_account_name: str | None = None
+    outgoing_date: date_type | None = None
+    incoming_date: date_type | None = None
     suggestion_id: uuid.UUID | None = Field(
         default=None,
         description=(
@@ -157,6 +207,22 @@ class ManualMatchRequest(BaseModel):
     posted_id: uuid.UUID
 
 
+CREATE_RULE_DOC = (
+    "true: also create the transfer_link rule that links pairs like this one automatically "
+    "from now on (decision 241): active, starting on the pair's date; POST "
+    "/matching/link-preview shows it first. No second rule when one already covers the pair "
+    "(`covered_by`)"
+)
+LINK_EARLIER_DOC = (
+    "with create_rule: start the rule with no date and link every pair it covers now, later "
+    "ones included (N = link-preview's `earlier`, sent as confirm_links)"
+)
+CONFIRM_LINKS_DOC = (
+    "with link_earlier: N, the count link-preview answered as `earlier`; refused (and nothing "
+    "written) when the count is no longer N"
+)
+
+
 class ConfirmTransferRequest(BaseModel):
     outgoing_id: uuid.UUID
     incoming_id: uuid.UUID
@@ -170,6 +236,112 @@ class ConfirmTransferRequest(BaseModel):
             "ordinary transfer (opposite amounts)."
         ),
     )
+    create_rule: bool | None = Field(default=None, description=CREATE_RULE_DOC)
+    link_earlier: bool | None = Field(default=None, description=LINK_EARLIER_DOC)
+    confirm_links: int | None = Field(default=None, description=CONFIRM_LINKS_DOC)
+
+
+class LinkPreviewRequest(BaseModel):
+    transaction_ids: list[uuid.UUID] = Field(
+        min_length=2,
+        max_length=51,
+        description=(
+            "the rows a link would join: two one-sided rows, a bank row and a transfer waiting "
+            "for its other side, or a split and the bank row(s) that settle its entry"
+        ),
+    )
+    counts: bool = Field(
+        default=False,
+        description=(
+            "count `earlier`/`later` for a rule of the whole pair too (a pair with no payee): "
+            "its counts are taken only when asked"
+        ),
+    )
+
+
+class LinkRuleFieldsOut(BaseModel):
+    pair_account_a: uuid.UUID
+    pair_account_b: uuid.UUID
+    payee_scope_id: uuid.UUID | None
+    match_field: str | None
+    match_mode: str | None
+    match_text: str | None
+    amount_exact: PlainDecimal | None
+    window_days: int | None
+    effective_from: date_type | None
+
+
+class LinkRuleDraftOut(BaseModel):
+    sentence: str
+    fields: LinkRuleFieldsOut = Field(
+        description="the rule as POST /rules fields; type transfer_link, created active"
+    )
+
+
+class CoveringRuleOut(BaseModel):
+    id: uuid.UUID
+    state: str
+    sentence: str | None
+
+
+class LinkRuleOutcomeOut(BaseModel):
+    """What a link answers about its transfer_link rule (decision 241)."""
+
+    repeats: bool = Field(
+        default=False,
+        description="no rule was made and the pattern repeats: ask whether to link it "
+        "automatically (create_rule)",
+    )
+    rule_id: uuid.UUID | None = Field(default=None, description="the rule create_rule made")
+    rule: str | None = Field(
+        default=None, description="that rule, or the one it would make, as a sentence"
+    )
+    linked_by_rule: int | None = Field(
+        default=None, description="earlier pairs the new rule linked at once (link_earlier)"
+    )
+    covered_by: CoveringRuleOut | None = Field(
+        default=None, description="a rule that already covers the pair: no second one was made"
+    )
+
+
+class LinkReasonOut(BaseModel):
+    linked_before: int = Field(
+        description="other links of the pair with this payee in the last 400 days"
+    )
+    would_link: int = Field(description="pairs the rule would link now (`earlier`)")
+
+
+class LinkPreviewOut(BaseModel):
+    rule: LinkRuleDraftOut | None = Field(
+        description="the transfer_link rule the link would make; null when no rule can link "
+        "these rows again (a split loan payment's unequal legs)"
+    )
+    covered_by: CoveringRuleOut | None = Field(
+        description="a rule (any state but deleted) that already covers the pair's accounts "
+        "and payee, whatever its window: no second rule is made"
+    )
+    repeats: bool = Field(
+        description="the pattern repeats: the checkbox's default (on). True when the rule "
+        "would link another pair now or the payee was on another link of the pair in the "
+        "last 400 days, no rule or active transfer schedule covers the pair, and the rows "
+        "carry a payee"
+    )
+    reason: LinkReasonOut
+    start: date_type | None = Field(description="the rule's start: the linked pair's date")
+    earlier: int | None = Field(
+        description="N for 'Also link the N earlier ones': the pairs the rule would link now "
+        "with its start unset, later ones included; the count link_earlier confirms. Null "
+        "for a rule of the whole pair unless `counts`"
+    )
+    later: int | None = Field(
+        description="of those, the ones dated on or after the start: the ordinary pass links "
+        "them once the rule exists (offers them as cards under Recommend); `earlier` less "
+        "`later` are the ones before the start"
+    )
+    automatic: bool = Field(
+        description="the household's matching option links on its own (when certain); false "
+        "under Recommend, where a rule's later pairs are offered as cards"
+    )
 
 
 class RuleConfirmedOut(BaseModel):
@@ -182,11 +354,11 @@ class RuleConfirmedOut(BaseModel):
     account_id: uuid.UUID
     account_name: str
     expected_date: date_type
-    expected_amount: Decimal
+    expected_amount: PlainDecimal
     posted_date: date_type
-    posted_amount: Decimal
+    posted_amount: PlainDecimal
     posted_description: str | None = Field(description="the bank's text for its row")
-    variance: Decimal = Field(description="posted - expected")
+    variance: PlainDecimal = Field(description="posted - expected")
     rule: Literal["exact", "within", "any"]
     decided_at: datetime
 
@@ -316,7 +488,7 @@ def transfer_candidates(
 class TransferPartnerOut(BaseModel):
     id: uuid.UUID
     date: date_type
-    amount: Decimal
+    amount: PlainDecimal
     payee: str | None
     description: str | None
     days_apart: int
@@ -339,14 +511,17 @@ class TransferPartnersOut(BaseModel):
 def transfer_partners(
     token: ReadToken,
     session: DbSession,
-    transaction_id: Annotated[uuid.UUID, Query(description="the bank row to link")],
+    transaction_id: Annotated[
+        uuid.UUID, Query(description="the row to link: a bank row or one entered by hand")
+    ],
     account: Annotated[str, Query(description="the other account, id or path")],
 ) -> TransferPartnersOut:
     """The rows a person may link `transaction_id` with by hand as a transfer
-    to `account`, whatever their dates: that account's live one-sided bank
-    rows of exactly the opposite amount, nearest date first, at most 5. A
-    pure read; POST /matching/confirm-transfer links the one picked. The
-    register asks this when "Transfer to" finds no row within the window."""
+    to `account`, whatever their dates: that account's live one-sided rows
+    of exactly the opposite amount (bank rows, and rows entered by hand,
+    decision 242), nearest date first, at most 5. A pure read; POST
+    /matching/confirm-transfer links the one picked. The register asks this
+    when "Transfer to" finds no row within the window."""
     from purser import appsettings, transfers
     from purser import ledger as ledger_service
 
@@ -525,25 +700,42 @@ def unmatch(match_id: uuid.UUID, token: WriteToken, session: DbSession) -> dict[
 @router.post("/confirm-transfer")
 def confirm_transfer(
     body: ConfirmTransferRequest, token: WriteToken, session: DbSession
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Merge a one-sided pair into ONE transfer (write scope). With
     `remainder_category` it is a split loan payment: exact cash and principal
     legs plus one interest/fee posting; the response then also carries
-    `remainder` and `remainder_category`. An ordinary confirm also proposes a
-    payee-scoped transfer_link rule in the suggestions inbox (never active
-    until accepted and its link count confirmed); the response then carries
-    that suggestion's `suggestion_id`. A pair with an open kind=transfer_pair
-    card accepts that card."""
+    `remainder` and `remainder_category`. A pair with an open kind=transfer_pair
+    card accepts that card. With `create_rule` it also creates the
+    transfer_link rule that links pairs like it automatically from now on
+    (`rule_id`, `rule`, `linked_by_rule`; decision 241); without it the
+    response says whether the pattern `repeats`, with the drafted `rule`."""
     try:
-        merged, suggestion = matching.confirm_transfer_and_propose(
+        merged, outcome = matching.confirm_transfer_linked(
             session,
             outgoing_id=body.outgoing_id,
             incoming_id=body.incoming_id,
             token=token,
             remainder_category_ref=body.remainder_category,
+            create_rule=bool(body.create_rule),
+            link_earlier=bool(body.link_earlier),
+            confirm_links=body.confirm_links,
         )
-        result = matching.transfer_confirmation(merged, suggestion)
+        result = matching.transfer_confirmation(session, merged, outcome)
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
     return result
+
+
+@router.post("/link-preview", dependencies=[disclose(Emits(payee=True, rule_text=True))])
+def link_preview(body: LinkPreviewRequest, _: ReadToken, session: DbSession) -> LinkPreviewOut:
+    """What "Link these automatically from now on" would create for a link of
+    these rows, before the link (read scope; decision 241): the drafted
+    transfer_link rule (a sentence and its fields), a rule that already
+    covers the pair, whether the pattern `repeats` (the checkbox's default)
+    and why, and `earlier`, N for "Also link the N earlier ones"."""
+    from purser import link_rules
+
+    return LinkPreviewOut.model_validate(
+        link_rules.preview(session, list(body.transaction_ids), counts=body.counts)
+    )

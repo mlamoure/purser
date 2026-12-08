@@ -95,6 +95,10 @@ your own browser sign-in: they are never part of the account's name, the
 proposed Purser name or path, or anything an API token or an agent reads.
 
 After mapping, every scheduled sync brings the holdings and balances.
+**Sync now** on an account page syncs the whole link: every account at that
+bank login; bills and categories settle shortly after it answers (see
+[Sync now](../simplefin/#sync-now), which works the same for both
+providers).
 
 ### Cash
 

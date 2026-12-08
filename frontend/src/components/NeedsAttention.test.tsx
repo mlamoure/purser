@@ -13,6 +13,7 @@ import {
   balanceHistoryOut,
   matchSuggestion,
   splitEntriesOut,
+  combinationOut,
   splitSuggestion,
   splitBackingSuggestion,
   transferPairSuggestion,
@@ -126,7 +127,7 @@ describe("Needs attention card: header and tabs (#770)", () => {
     // The panel belongs to the selected tab and shows the type's help line.
     expect(panel()).toHaveAttribute("aria-labelledby", first.id);
     expect(first).toHaveAttribute("aria-controls", panel().id);
-    expect(within(panel()).getByText(/^Past their date with no bank transaction yet/)).toBeInTheDocument();
+    expect(within(panel()).getByText(/^Planned payments, deposits and transfers past their date/)).toBeInTheDocument();
     expect(await within(panel()).findByText("Example Bill 2")).toBeInTheDocument();
     // Nothing of the other types is drawn.
     expect(within(card()).queryByText(/in the last 90 days/)).not.toBeInTheDocument();
@@ -190,7 +191,7 @@ describe("Needs attention card: header and tabs (#770)", () => {
     expect(within(card()).queryByRole("tab")).not.toBeInTheDocument();
     const heading = within(card()).getByRole("heading", { level: 3 });
     expect(spokenText(heading)).toBe("Problems: Late bills 2");
-    expect(within(card()).getByText(/^Past their date/)).toBeInTheDocument();
+    expect(within(card()).getByText(/^Planned payments, deposits and transfers past their date/)).toBeInTheDocument();
   });
 
   it("pins the first tab when the counts arrive: a refresh that adds a more urgent type moves nothing", async () => {
@@ -260,7 +261,7 @@ describe("Needs attention card: header and tabs (#770)", () => {
     await user.click(await within(card()).findByRole("button", { name: "Confirm" }));
     expect(await within(panel()).findByText("Confirmed.")).toBeInTheDocument();
     await user.click(tab(/Possible transfers/));
-    expect(await within(panel()).findByRole("button", { name: "Link as transfer" })).toBeInTheDocument();
+    expect(await within(panel()).findByRole("button", { name: "Link as transfer…" })).toBeInTheDocument();
     // The visited panel is hidden, out of the accessibility tree.
     expect(within(card()).queryByText("Confirmed.")).not.toBeVisible();
     expect(within(card()).getAllByRole("tabpanel")).toHaveLength(1);
@@ -363,24 +364,52 @@ describe("Needs attention card: header and tabs (#770)", () => {
 });
 
 describe("Needs attention card: panels (#770)", () => {
-  it("shows three late bills as cards with Review expectation, then See all", async () => {
-    routeAttention({ bills: [lateBill(1), lateBill(2), lateBill(3), lateBill(4), lateBill(5)] });
+  it("shows three late bills as cards, each name opening its register entry, then See all", async () => {
+    routeAttention({
+      bills: [
+        lateBill(1, { schedule_id: "s-1" }),
+        // A one-off a person planned ahead: a hand entry, and still a bill.
+        lateBill(2, { hand_entry: true }),
+        lateBill(3),
+        lateBill(4),
+        lateBill(5),
+      ],
+    });
     renderWithProviders(<NeedsAttention />);
     expect(await screen.findByText("Example Bill 3")).toBeInTheDocument();
     expect(screen.queryByText("Example Bill 4")).not.toBeInTheDocument();
     const cards = within(card()).getAllByRole("listitem");
     expect(cards).toHaveLength(3);
-    // Each card: a name, the account, one line of fact, its link as a button.
+    // Each card: its name, the account, one line of fact, its actions.
     expect(within(cards[0]).getByText("Example Card")).toBeInTheDocument();
     // The fact line breaks only between its parts.
     const fact = within(cards[0]).getByText("1 day ago");
     expect(fact).toHaveClass("whitespace-nowrap");
     expect(fact.parentElement).toHaveTextContent(/^-\$20\.00 · expected Nov 10, 2026 · 1 day ago$/);
     expect(within(cards[1]).getByText("2 days ago")).toBeInTheDocument();
-    expect(within(cards[0]).getByRole("link", { name: "Review expectation: Example Bill 1" })).toHaveAttribute(
+    // A late hand entry is in its register's Unmatched view; every other
+    // late expected row (a schedule occurrence, an uncleared imported row)
+    // is a plan, in Upcoming (#1186).
+    // The name is the link (#1188); "Review expectation" is gone.
+    expect(within(cards[0]).getByRole("link", { name: "Example Bill 1" })).toHaveAttribute(
       "href",
-      "/accounts/a1?status=expected&start=2026-11-10&end=2026-11-10&transaction=t1",
+      "/accounts/a1?status=upcoming&start=2026-11-10&end=2026-11-10&transaction=t1",
     );
+    expect(within(cards[1]).getByRole("link", { name: "Example Bill 2" })).toHaveAttribute(
+      "href",
+      "/accounts/a1?status=unmatched&start=2026-11-10&end=2026-11-10&transaction=t2",
+    );
+    expect(within(cards[2]).getByRole("link", { name: "Example Bill 3" })).toHaveAttribute(
+      "href",
+      "/accounts/a1?status=upcoming&start=2026-11-10&end=2026-11-10&transaction=t3",
+    );
+    expect(within(card()).queryByText("Review expectation")).not.toBeInTheDocument();
+    // Two buttons and More on each.
+    expect(within(cards[0]).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Find payment",
+      "Change expected date",
+      "More",
+    ]);
     const all = within(card()).getByRole("link", { name: "See all 5 late bills: Late bills, on the Needs attention page" });
     expect(all).toHaveTextContent(/^See all 5 late bills$/);
     expect(all).toHaveAttribute("href", "/needs-attention?type=late_bills");
@@ -400,12 +429,13 @@ describe("Needs attention card: panels (#770)", () => {
     expect(within(card()).queryByRole("link", { name: /^See/ })).not.toBeInTheDocument();
   });
 
-  it("marks an uncertain or paused late bill as before", async () => {
+  it("tags an estimated late bill Estimate, and a paused one", async () => {
     routeAttention({
       bills: [lateBill(2, { account_name: "Checking", amount: "-20", amount_estimated: true, schedule_status: "paused" })],
     });
     renderWithProviders(<NeedsAttention />);
-    expect(await screen.findByText("Estimate — verify details")).toBeInTheDocument();
+    expect(await screen.findByText("Estimate")).toBeInTheDocument();
+    expect(screen.queryByText(/verify details/)).not.toBeInTheDocument();
     // The estimated amount reads "≈ −$20.00", heard as "estimated" (#556).
     const line = screen.getByText(/^expected /).parentElement!;
     expect(shownText(line)).toContain("≈ −$20.00 · expected");
@@ -426,7 +456,7 @@ describe("Needs attention card: panels (#770)", () => {
       { kind: "split_backing", limit: 1, offset: 0, sort: "oldest" },
     ]);
     // The same buttons as the page.
-    expect(within(card()).getAllByRole("button", { name: "Link as transfer" })).toHaveLength(2);
+    expect(within(card()).getAllByRole("button", { name: "Link as transfer…" })).toHaveLength(2);
     const all = within(card()).getByRole("link", {
       name: "See all 4 possible transfers: Possible transfers, on the Needs attention page",
     });
@@ -477,28 +507,25 @@ describe("Needs attention card: panels (#770)", () => {
 
   it("shows the review types' accounts as cards, linking each register", async () => {
     routeAttention({
-      counts: { reconciliation_adjustments: 2, agent_proposals: 1 },
+      counts: { reconciliation_adjustments: 2 },
       review: {
         ...emptyReview,
         accounts: [
           reviewAccount({ reconciliation_adjustments: 2, total: 2 }),
-          reviewAccount({ account_id: "a2", name: "Savings", agent_pending: 1 }),
+          // A pending row an API token wrote is no type of its own (#1186).
+          reviewAccount({ account_id: "a2", name: "Savings", pending: 1, agent_pending: 1 }),
         ],
       },
     });
-    const { user } = renderWithProviders(<NeedsAttention />);
+    renderWithProviders(<NeedsAttention />);
     // The count is that reason's, in words; the link promises no number.
     expect(await within(card()).findByText("2 reconciliation adjustments")).toBeInTheDocument();
-    expect(within(panel()).getByRole("link", { name: "Open in register: Checking" })).toHaveAttribute(
+    expect(within(card()).getByRole("link", { name: "Open in register: Checking" })).toHaveAttribute(
       "href",
       "/accounts/a1?needs_review=true",
     );
-    await user.click(tab(/Agent proposals/));
-    expect(within(panel()).getByText("1 proposal")).toBeInTheDocument();
-    expect(within(panel()).getByRole("link", { name: "Open in register: Savings" })).toHaveAttribute(
-      "href",
-      "/accounts/a2?status=pending",
-    );
+    expect(within(card()).queryByRole("tab", { name: /proposal/i })).not.toBeInTheDocument();
+    expect(within(card()).queryByText("Savings")).not.toBeInTheDocument();
   });
 
   it("gives Recommendations one card per type with a Review button to the page", async () => {
@@ -574,7 +601,7 @@ describe("Needs attention card: panels (#770)", () => {
     expect(await within(panel()).findByText("Example Bill 1")).toBeInTheDocument();
     // The other types are unaffected.
     await user.click(tab(/Possible transfers/));
-    expect(await within(panel()).findByRole("button", { name: "Link as transfer" })).toBeInTheDocument();
+    expect(await within(panel()).findByRole("button", { name: "Link as transfer…" })).toBeInTheDocument();
   });
 
   it("says a type's list is loading while its read is out", async () => {
@@ -672,17 +699,17 @@ describe("Dashboard links issued before #750", () => {
 
   it("/?attention=review without an account opens the whole page, as it used to", async () => {
     routeAttention({
-      counts: { uncategorized: 1, reconciliation_adjustments: 1, agent_proposals: 1 },
+      counts: { uncategorized: 1, reconciliation_adjustments: 1 },
       review: {
         ...emptyReview,
-        accounts: [reviewAccount({ uncategorized: 1, reconciliation_adjustments: 1, total: 2, agent_pending: 1 })],
+        accounts: [reviewAccount({ uncategorized: 1, reconciliation_adjustments: 1, total: 2 })],
       },
     });
     app("/?attention=review");
     await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/needs-attention"));
-    for (const name of ["Uncategorized transactions", "Reconciliation adjustments", "Agent proposals"])
+    for (const name of ["Uncategorized transactions", "Reconciliation adjustments"])
       expect(await screen.findByRole("region", { name })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "All 2" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("attentionRedirect forwards review links to the register and the rest to the page", () => {
@@ -706,7 +733,8 @@ describe("Dashboard links issued before #750", () => {
       "/accounts/a1?needs_review=true&transaction=t1",
     );
     expect(at("attention=review&account=a1")).toBe("/accounts/a1?needs_review=true");
-    expect(at("attention=review&account=a1&status=pending")).toBe("/accounts/a1?status=pending");
+    // A link to an agent's pending rows, issued before #1186: the same register view.
+    expect(at("attention=review&account=a1&status=pending")).toBe("/accounts/a1?needs_review=true");
     expect(at("attention=review")).toBeNull();
     expect(at("attention=late_bills&account=a1")).toBeNull();
   });
@@ -725,6 +753,7 @@ describe("Dashboard links issued before #750", () => {
       transfer_account_path: null,
       is_transfer: false,
       has_linked_originals: false,
+      transfer_editable: false,
       needs_review: true,
       review_reason: "uncategorized",
       schedule_id: null,
@@ -761,16 +790,17 @@ describe("Dashboard links issued before #750", () => {
 });
 
 describe("Needs attention card — split entries to merge (#1042)", () => {
-  it("shows one small card per account listed, with Review opening the page on it", async () => {
-    const waitingOnly = splitEntriesOut({ account_id: "acct-quiet", account_name: "Quiet Plan", rows: [] });
+  it("shows one small card per account with a supported combination, with Review opening the page on it", async () => {
+    // Entries and rows that form no combination: the register's, not listed here (#1186).
+    const waitingOnly = splitEntriesOut({ account_id: "acct-quiet", account_name: "Quiet Plan" });
+    const combined = splitEntriesOut({ combinations: [combinationOut()] });
     routeAttention({
       counts: { split_entries: 1 },
-      over: { "GET /merges": ok([splitEntriesOut(), waitingOnly]) },
+      over: { "GET /merges": ok([combined, waitingOnly]) },
     });
     renderWithProviders(<NeedsAttention />);
-    expect(await screen.findByText("2 split entries · 1 bank row")).toBeInTheDocument();
+    expect(await screen.findByText("1 combined match")).toBeInTheDocument();
     expect(apiMock.GET).toHaveBeenCalledWith("/merges", { params: { query: {} } });
-    // An account with no row and nothing waiting long is not listed.
     expect(screen.queryByText("Quiet Plan")).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Review split entries: Example 401(k)" })).toHaveAttribute(
       "href",

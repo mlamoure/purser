@@ -9,7 +9,7 @@ description: >-
   with a read + write token — the agent acts with the user's authority, and
   can request its own access but can never mint or widen it.
 metadata:
-  version: "1.34.0"
+  version: "1.35.0"
 ---
 <!--
 Source of skills/purser/SKILL.md, which scripts/export_skills.py generates:
@@ -48,7 +48,7 @@ home network is the human's own project. In short:
 
    ```bash
    mkdir purser && cd purser
-   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.3/docker-compose.yml
+   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.4/docker-compose.yml
    docker compose pull
    ```
 

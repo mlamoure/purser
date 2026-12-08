@@ -71,10 +71,13 @@ CONVENTIONS = """\
   as a card). A match waits for review when it is ambiguous, or when the
   amount is one the schedule's amount_match does not cover
   (update_schedule: exact, within an amount or percent, any; set it only when
-  the user asks): a fixed bill at a new price (review_reason price_changed),
-  an estimate outside within, or a transaction entered by hand at another
-  amount (always exact). Unmatch preserves evidence; reset returns to the
-  rule while retaining the original and history.
+  the user asks): a fixed bill at a new price (review_reason price_changed)
+  or an estimate outside within. A transaction entered by hand (no
+  schedule) matches only a bank row of exactly its amount on its account,
+  dated within the household's entry match window, whatever the payee; when
+  two rows or two entries fit, it waits as an ambiguous card. Unmatch
+  preserves evidence; reset returns to the rule while retaining the original
+  and history.
 - A brokerage account takes its holdings from the feed or, once an admin
   sets its holdings_source to manual, from positions entered in Purser:
   record_position(account, symbol, quantity, as_of) is "I hold N shares as
@@ -160,10 +163,11 @@ CONVENTIONS = """\
   days project below it; min_balance="" clears it.
 - Transfers are ONE transaction with two real-account postings. A split loan
   payment (confirm_transfer with remainder_category) keeps both bank legs
-  exact and adds one interest/fee category posting for the difference. An
-  ordinary confirm_transfer also proposes a transfer_link rule for that
-  account pair and payee as a suggestion; it links nothing until a human
-  accepts it and confirms the rule's projected link count. Two recent bank
+  exact and adds one interest/fee category posting for the difference. A
+  confirm_transfer answer says repeats=true, with the drafted transfer_link
+  rule as a sentence, when the person has linked this pattern before: ask
+  whether to link it automatically from now on, then link with
+  create_rule=true (preview_link_rule asks before the link). Two recent bank
   rows that look like one transfer but carry no signal are a
   kind='transfer_pair' suggestion: accepting it confirms the transfer, and
   rejecting it means nothing ever links that pair automatically.
@@ -175,8 +179,10 @@ CONVENTIONS = """\
   for one entry is matched by Purser itself when certain (whats_new
   splits_backed), else a kind='split_backing' suggestion asks. One row for
   SEVERAL entries (a paycheck and a bonus check paid the same day) is never
-  guessed: needs_attention lists both sides (split_entries) and
-  merge_split_entries(entries, row_ids, dry_run=true first) merges them
+  merged by Purser: needs_attention lists the combinations the evidence
+  supports (split_entries: a row and the entries dated within its window
+  that sum exactly to it) and
+  merge_split_entries(entries, row_ids, dry_run=true first) merges one
   when the person agrees; unmerge undoes any merge. keep_split_entries only
   when the person says the account's feed will never send the row. A split
   is never a transfer; a kind='split' suggestion offers the payee's last

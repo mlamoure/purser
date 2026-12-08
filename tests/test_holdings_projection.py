@@ -211,8 +211,8 @@ class TestRecordAndValidate:
             ({"kind": "buy", "cost_basis": Decimal("1")}, "cost_basis applies"),
             ({"kind": "buy", "quantity": Decimal("0")}, "above zero"),
             (
-                {"kind": "sell", "quantity": Decimal("0.0000001"), "proceeds_to": "none"},
-                "6 decimal places",
+                {"kind": "sell", "quantity": Decimal("0.00000000001"), "proceeds_to": "none"},
+                "10 decimal places",
             ),
             ({"kind": "dividend"}, "kind must be one of"),
             ({"kind": "split"}, "ratio"),  # #624: a split takes a ratio (record_split)

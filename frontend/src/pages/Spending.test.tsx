@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
+import { accountOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import type { SpendingGroup, SpendingSummary } from "./spending/summary";
 import Spending from "./Spending";
@@ -16,6 +17,8 @@ type Query = {
   category?: string;
   rollup?: boolean;
   limit?: number;
+  include_accounts?: string[];
+  exclude_account_types?: string[];
 };
 
 const group = (key: string, name: string, total: string, extra: Partial<SpendingGroup> = {}): SpendingGroup => ({
@@ -287,6 +290,46 @@ describe("Spending", () => {
     expect(search().get("start")).toBe("2026-08-01");
     expect(search().get("end")).toBe("2026-08-31");
     expect(subtitle()).toBe("August 2026");
+  });
+
+  it("keeps account filters across figures, category drills, transaction links and period changes", async () => {
+    routeSummary();
+    const card = accountOut({ id: "card-id", name: "Example Rewards" });
+    mockApi({ "GET /accounts": ok([card, accountOut({ id: "category-id", is_virtual: true })]) });
+    const { user } = renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Account filters" }));
+    const filters = screen.getByRole("dialog", { name: "Account filters" });
+    await user.click(within(filters).getByRole("checkbox", { name: "Exclude Brokerage" }));
+    await user.click(await within(filters).findByRole("checkbox", { name: "Limit to selected accounts" }));
+    expect(search().getAll("include_accounts")).toEqual([""]);
+    await waitFor(() => expect(summaryQueries()).toContainEqual(expect.objectContaining({ include_accounts: [""] })));
+    await user.click(within(filters).getByRole("checkbox", { name: "Include Example Rewards" }));
+    expect(search().getAll("include_accounts")).toEqual([card.id]);
+    await user.keyboard("{Escape}");
+
+    const scope = { include_accounts: [card.id], exclude_account_types: ["brokerage"] };
+    await waitFor(() => {
+      expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, group_by: "month" }));
+      expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, ...NOV, category: "income" }));
+      expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, ...OCT, category: "income" }));
+    });
+    await user.click(await screen.findByRole("button", { name: "Dining" }));
+    const link = await screen.findByRole("link", { name: "View transactions for Restaurants" });
+    const linkFilters = new URLSearchParams(link.getAttribute("href")?.split("?")[1]);
+    expect(linkFilters.get("category")).toBe("expenses.dining.restaurants");
+    expect(linkFilters.getAll("include_accounts")).toEqual(scope.include_accounts);
+    expect(linkFilters.getAll("exclude_account_types")).toEqual(scope.exclude_account_types);
+    expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, ...NOV, category: "expenses.dining" }));
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Period" }), "Last month");
+    expect(search().getAll("include_accounts")).toEqual(scope.include_accounts);
+    expect(search().getAll("exclude_account_types")).toEqual(scope.exclude_account_types);
+    await user.click(screen.getByRole("button", { name: "Account filters active" }));
+    await user.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(search().has("include_accounts")).toBe(false);
+    expect(search().has("exclude_account_types")).toBe(false);
+    expect(search().get("period")).toBe("last-month");
   });
 
   it("narrows the chart to one category", async () => {

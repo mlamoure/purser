@@ -8,9 +8,10 @@ proposing a pair a person said no to. Every path that moves a proposal off
 ``proposed`` closes its card: a token's confirm accepts it, a token's reject
 rejects it, and any system action withdraws it.
 
-Synthetic data only. Most dates are test_matching's fixed TODAY; the held
-transfer leg and the schedule-slot tests read the real date, because the
-transfer window and materialization do.
+Synthetic data only. The proposed bill is a one-time schedule's occurrence
+(the scored path proposes for a schedule; a row no schedule made matches by
+exact amount, decision 222), so dates are read from the pinned clock, as
+materialization and the transfer window do.
 """
 
 import uuid
@@ -27,7 +28,7 @@ from sqlalchemy import Engine, text
 
 import purser.db
 from tests.conftest import today
-from tests.test_matching import TODAY, _expected, _imported
+from tests.test_matching import _bill, _expected, _imported
 from tests.test_mcp import LiveServer, _mcp_call
 
 
@@ -58,15 +59,16 @@ def seeded(admin_client: TestClient) -> dict[str, str]:
 
 
 def _proposed_bill(client: TestClient, engine: Engine, *, status: str = "posted") -> dict[str, str]:
-    """A bill and a bank row the matcher proposes (not auto-matches): close
-    payee and date, far-off amount — test_matching's mid-score recipe."""
-    expected_id = _expected(client, "-180.00", TODAY, payee="City Utilities")
+    """A scheduled bill and a bank row the matcher proposes (not
+    auto-matches): close payee and date, far-off amount — test_matching's
+    mid-score recipe."""
+    expected_id = _bill(client, "-180.00", today(), payee="City Utilities")
     posted_id = _imported(
         client,
         engine,
         "assets.checking",
         "-95.00",
-        TODAY + timedelta(days=3),
+        today() + timedelta(days=3),
         payee="City Utilities Pmt",
         status=status,
     )
@@ -135,7 +137,7 @@ class TestTheCard:
         assert Decimal(draft["expected_amount"]) == Decimal("-180.00")
         assert Decimal(draft["posted_amount"]) == Decimal("-95.00")
         assert Decimal(draft["variance"]) == Decimal("85.00")
-        assert draft["expected_date"] == TODAY.isoformat()
+        assert draft["expected_date"] == today().isoformat()
         assert card["headline"].startswith("City Utilities: ")
         assert card["headline"].endswith("85.00 less than scheduled")
         assert card["evidence_summary"]["count"] == 1
@@ -333,7 +335,7 @@ class TestTheCardFollowsTheProposal:
         # The real charge arrives: identical, so the AUTO tier settles the
         # bill and rescinds the competing proposal.
         _imported(
-            client, migrated_engine, "assets.checking", "-180.00", TODAY, payee="City Utilities"
+            client, migrated_engine, "assets.checking", "-180.00", today(), payee="City Utilities"
         )
 
         assert client.post("/matching/run").json()["auto_matched"] == 1
@@ -382,7 +384,7 @@ class TestTheCardFollowsTheProposal:
             migrated_engine,
             "assets.savings",
             "95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="TRANSFER FROM CHECKING",
         )
 
@@ -404,14 +406,14 @@ class TestTheCardFollowsTheProposal:
     ) -> None:
         from purser import db, suggestions
 
-        out_id = _imported(client, migrated_engine, "assets.checking", "-275.00", TODAY, "XFER")
-        in_id = _imported(client, migrated_engine, "assets.savings", "275.00", TODAY, "XFER")
+        out_id = _imported(client, migrated_engine, "assets.checking", "-275.00", today(), "XFER")
+        in_id = _imported(client, migrated_engine, "assets.savings", "275.00", today(), "XFER")
         resp = client.post(
             "/matching/confirm-transfer", json={"outgoing_id": out_id, "incoming_id": in_id}
         )
         assert resp.status_code == 200, resp.text
         merged = resp.json()["merged_transaction_id"]
-        expected_id = _expected(client, "-300.00", TODAY, payee="Savings Sweep")
+        expected_id = _expected(client, "-300.00", today(), payee="Savings Sweep")
         with migrated_engine.begin() as conn:
             conn.execute(
                 text(
@@ -448,7 +450,7 @@ class TestRejectionMemory:
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="CITY UTILITIES PMT 0042",
         )
         with purser.db.get_sessionmaker()() as session:
@@ -515,11 +517,11 @@ class TestTheSweep:
     ) -> None:
         """Proposals made before cards existed get one on the next pass; an
         open card whose proposal is gone is withdrawn."""
-        expected_id = _expected(client, "-180.00", TODAY)
+        expected_id = _expected(client, "-180.00", today())
         # A row outside the matcher's date window, which it would never pair
         # on its own, so the rejected proposal is not proposed again.
         posted_id = _imported(
-            client, migrated_engine, "assets.checking", "-150.00", TODAY - timedelta(days=30)
+            client, migrated_engine, "assets.checking", "-150.00", today() - timedelta(days=30)
         )
         with migrated_engine.begin() as conn:
             conn.execute(
@@ -674,7 +676,7 @@ class TestMirrorProperty:
         from purser import db, suggestions
         from purser.models import Match, Suggestion
 
-        _expected(client, "-180.00", TODAY, payee="City Utilities")
+        _bill(client, "-180.00", today(), payee="City Utilities")
         offset = 0
         for op in ops:
             open_cards = _cards(client, "open")
@@ -685,7 +687,7 @@ class TestMirrorProperty:
                     migrated_engine,
                     "assets.checking",
                     f"-{90 + offset}.00",
-                    TODAY + timedelta(days=offset),
+                    today() + timedelta(days=offset),
                     payee="City Utilities Pmt",
                     status="pending" if op == "arrive_pending" else "posted",
                 )

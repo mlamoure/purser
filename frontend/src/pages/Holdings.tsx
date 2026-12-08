@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { formatDate } from "../lib/dates";
-import { formatMoney } from "../lib/money";
+import { formatCoinPrice, formatMoney } from "../lib/money";
 import { cn } from "../lib/utils";
 import { GainText, pctText } from "../components/HoldingsCard";
 import { PageHeader } from "../components/PageHeader";
@@ -38,6 +38,7 @@ export const portfolioQuery = {
 function Flags({ line }: { line: Line }) {
   return (
     <>
+      {line.kind === "crypto" && <Badge className="ml-2">crypto</Badge>}
       {line.manual_price && (
         <Hint focusable text="This price was entered by hand">
           <Badge className="ml-2">manual price</Badge>
@@ -113,7 +114,13 @@ function AccountHoldings({ account }: { account: PortfolioAccount }) {
                   <Flags line={line} />
                 </Td>
                 <Td className={cn("text-right", WIDE)}>{fmtQuantity(line.quantity)}</Td>
-                <Td className={cn("text-right", WIDE)}>{line.price != null ? money(line.price) : "—"}</Td>
+                <Td className={cn("text-right", WIDE)}>
+                  {line.price == null
+                    ? "—"
+                    : line.kind === "crypto"
+                      ? formatCoinPrice(line.price, { currency: account.currency })
+                      : money(line.price)}
+                </Td>
                 <Td className={cn("text-muted-foreground", WIDE)}>
                   {line.price_as_of ? formatDate(line.price_as_of) : account.as_of ? formatDate(account.as_of) : "—"}
                 </Td>

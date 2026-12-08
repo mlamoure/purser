@@ -19,11 +19,18 @@ Three things differ from the v1 detector this replaces:
 
 Same-day occurrences are summed first (split legs), and a pattern that
 stopped is not proposed: the last occurrence must be recent relative to the
-cadence.
+cadence. Those per-day occurrences are the ``series`` every figure of the
+draft and its evidence is read from (#1189).
+
+A month-end pattern (the last calendar day or the last weekday of each month)
+is ``BYMONTHDAY=-1``; any other day past the 28th is capped at 28 so the day
+exists in every month, and a yearly rule keeps its own day (29 February
+aside) (#1189).
 """
 
 from dataclasses import dataclass
 from datetime import date as date_type
+from datetime import timedelta
 from decimal import Decimal
 from statistics import median
 from uuid import UUID
@@ -105,6 +112,9 @@ class Detected:
     confidence: Decimal
     latest_amount: Decimal
     price_changed: bool
+    # The per-day occurrences the detector used (same-day rows summed,
+    # oldest first, uncapped): the one set a card's figures come from.
+    series: tuple[Occurrence, ...] = ()
 
 
 def collapse_same_day(occurrences: list[Occurrence]) -> list[Occurrence]:
@@ -188,6 +198,17 @@ def _two_day_clusters(days: list[int]) -> tuple[int, int] | None:
     return min(d1, 28), min(d2, 28)
 
 
+def _is_month_end(day: date_type) -> bool:
+    """The month's last calendar day, or its last weekday (a bank that posts
+    on the last business day: Friday the 29th when the 31st is a Sunday)."""
+    after = day + timedelta(days=1)
+    while after.month == day.month:
+        if after.weekday() < 5 or day.weekday() >= 5:
+            return False
+        after += timedelta(days=1)
+    return True
+
+
 def _rrule_for(bucket: Bucket, ordered: list[Occurrence]) -> tuple[str, str]:
     """(cadence label, rrule). Anchor-sensitive rules rely on dtstart = last."""
     last = ordered[-1].date
@@ -202,7 +223,9 @@ def _rrule_for(bucket: Bucket, ordered: list[Occurrence]) -> tuple[str, str]:
         if len(weekdays) > 1 and clusters is not None:
             return "semi-monthly", f"FREQ=MONTHLY;BYMONTHDAY={clusters[0]},{clusters[1]}"
         return "every 2 weeks", f"FREQ=WEEKLY;INTERVAL=2;BYDAY={_WEEKDAYS[last.weekday()]}"
-    day = min(int(median(days)), 28)
+    # The regularity bar a bucket's gaps meet decides month-end too.
+    month_end = sum(_is_month_end(o.date) for o in ordered) / len(ordered) >= IN_BUCKET_RATIO_MIN
+    day = -1 if month_end else min(int(median(days)), 28)
     if bucket.name == "monthly":
         return "monthly", f"FREQ=MONTHLY;BYMONTHDAY={day}"
     if bucket.name == "bimonthly":
@@ -211,7 +234,8 @@ def _rrule_for(bucket: Bucket, ordered: list[Occurrence]) -> tuple[str, str]:
         return "every 3 months", f"FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY={day}"
     if bucket.name == "semi-annual":
         return "every 6 months", f"FREQ=MONTHLY;INTERVAL=6;BYMONTHDAY={day}"
-    return "yearly", f"FREQ=YEARLY;BYMONTH={last.month};BYMONTHDAY={min(last.day, 28)}"
+    yearly_day = 28 if (last.month, last.day) == (2, 29) else last.day
+    return "yearly", f"FREQ=YEARLY;BYMONTH={last.month};BYMONTHDAY={yearly_day}"
 
 
 def _population_stdev(amounts: list[Decimal]) -> Decimal:
@@ -296,4 +320,5 @@ def detect(occurrences: list[Occurrence], *, today: date_type) -> Detected | Non
         confidence=confidence,
         latest_amount=amounts[-1],
         price_changed=price_changed,
+        series=tuple(ordered),
     )

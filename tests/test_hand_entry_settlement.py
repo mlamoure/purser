@@ -1,5 +1,8 @@
 """Hand entry round 2 (#824): the server refuses the transfer that loses a
 side, and a matched bank row takes the hand entry's category (decision 177).
+Since #1186 a hand entry matches by exact amount (decision 222), so a
+proposal for one is a certain pair held for approval under "recommend", and
+the refusal says to record the transfer pending (decision 223).
 
 Synthetic data only; dates come from the pinned clock (#533). Money is
 Decimal everywhere (guardrail 1).
@@ -235,8 +238,12 @@ def _settle(client: TestClient, path: str, entry: str, bank: str) -> None:
         stats = client.post("/matching/run").json()
         assert stats["auto_matched"] == 1, stats
     elif path == "proposal":
+        # A hand entry's only fit is certain (decision 222): it is a proposal
+        # while the household option holds every match for approval.
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
         stats = client.post("/matching/run").json()
         assert stats["proposed"] == 1, stats
+        assert client.delete("/config/auto_match").status_code == 200
         rows = client.get("/matching/unmatched", params={"direction": "expected"}).json()
         (row,) = [r for r in rows if r["transaction_id"] == entry]
         assert row["proposed_posted_id"] == bank
@@ -262,8 +269,8 @@ def _head_of(client: TestClient, bank: str) -> dict[str, Any]:
     return _detail(client, head or bank)
 
 
-# A bank text the matcher only proposes for (payee similarity below the
-# auto tier); the exact name auto-matches.
+# The bank's own words for the charge on the proposal path: the payee plays
+# no part in matching a hand entry (decision 222), so either text settles.
 PROPOSAL_TEXT = "POS DEBIT CITYPOWER #77 SPRINGFIELD"
 
 
@@ -278,8 +285,8 @@ def _bank_payee(path: str) -> str:
 
 class TestOneSidedTransferRefused:
     REFUSAL = (
-        "Only Checking has a bank feed, so this can't wait for the bank. When the bank's row "
-        "arrives on Checking, choose “Transfer to Savings” as its category."
+        "Only Checking has a bank feed, so this can't wait for the bank. Record it as pending: "
+        "it counts on both accounts now, and the bank's row on Checking joins it when it arrives."
     )
 
     def _transfer(
@@ -302,10 +309,10 @@ class TestOneSidedTransferRefused:
         resp = self._transfer(client)
         assert resp.status_code == 422, resp.text
         assert resp.json()["detail"] == self.REFUSAL
-        # Money into the fed account: its bank row is "Transfer from".
+        # Money into the fed account: the same words, the fed account named.
         resp = self._transfer(client, src=SAVINGS, dst=CHECKING)
         assert resp.status_code == 422, resp.text
-        assert "choose “Transfer from Savings”" in resp.json()["detail"]
+        assert resp.json()["detail"] == self.REFUSAL
         assert client.get("/transactions", params={"status": ["expected"]}).json()["items"] == []
 
     def test_create_refuses_an_agent_too(self, seeded: None, client: TestClient) -> None:
@@ -323,7 +330,8 @@ class TestOneSidedTransferRefused:
         )
         assert resp.status_code == 422, resp.text
         assert resp.json()["detail"].startswith("Only Savings has a bank feed")
-        assert "“Transfer from Checking”" in resp.json()["detail"]
+        assert "Record it as pending" in resp.json()["detail"]
+        assert "the bank's row on Savings joins it" in resp.json()["detail"]
 
     @pytest.mark.parametrize("fed", [(), (CHECKING, SAVINGS)])
     def test_create_takes_both_sides_fed_or_neither(
@@ -820,6 +828,8 @@ class TestAConfirmedProposalOnACorrectedRow:
 
         entry = _entry(client)
         bank = _feed(payee=PROPOSAL_TEXT)
+        # Held for approval (decision 222: the only fit is certain).
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
         stats = client.post("/matching/run").json()
         assert stats["proposed"] == 1, stats
         with _session() as session:
@@ -1242,8 +1252,6 @@ def test_settling_a_hand_entry_keeps_the_ledger_invariants(
     before_balances = _balances(client)
     before_totals = sum(_category_totals().values(), Decimal(0))
 
-    if path == "proposal" and lag > 1:
-        path = "manual"  # the fuzzy text reaches no tier after a long lag
     _settle(client, path, entry, bank)
 
     _assert_zero_sum()

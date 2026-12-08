@@ -168,6 +168,10 @@ class Settings(BaseSettings):
     # the party that sends them.
     price_provider: str = "none"
     price_fallback_provider: str = "none"
+    # Crypto prices (#1211, decision 239): `none` (default: nothing is asked)
+    # or `coinbase` (public market data, no key). A symbol typed crypto is
+    # asked only of it, a security never.
+    price_crypto_provider: str = "none"
     price_stale_days: int = 7
     # Feed freshness (#480): a mapped account whose bank balance date is more
     # than this many days old is stale (feed.stale fires once per frozen date).

@@ -376,6 +376,107 @@ def _validate_amount_match(
     )
 
 
+PAYEE_MATCH_TEXT_MAX = 200
+
+
+def _validate_payee_match(mode: str, text: str | None) -> tuple[str, str | None]:
+    """The bank payee rule (decision 224): ``automatic`` with no text, or
+    ``equals`` / ``contains`` with the bank's text. The text is kept as
+    typed (trimmed) and compared normalized, so one that normalizes to
+    nothing (punctuation only) is refused: it could match no row. A text
+    sent with ``automatic`` is refused rather than dropped, as a tolerance
+    is."""
+    if mode not in core_matching.PAYEE_MATCH_MODES:
+        raise LedgerError("payee_match must be automatic | equals | contains")
+    text = _clean(text)
+    if mode == "automatic":
+        if text is not None:
+            raise LedgerError("payee_match_text applies only to payee_match=equals or contains")
+        return mode, None
+    if text is None or not core.normalize_payee(text):
+        raise LedgerError(
+            f"payee_match={mode} needs payee_match_text: letters or digits of the bank's text"
+        )
+    if len(text) > PAYEE_MATCH_TEXT_MAX:
+        raise LedgerError(f"payee_match_text is at most {PAYEE_MATCH_TEXT_MAX} characters")
+    return mode, text
+
+
+# The payee rule's preview (decision 224): how far back it reads an account's
+# bank rows, and how many distinct payee and description pairs it lists.
+PAYEE_PREVIEW_DAYS = 180
+PAYEE_PREVIEW_GROUPS = 25
+
+
+def payee_match_preview(
+    session: Session, *, account_ref: str, mode: str, text: str | None
+) -> dict[str, Any]:
+    """Recent bank descriptions on an account and the payee rule's verdict
+    on each (decision 224): the account's bank rows of the last
+    ``PAYEE_PREVIEW_DAYS`` days (pending or posted heads of import lineages,
+    ``matching.bank_line_head_clause``; a row with neither payee nor
+    description, such as a merged transfer, has nothing to show), grouped
+    by (payee, description), newest first, at most ``PAYEE_PREVIEW_GROUPS``
+    groups. ``matches`` is None when the rule gives no verdict: ``automatic``,
+    or no text that normalizes to anything. ``scanned`` counts the rows read
+    and ``matched`` those the rule takes, listed or not."""
+    from purser import matching  # function-local: matching imports this module
+
+    if mode not in core_matching.PAYEE_MATCH_MODES:
+        raise LedgerError("mode must be automatic | equals | contains")
+    account = ledger_service.resolve_account(session, account_ref)
+    judged = mode != "automatic" and bool(core.normalize_payee(text or ""))
+    since = clock.ledger_today() - timedelta(days=PAYEE_PREVIEW_DAYS)
+    rows = matching._import_rooted(
+        session,
+        list(
+            session.execute(
+                select(Transaction)
+                .options(
+                    selectinload(Transaction.postings).selectinload(Posting.account),
+                    selectinload(Transaction.payee),
+                )
+                .where(
+                    Transaction.status.in_(matching.MATCHABLE_STATUSES),
+                    Transaction.superseded_by.is_(None),
+                    matching.bank_line_head_clause(),
+                    Transaction.date >= since,
+                    Transaction.id.in_(
+                        select(Posting.transaction_id).where(Posting.account_id == account.id)
+                    ),
+                )
+                .order_by(Transaction.date.desc(), Transaction.id)
+            ).scalars()
+        ),
+    )
+    groups: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    scanned = matched = 0
+    for row in rows:
+        payee = row.payee.name if row.payee is not None else None
+        description = row.description or None
+        if payee is None and description is None:
+            continue
+        scanned += 1
+        verdict = matching.passes_payee_rule(mode, text or "", row) if judged else None
+        matched += verdict is True
+        group = groups.setdefault(
+            (payee, description),
+            {
+                "payee": payee,
+                "description": description,
+                "last_date": row.date,
+                "count": 0,
+                "matches": verdict,
+            },
+        )
+        group["count"] += 1
+    return {
+        "rows": list(groups.values())[:PAYEE_PREVIEW_GROUPS],
+        "scanned": scanned,
+        "matched": matched,
+    }
+
+
 def create_schedule(
     session: Session,
     *,
@@ -403,6 +504,8 @@ def create_schedule(
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
     match_days: int | None = None,
+    payee_match: str | None = None,
+    payee_match_text: str | None = None,
     once: bool = False,
     ends_on: date_type | None = None,
 ) -> Schedule | Suggestion:
@@ -460,6 +563,7 @@ def create_schedule(
     rule = _validate_amount_match(
         amount_match or default_match, within_amount, within_percent, match_days
     )
+    payee_rule = _validate_payee_match(payee_match or "automatic", payee_match_text)
     if category_path is not None:
         category = ledger_service.resolve_account(session, category_path)
         if not category.is_virtual:
@@ -513,6 +617,8 @@ def create_schedule(
             amount_match=amount_match,
             within_amount=within_amount,
             within_percent=within_percent,
+            payee_match=payee_rule[0] if payee_rule[1] is not None else None,
+            payee_match_text=payee_rule[1],
         )
         key = suggestions_service.counterparty_key_for(
             counterparty_account_id=counterparty.id if counterparty else None,
@@ -561,6 +667,8 @@ def create_schedule(
         within_amount=rule.amount,
         within_percent=rule.percent,
         match_days=rule.days,
+        payee_match=payee_rule[0],
+        payee_match_text=payee_rule[1],
         source=source,
         status=status,
     )
@@ -607,6 +715,8 @@ def _amount_match_audit(schedule: Schedule) -> dict[str, Any]:
             str(schedule.within_percent) if schedule.within_percent is not None else None
         ),
         "match_days": schedule.match_days,
+        "payee_match": schedule.payee_match,
+        "payee_match_text": schedule.payee_match_text,
     }
 
 
@@ -736,6 +846,8 @@ def update_schedule(
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
     match_days: int | None = None,
+    payee_match: str | None = None,
+    payee_match_text: str | None = None,
     once: bool = False,
     ends_on: date_type | None = None,
     ends_on_set: bool = False,
@@ -763,6 +875,12 @@ def update_schedule(
     to a new price emits ``recurring.price_changed`` (``fixed``). A change
     settles the schedule's waiting proposals it now makes certain at once
     (``auto_confirmed``), unless the household option is "Recommend".
+
+    The bank payee rule (decision 224) changes when ``payee_match`` or
+    ``payee_match_text`` is sent: ``automatic`` clears the text, ``equals``
+    and ``contains`` take the sent text, else keep the current one. A change
+    withdraws the schedule's open machine proposals whose bank row fails the
+    rule and decides those occurrences again.
 
     ``once`` replaces the rule with the one-time rule on the sent
     ``dtstart`` (required); ``ends_on`` (sent when
@@ -891,6 +1009,19 @@ def update_schedule(
         schedule.within_amount = rule.amount
         schedule.within_percent = rule.percent
         schedule.match_days = rule.days
+    if payee_match is not None or payee_match_text is not None:
+        mode = payee_match or schedule.payee_match
+        payee_rule = _validate_payee_match(
+            mode,
+            payee_match_text
+            if payee_match_text is not None or mode == "automatic"
+            else schedule.payee_match_text,
+        )
+        rule_changed = rule_changed or payee_rule != (
+            schedule.payee_match,
+            schedule.payee_match_text,
+        )
+        schedule.payee_match, schedule.payee_match_text = payee_rule
     name = _clean(name)
     if name is not None or payee_name is not None or memo is not None or shape_changed:
         # Fields not sent keep their value; "" clears the payee or the memo.
@@ -2326,7 +2457,7 @@ def materialize_all_job() -> None:
 
 LIABILITY_TYPES = ("credit_card", "loan")
 DETECTOR = "recurrence_v2"
-DETECTOR_VERSION = 3
+DETECTOR_VERSION = 4  # #1189: latest/basis amounts, month-end day, uncapped figures
 
 
 @dataclass
@@ -2363,28 +2494,66 @@ def _history_rows(session: Session, since: date_type) -> list[Transaction]:
     A securities trade's cash is not a bill (decision 103): neither the
     trade's own row nor any row of the chain a trade linked as its cash may
     make a recurrence. Corrected originals are left out for every row (#420),
-    and so is a void's zero head (decision 174)."""
+    and so is a void's zero head (decision 174).
+
+    Nor is income a same-day trade spends (#1189): on a brokerage account, a
+    one-sided money-in row (a dividend) is left out when a securities-trade
+    row on that account and day spends exactly its amount (a reinvestment).
+    The pair nets to zero cash, so a schedule for the income alone would
+    forecast money that never stays in the account."""
     reversed_ids = select(Transaction.reverses_id).where(Transaction.reverses_id.is_not(None))
     trade_cash = ledger_service.trade_cash_lineage_ids().subquery("trade_cash")
-    return list(
-        session.execute(
-            select(Transaction)
-            .options(
-                selectinload(Transaction.postings).selectinload(Posting.account),
-                selectinload(Transaction.payee),
-            )
+    securities_rows = (
+        select(Posting.transaction_id)
+        .join(Account, Account.id == Posting.account_id)
+        .where(Account.path == ledger_service.SECURITIES_PATH)
+    )
+    spent = {
+        (account_id, day, -Decimal(amount))
+        for account_id, day, amount in session.execute(
+            select(Posting.account_id, Transaction.date, Posting.amount)
+            .join(Transaction, Transaction.id == Posting.transaction_id)
+            .join(Account, Account.id == Posting.account_id)
             .where(
+                Account.type == "brokerage",
+                Posting.amount < 0,
+                Transaction.id.in_(securities_rows),
                 Transaction.status.in_(["pending", "posted"]),
                 Transaction.superseded_by.is_(None),
-                Transaction.schedule_id.is_(None),
                 Transaction.id.not_in(reversed_ids),
                 Transaction.date >= since,
-                ~exists().where(trade_cash.c.id == Transaction.id),
-                # A void's zero head teaches no estimate (decision 174).
                 ~voids.voided_clause(),
             )
-        ).scalars()
-    )
+        )
+    }
+
+    def spent_by_a_trade(tx: Transaction) -> bool:
+        real = [p for p in tx.postings if not p.account.is_virtual]
+        return (
+            len(real) == 1
+            and real[0].account.type == "brokerage"
+            and Decimal(real[0].amount) > 0
+            and (real[0].account_id, tx.date, Decimal(real[0].amount)) in spent
+        )
+
+    rows = session.execute(
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            Transaction.status.in_(["pending", "posted"]),
+            Transaction.superseded_by.is_(None),
+            Transaction.schedule_id.is_(None),
+            Transaction.id.not_in(reversed_ids),
+            Transaction.date >= since,
+            ~exists().where(trade_cash.c.id == Transaction.id),
+            # A void's zero head teaches no estimate (decision 174).
+            ~voids.voided_clause(),
+        )
+    ).scalars()
+    return [tx for tx in rows if not spent_by_a_trade(tx)]
 
 
 def _group_history(
@@ -2468,16 +2637,34 @@ def _group_history(
 def _draft_and_evidence(
     group: _Group, detected: core_recurrence.Detected
 ) -> tuple[Any, dict[str, Any]]:
+    """The draft and evidence of one detected pattern, every figure read from
+    the detector's per-day ``series`` (#1189). A fixed draft is the latest
+    charge (the median of 120.00 and 126.00 was never charged); an estimated
+    one is what its basis gives on the day the schedule is created: with no
+    matched history yet, ``legacy_estimate`` falls back to the draft amount,
+    so a ``rolling_avg_3`` draft is the average of the last three
+    occurrences. A ``counterparty_balance`` draft keeps the median: the
+    card's reported balance, not the draft, sizes that schedule."""
     from purser import suggestions as suggestions_service
 
-    if detected.amount_type == "estimated" and not detected.price_changed:
-        basis: str | None = (
-            core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE.value
+    series = detected.series
+    amount_type = "fixed" if detected.price_changed else detected.amount_type
+    if amount_type == "estimated":
+        basis = (
+            core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE
             if group.counterparty is not None and group.counterparty.type == "credit_card"
-            else core_forecasting.EstimateBasis.ROLLING_AVG_3.value
+            else core_forecasting.EstimateBasis.ROLLING_AVG_3
         )
+        amount = (
+            detected.typical_amount
+            if basis is core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE
+            else core_forecasting.estimate_amount(
+                basis, [o.amount for o in reversed(series)], detected.typical_amount
+            )
+        )
+        estimate_basis: str | None = basis.value
     else:
-        basis = None
+        amount, estimate_basis = detected.latest_amount, None
     category = group.categories.most_common(1)[0][0] if group.categories else None
     draft = suggestions_service.ScheduleDraft(
         name=group.display_name,
@@ -2485,22 +2672,27 @@ def _draft_and_evidence(
         counterparty_account=group.counterparty.path if group.counterparty else None,
         rrule=detected.rrule,
         dtstart=detected.dtstart,
-        amount_type="fixed" if detected.price_changed else detected.amount_type,
-        amount=detected.latest_amount if detected.price_changed else detected.typical_amount,
-        estimate_basis=basis,
+        amount_type=amount_type,
+        amount=amount,
+        estimate_basis=estimate_basis,
         payee=group.payee.name if group.payee else None,
         category=category if group.counterparty is None else None,
     )
-    ordered = sorted(group.occurrences, key=lambda o: o.date)
-    evidence = {
+    earlier = [o.amount for o in series[:-1]]
+    evidence: dict[str, Any] = {
+        # The latest occurrences listed (the response budget); the count,
+        # the first and the last describe the whole series.
         "occurrences": [
             {
                 "date": o.date.isoformat(),
                 "amount": str(o.amount),
                 "transaction_id": str(o.transaction_id) if o.transaction_id else None,
             }
-            for o in ordered[-suggestions_service.EVIDENCE_OCCURRENCES_CAP :]
+            for o in series[-suggestions_service.EVIDENCE_OCCURRENCES_CAP :]
         ],
+        "count": len(series),
+        "first": series[0].date.isoformat(),
+        "last": series[-1].date.isoformat(),
         "cadence": detected.cadence,
         "period_days": detected.period_days,
         "gaps": {
@@ -2515,6 +2707,8 @@ def _draft_and_evidence(
             "price_changed": detected.price_changed,
             "low": str(detected.amount_low),
             "high": str(detected.amount_high),
+            "earlier_low": str(min(earlier)) if earlier else None,
+            "earlier_high": str(max(earlier)) if earlier else None,
             "cv": str(detected.amount_cv),
         },
     }
@@ -2610,11 +2804,14 @@ def detect_for_new_liability(
 
 
 def detect_job() -> None:
-    """Nightly: after matching/auto-link (06:45) and materialize (07:00)."""
+    """Nightly: after matching/auto-link (06:45) and materialize (07:00).
+    The same pass withdraws rule cards whose evidence is gone (decision 234)."""
+    from purser import suggestions as suggestions_service
     from purser.db import get_sessionmaker
 
     with get_sessionmaker()() as session:
         detect_schedules(session, actor_token_id=None)
+        suggestions_service.withdraw_rule_cards_without_evidence(session, actor_token_id=None)
         session.commit()
 
 

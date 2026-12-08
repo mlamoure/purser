@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import type { components, operations } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { absMoney, formatMoney, negateMoney, percentOf, sumMoney } from "../../lib/money";
+import { postingAccountsQuery, readPostingAccounts, writePostingAccounts } from "../../lib/postingAccounts";
 
 export type SpendingSummary = components["schemas"]["SpendingSummaryOut"];
 export type SpendingGroup = components["schemas"]["SpendingGroupOut"];
@@ -21,6 +23,12 @@ export function useSpendingSummary(query: SummaryQuery, enabled = true) {
     },
     enabled,
   });
+}
+
+/** All figures on the Spending page share the account filters in the address. */
+export function useFilteredSpendingSummary(query: SummaryQuery) {
+  const [params] = useSearchParams();
+  return useSpendingSummary({ ...query, ...postingAccountsQuery(readPostingAccounts(params)) });
 }
 
 /** The difference `current - previous`, exactly (two server totals). */
@@ -51,6 +59,12 @@ export function shareOf(part: string, total: string): { label: string; width: nu
 }
 
 /** A Transactions link for the rows a figure counts (#828). */
-export function transactionsLink(filters: Record<string, string>): string {
-  return `/transactions?${new URLSearchParams(filters).toString()}`;
+export function useSpendingTransactionsLink() {
+  const [current] = useSearchParams();
+  const postingAccounts = readPostingAccounts(current);
+  return (filters: Record<string, string>) => {
+    const params = new URLSearchParams(filters);
+    writePostingAccounts(params, postingAccounts);
+    return `/transactions?${params.toString()}`;
+  };
 }

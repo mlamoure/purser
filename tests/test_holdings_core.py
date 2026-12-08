@@ -250,9 +250,9 @@ class TestValidators:
                 core.normalize_symbol(bad)
 
     def test_quantity_places_and_sign(self) -> None:
-        assert core.check_quantity(Decimal("1.123456")) == Decimal("1.123456")
-        with pytest.raises(ValueError, match="6 decimal places"):
-            core.check_quantity(Decimal("1.1234567"))
+        assert core.check_quantity(Decimal("1.1234567891")) == Decimal("1.1234567891")
+        with pytest.raises(ValueError, match="10 decimal places"):
+            core.check_quantity(Decimal("1.12345678912"))
         with pytest.raises(ValueError, match="negative"):
             core.check_quantity(Decimal("-1"))
         with pytest.raises(ValueError, match="out of range"):
@@ -402,10 +402,22 @@ class TestProjectionRows:
 # Properties
 # ---------------------------------------------------------------------------
 
-_qty = st.decimals(min_value=Decimal("0"), max_value=Decimal("1000"), places=6, allow_nan=False)
+# Shares and coins: eight places (a coin such as bitcoin) and the full ten
+# the columns hold (#1211).
+_qty = st.one_of(
+    *(
+        st.decimals(min_value=Decimal("0"), max_value=Decimal("1000"), places=p, allow_nan=False)
+        for p in (8, 10)
+    )
+)
 _pos_qty = _qty.filter(lambda q: q > 0)
-_price = st.decimals(
-    min_value=Decimal("0.000001"), max_value=Decimal("5000"), places=6, allow_nan=False
+_price = st.one_of(
+    *(
+        st.decimals(
+            min_value=Decimal("0.0000000001"), max_value=Decimal("5000"), places=p, allow_nan=False
+        )
+        for p in (8, 10)
+    )
 )
 _money = st.decimals(min_value=Decimal("0"), max_value=Decimal("100000"), places=4, allow_nan=False)
 
@@ -842,7 +854,7 @@ def test_occupied_span(case: str, events: list, upper: date, span: tuple | None)
 # --------------------------------------------------------------------------
 
 _any_quantity = st.none() | st.decimals(
-    min_value=Decimal("-1000000"), max_value=Decimal("99999999999999"), places=6, allow_nan=False
+    min_value=Decimal("-1000000"), max_value=Decimal("99999999999999"), places=10, allow_nan=False
 )
 _stored_value = st.decimals(
     min_value=Decimal("-9999999999999999.9999"),
@@ -851,10 +863,17 @@ _stored_value = st.decimals(
     allow_nan=False,
 )
 _close = st.decimals(
-    min_value=Decimal("0.000001"), max_value=Decimal("99999999999999.999999"), places=6
+    min_value=Decimal("0.0000000001"), max_value=Decimal("99999999999999.9999999999"), places=10
 )
-_feed_quantity = st.decimals(
-    min_value=Decimal("0.000001"), max_value=Decimal("99999999999999.999999"), places=6
+_feed_quantity = st.one_of(
+    *(
+        st.decimals(
+            min_value=Decimal("0.0000000001"),
+            max_value=Decimal("99999999999999.9999999999"),
+            places=p,
+        )
+        for p in (8, 10)
+    )
 )
 
 
@@ -883,7 +902,7 @@ def test_feed_value_of_a_zero_row_is_quantity_times_the_close(
         quantity, Decimal("0.0000"), core.PriceBook([point]), D0 + timedelta(days=days_after)
     )
     with localcontext() as ctx:
-        ctx.prec = 60  # exact: NUMERIC(20,6) x NUMERIC(20,6) needs up to 40 digits
+        ctx.prec = 60  # exact: NUMERIC(24,10) x NUMERIC(24,10) needs up to 48 digits
         expected = (quantity * close).quantize(core.MONEY_QUANT)  # half to even
     if expected < core.MAX_MONEY:
         assert used == point

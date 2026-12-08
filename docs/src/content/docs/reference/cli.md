@@ -5,7 +5,7 @@ description: "One image, multiple roles: purser serve, worker and migrate, plus 
 
 The `purser` command is the single entrypoint for every role. `purser
 --version` prints the version, the commit the build was made from and when
-(`purser 2026.12.3 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
+(`purser 2026.12.4 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
 `unknown` for a build that was not stamped, such as a plain `docker build` or
 a source checkout); `GET /healthz` reports the same of a running instance. All role
 commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`** (or

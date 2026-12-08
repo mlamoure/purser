@@ -506,6 +506,13 @@ class Schedule(Base):
     within_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     within_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     match_days: Mapped[int] = mapped_column(SmallInteger, server_default="3")
+    # The bank payee rule (#1186, decision 224): automatic (payee similarity),
+    # or the bank's text named by the person: equals | contains, with the
+    # text (encrypted like every narrative field). A bank row that fails a
+    # set rule is no candidate for the schedule's occurrences. CHECK-enforced:
+    # the text is NULL exactly when the mode is automatic.
+    payee_match: Mapped[str] = mapped_column(server_default="automatic")
+    payee_match_text: Mapped[str | None] = mapped_column("payee_match_text_enc", EncryptedText)
     source: Mapped[str]
     status: Mapped[str] = mapped_column(server_default="active")
     ended_at: Mapped[datetime | None]
@@ -641,6 +648,11 @@ class Transaction(Base):
     # late rule keeps the entry's age while ``created_at`` stays the copy's
     # real creation time (the search text cache scans new rows by it).
     entered_on: Mapped[date_type | None]
+    # "Remind me tomorrow" on a late expected row (migration 0106, #1188,
+    # decision 231): the ledger day Needs attention lists it again. Read by
+    # the Late bills and Unmatched entries types only; the row's date, the
+    # forecast and matching never see it.
+    remind_on: Mapped[date_type | None]
     # A split transaction's marker (#590, decision 118): its OWN account, the
     # real leg that keeps the bank's amount. Set on every split (QIF-imported
     # or user-made, migration 0057 backfilled the former) and on a split's
@@ -737,6 +749,32 @@ class Merge(Base):
     )
 
 
+class HistoricalEdit(Base):
+    """A retry receipt and the inverse operations for a reviewed edit."""
+
+    __tablename__ = "historical_edits"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    anchor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL")
+    )
+    preview_token: Mapped[str]
+    result: Mapped[dict[str, Any]] = mapped_column("result_enc", EncryptedJSON)
+
+
+class HistoricalEditFragment(Base):
+    """A voided fragment restores with its whole edit."""
+
+    __tablename__ = "historical_edit_fragments"
+
+    void_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("transaction_voids.id", ondelete="CASCADE"), primary_key=True
+    )
+    edit_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("historical_edits.id", ondelete="CASCADE", deferrable=True, initially="DEFERRED")
+    )
+
+
 class MergeEntry(Base):
     """One split entry a merge settles or keeps: the split's correction root
     (the identity a re-split keeps), the leg it books on the merge's account,
@@ -812,7 +850,7 @@ class HoldingsSnapshot(Base):
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
     as_of: Mapped[date]
     symbol: Mapped[str]
-    quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     market_value: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     lot_id: Mapped[uuid.UUID | None]  # v2 hedge; always NULL in v1
@@ -824,7 +862,7 @@ class HoldingsSnapshot(Base):
     # source at a time (accounts.holdings_source).
     source: Mapped[str] = mapped_column(server_default="feed")
     position_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("positions.id"))
-    price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    price: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     price_as_of: Mapped[date | None]
     # Manual rows: a trade's cash not yet on the account that day, included
     # in market_value (decision 104, migration 0043); NULL when none.
@@ -867,8 +905,8 @@ class PositionEvent(Base):
     position_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("positions.id"))
     occurred_on: Mapped[date]
     kind: Mapped[str]  # set_quantity | buy | sell | vest | transfer_out | split
-    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
-    price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
+    price: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     fees: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     reverses_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("position_events.id"))
@@ -890,8 +928,8 @@ class PositionEvent(Base):
     # A vest (#393, decision 107): the gross units that vested and those
     # withheld for tax; ``quantity`` is the net shares delivered, ``price`` the
     # fair market value per share. NULL on every other kind (CHECK).
-    gross_quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
-    withheld_quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    gross_quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
+    withheld_quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     # A split (#624, decision 127): every share becomes numerator/denominator
     # shares at the start of ``occurred_on``; quantity 0, nothing else.
     split_numerator: Mapped[int | None]
@@ -957,8 +995,8 @@ class Lot(Base):
     position_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("positions.id"))
     acquired_on: Mapped[date]
     effective_on: Mapped[date]
-    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
-    basis_per_share: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
+    basis_per_share: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     basis_source: Mapped[str | None]
     acquisition: Mapped[str]
@@ -993,7 +1031,7 @@ class LotDisposition(Base):
     position_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("positions.id"))
     lot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lots.id"))
     disposed_on: Mapped[date]
-    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     proceeds: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     realized_gain: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
@@ -1018,9 +1056,9 @@ class Award(Base):
     grant_ref_bidx: Mapped[str]
     granted_on: Mapped[date]
     plan: Mapped[str | None] = mapped_column("plan_enc", EncryptedText)
-    granted_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
-    cancelled_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), server_default=text("0"))
-    reported_vested_quantity: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    granted_quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
+    cancelled_quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), server_default=text("0"))
+    reported_vested_quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     reported_as_of: Mapped[date | None]
     origin: Mapped[str]
     actor_token_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_tokens.id"))
@@ -1042,14 +1080,14 @@ class AwardVest(Base):
     award_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("awards.id"))
     vest_date: Mapped[date]
     ordinal: Mapped[int] = mapped_column(server_default=text("1"))
-    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
     status: Mapped[str]
     vest_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("position_events.id"))
     lot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lots.id"))
-    vested_gross: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
-    vested_withheld: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
-    vested_net: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
-    vested_fmv: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    vested_gross: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
+    vested_withheld: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
+    vested_net: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
+    vested_fmv: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
@@ -1064,7 +1102,7 @@ class SecurityPrice(Base):
     symbol: Mapped[str] = mapped_column(primary_key=True)
     price_date: Mapped[date] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(primary_key=True)
-    close: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+    close: Mapped[Decimal] = mapped_column(Numeric(24, 10))
     fetched_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
@@ -1089,12 +1127,15 @@ class PriceAnswered(Base):
 class SecuritySetting(Base):
     """Per-symbol price settings (#686, decision 139): the symbol's ticker
     as each provider spells it (``aliases``, provider name -> ticker), and
-    ``price_by_hand``: the symbol is never sent to a provider."""
+    ``price_by_hand``: the symbol is never sent to a provider. ``kind``
+    (#1211, decision 239): ``security`` or ``crypto``; a crypto symbol is
+    priced only by the crypto provider, a security never by it."""
 
     __tablename__ = "security_settings"
 
     symbol: Mapped[str] = mapped_column(primary_key=True)
     price_by_hand: Mapped[bool] = mapped_column(server_default=text("false"))
+    kind: Mapped[str] = mapped_column(server_default=text("'security'"))
     aliases: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
@@ -1348,8 +1389,8 @@ class ShareMovement(Base):
     posted_on: Mapped[date]
     symbol: Mapped[str]
     security_ref: Mapped[str | None]
-    quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6))
-    price: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
+    price: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
     amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     fees: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     currency: Mapped[str | None]

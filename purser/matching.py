@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
@@ -35,6 +35,9 @@ from purser.models import (
     Suggestion,
     Transaction,
 )
+
+if TYPE_CHECKING:
+    from purser.link_rules import LinkOutcome
 
 MATCHABLE_STATUSES = ["pending", "posted"]
 # The farthest back the candidate list's lookback_days reaches (#386 review):
@@ -278,12 +281,17 @@ def _candidates_for(
     account_id: uuid.UUID,
     around: date_type,
     claimed: set[uuid.UUID] | None = None,
+    *,
+    days: int = core_matching.DATE_WINDOW_DAYS,
 ) -> list[Transaction]:
-    """The rows that may settle an expected on ``account_id`` near ``around``.
-    ``claimed`` is the pass's trade-cash lineage (read here when absent)."""
+    """The rows that may settle an expected on ``account_id`` at most
+    ``days`` from ``around``: the scored path's date window, or the
+    household's entry match window for a row no schedule made (decision
+    222). ``claimed`` is the pass's trade-cash lineage (read here when
+    absent)."""
     if claimed is None:
         claimed = ledger_service.trade_cash_lineage_set(session)
-    window = timedelta(days=core_matching.DATE_WINDOW_DAYS)
+    window = timedelta(days=days)
     already_matched = select(Match.posted_id).where(Match.state.in_(["proposed", "confirmed"]))
     # Bank reality is origin=import, plus origin=system for the rows the
     # system re-derives from it (unlink clones carry the bank line's content
@@ -377,14 +385,133 @@ def _rejected_rows(session: Session, expected: Transaction) -> set[uuid.UUID]:
     return rejected
 
 
+def _payee_rule(session: Session, expected: Transaction) -> tuple[str, str] | None:
+    """The bank payee rule of the occurrence's schedule as (mode, text)
+    (decision 224), None for ``automatic`` and for a row no schedule made."""
+    if expected.schedule_id is None:
+        return None
+    schedule = session.get(Schedule, expected.schedule_id)
+    if schedule is None or schedule.payee_match == "automatic" or not schedule.payee_match_text:
+        return None
+    return schedule.payee_match, schedule.payee_match_text
+
+
+def passes_payee_rule(mode: str, text: str, row: Transaction) -> bool:
+    """Whether a bank row passes a schedule's payee rule: its payee name or
+    its description (``core.matching.payee_rule_passes``)."""
+    return core_matching.payee_rule_passes(
+        mode, text, payee=row.payee.name if row.payee else None, description=row.description
+    )
+
+
+def _candidate_input(
+    session: Session,
+    candidate: Transaction,
+    account_id: uuid.UUID,
+    payee_rule: tuple[str, str] | None,
+) -> core_matching.MatchInput | None:
+    """A bank row as an occurrence scores it through ``account_id``, or None
+    when it is no candidate: no leg there, or it fails the schedule's payee
+    rule (decision 224), which is mandatory once set. A row that passes
+    agrees on who (``payee_agreed``). A matching account alone cannot
+    satisfy an explicit bank-text rule."""
+    ci = _match_input(candidate, account_id)
+    if ci is None or payee_rule is None:
+        return ci
+    if ci.counterparty_account_id is not None:
+        # A linked transfer can carry a generated label. Read the original
+        # bank text on this side for the same comparison the preview uses.
+        from purser import transfers
+
+        originals = session.scalars(
+            select(Transaction)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .where(
+                Transaction.superseded_by == candidate.id,
+                Transaction.status == "void",
+                Posting.account_id == account_id,
+                transfers.linked_original_clause(),
+            )
+        ).all()
+        bank_ids = bank_line_ids(session, originals)
+        if any(row.id in bank_ids and passes_payee_rule(*payee_rule, row) for row in originals):
+            return replace(ci, payee_agreed=True)
+        if candidate.id not in bank_line_ids(session, [candidate]):
+            return None
+    if not passes_payee_rule(*payee_rule, candidate):
+        return None
+    return replace(ci, payee_agreed=True)
+
+
+def _occurrence_score(session: Session, occurrence: Transaction, row: Transaction) -> float | None:
+    """The best viable score a schedule's occurrence gives ``row``, through
+    each of its real accounts; None when the row is no candidate for it (no
+    viable tier, or its schedule's payee rule refuses the row)."""
+    payee_rule = _payee_rule(session, occurrence)
+    best: float | None = None
+    for leg in _real_legs(occurrence):
+        ei = _match_input(occurrence, leg.account_id)
+        if ei is None:
+            continue
+        pi = _candidate_input(session, row, leg.account_id, payee_rule)
+        if pi is None:
+            continue
+        scored = core_matching.score(ei, pi)
+        if scored.tier is not core_matching.Tier.NONE and (best is None or scored.score > best):
+            best = scored.score
+    return best
+
+
+def _loses_a_side(entry: Transaction) -> bool:
+    """A two-leg row no schedule made with a bank feed on exactly one of its
+    accounts (``hand_entries.feed_on_one_side``): settled against that
+    account's one-sided bank row, the other account would never get its
+    side. The server refuses to make one (``refuse_one_sided_transfer``),
+    but a feed connected or removed since, and a file import's uncleared
+    transfer, still give this shape."""
+    real = _real_legs(entry)
+    return (
+        entry.split_account_id is None
+        and len(real) == 2
+        and hand_entries.feed_on_one_side(real[0].account, real[1].account)
+    )
+
+
+def _entry_fit(
+    entry: Transaction, row: Transaction, account_id: uuid.UUID, days: int
+) -> tuple[core_matching.MatchInput, core_matching.MatchInput] | None:
+    """``(entry, row)`` as seen through ``account_id`` when the bank row
+    fits the row no schedule made there (``core.matching.entry_fits``,
+    decision 222), else None. A transfer entry that would lose a side
+    (``_loses_a_side``) fits no one-sided bank row: only a transfer between
+    its two accounts."""
+    ei, pi = _match_input(entry, account_id), _match_input(row, account_id)
+    if ei is None or pi is None:
+        return None
+    if pi.counterparty_account_id is None and _loses_a_side(entry):
+        return None
+    return (ei, pi) if core_matching.entry_fits(ei, pi, days=days) else None
+
+
+def _entry_fits_row(entry: Transaction, row: Transaction, days: int) -> bool:
+    """Whether a row no schedule made fits ``row`` on one of its real
+    accounts (``_entry_fit``)."""
+    return any(
+        _entry_fit(entry, row, leg.account_id, days) is not None for leg in _real_legs(entry)
+    )
+
+
 def _outranked(session: Session, expected: Transaction, best: core_matching.Scored) -> bool:
-    """Whether another bill has the better claim to this bill's best row
-    (decision 214), so this bill takes nothing this pass. A competitor is an
-    open expected row that holds no live match and whose rejection memory
-    does not name the row; it outranks this bill when it scores the row
-    higher, or the same with an earlier (date, id). Among occurrences of one
-    schedule the earlier one has the row, whatever the scores: a payment
-    settles the oldest due occurrence first."""
+    """Whether another bill has the better claim to this occurrence's best
+    row (decision 214), so it takes nothing this pass. A competitor is an
+    open occurrence of a schedule that holds no live match and whose
+    rejection memory does not name the row; it outranks this one when it
+    scores the row higher, or the same with an earlier (date, id). Among
+    occurrences of one schedule the earlier one has the row, whatever the
+    scores: a payment settles the oldest due occurrence first. A row no
+    schedule made is not scored, so it never outranks: when it fits the row
+    the pair is ``ambiguous`` instead (``_best_for_expected``, decision
+    222)."""
     row = _load_tx(session, best.candidate_id)
     accounts = {p.account_id for p in _real_legs(row)}
     window = timedelta(days=core_matching.DATE_WINDOW_DAYS)
@@ -399,6 +526,7 @@ def _outranked(session: Session, expected: Transaction, best: core_matching.Scor
             Transaction.status == "expected",
             Transaction.superseded_by.is_(None),
             Transaction.id != expected.id,
+            Transaction.schedule_id.is_not(None),
             Transaction.id.not_in(live),
             Transaction.date >= row.date - window,
             Transaction.date <= row.date + window,
@@ -416,16 +544,9 @@ def _outranked(session: Session, expected: Transaction, best: core_matching.Scor
             expected.occurrence_date or expected.date
         ):
             continue
-        scores = []
-        for leg in _real_legs(other):
-            ei, pi = _match_input(other, leg.account_id), _match_input(row, leg.account_id)
-            if ei is not None and pi is not None:
-                scored = core_matching.score(ei, pi)
-                if scored.tier is not core_matching.Tier.NONE:
-                    scores.append(scored.score)
-        if not scores:
+        score = _occurrence_score(session, other, row)
+        if score is None:
             continue
-        score = max(scores)
         claims = (
             same_schedule
             or score > best.score
@@ -466,6 +587,7 @@ def _best_for_expected(
         for m in _live_matches_on_lineage(session, [proposed_row]).get(proposed_row.id, [])
     )
     rejected = _rejected_rows(session, expected)
+    payee_rule = _payee_rule(session, expected)
     scored_by_id: dict[uuid.UUID, core_matching.Scored] = {}
     for leg in _real_legs(expected):
         expected_input = _match_input(expected, leg.account_id)
@@ -482,7 +604,9 @@ def _best_for_expected(
         if proposed_row is not None and proposal_free:
             pool.append(proposed_row)
         for candidate in pool:
-            ci = _match_input(candidate, leg.account_id)
+            # A row that fails the schedule's payee rule is no candidate
+            # (decision 224): not for a tier, the rule path or a proposal.
+            ci = _candidate_input(session, candidate, leg.account_id, payee_rule)
             if candidate.id in rejected or ci is None:
                 continue
             score = core_matching.score(expected_input, ci)
@@ -500,21 +624,124 @@ def _best_for_expected(
         for item in scored_by_id.values()
     )
     # Competing recurrence slots count too, even when the first proposal has
-    # already reserved the bank row in this pass. Never let iteration order decide.
+    # already reserved the bank row in this pass. Never let iteration order
+    # decide. A row no schedule made competes by its own test (decision 222):
+    # the row fits it exactly, whatever it would have scored, unless a
+    # person rejected the row for it (its rejection memory, as ``_contested``
+    # reads it): the question was answered, and is not asked again of the
+    # occurrence.
     candidate = _load_tx(session, best.candidate_id)
-    for other in _expected_transactions(session):
+    entry_days = appsettings.entry_match_days()
+    for other in [] if ambiguous else _expected_transactions(session):
         if other.id == expected.id:
             continue
-        for leg in _real_legs(other):
-            ei, pi = _match_input(other, leg.account_id), _match_input(candidate, leg.account_id)
-            if ei is not None and pi is not None:
-                score = core_matching.score(ei, pi)
-                if (
-                    score.tier is not core_matching.Tier.NONE
-                    and score.score >= best.score - core_matching.AMBIGUITY_MARGIN
-                ):
-                    ambiguous = True
+        if other.schedule_id is None:
+            ambiguous = _entry_fits_row(
+                other, candidate, entry_days
+            ) and candidate.id not in _rejected_rows(session, other)
+        else:
+            claim = _occurrence_score(session, other, candidate)
+            ambiguous = claim is not None and claim >= best.score - core_matching.AMBIGUITY_MARGIN
+        if ambiguous:
+            break
     return replace(best, tier=core_matching.Tier.PROPOSED, ambiguous=True) if ambiguous else best
+
+
+def _contested(session: Session, entry: Transaction, row: Transaction, days: int) -> bool:
+    """Whether another open expected row could claim the one bank row that
+    fits ``entry`` (decision 222): an open expected row whose rejection
+    memory does not name the row, that is another row no schedule made which
+    the row fits by the same test, or a schedule's occurrence that scores it
+    at a viable tier.
+
+    A rival that already holds a proposal on another bank row still
+    contests: with two entries of one amount and two bank rows of it, each
+    entry is a review, and neither settles because the other's proposal took
+    one row out of the pool (which purchase is which row is the person's to
+    say). Once a person confirms one pair, its entry is no longer open, and
+    the other is the only claimant of the row that is left."""
+    accounts = {p.account_id for p in _real_legs(row)}
+    window = timedelta(days=max(days, core_matching.DATE_WINDOW_DAYS))
+    others = session.execute(
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            Transaction.status == "expected",
+            Transaction.superseded_by.is_(None),
+            Transaction.id != entry.id,
+            Transaction.date >= row.date - window,
+            Transaction.date <= row.date + window,
+            Transaction.id.in_(
+                select(Posting.transaction_id).where(Posting.account_id.in_(accounts))
+            ),
+        )
+        .order_by(Transaction.date, Transaction.id)
+    ).scalars()
+    for other in others:
+        claims = (
+            _entry_fits_row(other, row, days)
+            if other.schedule_id is None
+            else _occurrence_score(session, other, row) is not None
+        )
+        if claims and row.id not in _rejected_rows(session, other):
+            return True
+    return False
+
+
+def _best_for_entry(
+    session: Session,
+    expected: Transaction,
+    claimed: set[uuid.UUID],
+    *,
+    proposed_row: Transaction | None = None,
+) -> core_matching.Scored | None:
+    """The decision for an expected row no schedule made (a hand entry, an
+    uncleared imported row; decision 222), in the scored path's shape. Its
+    candidates are the pool's rows (``_candidates_for``, every exclusion
+    kept, less the rejection memory) on each of its real accounts inside the
+    household's entry match window whose leg there has the entry's currency
+    and exactly its signed amount (``_entry_fit``: a two-leg bank row only
+    for a transfer between the same accounts, and no one-sided row for a
+    transfer entry that would lose a side); the payee plays no part. **The
+    only fit both ways** is certain (the auto tier): one fitting row that no
+    other open expected row could claim (``_contested``). Anything else that
+    fits is a review (``ambiguous``) on the nearest-dated fit; no fit is
+    None.
+
+    ``proposed_row`` is the bank row the entry's open proposal holds, judged
+    beside the pool as in ``_best_for_expected``."""
+    days = appsettings.entry_match_days()
+    proposal_free = proposed_row is not None and not any(
+        m.expected_id != expected.id
+        for m in _live_matches_on_lineage(session, [proposed_row]).get(proposed_row.id, [])
+    )
+    rejected = _rejected_rows(session, expected)
+    entry_input: core_matching.MatchInput | None = None
+    fits: dict[uuid.UUID, core_matching.MatchInput] = {}
+    rows: dict[uuid.UUID, Transaction] = {}
+    for leg in _real_legs(expected):
+        if _match_input(expected, leg.account_id) is None:
+            continue
+        pool = _candidates_for(session, leg.account_id, expected.date, claimed, days=days)
+        if proposed_row is not None and proposal_free:
+            pool.append(proposed_row)
+        for candidate in pool:
+            if candidate.id in rejected or candidate.id in fits:
+                continue
+            fit = _entry_fit(expected, candidate, leg.account_id, days)
+            if fit is not None:
+                # A two-leg entry is seen through the first account a row
+                # fits it on: every fit is exact, whichever leg it matched.
+                entry_input = entry_input or fit[0]
+                fits[candidate.id] = fit[1]
+                rows[candidate.id] = candidate
+    if entry_input is None:
+        return None
+    contested = len(fits) == 1 and _contested(session, expected, next(iter(rows.values())), days)
+    return core_matching.entry_match(entry_input, list(fits.values()), contested=contested)
 
 
 def amount_match_rule(schedule: Schedule | None) -> core_matching.AmountMatch | None:
@@ -558,7 +785,8 @@ def _slot_rule(session: Session, expected: Transaction) -> core_matching.AmountM
 def _slot_option(session: Session, expected: Transaction) -> core_matching.AmountMatch:
     """The amount side of "certain" for this occurrence (decision 197): its
     schedule's amount match, or ``exact`` for an expected row no schedule
-    made (a hand entry, an uncleared imported row)."""
+    made (a hand entry, an uncleared imported row), whose only candidates
+    are rows of exactly its amount (decision 222)."""
     rule = (
         amount_match_rule(session.get(Schedule, expected.schedule_id))
         if expected.schedule_id is not None
@@ -570,11 +798,14 @@ def _slot_option(session: Session, expected: Transaction) -> core_matching.Amoun
 def _match_expected(
     session: Session, expected: Transaction, *, claimed: set[uuid.UUID] | None = None
 ) -> str | None:
-    """Score one open expected and act on its tier — the matcher's single
+    """Decide one open expected and act on its tier — the matcher's single
     decision, shared by the nightly pass and the re-match a transfer merge
-    triggers (decision 65). Returns the stats key it counts toward, or None
-    when there is nothing to count (no real leg, or its live match stands).
-    ``claimed`` is the pass's trade-cash lineage (read here when absent)."""
+    triggers (decision 65). A schedule's occurrence is scored
+    (``_best_for_expected``); a row no schedule made fits by exact amount
+    inside the entry match window (``_best_for_entry``, decision 222).
+    Returns the stats key it counts toward, or None when there is nothing to
+    count (no real leg, or its live match stands). ``claimed`` is the pass's
+    trade-cash lineage (read here when absent)."""
     if not _real_legs(expected):
         return None
     if claimed is None:
@@ -588,10 +819,11 @@ def _match_expected(
         ).scalars()
     )
     # Certain (decision 197) = not ambiguous, the amount passes the option
-    # (the schedule's amount match; ``exact`` for a hand entry), and who and
-    # when are certain by the auto tier or by the schedule's path. Under
-    # "Recommend" (decision 186) a certain pair is proposed instead, saying
-    # why; a pair that fails only the amount says the amount changed.
+    # (the schedule's amount match), and who and when are certain by the auto
+    # tier or by the schedule's path; for a row no schedule made, the only
+    # fit both ways (decision 222). Under "Recommend" (decision 186) a
+    # certain pair is proposed instead, saying why; a pair that fails only
+    # the amount says the amount changed.
     automatic = appsettings.matches_on_its_own()
     option = _slot_option(session, expected)
     slot_rule = _slot_rule(session, expected)
@@ -601,10 +833,17 @@ def _match_expected(
         if proposal is not None and proposal.review_reason != "returned"
         else None
     )
-    best = _best_for_expected(session, expected, claimed, proposed_row=proposed_row)
-    if best is None or (not live and _outranked(session, expected, best)):
+    scheduled = expected.schedule_id is not None
+    best = (
+        _best_for_expected(session, expected, claimed, proposed_row=proposed_row)
+        if scheduled
+        else _best_for_entry(session, expected, claimed, proposed_row=proposed_row)
+    )
+    if best is None or (scheduled and not live and _outranked(session, expected, best)):
         # No row, or its best row is another open bill's (decision 214):
         # it takes nothing this pass, not its next row, and writes nothing.
+        # A row no schedule made never stands back: another claimant makes
+        # its pair a review instead (decision 222).
         return "unmatched"
     by_score = best.tier is core_matching.Tier.AUTO
     by_rule = slot_rule is not None and core_matching.who_and_when(slot_rule, best)
@@ -1519,12 +1758,46 @@ def release_settlement(
 RULE_CONFIRMED_DAYS = 7
 
 
+def _withdraw_for_payee_rule(
+    session: Session, expected: Transaction, payee_rule: tuple[str, str]
+) -> bool:
+    """Withdraw the occurrence's open machine proposal when its bank row
+    fails the schedule's payee rule (decision 224): the row is no candidate
+    any more (``_candidate_input``). A
+    ``returned`` proposal is a person's and stays. Returns whether it
+    withdrew one."""
+    proposal = session.execute(
+        select(Match).where(
+            Match.expected_id == expected.id,
+            Match.state == "proposed",
+            Match.review_reason.is_distinct_from("returned"),
+        )
+    ).scalar_one_or_none()
+    if proposal is None:
+        return False
+    row = _load_tx(session, proposal.posted_id)
+    for leg in _real_legs(expected):
+        if _candidate_input(session, row, leg.account_id, payee_rule) is not None:
+            return False
+    return _rescind(session, proposal, reason="payee_rule")
+
+
 def apply_amount_match(session: Session, schedule: Schedule) -> int:
-    """Settle the schedule's waiting proposals its amount match now makes
-    certain — the matcher's own decision, run at once when a person sets the
-    tolerance rather than at the next pass; nothing under "Recommend"
-    (decision 186). Returns how many it confirmed."""
-    if not appsettings.matches_on_its_own():
+    """Re-decide the schedule's waiting proposals when a person changes its
+    matching options — the matcher's own decision, run at once rather than
+    at the next pass. A proposal whose bank row fails the schedule's payee
+    rule (decision 224) is withdrawn (``match.rescind``, reason
+    ``payee_rule``) and its occurrence decided again, under either household
+    option. The proposals the amount match or the payee rule now makes
+    certain settle; nothing settles under "Recommend" (decision 186).
+    Returns how many it confirmed."""
+    automatic = appsettings.matches_on_its_own()
+    payee_rule = (
+        (schedule.payee_match, schedule.payee_match_text)
+        if schedule.payee_match != "automatic" and schedule.payee_match_text
+        else None
+    )
+    if not automatic and payee_rule is None:
         return 0
     # As a matching pass does (#824 rounds 3 and 4): a proposal whose bank
     # line a confirmed match already settles goes first, so its expected is
@@ -1550,11 +1823,16 @@ def apply_amount_match(session: Session, schedule: Schedule) -> int:
     if not expecteds:
         return 0
     claimed = ledger_service.trade_cash_lineage_set(session)
-    return sum(
-        1
-        for expected in expecteds
-        if _match_expected(session, expected, claimed=claimed) == "rule_confirmed"
-    )
+    confirmed = 0
+    for expected in expecteds:
+        withdrawn = payee_rule is not None and _withdraw_for_payee_rule(
+            session, expected, payee_rule
+        )
+        if not (automatic or withdrawn):
+            continue
+        outcome = _match_expected(session, expected, claimed=claimed)
+        confirmed += outcome in ("rule_confirmed", "auto_matched")
+    return confirmed
 
 
 def match_label(expected: Transaction, other_account: Account | None = None) -> str:
@@ -2227,6 +2505,18 @@ def rescind_expected_proposals(
 # ---------------------------------------------------------------------------
 
 
+def listed_leg(session: Session, tx: Transaction) -> Posting | None:
+    """The leg an expected row is listed on (the unmatched report's account,
+    the late-bills count's): its schedule's account leg, else the real leg
+    with the lowest amount (the payer's side of a transfer)."""
+    schedule = session.get(Schedule, tx.schedule_id) if tx.schedule_id else None
+    legs = _real_legs(tx)
+    return next(
+        (p for p in legs if schedule and p.account_id == schedule.account_id),
+        min(legs, key=lambda p: Decimal(p.amount)) if legs else None,
+    )
+
+
 def list_unmatched(
     session: Session, *, direction: str, as_of: date_type | None = None
 ) -> list[dict[str, Any]]:
@@ -2251,16 +2541,10 @@ def list_unmatched(
         )
         out = []
         for tx in rows:
-            info = _match_input(tx)
-            from purser import occurrences
-            from purser.models import Schedule
+            from purser import expected as expected_service
 
             schedule = session.get(Schedule, tx.schedule_id) if tx.schedule_id else None
-            legs = [p for p in tx.postings if not p.account.is_virtual]
-            leg = next(
-                (p for p in legs if schedule and p.account_id == schedule.account_id),
-                min(legs, key=lambda p: Decimal(p.amount)) if legs else None,
-            )
+            leg = listed_leg(session, tx)
             certainty = occurrences.describe(session, tx) if schedule else {}
             out.append(
                 {
@@ -2273,14 +2557,27 @@ def list_unmatched(
                     "amount_estimated": certainty.get("amount_estimated"),
                     "date_estimated": certainty.get("date_estimated"),
                     "date": tx.date,
-                    "amount": info.amount if info else None,
+                    "amount": Decimal(leg.amount) if leg else None,
                     "payee": tx.payee.name if tx.payee else None,
                     "description": tx.description,
                     "aging_days": max(0, (today - tx.date).days),
                     # Late by the one rule (#824): a hand entry entered after
-                    # the fact waits the date window plus the feed's lag
-                    # (HAND_ENTRY_GRACE_DAYS) for its bank row first.
+                    # the fact waits the entry match window plus the feed's
+                    # lag (hand_entries.grace_days) for its bank row first.
                     "late": hand_entries.is_late(tx, today),
+                    # Which register view lists it (decision 225): a hand
+                    # entry dated today or earlier is in Unmatched, every
+                    # other expected row in Upcoming.
+                    "hand_entry": hand_entries.is_hand_entry(tx),
+                    # Where Needs attention lists it today, and which actions
+                    # fit it there (#1188, decision 231).
+                    "attention": expected_service.attention_of(
+                        tx, today, proposed=tx.id in proposed
+                    ),
+                    "flow": expected_service.flow_of(tx, leg),
+                    "connected": expected_service.connected(tx),
+                    "one_time": expected_service.one_time(schedule),
+                    "remind_on": tx.remind_on if expected_service.reminded(tx, today) else None,
                     "has_proposed_match": tx.id in proposed,
                     "proposed_posted_id": proposed[tx.id][0] if tx.id in proposed else None,
                     "proposal_id": proposed[tx.id][1] if tx.id in proposed else None,
@@ -2333,17 +2630,28 @@ def list_unmatched(
 
 
 def late_expected_count(
-    session: Session, *, account_id: uuid.UUID | None = None, as_of: date_type | None = None
+    session: Session,
+    *,
+    account_id: uuid.UUID | None = None,
+    as_of: date_type | None = None,
+    entries: bool = False,
 ) -> int:
-    """How many rows of ``list_unmatched(direction="expected")`` are late, in
-    one count query (#750): ``late`` (``hand_entries.late_clause``: past their
-    date, a hand entry entered after the fact only once past the matcher's
-    date window plus 2 days, #824) with
-    no proposed match, on ``account_id`` when given. The account is the one the
+    """How many rows of ``list_unmatched(direction="expected")`` Needs
+    attention lists as a late bill (``attention`` = ``late_bill``), or with
+    ``entries`` as an unmatched entry (``unmatched_entry``), in one count
+    query (#750, #1188): ``late`` (``hand_entries.late_clause``: past their
+    date, a hand entry entered after the fact only once past the entry match
+    window plus 2 days, #824 and decision 222) with
+    no proposed match and no reminder for a later ledger day, on
+    ``account_id`` when given. An entry entered after the fact
+    (``hand_entries.waits_clause``) is an unmatched entry, every other row a
+    late bill (``expected.attention_of``, decision 232). The account is the one the
     report names for the row: the schedule's account leg, else the real leg
     with the lowest amount. The needs-attention summary backs a number on
     every page, so it counts here instead of describing every expected row;
     tests pin the two to agree."""
+    from purser import expected as expected_service
+
     today = as_of or clock.ledger_today()
     proposed = (
         select(Match.id)
@@ -2355,6 +2663,8 @@ def late_expected_count(
         Transaction.superseded_by.is_(None),
         hand_entries.late_clause(today),
         ~proposed,
+        ~expected_service.reminded_clause(today),
+        hand_entries.waits_clause() if entries else ~hand_entries.waits_clause(),
     )
     if account_id is not None:
         real_legs = (
@@ -2774,10 +3084,163 @@ def transfer_pool(
     count too) and the candidate listing, so they pair from one pool.
     ``only`` narrows it to the rows named (``live_transfer_pair``);
     ``automatic`` is the automatic paths' pool (``bank_line_head_clause``),
-    which leaves out a row a person or an agent categorized."""
+    which leaves out a row a person or an agent categorized. Without it the
+    pool takes the hand rows too (``_hand_rows``, decision 242): what a card,
+    the candidate list and "Transfer to" offer; the auto-link plan links one
+    only on an active transfer rule."""
     holds = _transfer_holds(session, only=only, automatic=automatic)
     rows = _one_sided_import_rows(session, only=only, automatic=automatic)
-    return rows + [h.row for h in holds.values()], holds
+    hand = [] if automatic else _hand_rows(session, only=only)
+    return rows + hand + [h.row for h in holds.values()], holds
+
+
+def _hand_rows(session: Session, *, only: Collection[uuid.UUID] | None = None) -> list[Transaction]:
+    """The hand rows of the suggestion pool (#1229, decision 242): live
+    one-sided rows a person or an agent entered, pending or posted, or an
+    open hand entry (``expected``) no live match proposal names, with one
+    real leg on an open account, not a split, not voided, not trade cash
+    (which keeps the equity rows out too), and carrying no bank line
+    (``hand_rows``): a person's correction of a bank row is a bank line, in
+    ``_bank_line_rows`` already. Not matched either, as a bank line; and not
+    an open entry whose own bank row is here (``_represented_entries``)."""
+    proposed = (
+        select(Match.id)
+        .where(Match.expected_id == Transaction.id, Match.state.in_(LIVE_MATCH_STATES))
+        .correlate(Transaction)
+        .exists()
+    )
+    stmt = (
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            or_(Transaction.status.in_(MATCHABLE_STATUSES), Transaction.status == "expected"),
+            Transaction.superseded_by.is_(None),
+            Transaction.schedule_id.is_(None),
+            Transaction.origin.in_(hand_entries.HAND_ENTRY_ORIGINS),
+            bank_lineage.chain_head_clause(),
+            ~trade_cash_clause(),
+            ~voids.voided_clause(),
+            ~proposed,
+        )
+    )
+    if only is not None:
+        stmt = stmt.where(Transaction.id.in_(list(only)))
+    rows = [
+        tx
+        for tx in session.execute(stmt).scalars()
+        if (leg := _real_leg(tx)) is not None
+        and leg.account.closed_at is None
+        and not _is_split(tx)
+    ]
+    hand = hand_rows(session, rows)
+    rows = [tx for tx in rows if tx.id in hand]
+    matched = _live_matches_on_lineage(session, rows)
+    represented = _represented_entries(session, [tx for tx in rows if tx.status == "expected"])
+    return [tx for tx in rows if tx.id not in matched and tx.id not in represented]
+
+
+def _represented_entries(session: Session, entries: list[Transaction]) -> set[uuid.UUID]:
+    """The open hand entries whose own bank row is already here (decision
+    242): a live bank row the matcher would settle the entry with — on its
+    account, exactly its amount, inside the household's entry match window,
+    unmatched and not rejected for it (``_candidates_for``, ``_entry_fit``,
+    ``_rejected_rows``). That row is the entry's settlement and stands for
+    it in the transfer pool, so the entry is no second fit beside it.
+
+    Read in batches, since every pool read asks it: the candidate rows once
+    per account and run of entries whose windows touch, and the rejection
+    memory once for every entry with a fit, so the cost follows the accounts
+    and dates the entries span, not their number."""
+    if not entries:
+        return set()
+    days = appsettings.entry_match_days()
+    claimed = ledger_service.trade_cash_lineage_set(session)
+    by_account: dict[uuid.UUID, list[Transaction]] = {}
+    for entry in entries:
+        leg = _real_leg(entry)
+        if leg is not None:
+            by_account.setdefault(leg.account_id, []).append(entry)
+    fits: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for account_id, mine in by_account.items():
+        mine.sort(key=lambda e: e.date)
+        runs: list[list[Transaction]] = []
+        for entry in mine:
+            if runs and (entry.date - runs[-1][-1].date).days <= 2 * days:
+                runs[-1].append(entry)
+            else:
+                runs.append([entry])
+        for run in runs:
+            low, high = run[0].date, run[-1].date
+            middle = low + timedelta(days=(high - low).days // 2)
+            # Each entry is tested only against the rows of its exact amount.
+            by_amount: dict[Decimal, list[Transaction]] = {}
+            for row in _candidates_for(
+                session, account_id, middle, claimed, days=(high - middle).days + days
+            ):
+                for p in row.postings:
+                    if p.account_id == account_id:
+                        by_amount.setdefault(Decimal(p.amount), []).append(row)
+            for entry in run:
+                leg = _real_leg(entry)
+                assert leg is not None  # grouped by it above
+                found = {
+                    row.id
+                    for row in by_amount.get(Decimal(leg.amount), [])
+                    if _entry_fit(entry, row, account_id, days) is not None
+                }
+                if found:
+                    fits[entry.id] = found
+    if not fits:
+        return set()
+    rejected = _rejected_rows_of(session, [e for e in entries if e.id in fits])
+    return {entry_id for entry_id, rows in fits.items() if rows - rejected.get(entry_id, set())}
+
+
+def _rejected_rows_of(
+    session: Session, entries: list[Transaction]
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """``_rejected_rows`` for many rows no schedule made, in two queries: the
+    rejected match cards named by each row's id, and the rows that
+    superseded the bank rows they name."""
+    prefix_of = {suggestions_service._match_slot_prefix(e): e.id for e in entries}
+    out: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for fingerprint in session.execute(
+        select(Suggestion.fingerprint).where(
+            Suggestion.kind == suggestions_service.KIND_MATCH,
+            Suggestion.status == suggestions_service.STATUS_REJECTED,
+            or_(*(Suggestion.fingerprint.startswith(p, autoescape=True) for p in prefix_of)),
+        )
+    ).scalars():
+        prefix = fingerprint[: fingerprint.rindex(":") + 1]
+        if prefix in prefix_of:
+            out.setdefault(prefix_of[prefix], set()).add(uuid.UUID(fingerprint[len(prefix) :]))
+    rows = {row_id for ids in out.values() for row_id in ids}
+    if rows:
+        successor_of = {
+            row_id: successor
+            for row_id, successor in session.execute(
+                select(Transaction.id, Transaction.superseded_by).where(
+                    Transaction.id.in_(rows), Transaction.superseded_by.is_not(None)
+                )
+            ).all()
+            if successor is not None
+        }
+        for ids in out.values():
+            ids |= {successor_of[r] for r in list(ids) if r in successor_of}
+    return out
+
+
+def hand_rows(session: Session, rows: Collection[Transaction]) -> set[uuid.UUID]:
+    """The ids of the ``rows`` a person or an agent entered by hand
+    (``hand_entries.entered_by_hand``: origin human or agent, no schedule)
+    that carry no bank line (``bank_line_ids``): THE test of a hand row in
+    the transfer pool (decision 242). A person's correction of a bank row is
+    origin human too, but it carries the bank line, so it is not one."""
+    mine = [tx for tx in rows if hand_entries.entered_by_hand(tx)]
+    return {tx.id for tx in mine} - bank_line_ids(session, mine)
 
 
 @dataclass(frozen=True)
@@ -2873,13 +3336,16 @@ def detect_transfer_pairs_for(
 
     ``suppressed`` holds the pairs that may never form (unlinked or
     rejected, ``transfers._suppressed_pairs``), by bank line: a correction
-    or a posting since does not make them a new pair.
+    or a posting since does not make them a new pair. Two open hand entries
+    (``expected``) never pair either (decision 242): linked, two placeholders
+    would count before either bank has reported the money.
 
     Both rules act inside the greedy pairing, through the pair window, so
     the rows of a pair they rule out stay free to pair with their real
     counterparts; filtered out afterwards, such a pair would consume both
     rows (#386 review)."""
     holds = holds or {}
+    entries = {tx.id for tx in rows if tx.status == "expected"}
     inputs: list[core_matching.MatchInput] = []
     account_of: dict[uuid.UUID, uuid.UUID] = {}
     currency_of: dict[uuid.UUID, str] = {}
@@ -2906,6 +3372,8 @@ def detect_transfer_pairs_for(
         def pair_window(out: core_matching.MatchInput, inc: core_matching.MatchInput) -> int | None:
             if currency_of[out.id] != currency_of[inc.id] or (out.id, inc.id) in suppressed:
                 return None
+            if out.id in entries and inc.id in entries:
+                return None  # two open hand entries: neither bank has spoken (decision 242)
             return inner if isinstance(inner, int) else inner(out, inc)
 
         return pair_window
@@ -2966,10 +3434,23 @@ def list_transfer_candidates(
                 "date_gap_days": pair.date_gap_days,
                 "outgoing_description": outgoing.description,
                 "incoming_description": incoming.description,
+                "outgoing_account_name": _side_account(outgoing, incoming),
+                "incoming_account_name": _side_account(incoming, outgoing),
+                "outgoing_date": outgoing.date,
+                "incoming_date": incoming.date,
                 "suggestion_id": cards.get(fingerprint) if fingerprint is not None else None,
             }
         )
     return out
+
+
+def _side_account(side: Transaction, other: Transaction) -> str | None:
+    """The name of the account ``side`` stands for in a pair with ``other``:
+    a one-sided row's own account; a transfer's (a waiting side's join)
+    account other than the row's."""
+    own = {p.account_id for p in _real_legs(other)}
+    leg = next((p for p in _real_legs(side) if p.account_id not in own), None)
+    return leg.account.name if leg is not None else None
 
 
 def live_transfer_pair(
@@ -3065,7 +3546,7 @@ def _confirm_transfer_pair(
 
     The pair's inbox card follows the merge (#386): accepted only when
     ``accepts_card`` — a person's (or agent's) explicit confirm of this pair,
-    ``confirm_transfer_and_propose`` — and otherwise withdrawn, whoever
+    ``confirm_transfer_linked`` — and otherwise withdrawn, whoever
     merged it: the auto-linker, a conversion on the machine path even under
     a token, or an '[account]' edit that chose the counterpart itself. Any
     other open card naming either original is withdrawn too — except
@@ -3093,8 +3574,10 @@ def _confirm_transfer_pair(
         for row_id in sorted({outgoing.id, incoming.id}):
             ledger_service.lock_transaction(session, row_id, skip_locked=True)
     ledger_service.lock_rows(session, (outgoing, incoming))
-    for tx in (outgoing, incoming):
-        if tx.status not in MATCHABLE_STATUSES or tx.superseded_by is not None:
+    for tx, other in ((outgoing, incoming), (incoming, outgoing)):
+        # An open hand entry is a side too, beside a row that is not one (decision 242).
+        entry = hand_entries.is_hand_entry(tx) and other.status != "expected"
+        if (tx.status not in MATCHABLE_STATUSES and not entry) or tx.superseded_by is not None:
             # Replays land here: a confirmed merge already voided the originals.
             raise ledger_service.RowChanged(f"transaction {tx.id} is {tx.status}, not matchable")
         if _is_split(tx):
@@ -3185,6 +3668,10 @@ def _confirm_transfer_pair(
     ]
     held.sort(key=lambda m: (m.created_at, m.id))
     for original in (outgoing, incoming):
+        if original.status == "expected":
+            rescind_expected_proposals(
+                session, original.id, actor_token_id=token.id if token else None
+            )
         original.status = "void"
         original.superseded_by = merged.id
     session.flush()
@@ -3357,9 +3844,8 @@ def confirm_transfer(
     remainder_category_ref: str | None = None,
 ) -> Transaction:
     """Explicit human/agent confirm of a transfer merge (write scope); see
-    :func:`confirm_transfer_and_propose`, which also returns the suggestion
-    the confirm proposed."""
-    merged, _ = confirm_transfer_and_propose(
+    :func:`confirm_transfer_linked`, which also answers about its rule."""
+    merged, _ = confirm_transfer_linked(
         session,
         outgoing_id=outgoing_id,
         incoming_id=incoming_id,
@@ -3369,7 +3855,7 @@ def confirm_transfer(
     return merged
 
 
-def confirm_transfer_and_propose(
+def confirm_transfer_linked(
     session: Session,
     *,
     outgoing_id: uuid.UUID,
@@ -3377,9 +3863,15 @@ def confirm_transfer_and_propose(
     token: ApiToken,
     remainder_category_ref: str | None = None,
     via_suggestion: uuid.UUID | None = None,
-) -> tuple[Transaction, Suggestion | None]:
-    """Explicit human/agent confirm of a transfer merge (write scope), plus
-    the transfer_link suggestion it proposed (decision 67), if any.
+    create_rule: bool = False,
+    link_earlier: bool = False,
+    confirm_links: int | None = None,
+) -> "tuple[Transaction, LinkOutcome]":
+    """Explicit human/agent confirm of a transfer merge (write scope), and
+    the transfer_link rule it offers (decision 241, ``link_rules.apply``):
+    created when ``create_rule`` (going forward from the pair's date, or with
+    ``link_earlier`` and ``confirm_links`` over all history), otherwise
+    whether the pattern repeats.
 
     ``via_suggestion`` is the transfer_pair card being accepted (#386): the
     merge leaves that card to ``suggestions.decide``, which records the merge
@@ -3388,14 +3880,13 @@ def confirm_transfer_and_propose(
     With ``remainder_category_ref`` the pair is a split loan payment (DESIGN
     §3.3, decision 62): the unequal bank legs stay exact and the difference
     books to that interest/fee category. A blank ref means "none" — clients
-    (and agents) send ``""`` for an omitted optional string.
+    (and agents) send ``""`` for an omitted optional string. No rule links
+    that shape."""
+    from purser import link_rules
 
-    An ordinary confirm proposes a payee-scoped ``transfer_link`` rule in the
-    suggestions inbox and nothing more — no hidden memory, nothing that links
-    by itself (#271). A split proposes nothing: every automatic path needs
-    exactly opposite amounts, so a rule could never link its shape."""
     if not security.can_write(token.scopes):
         raise LedgerError("confirming a transfer requires write scope")
+    link_rules.check_flags(create_rule=create_rule, link_earlier=link_earlier)
     # A row the categorize pass (or an edit) corrected since the caller read
     # it lives on in its replacement, a pending the bank posted in its posted
     # successor: the same bank line, so the confirm acts on that (#386
@@ -3405,33 +3896,41 @@ def confirm_transfer_and_propose(
     outgoing = _load_tx(session, heads[outgoing_id])
     incoming = _load_tx(session, heads[incoming_id])
     remainder_category = (remainder_category_ref or "").strip() or None
+    # Drafted before the link: the rows are voided into it after.
+    draft = (
+        link_rules.draft(session, [outgoing.id, incoming.id])
+        if remainder_category is None
+        else None
+    )
+    merged: Transaction | None = None
     if remainder_category is None:
         # One of the two is a transfer waiting for its other side: the bank
         # row joins it (decision 196), whatever the dates.
         from purser import transfers  # function-local: transfers imports this module
 
-        joined = transfers.join_waiting_side(
+        merged = transfers.join_waiting_side(
             session, a=outgoing, b=incoming, token=token, via_suggestion=via_suggestion
         )
-        if joined is not None:
-            return joined, None
-    merged = _confirm_transfer_pair(
-        session,
-        outgoing=outgoing,
-        incoming=incoming,
-        token=token,
-        remainder_category_ref=remainder_category,
-        via_suggestion=via_suggestion,
-        accepts_card=True,
-    )
-    suggestion: Suggestion | None = None
-    if remainder_category is None:
-        from purser import suggestions as suggestions_service
-
-        suggestion = suggestions_service.propose_transfer_link(
-            session, outgoing=outgoing, incoming=incoming, merged=merged, token=token
+    if merged is None:
+        merged = _confirm_transfer_pair(
+            session,
+            outgoing=outgoing,
+            incoming=incoming,
+            token=token,
+            remainder_category_ref=remainder_category,
+            via_suggestion=via_suggestion,
+            accepts_card=True,
         )
-    return merged, suggestion
+    outcome = link_rules.apply(
+        session,
+        draft,
+        linked={"transaction_id": str(merged.id)},
+        token=token,
+        create_rule=create_rule,
+        link_earlier=link_earlier,
+        confirm_links=confirm_links,
+    )
+    return merged, outcome
 
 
 def _split_fields(tx: Transaction) -> dict[str, str]:
@@ -3446,16 +3945,18 @@ def _split_fields(tx: Transaction) -> dict[str, str]:
 
 
 def transfer_confirmation(
-    merged: Transaction, suggestion: Suggestion | None = None
-) -> dict[str, str]:
+    session: Session, merged: Transaction, outcome: "LinkOutcome | None" = None
+) -> dict[str, Any]:
     """What a confirm returns, on REST and MCP alike: the merged id, plus —
     for a split loan payment only — the remainder and the category it booked
     to, so the caller sees exactly what was recorded without a second read;
-    plus ``suggestion_id`` when the confirm proposed (or refreshed) a
-    transfer_link suggestion in the inbox (decision 67)."""
-    out = {"merged_transaction_id": str(merged.id), **_split_fields(merged)}
-    if suggestion is not None:
-        out["suggestion_id"] = str(suggestion.id)
+    plus what the link answers about its rule (decision 241): ``rule_id``
+    and ``linked_by_rule`` when one was made, ``repeats`` and the drafted
+    ``rule`` when the pattern repeats, ``covered_by`` when a rule already
+    covers the pair."""
+    out: dict[str, Any] = {"merged_transaction_id": str(merged.id), **_split_fields(merged)}
+    if outcome is not None:
+        out.update(outcome.fields(session))
     return out
 
 

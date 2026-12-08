@@ -5,16 +5,15 @@
  * shown, edit then accept, snooze, reject (this one / never for this pair).
  *
  * The card is kind-aware. A `schedule` suggestion accepts into an active
- * schedule. A `transfer_link` suggestion — proposed by a manual transfer
- * confirm — accepts into a DRAFT rule; activating it is a second, explicit
- * step that confirms how many past pairs it will link (decision 46), the
- * same confirm the Rules page asks for. A `match` suggestion mirrors an
+ * schedule. A `match` suggestion mirrors an
  * open match proposal (decision 86): the scheduled row against the bank row
  * and the difference in words; Confirm and Not this one each leave an Undo
  * (#705), and there is nothing to edit. A `transfer_pair` suggestion is a transfer
  * candidate (#386, decision 102): two bank rows of exactly opposite amounts
- * that nothing links on its own; accept links them as one transfer, reject
- * remembers they are not one, and there is nothing to edit. A `split`
+ * that nothing links on its own; Link as transfer opens the link's options
+ * ("Link these automatically from now on", decision 241) and links them as
+ * one transfer, reject remembers they are not one, and there is nothing to
+ * edit. A `split`
  * suggestion (#590, decision 118) offers a new bank row its payee's last
  * split: accept applies the lines as shown, Edit opens the split editor
  * prefilled and accepts the edited lines; never applied on its own. A `trade_rule`
@@ -26,8 +25,8 @@
  * what to do, and Acknowledge closes the episode. A
  * `split_backing` suggestion (#627, decision 180; #1042) offers a bank row
  * (or one day's rows from one sync) to settle a split entry still waiting
- * for it: accept matches it to the entry without rewriting the split, Not
- * this one is remembered, and there is nothing to edit.
+ * for it: Match to the split entry opens the same link options and settles
+ * the entry, Not this one is remembered, and there is nothing to edit.
  *
  * Every card reads accounts and categories by name (#552): the server's
  * headline names them, and the card's own lines turn the draft's paths into
@@ -37,7 +36,7 @@ import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, errorDetail } from "../lib/api";
-import { absMoney, formatMoney, moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
+import { absMoney, compareMoney, formatMoney, moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import type { components } from "../api/schema";
 import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
@@ -46,6 +45,7 @@ import { Explainer, Hint } from "./Tooltip";
 import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
 import CategorySelect from "./CategorySelect";
+import { LinkRuleOptions } from "./LinkRule";
 import { useAccountNames, usePathNames } from "../lib/names";
 
 export type SuggestionOut = components["schemas"]["SuggestionOut"];
@@ -71,12 +71,12 @@ type Occurrence = {
   date: string;
   amount: string;
   transaction_id: string | null;
-  /** transfer_link evidence: the confirmed pair's incoming side. */
-  incoming_date?: string;
   description?: string;
 };
 
-function EvidenceTable({ id }: { id: string }) {
+/** `total` is how many occurrences the card counts: a detected schedule
+ * lists only its latest ones (#1189), and says so. */
+function EvidenceTable({ id, total }: { id: string; total?: number }) {
   const detail = useQuery({
     queryKey: ["suggestion", id],
     queryFn: async () => {
@@ -99,14 +99,16 @@ function EvidenceTable({ id }: { id: string }) {
   if (detail.isLoading) return <p className="text-xs text-muted-foreground">Loading evidence…</p>;
   if (!evidence?.occurrences?.length)
     return <p className="text-xs text-muted-foreground">No occurrence history attached.</p>;
-  const pairs = evidence.occurrences.some((o) => o.incoming_date);
+  const listed = evidence.occurrences.length;
   return (
     <div className="mt-2">
+      {total != null && total > listed && (
+        <p className="text-xs text-muted-foreground">{`The latest ${listed} of ${total} occurrences`}</p>
+      )}
       <Table className="text-xs">
         <thead>
           <tr>
-            <Th>{pairs ? "Left" : "Date"}</Th>
-            {pairs && <Th>Arrived</Th>}
+            <Th>Date</Th>
             <Th className="text-right">Amount</Th>
           </tr>
         </thead>
@@ -122,7 +124,6 @@ function EvidenceTable({ id }: { id: string }) {
                   formatDate(o.date)
                 )}
               </Td>
-              {pairs && <Td>{o.incoming_date ? formatDate(o.incoming_date) : ""}</Td>}
               <Td className="text-right">{formatMoney(o.amount)}</Td>
             </tr>
           ))}
@@ -152,8 +153,26 @@ type Summary = {
   note?: string | null;
   latest_amount?: string | null;
   price_changed?: boolean;
+  /** A detected schedule's charges before the latest one (#1189). */
+  earlier_amount_range?: { low: string; high: string } | null;
   warning?: string;
+  /** A trade_rule card's count as of its last mark (decision 234). */
+  projected_matches?: number;
 };
+
+/** "Would link 4 transfers now": what the rule a card drafts would do if it
+ * were active today, counted when the card was filed or last refreshed. A
+ * card filed because the payee repeats may have nothing to act on yet. */
+function RuleCountLine({ count, verb, noun }: { count?: number; verb: string; noun: string }) {
+  if (count == null) return null;
+  return (
+    <p className="mt-1 text-xs">
+      {count === 0
+        ? `Nothing to ${verb} now; the rule would ${verb} the next one`
+        : `Would ${verb} ${plural(count, noun)} now`}
+    </p>
+  );
+}
 
 function CardHeader({ suggestion }: { suggestion: SuggestionOut }) {
   return (
@@ -220,7 +239,7 @@ function EvidenceLine({ suggestion, noun }: { suggestion: SuggestionOut; noun: s
           {summary.note}
         </p>
       )}
-      {showEvidence && <EvidenceTable id={suggestion.id} />}
+      {showEvidence && <EvidenceTable id={suggestion.id} total={summary.count} />}
     </>
   );
 }
@@ -294,8 +313,6 @@ export function SuggestionCard({
   outcome?: MatchOutcome;
   onDecided?: (outcome?: MatchOutcome) => void;
 }) {
-  if (suggestion.kind === "transfer_link")
-    return <TransferLinkCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "match")
     return <MatchCard suggestion={suggestion} outcome={outcome} onDecided={onDecided} />;
   if (suggestion.kind === "transfer_pair")
@@ -347,6 +364,7 @@ function SplitBackingCard({
     onDecided?.();
   });
   const several = draft.rows.length > 1;
+  const [linking, setLinking] = useState(false);
   return (
     <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
       <CardHeader suggestion={suggestion} />
@@ -384,16 +402,28 @@ function SplitBackingCard({
       >
         Inspect the split and {several ? "the rows" : "the row"}
       </Link>
+      {linking && (
+        <div className="mt-3">
+          <LinkRuleOptions
+            ids={[draft.split_transaction_id, ...draft.rows.map((r) => r.id)]}
+            label="Match to the split entry"
+            busy={decide.isPending}
+            onLink={async (flags) => {
+              const out = await decide.mutateAsync({ decision: "accept", reject_scope: "exact", ...flags });
+              return out.split_backing?.rule_id;
+            }}
+            onCancel={() => setLinking(false)}
+          />
+        </div>
+      )}
       <div className="mt-3 flex flex-wrap gap-2">
-        <Hint text="The row settles the split entry and becomes its record on that account, without changing the split">
-          <Button
-            size="sm"
-            disabled={decide.isPending}
-            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-          >
-            Match to the split entry
-          </Button>
-        </Hint>
+        {!linking && (
+          <Hint text="The row settles the split entry and becomes its record on that account, without changing the split">
+            <Button size="sm" disabled={decide.isPending} onClick={() => setLinking(true)}>
+              Match to the split entry…
+            </Button>
+          </Hint>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -595,9 +625,9 @@ type TransferPairDraft = {
 
 /** A transfer_pair suggestion (#386): money leaving one of your accounts
  * and the same amount arriving in another within a few days, with nothing
- * in the bank text, a rule or a schedule to link them on its own. Accept
- * links them as one transfer — the register's Link ⇄, which may also propose
- * a rule for the pair; "Not a transfer" is remembered, so no rule or keyword
+ * in the bank text, a rule or a schedule to link them on its own. Link as
+ * transfer opens the link's options (its rule, decision 241) and links them
+ * as one transfer; "Not a transfer" is remembered, so no rule or keyword
  * ever links these two rows automatically; snooze only hides the card. */
 function TransferPairCard({
   suggestion,
@@ -610,8 +640,10 @@ function TransferPairCard({
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as TransferPairDraft;
   const [rejecting, setRejecting] = useState(false);
+  const [linking, setLinking] = useState(false);
   const { decide, error } = useDecide(suggestion.id, () => {
     qc.invalidateQueries({ queryKey: ["suggestions"] });
+    qc.invalidateQueries({ queryKey: ["rules"] });
     qc.invalidateQueries({ queryKey: ["transfer-candidates"] });
     qc.invalidateQueries({ queryKey: ["register"] });
     onDecided?.();
@@ -668,15 +700,25 @@ function TransferPairCard({
         Linking combines these rows as one transfer. You can unlink it in the account register.
       </p>
 
+      {linking && (
+        <div className="mt-3">
+          <LinkRuleOptions
+            ids={[draft.outgoing_id, draft.incoming_id]}
+            label="Link as transfer"
+            busy={decide.isPending}
+            onLink={async (flags) => {
+              const out = await decide.mutateAsync({ decision: "accept", reject_scope: "exact", ...flags });
+              return out.transfer?.rule_id;
+            }}
+            onCancel={() => setLinking(false)}
+          />
+        </div>
+      )}
       <div className="mt-3 flex flex-wrap gap-2">
-        {!rejecting && (
+        {!rejecting && !linking && (
           <>
-            <Button
-              size="sm"
-              disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-            >
-              Link as transfer
+            <Button size="sm" disabled={decide.isPending} onClick={() => setLinking(true)}>
+              Link as transfer…
             </Button>
             <Button
               size="sm"
@@ -1194,6 +1236,17 @@ function MatchCard({
   );
 }
 
+/** ", was 120.00" (or ", earlier 118.00 to 120.00") after a fixed draft,
+ * which is the latest charge (#1189), when the charges before it differed. */
+function earlierCharges(draft: Record<string, string | null>, summary: Summary): string {
+  const earlier = summary.earlier_amount_range;
+  if (draft.amount_type === "estimated" || !earlier || !draft.amount) return "";
+  const latest = draft.amount;
+  if (earlier.low === earlier.high)
+    return compareMoney(earlier.low, latest) === 0 ? "" : `, was ${formatMoney(earlier.low)}`;
+  return `, earlier ${formatMoney(earlier.low)} to ${formatMoney(earlier.high)}`;
+}
+
 function ScheduleCard({
   suggestion,
   onDecided,
@@ -1268,6 +1321,7 @@ function ScheduleCard({
         ) : (
           formatMoney(edits.amount)
         )}
+        {edits.amount === draft.amount ? earlierCharges(draft, suggestion.evidence_summary as Summary) : ""}
         . Pause or edit it from Bills &amp; income.
       </p>
 
@@ -1355,226 +1409,6 @@ function ScheduleCard({
             pending={decide.isPending}
             neverLabel="Never for this payee"
             neverTitle="Never suggest this payee/counterparty on this account again"
-            onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
-            onCancel={() => setRejecting(false)}
-          />
-        )}
-      </div>
-      {error && <ErrorText>{error}</ErrorText>}
-    </div>
-  );
-}
-
-type TransferLinkDraft = {
-  from_account: string;
-  to_account: string;
-  payee: string;
-  amount_exact: string | null;
-  window_days: number | null;
-  effective_from: string | null;
-};
-
-type CreatedRule = { id: string; windowDays: number | null; projected: number };
-
-/** A transfer_link suggestion: a rule declaring this account pair a transfer
- * whenever one leg carries the payee (or an alias of it). Accept lands the
- * rule as a draft and then asks — with the projected link count — whether to
- * activate it; leaving it as a draft is always fine (Config → Rules). */
-function TransferLinkCard({
-  suggestion,
-  onDecided,
-}: {
-  suggestion: SuggestionOut;
-  onDecided?: () => void;
-}) {
-  const qc = useQueryClient();
-  const accountName = useAccountNames();
-  const draft = suggestion.draft as unknown as TransferLinkDraft;
-  const [editing, setEditing] = useState(false);
-  const [rejecting, setRejecting] = useState(false);
-  const [edits, setEdits] = useState({
-    window_days: draft.window_days == null ? "" : String(draft.window_days),
-    amount_exact: draft.amount_exact ?? "",
-    effective_from: draft.effective_from ?? "",
-  });
-  // Set once the accept created the draft rule: the card then stays to ask
-  // about activation, so the inbox is refreshed only when that is answered.
-  const [created, setCreated] = useState<CreatedRule | null>(null);
-  const [activationError, setActivationError] = useState<string | null>(null);
-
-  const finish = () => {
-    qc.invalidateQueries({ queryKey: ["suggestions"] });
-    qc.invalidateQueries({ queryKey: ["rules"] });
-    onDecided?.();
-  };
-
-  const { decide, error } = useDecide(suggestion.id, (data) => {
-    if (data.rule && data.projected_links != null) {
-      qc.invalidateQueries({ queryKey: ["rules"] });
-      setCreated({
-        id: data.rule.id,
-        windowDays: data.rule.window_days ?? null,
-        projected: data.projected_links,
-      });
-      return;
-    }
-    finish();
-  });
-
-  // The existing activation path (POST /rules/{id}/state) with the count the
-  // user saw. If history moved since, the server refuses and names the new
-  // count; show it and let the user confirm that one instead.
-  const activate = useMutation({
-    mutationFn: async (rule: CreatedRule) => {
-      const { error: err } = await api.POST("/rules/{rule_id}/state", {
-        params: { path: { rule_id: rule.id } },
-        body: { state: "active", confirm_links: rule.projected },
-      });
-      if (err) throw new Error(errorDetail(err));
-    },
-    onSuccess: finish,
-    onError: (e: Error) => {
-      const now = Number(e.message.match(/would link (\d+)/)?.[1]);
-      if (created && !Number.isNaN(now)) setCreated({ ...created, projected: now });
-      setActivationError(e.message);
-    },
-  });
-
-  const submitEdits = () => {
-    const changed: Record<string, string | number | null> = {};
-    const window = edits.window_days.trim();
-    if (window !== (draft.window_days == null ? "" : String(draft.window_days)))
-      changed.window_days = window === "" ? null : Number(window);
-    if (edits.amount_exact.trim() !== (draft.amount_exact ?? ""))
-      changed.amount_exact = edits.amount_exact.trim() === "" ? null : edits.amount_exact.trim();
-    if (edits.effective_from !== (draft.effective_from ?? ""))
-      changed.effective_from = edits.effective_from === "" ? null : edits.effective_from;
-    if (Object.keys(changed).length === 0) {
-      decide.mutate({ decision: "accept", reject_scope: "exact" });
-      return;
-    }
-    decide.mutate({ decision: "edit_then_accept", edits: changed, reject_scope: "exact" });
-  };
-
-  if (created) {
-    return (
-      <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-        <CardHeader suggestion={suggestion} />
-        <p className="mt-2">
-          Rule created as a <strong>draft</strong>. Activating it links{" "}
-          <strong>{created.projected}</strong> past pair(s) with legs{" "}
-          {created.windowDays == null
-            ? "within the household's transfer window"
-            : `up to ${created.windowDays} days apart`}
-          , then future pairs as they post.
-        </p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Merging two rows leaves every balance unchanged, so the post-sync balance check cannot
-          catch a wrong merge — this count is your check. Undo any link with unlink.
-        </p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Button size="sm" disabled={activate.isPending} onClick={() => activate.mutate(created)}>
-            Activate (links {created.projected})
-          </Button>
-          <Button size="sm" variant="ghost" onClick={finish}>
-            Leave as draft
-          </Button>
-          <Link to="/settings/categories/rules" className="self-center text-xs underline">
-            review on the Rules page
-          </Link>
-        </div>
-        {activationError && <ErrorText>{activationError}</ErrorText>}
-      </div>
-    );
-  }
-
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
-      <p className="mt-1 text-xs">
-        {accountName(draft.from_account)} and {accountName(draft.to_account)} · payee{" "}
-        <span className="font-medium">{draft.payee}</span> or an alias · legs within{" "}
-        {draft.window_days == null ? "the transfer window" : `${draft.window_days} days`}
-        {draft.amount_exact ? ` · exactly ${formatMoney(draft.amount_exact)}` : " · any amount"}
-        {draft.effective_from ? ` · from ${draft.effective_from}` : ""}
-      </p>
-      <EvidenceLine suggestion={suggestion} noun="confirmed pair(s)" />
-
-      {editing && (
-        <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-3">
-          <div>
-            <Label className="text-xs">window_days (0–14)</Label>
-            <Input
-              type="number"
-              min={0}
-              max={14}
-              value={edits.window_days}
-              onChange={(e) => setEdits({ ...edits, window_days: e.target.value })}
-              placeholder="standard"
-            />
-          </div>
-          <div>
-            <Label className="text-xs">amount_exact</Label>
-            <Input
-              value={edits.amount_exact}
-              onChange={(e) => setEdits({ ...edits, amount_exact: e.target.value })}
-              placeholder="any amount"
-            />
-          </div>
-          <div>
-            <Label className="text-xs">effective_from</Label>
-            <Input
-              type="date"
-              value={edits.effective_from}
-              onChange={(e) => setEdits({ ...edits, effective_from: e.target.value })}
-            />
-          </div>
-        </div>
-      )}
-
-      <div className="mt-3 flex flex-wrap gap-2">
-        {!editing && !rejecting && (
-          <>
-            <Hint text="Creates the rule as a draft; activating it is the next step">
-              <Button
-                size="sm"
-                disabled={decide.isPending}
-                onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
-              >
-                Create draft rule
-              </Button>
-            </Hint>
-            <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
-              Edit & accept
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "snooze", reject_scope: "exact" })}
-            >
-              Snooze 30d
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setRejecting(true)}>
-              Reject
-            </Button>
-          </>
-        )}
-        {editing && (
-          <>
-            <Button size="sm" disabled={decide.isPending} onClick={submitEdits}>
-              Create with edits
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
-              Cancel
-            </Button>
-          </>
-        )}
-        {rejecting && (
-          <RejectButtons
-            pending={decide.isPending}
-            neverLabel="Never for this pair"
-            neverTitle="Never suggest a transfer link between these two accounts again"
             onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
             onCancel={() => setRejecting(false)}
           />
@@ -1696,7 +1530,7 @@ function TradeRuleCard({
           <Button size="sm" variant="ghost" onClick={finish}>
             Leave as draft
           </Button>
-          <Link to="/settings/categories/rules" className="self-center text-xs underline">
+          <Link to="/settings/rules" className="self-center text-xs underline">
             review on the Rules page
           </Link>
         </div>
@@ -1713,6 +1547,11 @@ function TradeRuleCard({
         {MATCH_MODE_LABEL[draft.match_mode]} <span className="font-medium">"{draft.match_text}"</span>{" "}
         · {direction} → Securities trade
       </p>
+      <RuleCountLine
+        count={(suggestion.evidence_summary as Summary).projected_matches}
+        verb="mark"
+        noun="row"
+      />
       <EvidenceLine suggestion={suggestion} noun="marked row(s)" />
 
       {editing && (

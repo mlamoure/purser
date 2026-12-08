@@ -126,13 +126,13 @@ class TestTiingoProvider:
             "1e22",
             "10000000000000000000000",
             "1E+400",
-            "99999999999999.9999995",  # under the limit, but rounds UP to 10^14
+            "99999999999999.99999999995",  # under the limit, but rounds UP to 10^14
         ],
     )
     def test_an_out_of_range_close_is_dropped_and_counted(self, raw: str) -> None:
         """One absurd row costs that row, never the response: the others are
         returned and the drop is counted (decision 89). The range is checked
-        after rounding to six places."""
+        after rounding to ten places."""
         body = _closes((today() - timedelta(days=1), "10.5"), (today(), raw))
         provider = TiingoProvider(
             FAKE_KEY, client=_client(lambda r: httpx.Response(200, text=body))
@@ -142,12 +142,12 @@ class TestTiingoProvider:
         assert closes.dropped == 1
 
     def test_the_largest_close_that_fits_is_kept(self) -> None:
-        body = _closes((today(), "99999999999999.9999994"))
+        body = _closes((today(), "99999999999999.99999999994"))
         provider = TiingoProvider(
             FAKE_KEY, client=_client(lambda r: httpx.Response(200, text=body))
         )
         closes = provider.closes("ACME", today(), today())
-        assert closes == [(today(), Decimal("99999999999999.999999"))] and closes.dropped == 0
+        assert closes == [(today(), Decimal("99999999999999.9999999999"))] and closes.dropped == 0
 
     def test_transport_errors_do_not_chain(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

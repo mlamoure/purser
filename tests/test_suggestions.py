@@ -689,11 +689,9 @@ class TestDetectionV2:
         # Only the payer's side is proposed — never a mirror on the card.
         assert len(client.get("/suggestions", params={"kind": "schedule"}).json()) == 1
         assert row["draft"]["dtstart"] == _month_day(0, 5).isoformat()
-        # The four manual confirms proposed ONE transfer_link rule (#271): one
-        # fingerprint for the pair and payee, refreshed by each repeat confirm.
-        (link,) = client.get("/suggestions", params={"kind": "transfer_link"}).json()
-        assert link["source"] == "confirm" and link["seen_count"] == 4
-        assert link["evidence_summary"]["count"] == 4
+        # The manual confirms file no rule card (decision 241): a link makes
+        # its rule only when asked (create_rule).
+        assert client.get("/suggestions", params={"kind": "transfer_link"}).json() == []
 
     def test_new_liability_scans_one_sided_payments_that_name_it(
         self, admin_client: TestClient, migrated_engine: Engine
@@ -869,3 +867,187 @@ def test_attention_exposes_schedule_certainty_and_account(
         # is an estimate only when the accepted draft estimates it.
         assert row["amount_estimated"] is (schedule["amount_type"] == "estimated")
         assert row["date_estimated"] is (schedule["date_type"] == "estimated")
+
+
+def _schedule_card(client: TestClient, payee: str) -> dict[str, Any]:
+    rows = client.get("/suggestions", params={"kind": "schedule"}).json()
+    (row,) = [r for r in rows if r["draft"]["payee"] == payee]
+    return dict(client.get(f"/suggestions/{row['id']}").json())
+
+
+class TestScheduleCardFigures:
+    """#1189: a recommended schedule is drafted at an amount and a day its
+    bill had, and its card's figures come from one set of occurrences."""
+
+    def test_a_fixed_draft_uses_the_latest_charge_and_says_what_it_was(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        # A yearly membership: 120.00 a year ago, 126.00 now. The median,
+        # 123.00, was never charged.
+        for months_ago, amount in ((12, "-120.00"), (0, "-126.00")):
+            _one_sided(
+                migrated_engine,
+                account_path="assets.checking",
+                amount=amount,
+                on=_month_day(months_ago, 15),
+                payee="Example Gym",
+            )
+        _detect(client)
+        card = _schedule_card(client, "Example Gym")
+        assert card["draft"]["amount_type"] == "fixed"
+        assert Decimal(card["draft"]["amount"]) == Decimal("-126.00")
+        summary = card["evidence_summary"]
+        assert summary["earlier_amount_range"] == {"low": "-120.00", "high": "-120.00"}
+        # The evidence keeps the range and the median.
+        assert summary["amount_range"] == {"low": "-126.00", "high": "-120.00"}
+        assert Decimal(card["evidence"]["amount"]["typical"]) == Decimal("-123.00")
+
+    def test_an_estimated_draft_shows_what_its_basis_gives_on_day_one(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        # A bill that rose from about 100 to about 120 six months ago: the
+        # twelve-month median is 110, the last three average 121.
+        amounts = [
+            "-100.00", "-102.00", "-98.00", "-101.00", "-99.00", "-100.00",
+            "-118.00", "-122.00", "-120.00", "-119.00", "-121.00", "-123.00",
+        ]  # fmt: skip
+        for months_ago, amount in zip(range(11, -1, -1), amounts, strict=True):
+            _one_sided(
+                migrated_engine,
+                account_path="assets.checking",
+                amount=amount,
+                on=_month_day(months_ago, 15),
+                payee="Example Water",
+            )
+        _detect(client)
+        card = _schedule_card(client, "Example Water")
+        assert card["draft"]["amount_type"] == "estimated"
+        assert card["draft"]["estimate_basis"] == "rolling_avg_3"
+        assert Decimal(card["draft"]["amount"]) == Decimal("-121.00")
+        # Accepted, the schedule's first instance is the amount the card showed.
+        accepted = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert accepted.status_code == 200, accepted.text
+        schedule = client.get(f"/schedules/{accepted.json()['schedule']['id']}").json()
+        assert schedule["instances"]
+        assert all(Decimal(i["amount"]) == Decimal("-121.00") for i in schedule["instances"])
+
+    def test_every_figure_comes_from_the_same_day_totals_uncapped(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        # Thirteen months of a payee that charges two rows a day.
+        for months_ago in range(12, -1, -1):
+            for amount in ("-4.91", "-44.58"):
+                _one_sided(
+                    migrated_engine,
+                    account_path="assets.checking",
+                    amount=amount,
+                    on=_month_day(months_ago, 20),
+                    payee="Example Phone",
+                )
+        _detect(client)
+        card = _schedule_card(client, "Example Phone")
+        summary = card["evidence_summary"]
+        assert summary["count"] == 13
+        assert summary["first"] == _month_day(12, 20).isoformat()
+        assert summary["last"] == _month_day(0, 20).isoformat()
+        assert summary["amount_range"] == {"low": "-49.49", "high": "-49.49"}
+        assert Decimal(card["draft"]["amount"]) == Decimal("-49.49")
+        # The listed occurrences are the same per-day totals, the latest 12.
+        listed = card["evidence"]["occurrences"]
+        assert len(listed) == service.EVIDENCE_OCCURRENCES_CAP
+        assert {Decimal(o["amount"]) for o in listed} == {Decimal("-49.49")}
+        assert listed[-1]["date"] == summary["last"]
+
+    def test_a_month_end_bill_is_drafted_on_the_last_day(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        from purser import clock
+
+        # The last day of each of the last six months, seen from today.
+        ends: list[date] = []
+        first_of_month = clock.ledger_today().replace(day=1)
+        for _ in range(6):
+            first_of_month = (first_of_month - timedelta(days=1)).replace(day=1)
+            ends.append(
+                (first_of_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+                - timedelta(days=1)
+            )
+        for on in ends:
+            _one_sided(
+                migrated_engine,
+                account_path="assets.checking",
+                amount="-75.00",
+                on=on,
+                payee="Example Rent",
+            )
+        _detect(client)
+        card = _schedule_card(client, "Example Rent")
+        assert card["draft"]["rrule"] == "FREQ=MONTHLY;BYMONTHDAY=-1"
+
+    def test_a_dividend_a_same_day_trade_spends_is_not_income(self, db_session: Session) -> None:
+        from purser import ledger, schedules
+        from purser.core import ledger as core
+        from purser.feed import importer
+
+        broker = ledger.create_account(
+            db_session,
+            name="Broker",
+            type_="brokerage",
+            path="assets.broker",
+            actor_token_id=None,
+        )
+        income = importer._uncategorized(db_session, income=True)
+        securities = ledger.securities_account(db_session)
+
+        def row(amount: str, on: date, payee: str, category_id: object, system: bool) -> None:
+            ledger.create_flat_transaction(
+                db_session,
+                account_ref=str(broker.id),
+                category_ref=str(category_id),
+                amount=Decimal(amount),
+                date=on,
+                payee_name=payee,
+                requested_status=core.Status.POSTED,
+                origin=core.Origin.IMPORT,
+                token=None,
+                content_hash=f"h-{payee}-{on}-{amount}",
+                system_leg=system,
+            )
+
+        for months_ago in range(5, -1, -1):
+            on = _month_day(months_ago, 15)
+            # Reinvested: the dividend and the buy that spends it, same day.
+            row("31.17", on, "Example Fund Dividend", income.id, False)
+            row("-31.17", on, "Example Fund Reinvest", securities.id, True)
+            # Paid out: interest that stays as cash.
+            row("12.00", _month_day(months_ago, 1), "Example Interest", income.id, False)
+        found = schedules.detect_schedules(db_session, actor_token_id=None)
+        payees = {s.draft["payee"] for s in found if s.subject_account_id == broker.id}
+        assert payees == {"Example Interest"}
+        (interest,) = [s for s in found if s.subject_account_id == broker.id]
+        assert "investment account" in (interest.evidence or {})["warning"]
+
+
+def test_a_schedule_card_written_before_1189_keeps_its_summary(
+    seeded: None, client: TestClient, migrated_engine: Engine, db_session: Session
+) -> None:
+    """Evidence stored before #1189 carries no ``count``/``first``/``last``:
+    its summary still describes its occurrences, open or decided, instead of
+    reading "no history" (#1189 review)."""
+    import uuid
+
+    _seed_recurring(migrated_engine, "Example Stream")
+    sid = _detect(client)["suggestions"][0]["suggestion_id"]
+    row = db_session.get(Suggestion, uuid.UUID(sid))
+    assert row is not None
+    old = dict(row.evidence or {})
+    for key in ("count", "first", "last"):
+        old.pop(key)
+    old["amount"] = {k: v for k, v in old["amount"].items() if not k.startswith("earlier")}
+    row.evidence = old
+    db_session.commit()
+    summary = client.get(f"/suggestions/{sid}").json()["evidence_summary"]
+    assert summary["count"] == 3
+    assert summary["first"] == _month_day(2, 15).isoformat()
+    assert summary["last"] == _month_day(0, 15).isoformat()
+    assert summary["amount_range"] == {"low": "-15.99", "high": "-15.99"}

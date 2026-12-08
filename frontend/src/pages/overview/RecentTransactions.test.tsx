@@ -63,15 +63,15 @@ describe("RecentTransactions", () => {
     renderWithProviders(<RecentTransactions />);
 
     const card = await screen.findByRole("region", { name: "Recent transactions" });
-    const payment = (await within(card).findByRole("link", { name: "Online payment" })).closest("tr")!;
-    expect(await within(payment).findByText("Transfer to Example Card")).toBeInTheDocument();
-    expect(within(payment).getByText("Checking")).toBeInTheDocument();
+    // Named by its account, its payee under the name (#1186).
+    const payment = (await within(card).findByRole("link", { name: "Transfer to Example Card" })).closest("tr")!;
+    const cellsOf = (tr: HTMLElement) => within(tr).getAllByRole("cell").map((td) => td.textContent);
+    expect(cellsOf(payment).slice(1, 4)).toEqual(["Transfer to Example CardOnline payment", "Transfer", "Checking"]);
     expect(within(payment).getByText("-$350.00")).not.toHaveClass("text-success");
 
-    const saving = within(card).getByRole("link", { name: "TRANSFER" }).closest("tr")!;
+    const saving = within(card).getByRole("link", { name: "Transfer to Savings" }).closest("tr")!;
     expect(within(saving).getByRole("link")).toHaveAttribute("href", "/accounts/a-chk?transaction=t1");
-    expect(within(saving).getByText("Transfer to Savings")).toBeInTheDocument();
-    expect(within(saving).getByText("Checking")).toBeInTheDocument();
+    expect(cellsOf(saving).slice(1, 4)).toEqual(["Transfer to SavingsTRANSFER", "Transfer", "Checking"]);
     expect(within(saving).getByText("-$200.00")).not.toHaveClass("text-success");
     expect(within(card).queryByText(/Transfer from/)).not.toBeInTheDocument();
   });

@@ -408,12 +408,12 @@ async def search_transactions(
     real account each row also carries `balance` — the stored running balance
     after that transaction from that account's perspective, the same number
     the register's Balance column shows. It is RECORDED, not computed: never
-    derive a balance by summing rows. For totals use spending_summary — do
-    not sum these rows yourself.
+    derive a balance by summing rows. With that account, `amount` is its
+    signed net movement, including zero. Amount and direction searches use
+    that net. For totals use spending_summary — do not sum these rows yourself.
 
-    Transfers carry `counterparty` (the other account's path). Under a
-    real-account perspective their `amount` is that account's leg (negative =
-    money left it); with no perspective it is the outgoing leg's amount and
+    Transfers carry `counterparty` (the other account's path). With no
+    perspective their `amount` is the outgoing leg's amount and
     `counterparty` is the receiving account. A plain transfer has no
     category; a split loan payment (confirm_transfer with remainder_category)
     carries its interest/fee category as `category` and that posting's amount
@@ -428,6 +428,15 @@ async def search_transactions(
     10..20 (magnitude; is:debit|credit), date:2026-10 or 2026-01..2026-03,
     status:pending,posted, [-]is:needs-review. One word with no hits may add
     did_you_mean.
+
+    status: pending, posted (the default pair), expected, void, and three
+    views: hand_entered (open entries a person or an agent made, waiting for
+    the bank's row), unmatched (actual entries still waiting for the bank's
+    row: hand entries dated today or earlier, hand-made pending transfers
+    whose side on a bank-fed account no bank row backs yet, splits with an
+    [account] line waiting for that account's row; with `account`, the
+    waiting side is on it) and upcoming (plans: every other open expected
+    row, schedule occurrences and hand entries dated ahead among them).
 
     include_voided=true also lists the zero rows voids left (void_transaction;
     each carries `voided` with its reason); they are hidden by default
@@ -484,8 +493,9 @@ async def search_transactions(
             # The leg this row is seen through (#232): the perspective
             # account's for a register view, else the only real leg, else —
             # for a transfer with no perspective — the outgoing (payer) leg.
+            mine = [p for p in real if p.account_id == perspective_id]
             if perspective_id is not None:
-                leg = next((p for p in real if p.account_id == perspective_id), None)
+                leg = mine[0] if mine else None
             elif t.split_account_id is not None:
                 # A split is seen through its own leg (decision 118).
                 leg = next((p for p in real if p.account_id == t.split_account_id), None)
@@ -495,6 +505,9 @@ async def search_transactions(
                 leg = min(real, key=lambda p: Decimal(p.amount))
             else:
                 leg = None
+            amount = leg.amount if leg is not None else None
+            if mine:
+                amount = sum((p.amount for p in mine), Decimal(0))
             counterparty = (
                 next((p.account.path for p in real if leg is not None and p.id != leg.id), None)
                 if shape is not None
@@ -504,7 +517,7 @@ async def search_transactions(
                 {
                     "id": str(t.id),
                     "date": t.date.isoformat(),
-                    "amount": _amount(leg.amount) if leg is not None else None,
+                    "amount": _amount(amount),
                     "payee": t.payee.name if t.payee else None,
                     "category": virtual[0].account.path
                     if len(virtual) == 1 and not splits
@@ -569,7 +582,9 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
     row it took out both carry it); void_transaction with restore=true
     undoes it. A split's account line is a split entry: one no bank row
     settles yet says unbacked: true (and suggestion_id when a split_backing
-    suggestion offers a row for it); a settled one names its merge_id
+    suggestion offers a row for it; no_counterpart: true when it is
+    history its account's bank rows no longer fit, alone or combined:
+    keep_split_entries when the person says so); a settled one names its merge_id
     (backed_automatically, a date, when Purser matched it on its own), a
     kept one kept: true. A bank row that settles split entries carries
     `merge` ({merge_id, covers: [{transaction_id, date, line, amount}]}):
@@ -577,15 +592,17 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
-        from purser import split_backing, splits
+        from purser import merges, split_backing, splits
 
         t = ledger_service.get_transaction(session, uuid.UUID(transaction_id))
         split: dict[str, Any] = {}
         if t.split_account_id is not None:
             own = splits.own_leg(t)
             states = split_backing.line_states(session, t)
+            # Lines (from 1) that are history no bank row fits (decision 228).
+            historical = merges.lines_without_counterpart(session, t)
 
-            def state(line: dict[str, Any]) -> dict[str, Any]:
+            def state(number: int, line: dict[str, Any]) -> dict[str, Any]:
                 if line["kind"] != "account":
                     return {}
                 found = states.get((line["target"], line["amount"]), {})
@@ -600,6 +617,7 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                             if found.get("suggestion_id")
                             else {}
                         ),
+                        **({"no_counterpart": True} if number in historical else {}),
                     }
                 auto = found.get("backed_automatically")
                 return {
@@ -620,9 +638,9 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                                 if line["kind"] == "account"
                                 else {}
                             ),
-                            **state(line),
+                            **state(number, line),
                         }
-                        for line in splits.describe_lines(session, t)
+                        for number, line in enumerate(splits.describe_lines(session, t), start=1)
                     ],
                 }
             }
@@ -795,7 +813,7 @@ def _cadence_out(rrule: str) -> dict[str, Any]:
     emits=Emits(
         payee=True,
         narrative=True,
-        description=("[].name", "[].memo", "[].lines[].memo"),
+        description=("[].name", "[].memo", "[].lines[].memo", "[].payee_match_text"),
         amount=("[].amount", "[].lines[].amount"),
     ),
 )
@@ -805,7 +823,8 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     fields create_schedule and update_schedule take. A schedule with split
     lines also carries lines, on_difference and difference_target; one with
     an end carries ends_on (the last day an occurrence can fall on), and a
-    one-time schedule once: true."""
+    one-time schedule once: true. One that names the bank's text carries
+    payee_match (equals | contains) and payee_match_text."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import schedule_lines
@@ -853,6 +872,11 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
                 "category": str(s.category_path) if s.category_path else None,
                 "next_due": s.next_due.isoformat() if s.next_due else None,
                 "amount_match": s.amount_match,
+                **(
+                    {"payee_match": s.payee_match, "payee_match_text": s.payee_match_text}
+                    if s.payee_match != "automatic"
+                    else {}
+                ),
                 "status": s.status,
                 "source": s.source,
                 **(_lines_out(schedule_lines.describe(s)) if s.lines else {}),
@@ -873,10 +897,13 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
 async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
     """Unmatched report with aging. direction=expected -> expected rows,
     late ones with late=true (past their date; a purchase a person or an
-    agent entered by hand after the fact only once its date is more than 7
-    days back, the matcher's 5-day window plus 2 for the bank row to
-    arrive; keep rows by late, not by aging_days);
-    direction=posted -> unexpected spend to triage. An expected row the
+    agent entered by hand after the fact only once its date is further back
+    than the household's entry match window, 5 days unless changed, plus 2
+    for the bank row to arrive; keep rows by late, not by aging_days);
+    direction=posted -> unexpected spend to triage. A late row
+    needs_attention lists today carries attention: late_bill, or
+    unmatched_entry for an entry recorded after the fact; one left out until
+    tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
     matcher has proposed a bank row for carries has_proposed_match,
     proposed_posted_id (that bank row's id) and proposal_id (the proposal's
     id); both keys are absent otherwise. The proposal waits in
@@ -896,6 +923,9 @@ async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
                 "payee": r["payee"],
                 "aging_days": r["aging_days"],
                 **({"late": True} if r["late"] else {}),
+                # Expected rows only (#1188): where needs_attention lists it.
+                **({"attention": r["attention"]} if r.get("attention") else {}),
+                **({"remind_on": r["remind_on"].isoformat()} if r.get("remind_on") else {}),
                 "has_proposed_match": r["has_proposed_match"],
                 # Present only when set (guardrail 6).
                 **(

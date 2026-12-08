@@ -18,6 +18,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   transfer_account_path: null,
   is_transfer: false,
   has_linked_originals: false,
+  transfer_editable: false,
   needs_review: false,
   schedule_id: null,
   schedule_pinned: false,
@@ -42,5 +43,10 @@ describe("canVoid (#914, decision 198)", () => {
 
   it("still leaves an asset's or a loan's adjustment to its own undo", () => {
     expect(canVoid(row({ value_change: true }))).toBe(false);
+  });
+
+  it("voids a pending row whoever entered it (#1186)", () => {
+    for (const origin of ["import", "human", "agent"])
+      expect(canVoid(row({ status: "pending", origin, category_path: "expenses.groceries" }))).toBe(true);
   });
 });

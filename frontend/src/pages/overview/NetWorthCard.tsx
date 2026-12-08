@@ -1,61 +1,26 @@
 import { useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
-import { addDays, formatDate } from "../../lib/dates";
-import { formatMoney, moneySign, negateMoney, percentOf, sumMoney } from "../../lib/money";
+import { formatDate } from "../../lib/dates";
+import { compareMoney, formatMoney, moneySign, negateMoney } from "../../lib/money";
 import type { ChartPoint } from "../../lib/balanceChart";
+import { isHistory, offeredOptions, type HistoryRange } from "../../lib/accountChart";
 import { cn } from "../../lib/utils";
 import { Card, ErrorText } from "../../components/ui";
 import { StatTile } from "../../components/StatTile";
 import { TrendChart } from "../../components/TrendChart";
-import { monthsBefore } from "./format";
+import { trimZeros } from "../../components/BalanceCard";
 import { useSettledToday } from "../../lib/clock";
 
 type PotentialNetWorthOut = components["schemas"]["PotentialNetWorthOut"];
 
-export const NET_WORTH_RANGES = ["1m", "3m", "6m", "ytd", "1y", "all"] as const;
-export type NetWorthRange = (typeof NET_WORTH_RANGES)[number];
+/** The Overview's address keeps the chosen window here (`?networth=5y`),
+ * absent at the default. */
+const RANGE_PARAM = "networth";
 
-const RANGE_LABELS: Record<NetWorthRange, string> = {
-  "1m": "1M",
-  "3m": "3M",
-  "6m": "6M",
-  ytd: "YTD",
-  "1y": "1Y",
-  all: "All",
-};
-const RANGE_OPTIONS = NET_WORTH_RANGES.map((value) => ({ value, label: RANGE_LABELS[value] }));
-
-/** GET /networth/series refuses a window longer than its cap (3660 days);
- * "All" starts no earlier than this many days back. */
-const SERIES_CAP_DAYS = 3650;
-
-/** The window's first day for a range ending `today`; `oldest` is the
- * oldest transaction's date, for "All" (null while unknown or when there is
- * none). */
-export function rangeStart(range: NetWorthRange, today: string, oldest: string | null): string | null {
-  switch (range) {
-    case "1m":
-      return monthsBefore(today, 1);
-    case "3m":
-      return monthsBefore(today, 3);
-    case "6m":
-      return monthsBefore(today, 6);
-    case "ytd":
-      return `${today.slice(0, 4)}-01-01`;
-    case "1y":
-      return monthsBefore(today, 12);
-    case "all": {
-      if (!oldest) return null;
-      const floor = addDays(today, -SERIES_CAP_DAYS);
-      const start = oldest < floor ? floor : oldest;
-      return start > today ? today : start;
-    }
-  }
-}
-
-function changePhrase(range: NetWorthRange, start: string): string {
+function changePhrase(range: HistoryRange, start: string): string {
   switch (range) {
     case "1m":
       return "in the past month";
@@ -67,34 +32,29 @@ function changePhrase(range: NetWorthRange, start: string): string {
       return "this year";
     case "1y":
       return "in the past year";
+    case "5y":
+      return "in the past 5 years";
+    case "10y":
+      return "in the past 10 years";
     case "all":
       return `since ${formatDate(start)}`;
   }
 }
 
-/** The oldest pending or posted transaction's date: the list is newest
- * first, so its last row (one more read, at offset total - 1). */
-async function oldestTransactionDate(): Promise<string | null> {
-  const status = ["pending", "posted"];
-  const first = await api.GET("/transactions", { params: { query: { status, limit: 1 } } });
-  if (first.error) throw new Error(errorDetail(first.error));
-  const total = first.data?.total ?? 0;
-  if (total === 0) return null;
-  if (total === 1) return first.data?.items[0]?.date ?? null;
-  const last = await api.GET("/transactions", {
-    params: { query: { status, limit: 1, offset: total - 1 } },
-  });
-  if (last.error) throw new Error(errorDetail(last.error));
-  return last.data?.items[0]?.date ?? null;
-}
+/** The window the card opens at, as the server picks it: a year when the
+ * history covers one, else all of it. */
+const defaultRange = (ranges: readonly string[]): HistoryRange => (ranges.includes("1y") ? "1y" : "all");
 
 /** The net worth card (#826): today's figure, the change over the chosen
- * range (first and last point of the series, subtracted as decimals), the
- * range switch, the chart, then Assets and Liabilities and the unvested
- * scenario. */
+ * range (the server's figures), the range switch, the chart, then Assets and
+ * Liabilities and the unvested scenario. The switch offers only the windows
+ * the ledger's history covers, and All reaches its first day at any depth
+ * (#1208). */
 export function NetWorthCard() {
   const today = useSettledToday();
-  const [range, setRange] = useState<NetWorthRange>("1y");
+  const [params, setParams] = useSearchParams();
+  const asked = params.get(RANGE_PARAM);
+  const chosen = isHistory(asked) ? asked : null;
 
   const networth = useQuery({
     queryKey: ["networth"],
@@ -112,50 +72,58 @@ export function NetWorthCard() {
       return data;
     },
   });
-  const oldest = useQuery({
-    queryKey: ["transactions", "oldest"],
-    queryFn: oldestTransactionDate,
-    enabled: range === "all",
-  });
-
-  const start = today ? rangeStart(range, today, oldest.data ?? null) : null;
-  const series = useQuery({
-    queryKey: ["networth", "series", start, today],
+  const history = useQuery({
+    queryKey: ["networth", "history", chosen, today],
     queryFn: async () => {
-      const { data, error } = await api.GET("/networth/series", {
-        params: { query: { start: start!, end: today! } },
+      const { data, error } = await api.GET("/networth/history", {
+        params: { query: chosen ? { range: chosen } : {} },
       });
       if (error) throw new Error(errorDetail(error));
-      return data ?? [];
+      return data;
     },
-    enabled: start != null,
+    enabled: today != null,
     placeholderData: (previous) => previous,
   });
+  const data = history.data;
 
   const points = useMemo<ChartPoint[] | null>(() => {
-    const rows = series.data;
+    const rows = data?.points;
     if (!rows || rows.length < 2) return null;
-    return rows.map((p) => ({ date: p.as_of, balance: p.net_worth }));
-  }, [series.data]);
+    return rows.map((p) => ({ date: p.date, balance: p.net_worth }));
+  }, [data]);
+
+  // The window the chart on screen shows (the server's answer: a window the
+  // history does not cover answers as all); the switch shows the chosen one
+  // at once while it loads.
+  const shown: HistoryRange = data?.range ?? "all";
+  // (Choosing the default removes the address's value: the default then.)
+  const pressed: HistoryRange =
+    history.isPlaceholderData && data ? (chosen ?? defaultRange(data.ranges)) : shown;
+  const options = offeredOptions(data?.ranges);
+  const setRange = (next: HistoryRange) => {
+    const nextParams = new URLSearchParams(params);
+    if (data && next === defaultRange(data.ranges)) nextParams.delete(RANGE_PARAM);
+    else nextParams.set(RANGE_PARAM, next);
+    setParams(nextParams, { replace: true });
+  };
 
   // Replay the draw-in once per range, when its data is in, not on a
   // background refetch (#1152): until then the previous range's chart (the
   // placeholder data) stays, dimmed. The key changes in the same render as
   // the data, so the new chart never shows undrawn for a frame.
-  const [drawKey, setDrawKey] = useState(range);
-  if (series.data && !series.isPlaceholderData && drawKey !== range) setDrawKey(range);
+  const [drawKey, setDrawKey] = useState<HistoryRange | null>(null);
+  if (data && !history.isPlaceholderData && drawKey !== shown) setDrawKey(shown);
+  const phraseRange = drawKey ?? shown;
 
-  const change = points
-    ? sumMoney([points[points.length - 1].balance, negateMoney(points[0].balance)])
-    : null;
+  const change = points && data ? data.change : null;
   // A window that opens near zero makes any percent absurd: past 1,000% the
   // amount speaks alone.
-  const pct = change && points ? percentOf(change, points[0].balance) : null;
+  const pct = data?.change_pct ?? null;
+  const pctShown = pct != null && compareMoney(pct.replace(/^-/, ""), "1000") < 0 ? pct : null;
   const sign = change ? (moneySign(change) < 0 ? "-" : moneySign(change) > 0 ? "+" : "") : "";
-  const pctText = pct != null && pct < 1000 ? ` (${sign}${pct}%)` : "";
+  const pctText = pctShown != null ? ` (${sign}${trimZeros(pctShown.replace(/^-/, ""))}%)` : "";
 
-  const noHistory = range === "all" && oldest.isSuccess && oldest.data == null;
-  const loading = (start != null && series.isLoading) || (range === "all" && oldest.isLoading);
+  const noHistory = data != null && data.history_start == null;
 
   return (
     <Card role="region" aria-label="Net worth" className="space-y-4">
@@ -165,25 +133,19 @@ export function NetWorthCard() {
         currency="USD"
         label={
           points
-            ? `Net worth ${changePhrase(drawKey, points[0].date)}: ${formatMoney(points[0].balance)} on ${formatDate(points[0].date)} to ${formatMoney(points[points.length - 1].balance)} on ${formatDate(points[points.length - 1].date)}`
+            ? `Net worth ${changePhrase(phraseRange, points[0].date)}: ${formatMoney(points[0].balance)} on ${formatDate(points[0].date)} to ${formatMoney(points[points.length - 1].balance)} on ${formatDate(points[points.length - 1].date)}`
             : "Net worth"
         }
-        drawKey={drawKey}
-        stale={series.isPlaceholderData}
-        loading={loading}
-        error={
-          series.error
-            ? `Could not load the net worth history: ${series.error.message}`
-            : oldest.error
-              ? `Could not find the oldest transaction: ${oldest.error.message}`
-              : null
-        }
+        drawKey={drawKey ?? "initial"}
+        stale={history.isPlaceholderData}
+        loading={today == null || history.isLoading}
+        error={history.error ? `Could not load the net worth history: ${history.error.message}` : null}
         empty={
           noHistory
             ? "No transactions yet: net worth history starts with the first one."
             : "Not enough history yet to draw a trend."
         }
-        range={{ value: range, options: RANGE_OPTIONS, onChange: setRange }}
+        range={options.length > 0 ? { value: pressed, options, onChange: setRange } : undefined}
         title={
           <div className="space-y-1">
             <h2 className="text-sm font-medium text-muted-foreground">Net worth</h2>
@@ -209,7 +171,7 @@ export function NetWorthCard() {
                 {formatMoney(change, { signDisplay: "always" })}
                 {pctText}
               </span>{" "}
-              {changePhrase(drawKey, points[0].date)}
+              {changePhrase(phraseRange, points[0].date)}
             </span>
           ) : null
         }

@@ -1273,15 +1273,21 @@ class TestTransferInstanceOverride:
         for tx_id, body, message in (
             (bank_pending, {"amount": "450.00", "account": card}, "unlink it first"),
             (split, {"amount": "500.00", "account": card}, "split loan payment"),
-            (posted, {"date": "2026-07-16"}, "corrected by unlinking it"),
-            (posted, {"amount": "80.00", "account": card}, "corrected by unlinking it"),
-            (manual_posted, {"description": "Card"}, "convert it back to a category"),
+            (posted, {"date": "2026-07-16"}, "edit-preview"),
+            (posted, {"amount": "80.00", "account": card}, "edit-preview"),
         ):
             before = _legs(client, tx_id)
             resp = client.patch(f"/transactions/{tx_id}", json=body)
             assert resp.status_code == 422, (body, resp.text)
             assert message in resp.json()["detail"]
             assert _legs(client, tx_id) == before
+
+        # A label on an existing posted transfer leaves both sides intact.
+        before = _legs(client, manual_posted)
+        label = client.patch(f"/transactions/{manual_posted}", json={"description": "Card"})
+        assert label.status_code == 200, label.text
+        manual_posted = label.json()["id"]
+        assert _legs(client, manual_posted) == before
 
         # Category plus amount on a transfer keeps its "separately" error.
         resp = client.patch(
@@ -2123,7 +2129,23 @@ class TestProposedMatchSettlement:
         posted row already in the balance does not land; rejecting the
         proposal lands it on day 0 again. The proposal is the matcher's own."""
         self._opening(client, "assets.checking", "1000.00")
-        expected_id = self._expected(client, "-180.00", today() - timedelta(days=4))
+        # A one-time scheduled bill: the scored path proposes for a schedule's
+        # occurrence (a row no schedule made matches by exact amount only,
+        # decision 222).
+        resp = client.post(
+            "/schedules",
+            json={
+                "account": "assets.checking",
+                "category": "expenses.housing",
+                "once": True,
+                "dtstart": (today() - timedelta(days=4)).isoformat(),
+                "amount": "-180.00",
+                "payee": "City Utilities",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        (instance,) = client.get(f"/schedules/{resp.json()['id']}").json()["instances"]
+        expected_id = str(instance["transaction_id"])
         posted_id = _import_row(
             migrated_engine,
             account_path="assets.checking",
@@ -2553,3 +2575,77 @@ class TestPayeeAndMemo:
         # An unrelated edit keeps both.
         amount = client.patch(f"/schedules/{sid}", json={"amount": "-61.00"})
         assert (amount.json()["payee"], amount.json()["memo"]) == ("Planet Fitness", "Gym")
+
+
+def _is_month_end(day: date) -> bool:
+    return (day + timedelta(days=1)).month != day.month
+
+
+class TestLastDayOfMonth:
+    """``BYMONTHDAY=-1`` end to end (#1189 item 3: detection drafts it for a
+    month-end bill): materialize, forecast, the monthly multiplier and the
+    matcher's date window."""
+
+    def test_a_last_day_rule_runs_through_the_engine(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        rule = "FREQ=MONTHLY;BYMONTHDAY=-1"
+        assert core_forecasting.monthly_equivalent(rule, Decimal("-900.00")) == Decimal("-900.00")
+        created = client.post(
+            "/schedules",
+            json={
+                "name": "Rent",
+                "account": "assets.checking",
+                "rrule": rule,
+                "amount": "-900.00",
+                "category": "expenses.housing",
+                "payee": "Example Rent",
+            },
+        )
+        assert created.status_code == 201, created.text
+        schedule = created.json()
+        instances = client.get(f"/schedules/{schedule['id']}").json()["instances"]
+        assert len(instances) >= 2  # the 60-day horizon holds two month-ends
+        assert all(_is_month_end(date.fromisoformat(i["date"])) for i in instances)
+        assert _is_month_end(date.fromisoformat(schedule["next_due"]))
+
+        forecast = client.get("/forecast", params={"account": "assets.checking", "days": 200})
+        assert forecast.status_code == 200, forecast.text
+        event_days = [
+            date.fromisoformat(d["date"]) for d in forecast.json()["days"] for _ in d["events"]
+        ]
+        assert len(event_days) >= 6
+        assert all(_is_month_end(d) for d in event_days)
+        assert any(e["projected"] for d in forecast.json()["days"] for e in d["events"])
+
+        # The bank posts on the last business day, two days before a month
+        # end on a Sunday: the row is inside the matcher's date window.
+        first = date.fromisoformat(instances[0]["date"])
+        posted_on = first - timedelta(days=2)
+        with migrated_engine.begin() as conn:
+            account_id = conn.execute(
+                text("SELECT id FROM accounts WHERE path = 'assets.checking'")
+            ).scalar_one()
+            cat_id = conn.execute(
+                text("SELECT id FROM accounts WHERE path = 'expenses.housing'")
+            ).scalar_one()
+            payee_id = conn.execute(
+                text("SELECT id FROM payees WHERE name_bidx = :nb"),
+                {"nb": crypto.blind_index("example rent")},
+            ).scalar_one()
+            tx_id = conn.execute(
+                text(
+                    "INSERT INTO transactions (date, payee_id, description_enc, status, origin) "
+                    "VALUES (:d, :p, :desc, 'posted', 'import') RETURNING id"
+                ),
+                {"d": posted_on, "p": payee_id, "desc": crypto.encrypt("EXAMPLE RENT")},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO postings (transaction_id, account_id, amount) VALUES "
+                    "(:tx, :acct, -900.00), (:tx, :cat, 900.00)"
+                ),
+                {"tx": tx_id, "acct": account_id, "cat": cat_id},
+            )
+        stats = client.post("/matching/run").json()
+        assert stats["auto_matched"] + stats["proposed"] == 1, stats

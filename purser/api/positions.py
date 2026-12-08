@@ -22,10 +22,11 @@ from purser import appsettings, clock, ledger, networth
 from purser.admin.auth import AdminToken, ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.holdings import cash as trade_cash
 from purser.holdings import prices as price_service
 from purser.holdings import service
-from purser.models import Position, PositionEvent, SecurityPrice
+from purser.models import Position, PositionEvent, SecurityPrice, SecuritySetting
 
 router = APIRouter(tags=["positions"])
 prices_router = APIRouter(prefix="/prices", tags=["prices"])
@@ -35,6 +36,10 @@ LotMethod = Literal["fifo", "lifo", "hifo"]
 Acquisition = Literal[
     "buy", "rsu_vest", "plan_purchase", "espp_purchase", "transfer_in", "drip", "gift", "unknown"
 ]
+
+
+# A symbol's type (#1211, decision 239).
+Kind = Literal["security", "crypto"]
 
 
 def _handle(exc: ledger.LedgerError) -> HTTPException:
@@ -87,7 +92,9 @@ _CASH_CONFLICT = {
 class PositionOut(BaseModel):
     """A position as it stands today, computed from its events and the close
     in effect (newest date first; manual, then provider, then feed-implied
-    only on a tie)."""
+    only on a tie). Quantities and prices are decimal strings of up to ten
+    places; a stored figure is sent at its column's ten (`"0.1234567800"`),
+    and trailing zeros carry no meaning (#1211)."""
 
     id: uuid.UUID
     account_id: uuid.UUID
@@ -95,16 +102,16 @@ class PositionOut(BaseModel):
     name: str | None
     opened_on: date_type
     closed_at: datetime | None
-    quantity: Decimal
-    cost_basis: Decimal | None  # total; null when unknown
-    price: Decimal | None  # the close in effect today; null = no price yet
+    quantity: PlainDecimal
+    cost_basis: PlainDecimal | None  # total; null when unknown
+    price: PlainDecimal | None  # the close in effect today; null = no price yet
     price_as_of: date_type | None
     price_source: str | None  # manual | tiingo | feed (implied from a feed snapshot)
-    market_value: Decimal | None  # null when there is no price: never a silent 0
+    market_value: PlainDecimal | None  # null when there is no price: never a silent 0
     # A close, but the value does not fit an amount: check the share count
     # (recording a close cannot fix it). market_value is null then too.
     value_out_of_range: bool
-    unrealized_gain: Decimal | None
+    unrealized_gain: PlainDecimal | None
     stale_price: bool  # the close is older than the configured staleness threshold
     events: int  # effective events (reversed ones and reversals excluded)
     # Lots (#393, decision 107). A position that tracks lots reports its
@@ -112,8 +119,11 @@ class PositionOut(BaseModel):
     # outside every lot), never an average.
     tracks_lots: bool = False
     open_lots: int = 0
-    unallocated_quantity: Decimal | None = None  # shares outside every lot
-    basis_unknown_quantity: Decimal | None = None  # shares in lots with no basis
+    unallocated_quantity: PlainDecimal | None = None  # shares outside every lot
+    basis_unknown_quantity: PlainDecimal | None = None  # shares in lots with no basis
+    # The symbol's type (#1211, decision 239): a crypto holding is priced
+    # only by the crypto provider (Coinbase), a security never by it.
+    kind: Kind = "security"
 
     @classmethod
     def from_state(cls, state: service.PositionState) -> "PositionOut":
@@ -141,6 +151,7 @@ class PositionOut(BaseModel):
             basis_unknown_quantity=(
                 state.lots.unknown_quantity if state.lots is not None else None
             ),
+            kind="crypto" if state.kind == "crypto" else "security",
         )
 
 
@@ -152,18 +163,28 @@ class PositionCreate(BaseModel):
         "`-` (share classes such as `BRK.B`).",
     )
     name: str | None = Field(default=None, max_length=200)
-    quantity: Decimal | None = Field(
+    kind: Kind | None = Field(
+        default=None,
+        description="`crypto` records the symbol as a cryptocurrency (#1211): priced only "
+        "by the crypto provider (Coinbase, as its USD pair: the symbol's `coinbase` ticker, "
+        "else the symbol when it reads as a pair such as `BTC-USD`, else `{SYMBOL}-USD`). "
+        "It sets the symbol's type for every holding of it (`PUT /prices/symbols/{symbol}`). "
+        "Omitted: the symbol keeps its type (a security unless set). To hold both the ETF "
+        "`BTC` and bitcoin, record bitcoin as `BTC-USD`.",
+    )
+    quantity: PlainDecimal | None = Field(
         default=None,
         ge=0,
-        decimal_places=6,
-        max_digits=20,
-        description="Shares held on `as_of`; records the opening `set_quantity` event. "
-        "Omit to open the position empty and record its events separately.",
+        decimal_places=10,
+        max_digits=24,
+        description="Shares (or coins) held on `as_of`, up to 10 decimal places; records the "
+        "opening `set_quantity` event. Omit to open the position empty and record its "
+        "events separately.",
     )
     as_of: date_type | None = Field(
         default=None, description="The date `quantity` holds (today or earlier; default today)."
     )
-    cost_basis: Decimal | None = Field(
+    cost_basis: PlainDecimal | None = Field(
         default=None,
         ge=0,
         decimal_places=4,
@@ -197,7 +218,7 @@ class LotAllocationIn(BaseModel):
     lot_id: uuid.UUID | None = None
     external_ref: str | None = Field(default=None, max_length=200)
     unallocated: bool = False
-    quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
+    quantity: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
 
     def item(self) -> tuple[str | None, bool, Decimal]:
         ref = str(self.lot_id) if self.lot_id is not None else self.external_ref
@@ -215,8 +236,10 @@ class LotOpenIn(BaseModel):
     acquired_on: date_type | None = Field(
         default=None, description="Defaults to the event date; never after it."
     )
-    basis_per_share: Decimal | None = Field(default=None, ge=0, decimal_places=6, max_digits=20)
-    cost_basis: Decimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
+    basis_per_share: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
+    cost_basis: PlainDecimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
 
     def spec(self) -> service.LotSpec:
         return service.LotSpec(
@@ -240,11 +263,11 @@ class PositionEventCreate(BaseModel):
         "`split_denominator` shares at the start of `occurred_on`, the effective date)."
     )
     occurred_on: date_type = Field(description="Today or earlier; a future date is refused.")
-    quantity: Decimal | None = Field(
+    quantity: PlainDecimal | None = Field(
         default=None,
         ge=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="Required for every kind but `split`, which takes a ratio instead.",
     )
     split_numerator: int | None = Field(
@@ -260,7 +283,7 @@ class PositionEventCreate(BaseModel):
         le=1_000_000,
         description="`split` only: the old shares that become `split_numerator` new ones.",
     )
-    cash_in_lieu: Decimal | None = Field(
+    cash_in_lieu: PlainDecimal | None = Field(
         default=None,
         gt=0,
         decimal_places=2,
@@ -270,18 +293,18 @@ class PositionEventCreate(BaseModel):
         "are this amount) and reversed with it; `settle_on`, `transaction_id`, `force_cash`, "
         "`lot_method` and `lots` apply to that sale.",
     )
-    price: Decimal | None = Field(
+    price: PlainDecimal | None = Field(
         default=None,
         gt=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="Per share, `buy`/`sell` only. A buy's price adds to the cost basis; "
         "without one the basis becomes unknown.",
     )
-    fees: Decimal | None = Field(
+    fees: PlainDecimal | None = Field(
         default=None, ge=0, decimal_places=4, max_digits=20, description="`buy`/`sell` only."
     )
-    cost_basis: Decimal | None = Field(
+    cost_basis: PlainDecimal | None = Field(
         default=None,
         ge=0,
         decimal_places=4,
@@ -339,18 +362,18 @@ class PositionEventCreate(BaseModel):
         "cash. The trade's audit row records the override and the row it posted over. Not "
         "with `transaction_id`, nor on a trade that moves no cash.",
     )
-    gross_quantity: Decimal | None = Field(
+    gross_quantity: PlainDecimal | None = Field(
         default=None,
         ge=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="`vest` only: the gross units that vested (net `quantity` + withheld).",
     )
-    withheld_quantity: Decimal | None = Field(
+    withheld_quantity: PlainDecimal | None = Field(
         default=None,
         ge=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="`vest` only: units withheld for tax (default 0).",
     )
     lot_method: LotMethod | None = Field(
@@ -400,10 +423,10 @@ class PositionEventOut(BaseModel):
     position_id: uuid.UUID
     occurred_on: date_type
     kind: EventKind
-    quantity: Decimal
-    price: Decimal | None
-    fees: Decimal | None
-    cost_basis: Decimal | None
+    quantity: PlainDecimal
+    price: PlainDecimal | None
+    fees: PlainDecimal | None
+    cost_basis: PlainDecimal | None
     reverses_id: uuid.UUID | None  # set on a reversal row
     replaces_id: uuid.UUID | None  # the reversed event this one corrects (#401)
     reversed_by: uuid.UUID | None  # the reversal that cancels this event, if any
@@ -416,8 +439,8 @@ class PositionEventOut(BaseModel):
     # The trade's cash row (posted by Purser or linked); on a reversal, the
     # row that undid it.
     transaction_id: uuid.UUID | None = None
-    gross_quantity: Decimal | None = None  # vest only
-    withheld_quantity: Decimal | None = None  # vest only
+    gross_quantity: PlainDecimal | None = None  # vest only
+    withheld_quantity: PlainDecimal | None = None  # vest only
     split_numerator: int | None = None  # split only
     split_denominator: int | None = None  # split only
     in_lieu_of: uuid.UUID | None = None  # a sell that is a split's cash in lieu
@@ -466,7 +489,7 @@ class UnallocatedDisposalOut(BaseModel):
 
     event_id: uuid.UUID
     occurred_on: date_type
-    unallocated_quantity: Decimal
+    unallocated_quantity: PlainDecimal
 
 
 class PositionEventResult(BaseModel):
@@ -501,20 +524,23 @@ class HoldingsSummaryLineOut(BaseModel):
     name: str | None
     source: str  # feed | manual
     position_id: uuid.UUID | None
-    quantity: Decimal | None
-    price: Decimal | None
+    quantity: PlainDecimal | None
+    price: PlainDecimal | None
     price_as_of: date_type | None
     price_source: str | None
-    market_value: Decimal | None  # null: no price, adds nothing
-    cost_basis: Decimal | None
-    unrealized_gain: Decimal | None  # null when the basis or the value is unknown
-    gain_pct: Decimal | None
-    weight_pct: Decimal | None  # share of `total`, cash included
-    in_transit: Decimal | None  # a trade's cash not yet on the account (decision 104)
+    market_value: PlainDecimal | None  # null: no price, adds nothing
+    cost_basis: PlainDecimal | None
+    unrealized_gain: PlainDecimal | None  # null when the basis or the value is unknown
+    gain_pct: PlainDecimal | None
+    weight_pct: PlainDecimal | None  # share of `total`, cash included
+    in_transit: PlainDecimal | None  # a trade's cash not yet on the account (decision 104)
     stale_price: bool
     no_price: bool
     unpriceable: bool
     value_out_of_range: bool
+    # The symbol's type (#1211): a crypto line is a coin priced by the
+    # crypto provider; its quantity is in coins.
+    kind: Kind = "security"
 
 
 class HoldingsSummaryOut(BaseModel):
@@ -526,13 +552,13 @@ class HoldingsSummaryOut(BaseModel):
     as_of: date_type | None
     source: str
     closed: bool
-    cash: Decimal
-    cash_weight_pct: Decimal | None
-    market_value: Decimal
-    cost_basis: Decimal | None  # over the lines whose gain is known
-    unrealized_gain: Decimal | None
-    gain_pct: Decimal | None
-    total: Decimal
+    cash: PlainDecimal
+    cash_weight_pct: PlainDecimal | None
+    market_value: PlainDecimal
+    cost_basis: PlainDecimal | None  # over the lines whose gain is known
+    unrealized_gain: PlainDecimal | None
+    gain_pct: PlainDecimal | None
+    total: PlainDecimal
     lines: list[HoldingsSummaryLineOut]
 
 
@@ -602,8 +628,12 @@ def create_position(
     position in that symbol exists, and 409 when the new position would hold
     shares on a day a CLOSED position in the symbol held them or sold out
     (positions never overlap: start the new one after it). With `quantity`,
-    it also records the opening `set_quantity` on `as_of`."""
+    it also records the opening `set_quantity` on `as_of`. With `kind`, the
+    symbol's type is set first (audited `price.symbol_settings` when it
+    changes)."""
     try:
+        if body.kind is not None:
+            price_service.set_symbol_kind(session, body.symbol, body.kind, token=token)
         if body.quantity is not None:
             recorded = service.record_position(
                 session,
@@ -900,7 +930,7 @@ def reverse_position_event(
 class PriceOut(BaseModel):
     symbol: str
     date: date_type
-    close: Decimal
+    close: PlainDecimal
     source: str  # manual | tiingo
     fetched_at: datetime
 
@@ -918,14 +948,14 @@ class PriceOut(BaseModel):
 class PriceCreate(BaseModel):
     symbol: str = Field(min_length=1, max_length=15)
     date: date_type = Field(description="The close's date: today or earlier.")
-    close: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
+    close: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
 
 
 class PriceRecordedOut(BaseModel):
     symbol: str
     date: date_type
-    close: Decimal
-    previous: Decimal | None  # the manual close of that date it replaced
+    close: PlainDecimal
+    previous: PlainDecimal | None  # the manual close of that date it replaced
     accounts_reprojected: int
     # Accounts holding the symbol in a feed row the feed values at 0, valued
     # from the close from that date on (decision 92).
@@ -934,10 +964,13 @@ class PriceRecordedOut(BaseModel):
 
 class SymbolPriceOut(BaseModel):
     symbol: str
-    close: Decimal | None
+    close: PlainDecimal | None
     price_as_of: date_type | None
     source: str | None
     stale: bool  # older than stale_days, or no close at all
+    # A crypto symbol is priced only by the crypto provider (#1211): with
+    # crypto prices off it has no close unless one is entered by hand.
+    kind: Kind = "security"
 
 
 class FetchFailureOut(BaseModel):
@@ -952,6 +985,7 @@ class FetchFailureOut(BaseModel):
 class PriceStatusOut(BaseModel):
     provider: str
     fallback_provider: str = "none"  # asked for what the provider cannot answer (#686)
+    crypto_provider: str = "none"  # prices the symbols typed crypto: none | coinbase (#1211)
     stale_days: int
     last_fetched_at: datetime | None  # newest provider close stored
     last_run_at: datetime | None = None  # the daily job's (or a fetch-now's) last run
@@ -977,9 +1011,15 @@ class StaleOut(BaseModel):
 
 class FetchOut(BaseModel):
     provider: str
-    skipped: str | None  # why nothing was fetched, when nothing was
+    # Why the securities provider was not asked; null when no stock or fund
+    # needs a price (only coins, or nothing held).
+    skipped: str | None
     fallback: str = "none"  # the fallback provider (#686)
     fallback_skipped: str | None = None  # why the selected fallback was not asked
+    crypto_provider: str = "none"  # the crypto provider (#1211)
+    # Why the crypto symbols were not asked, when there are any (e.g. crypto
+    # prices are off).
+    crypto_skipped: str | None = None
     symbols: int
     fetched: int  # closes stored
     failed: list[FetchFailedOut]
@@ -1047,6 +1087,7 @@ def price_status(token: ReadToken, session: DbSession) -> PriceStatusOut:
     return PriceStatusOut(
         provider=report["provider"],
         fallback_provider=report["fallback_provider"],
+        crypto_provider=report["crypto_provider"],
         stale_days=report["stale_days"],
         last_fetched_at=report["last_fetched_at"],
         last_run_at=report["last_run_at"],
@@ -1058,6 +1099,7 @@ def price_status(token: ReadToken, session: DbSession) -> PriceStatusOut:
                 price_as_of=s.price_as_of,
                 source=s.source,
                 stale=s.stale,
+                kind="crypto" if s.kind == "crypto" else "security",
             )
             for s in report["symbols"]
         ],
@@ -1068,11 +1110,12 @@ def price_status(token: ReadToken, session: DbSession) -> PriceStatusOut:
 class PriceTestIn(BaseModel):
     """A provider key test (#682). Both fields are optional: absent, the
     configured provider and the stored key are tested. The key is used for
-    this one request and never stored, logged or echoed."""
+    this one request and never stored, logged or echoed. `coinbase` (the
+    crypto provider, #1211) takes no key: it is asked for `BTC-USD`."""
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["tiingo", "eodhd"] | None = None
+    provider: Literal["tiingo", "eodhd", "coinbase"] | None = None
     api_key: str | None = None
 
 
@@ -1100,13 +1143,27 @@ def probe_price_provider(body: PriceTestIn, token: AdminToken) -> PriceTestOut:
 
 class SymbolSettingIn(BaseModel):
     """One symbol's price settings (#686). ``aliases`` maps a provider to
-    the symbol's ticker there (e.g. ``{"eodhd": "VOD.LSE"}``); an empty
-    alias clears it. Both at their defaults remove the setting."""
+    the symbol's ticker there (e.g. ``{"eodhd": "VOD.LSE"}``,
+    ``{"coinbase": "BTC-USD"}``); an empty alias clears it. All at their
+    defaults remove the setting."""
 
     model_config = ConfigDict(extra="forbid")
 
     skip_providers: bool = False
-    aliases: dict[Literal["tiingo", "eodhd"], str] = Field(default_factory=dict)
+    aliases: dict[Literal["tiingo", "eodhd", "coinbase"], str] = Field(
+        default_factory=dict,
+        description="The symbol's ticker per provider. `coinbase` is the Coinbase pair of a "
+        "crypto symbol and must be a USD pair (`BTC-USD`): a symbol recorded as `BITCOIN` "
+        "needs it; `BAT` is asked as `BAT-USD` without one.",
+    )
+    kind: Kind | None = Field(
+        default=None,
+        description="The symbol's type (#1211): `security` (the default) or `crypto`. A "
+        "crypto symbol is priced only by the crypto provider, a security never by it. "
+        "Omitted: the stored type is kept. A crypto symbol with no `coinbase` ticker must "
+        "read as a USD pair itself (`BTC-USD`) or be a bare coin (`BAT`, asked as "
+        "`BAT-USD`); another quote currency is refused.",
+    )
 
 
 class SymbolSettingOut(BaseModel):
@@ -1114,16 +1171,23 @@ class SymbolSettingOut(BaseModel):
     # Never sent to a provider: its closes are entered by hand.
     skip_providers: bool
     aliases: dict[str, str]  # provider -> the symbol's ticker there
+    kind: Kind = "security"  # security | crypto (#1211)
 
 
 @prices_router.get("/symbols", dependencies=[disclose(NOTHING)])
 def list_symbol_settings(token: ReadToken, session: DbSession) -> list[SymbolSettingOut]:
     """Every symbol with price settings: aliases, and whether the providers are skipped (#686)."""
     rows = price_service.symbol_settings(session)
-    return [
-        SymbolSettingOut(symbol=s, skip_providers=r.price_by_hand, aliases=dict(r.aliases or {}))
-        for s, r in sorted(rows.items())
-    ]
+    return [_setting_out(r) for _s, r in sorted(rows.items())]
+
+
+def _setting_out(row: SecuritySetting) -> SymbolSettingOut:
+    return SymbolSettingOut(
+        symbol=row.symbol,
+        skip_providers=row.price_by_hand,
+        aliases=dict(row.aliases or {}),
+        kind="crypto" if row.kind == "crypto" else "security",
+    )
 
 
 @prices_router.put("/symbols/{symbol}")
@@ -1133,17 +1197,20 @@ def put_symbol_settings(
     token: WriteToken,
     session: DbSession,
 ) -> SymbolSettingOut:
-    """Set one symbol's price settings (#686): its ticker per provider, and
-    whether the providers are skipped for it (its closes are entered by hand).
+    """Set one symbol's price settings (#686): its ticker per provider,
+    whether the providers are skipped for it (its closes are entered by hand),
+    and its type (#1211: `security` or `crypto`, kept when omitted). An
+    existing symbol can be made crypto, its events and history unchanged.
     Changing a provider's alias makes the provider ask the corrected ticker
-    again.
-    Settings at their defaults remove the row."""
+    again; changing the type makes the symbol's new provider ask for all its
+    dates. Settings at their defaults remove the row."""
     try:
         row = price_service.set_symbol_settings(
             session,
             symbol=symbol,
             skip_providers=body.skip_providers,
             aliases={str(k): v for k, v in body.aliases.items()},
+            kind=body.kind,
             token=token,
         )
     except ledger.LedgerError as exc:
@@ -1151,9 +1218,7 @@ def put_symbol_settings(
     session.commit()
     if row is None:
         return SymbolSettingOut(symbol=service.symbol_of(symbol), skip_providers=False, aliases={})
-    return SymbolSettingOut(
-        symbol=row.symbol, skip_providers=row.price_by_hand, aliases=dict(row.aliases)
-    )
+    return _setting_out(row)
 
 
 @prices_router.delete("/symbols/{symbol}")
@@ -1163,10 +1228,15 @@ def delete_symbol_settings(
     session: DbSession,
 ) -> SymbolSettingOut:
     """Remove one symbol's price settings (#686): back to the provider's own
-    spelling, and asked of the provider again."""
+    spelling, a security (#1211), and asked of the provider again."""
     try:
         price_service.set_symbol_settings(
-            session, symbol=symbol, skip_providers=False, aliases={}, token=token
+            session,
+            symbol=symbol,
+            skip_providers=False,
+            aliases={},
+            kind="security",
+            token=token,
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -1228,6 +1298,8 @@ def fetch_prices(token: AdminToken, background_tasks: BackgroundTasks) -> FetchO
         skipped=result.skipped,
         fallback=result.fallback,
         fallback_skipped=result.fallback_skipped,
+        crypto_provider=result.crypto_provider,
+        crypto_skipped=result.crypto_skipped,
         symbols=result.symbols,
         fetched=result.fetched,
         failed=[FetchFailedOut(**f) for f in result.failed],

@@ -26,6 +26,7 @@ import {
   BankConnectionsList,
   BodyState,
   bodyOf,
+  DismissAll,
   LateBillsList,
   ProblemMarker,
   ReviewAccountLinks,
@@ -40,6 +41,7 @@ import {
   ClosedTargetRulesList,
   useLateBills,
   useReviewSummary,
+  useUnmatchedEntries,
   type Sort,
 } from "../components/AttentionTypes";
 import { listedForAttention, SplitEntriesList, useSplitEntries } from "../components/register/Merge";
@@ -82,7 +84,9 @@ export default function NeedsAttentionPage() {
       return data ?? [];
     },
   });
+  // Both read the unmatched report: mounted together, they share one fetch.
   const late = useLateBills();
+  const entries = useUnmatchedEntries();
   const review = useReviewSummary();
   const types = summary.data?.types ?? [];
   // A type stays on the page once shown for this account, so a card decided
@@ -181,7 +185,9 @@ export default function NeedsAttentionPage() {
                   as="h2"
                   quiet={isQuiet(type.level)}
                   levelTitle={levelOf(summary.data, "problem")?.title}
-                />
+                >
+                  <DismissAll type={type} account={account} />
+                </TypeHeading>
                 <div className="mt-3">
                   <TypeBody
                     type={type}
@@ -190,6 +196,7 @@ export default function NeedsAttentionPage() {
                     sort={sort}
                     focus={selected?.key === type.key ? card : null}
                     late={late}
+                    entries={entries}
                     review={review}
                     auto={auto}
                   />
@@ -209,6 +216,7 @@ function TypeBody({
   sort,
   focus,
   late,
+  entries,
   review,
   auto,
 }: {
@@ -218,6 +226,7 @@ function TypeBody({
   sort: Sort;
   focus: string | null;
   late: ReturnType<typeof useLateBills>;
+  entries: ReturnType<typeof useUnmatchedEntries>;
   review: ReturnType<typeof useReviewSummary>;
   auto: ReturnType<typeof useAutoConfirmed>;
 }) {
@@ -231,10 +240,28 @@ function TypeBody({
     case "late_bills":
       return (
         <BodyState query={late} what="late bills">
-          {(all) => {
-            const bills = all.filter((b) => !account || b.account_id === account);
-            return bills.length ? <LateBillsList bills={bills} focus={focus} /> : nothing;
-          }}
+          {(all) => (
+            <LateBillsList
+              bills={all.filter((b) => !account || b.account_id === account)}
+              focus={focus}
+              empty={nothing}
+            />
+          )}
+        </BodyState>
+      );
+    case "unmatched_entries":
+      // Entries recorded after the fact that no bank transaction has
+      // matched (#1188), each with Find transaction and Edit entry.
+      return (
+        <BodyState query={entries} what="unmatched entries">
+          {(all) => (
+            <LateBillsList
+              bills={all.filter((b) => !account || b.account_id === account)}
+              focus={focus}
+              entries
+              empty={nothing}
+            />
+          )}
         </BodyState>
       );
     case "auto_confirmed":
@@ -245,7 +272,6 @@ function TypeBody({
       );
     case "uncategorized":
     case "reconciliation_adjustments":
-    case "agent_proposals":
       return (
         <div className="space-y-2">
           {body === "uncategorized" && <UncategorizedCounts type={type} days={summary.uncategorized_days} />}
@@ -302,7 +328,7 @@ function BankConnectionsBody({ nothing }: { nothing: React.ReactNode }) {
 }
 
 /** Split entries to merge (#1042): one item per destination account with
- * bank rows that could settle its entries, or an entry waiting long. */
+ * bank rows that could settle its entries. */
 function SplitEntriesBody({
   account,
   focus,

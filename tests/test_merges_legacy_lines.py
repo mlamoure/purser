@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import merges, reconciliation, split_backing, splits
+from purser import historical_edits, merges, reconciliation, split_backing, splits
 from purser.models import Merge, Transaction
 from tests.conftest import today
 from tests.test_merges_starting_figure import _token
@@ -154,12 +154,8 @@ def test_a_line_straddling_a_reconciliation_converts(clean_db: None, db_session:
 def test_a_same_lines_re_split_that_leaves_a_kept_lines_row_out_ends_the_keep(
     clean_db: None, db_session: Session, monkeypatch: pytest.MonkeyPatch, names_the_row: bool
 ) -> None:
-    """Review of PR #1140, B1. The split saved again with the same lines but
-    without the folded bank row (the web editor's "settling it" unchecked, or
-    an agent sending the lines without ``backing_ids``) brings the row back;
-    the line's keep ends with it, so the line waits for that row and is
-    listed instead of counting twice in silence. Naming the row changes
-    nothing."""
+    """A compatible resubmission keeps the folded bank row. Explicit removal
+    releases it for a new merge after the settlement changes are reviewed."""
     book = Ledger(db_session)
     head, _other = _left_line(book, "error", monkeypatch)
     (backer,) = splits.current_backers(db_session, head)
@@ -178,18 +174,45 @@ def test_a_same_lines_re_split_that_leaves_a_kept_lines_row_out_ends_the_keep(
     now = db_session.get(Transaction, uuid.UUID(out["transaction_id"]))
     assert now is not None
     (entry,) = merges.split_entries(db_session, now)
-    if names_the_row:
-        assert out["restored_ids"] == []
-        assert entry.kept and entry.settled
-        assert _balances(db_session) == before
-        assert merges.attention_count(db_session) == 0
-        return
-    (restored_id,) = out["restored_ids"]  # the row as it was, live again
+    assert out["restored_ids"] == []
+    assert entry.kept and entry.settled
+    assert _balances(db_session) == before
+    assert merges.attention_count(db_session) == 0
+    token = _token(db_session)
+    change = historical_edits.HistoricalEditIn.model_validate(
+        {
+            "lines": [
+                {"category": line.target, "amount": line.amount, "backing_ids": []}
+                for line in lines
+            ]
+        }
+    )
+    review = historical_edits.preview(db_session, now.id, change, token)
+    assert {m["kind"] for m in review["remove_matches"]} == {"merge", "legacy_backing"}
+    result = historical_edits.apply(
+        db_session,
+        now.id,
+        change,
+        token,
+        approved=review["preview_token"],
+        retry=uuid.uuid4(),
+        remove_matches=True,
+    )
+    now = db_session.get(Transaction, uuid.UUID(result["transaction_id"]))
+    assert now is not None
+    (entry,) = merges.split_entries(db_session, now)
+    restored_id = str(historical_edits._head(db_session, backer.id).id)
     assert not entry.kept and not entry.settled and not entry.legacy
     assert [e.root for e in merges.waiting_entries(db_session, account_ids=[book.plan.id])] == [
         entry.root
     ]
-    assert merges.attention_count(db_session) == 1
+    # One entry and one row of its amount are a one-to-one match, never a
+    # combination (decision 227): the register's list shows both.
+    assert merges.attention_count(db_session) == 0
+    (listed,) = merges.attention_items(db_session, account_id=book.plan.id, everything=True)
+    assert [e["transaction_id"] for e in listed["entries"]] == [str(now.id)]
+    assert restored_id in [r["transaction_id"] for r in listed["rows"]]
+    assert listed["combinations"] == [] and listed["reconcile_count"] == 0
     # Both count until the person merges them, as for any unbacked line.
     assert _balances(db_session)["assets.plan"] == before["assets.plan"] + D("100.00")
     merges.merge(

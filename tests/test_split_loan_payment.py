@@ -185,9 +185,10 @@ class TestConfirmSplit:
         in_id = _imported(client, migrated_engine, SAVINGS, "500.00", ON, payee="XFER")
         result = _confirm(client, out_id, in_id, remainder=None)
         assert result["status"] == 200, result
-        # An ordinary confirm also proposes a transfer_link rule (#271); the
-        # remainder keys stay split-only.
-        assert set(result) == {"status", "merged_transaction_id", "suggestion_id"}
+        # The remainder keys stay split-only. (A payee seen once on the pair
+        # does not repeat, decision 241: no rule is drafted for it.)
+        assert set(result) == {"status", "merged_transaction_id", "repeats"}
+        assert result["repeats"] is False
         row = _register_row(client, result["merged_transaction_id"], CHECKING)
         assert row["is_transfer"] is True
         assert row["category_path"] is None

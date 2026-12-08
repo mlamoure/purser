@@ -710,6 +710,100 @@ def account_balance_history(
     )
 
 
+# The named windows a chart offers (#1208), each ending on the ledger day; the
+# fixed ones by length in days, `ytd` from January 1, `all` from the first
+# day of history.
+CHART_RANGES = ("1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all")
+CHART_RANGE_DAYS: dict[str, int] = {
+    "1m": 30,
+    "3m": 91,
+    "6m": 182,
+    "1y": 365,
+    "5y": 1826,
+    "10y": 3652,
+}
+
+
+def chart_window_start(name: str, end: date_type, first: date_type | None) -> date_type:
+    """The first day of the named window ``name`` ending ``end``, before any
+    clamp; ``all`` starts at ``first`` (``end`` when there is no history)."""
+    if name == "ytd":
+        return end.replace(month=1, day=1)
+    if name == "all":
+        return min(first, end) if first is not None else end
+    return end - timedelta(days=CHART_RANGE_DAYS[name])
+
+
+def offered_ranges(first: date_type | None, end: date_type) -> list[str]:
+    """The named windows a history starting ``first`` covers on ``end``
+    (#1208): a fixed window when history begins before its first day (else
+    it draws the same as ``all``), ``all`` once history begins before
+    ``end``. Empty when there is no history to draw."""
+    if first is None or first >= end:
+        return []
+    return [
+        name
+        for name in CHART_RANGES
+        if name == "all" or first < chart_window_start(name, end, first) < end
+    ]
+
+
+def history_start(session: Session) -> date_type | None:
+    """The first day the ledger has anything to value (#1208): its first
+    stored running-balance row or holdings snapshot on any account, the
+    ledger-wide twin of :func:`account_first_activity`."""
+    return session.execute(
+        text(
+            "SELECT LEAST("
+            " (SELECT min(date) FROM account_running_balances),"
+            " (SELECT min(as_of) FROM holdings_snapshots))"
+        )
+    ).scalar()
+
+
+@dataclass(frozen=True)
+class NetWorthHistory:
+    """Net worth over sampled dates for a chart, with the window's change
+    computed here in Decimal (#1208)."""
+
+    start: date_type
+    end: date_type
+    interval_days: int
+    points: list[tuple[date_type, Decimal]]
+    current: Decimal
+    change: Decimal
+    change_pct: Decimal | None
+
+
+def net_worth_history(
+    session: Session,
+    *,
+    start: date_type,
+    end: date_type,
+    max_points: int = CHART_MAX_POINTS,
+) -> NetWorthHistory:
+    """Net worth on dates sampled across ``[start, end]`` on the chart
+    ladder (#1208): daily for a year, weekly for five, coarser beyond, never
+    more than ``max_points``, so any window is one bounded read whatever its
+    length. Each date is its stored ``net_worth_daily`` row where one is
+    clean, computed otherwise, as :func:`series_sampled` does."""
+    dates = sampling.sample_dates(start, end, intervals=CHART_INTERVALS_DAYS, max_points=max_points)
+    values = _values_on(session, dates)
+    points = [(row["as_of"], row["net_worth"]) for row in values]
+    opening, current = points[0][1], points[-1][1]
+    change = current - opening
+    change_pct = (change / abs(opening) * 100).quantize(Decimal("0.01")) if opening != 0 else None
+    return NetWorthHistory(
+        start=start,
+        end=end,
+        interval_days=(dates[-1] - dates[-2]).days if len(dates) > 1 else 0,
+        points=points,
+        current=current,
+        change=change,
+        change_pct=change_pct,
+    )
+
+
 ATTRIBUTION_BUCKETS: dict[str, str] = {
     "checking": "cash",
     "savings": "cash",
@@ -772,7 +866,12 @@ def series_sampled(
         )
     except ValueError as exc:
         raise LedgerError(str(exc)) from exc
+    return _values_on(session, dates)
 
+
+def _values_on(session: Session, dates: Sequence[date_type]) -> list[dict[str, Any]]:
+    """Net worth on each of ``dates``: its clean stored row where there is
+    one, the rest computed live in one pass."""
     dirty_from = _stale_from(session)
     stored = {
         row.as_of: row

@@ -30,7 +30,9 @@ async def create_transaction(
     status: str = "pending",
 ) -> dict[str, Any]:
     """Create a transaction in the flat form, with the requested status
-    (pending = the bank has not posted it yet; posted is immutable after)."""
+    (pending = the bank has not posted it yet; posted is immutable after).
+    When the row may be one side of a transfer, transfer_candidates lists
+    the rows it may pair with, nearest first; confirm_transfer links one."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -48,9 +50,32 @@ async def create_transaction(
             requested_status=core.Status(status),
             token=_token_row(session, principal),
         )
-        return {"id": str(tx.id), "status": tx.status}
+        return {"id": str(tx.id), "status": tx.status, **_transfer_candidates(session, tx)}
 
     return await _run(op)
+
+
+def _transfer_candidates(session: Session, tx: Any) -> dict[str, Any]:
+    """``transfer_candidates`` for a create's or an edit's answer (decision
+    242), only when there are any: the pair as confirm_transfer takes it, the
+    other row's account and date. No payee, text or amount."""
+    from purser import transfers
+
+    found = transfers.save_candidates(session, tx)
+    if not found:
+        return {}
+    return {
+        "transfer_candidates": [
+            {
+                "outgoing_id": str(c.outgoing_id),
+                "incoming_id": str(c.incoming_id),
+                "account": c.account.path,
+                "date": c.other.date.isoformat(),
+                "days_apart": c.days_apart,
+            }
+            for c in found
+        ]
+    }
 
 
 @audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
@@ -87,7 +112,10 @@ async def update_transaction(
     the mark proposes in the inbox (rows like this one, on this account).
     To change a marked row back, send the category it should have. Refused
     on other accounts, transfers, splits, expected rows, and the cash of a
-    trade recorded with record_sale (reverse that trade instead)."""
+    trade recorded with record_sale (reverse that trade instead).
+
+    As with create_transaction, transfer_candidates lists the rows the
+    edited row may pair with as a transfer."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -106,7 +134,11 @@ async def update_transaction(
             account_ref=account,
             securities_trade=securities_trade,
         )
-        out: dict[str, Any] = {"id": str(tx.id), "status": tx.status}
+        out: dict[str, Any] = {
+            "id": str(tx.id),
+            "status": tx.status,
+            **_transfer_candidates(session, tx),
+        }
         if securities_trade:
             proposed = suggestions_service.propose_trade_rule(session, tx=tx, token=token)
             out["securities_trade"] = True
@@ -242,6 +274,7 @@ def _split_lines_arg(lines: list[dict[str, Any]]) -> list[Any]:
                 amount=amount,
                 memo=line.get("memo"),
                 backing_ids=backing,
+                backing_supplied="backing_ids" in line,
             )
         )
     return out
@@ -317,9 +350,10 @@ async def split_transaction(
     the bank's amount; a posted row becomes a reversal + replacement
     (transaction_id in the result is the new row), a pending one you
     entered changes in place, and the bank's pending row is refused until
-    it posts. A split whose line a merge settles keeps its lines until the
-    merge is undone (unmerge). dry_run=true validates and writes nothing. A
-    split is never a transfer; unsplit_transaction removes it."""
+    it posts. Edits keep compatible settled lines. Changing a settled leg
+    requires a reviewed historical edit through REST, or unmerging first.
+    dry_run=true validates and writes nothing. A split is never a transfer;
+    unsplit_transaction removes it."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import splits
@@ -371,6 +405,9 @@ async def unsplit_transaction(
 
 _MERGE_EMITS = Emits(
     payee=True,
+    # A merge's link_rule names its rule, or a covering one, as a sentence
+    # (decision 241).
+    rule_text=True,
     description=("rows[].description",),
     amount=("amount", "entries[].amount", "rows[].amount"),
 )
@@ -438,6 +475,9 @@ async def merge_split_entries(
     row_ids: list[str],
     account: str | None = None,
     dry_run: bool = False,
+    create_rule: bool = False,
+    link_earlier: bool = False,
+    confirm_links: int | None = None,
 ) -> dict[str, Any]:
     """Merge split entries with the bank rows that settle them (write scope).
     A split entry is a split's [Account] line ([assets.retirement_401k]
@@ -445,8 +485,10 @@ async def merge_split_entries(
     bank row arrives. When ONE row (or one sync's set of rows, a feed that
     sends one per fund) covers SEVERAL entries — a regular paycheck and a
     bonus check paid the same day, one plan contribution for both — Purser
-    never guesses which entries it covers: needs_attention lists both sides
-    (type split_entries) and you merge them here. One row for one entry is
+    never merges them itself: needs_attention (type split_entries) lists the
+    combinations the evidence supports (a row and the entries dated within
+    its window that sum exactly to it) and you merge one here when the
+    person agrees. One row for one entry is
     usually matched by Purser itself. entries: [{transaction_id, line?}]
     (the split; line, counting from 1, only when the split has more than one
     line on the account); row_ids: the account's bank rows. Their totals
@@ -454,10 +496,12 @@ async def merge_split_entries(
     register, on the bank's dates, listing what they cover; balances,
     income and spending do not change. Ask the person before merging
     entries they did not name; dry_run=true shows the merge and writes
-    nothing. unmerge undoes it exactly."""
+    nothing. unmerge undoes it exactly. For one entry and one row,
+    create_rule, link_earlier and confirm_links make the transfer_link rule
+    that settles entries like it on its own, as confirm_transfer does."""
 
     def op(session: Session) -> dict[str, Any]:
-        from purser import merges
+        from purser import link_rules
         from purser.ledger import LedgerError
 
         principal = _principal()
@@ -465,15 +509,20 @@ async def merge_split_entries(
             rows = [uuid.UUID(str(r)) for r in row_ids]
         except ValueError as exc:
             raise LedgerError(f"row_ids: {exc}") from exc
-        result = merges.merge(
+        result, outcome = link_rules.merge(
             session,
             entries=_entries_arg(entries),
             row_ids=rows,
             account_ref=account,
             token=_token_row(session, principal),
             dry_run=dry_run,
+            create_rule=create_rule,
+            link_earlier=link_earlier,
+            confirm_links=confirm_links,
         )
         out = _merge_out(result)
+        if outcome is not None:
+            out["link_rule"] = outcome.fields(session)
         if dry_run:
             session.rollback()
         return out
@@ -514,9 +563,11 @@ async def keep_split_entries(
     entries: list[dict[str, Any]], dry_run: bool = False
 ) -> dict[str, Any]:
     """Keep split entries as they are (write scope): the account's feed will
-    never send their row (a plan that does not report contributions). They
-    stop waiting: a brokerage's balance check is then free to correct them,
-    and needs_attention stops listing them. Changes no balance. Only when
+    never send their row (a plan that does not report contributions, or
+    history from before the feed: get_transaction marks such a line
+    no_counterpart). They stop waiting: a brokerage's balance check is then
+    free to correct them, and the account's reconciliation in the Purser UI
+    stops listing them. Changes no balance. Only when
     the person says the row will not come; unmerge with the returned
     merge_id takes it back. entries as for merge_split_entries."""
 
@@ -568,6 +619,8 @@ async def create_schedule(
     difference_target: str | None = None,
     once: bool = False,
     ends_on: str | None = None,
+    payee_match: str | None = None,
+    payee_match_text: str | None = None,
 ) -> dict[str, Any]:
     """Create a bill/income schedule (e.g. from a parsed statement email).
     It is created active. When you are acting on your own initiative rather
@@ -630,6 +683,13 @@ async def create_schedule(
     amount_match it is sent (unset: the kind's default). The answer names
     the schedule's amount_match. autopost_policy is stored, no effect.
 
+    payee_match names the bank's own text when the payee is not how the bank
+    writes it: equals (payee_match_text is the bank row's payee or its
+    description) or contains (a whole-word run in either); case and
+    punctuation are ignored. Once set it is mandatory: a bank row that fails
+    it is never matched to this schedule, and one that passes agrees on who.
+    Unset: automatic, the payee's similarity.
+
     lines splits each settled bank row, as split_transaction's lines
     ({category, amount, memo}; two or more): a paycheck's gross, taxes and
     [401k]. Or lines_from=<transaction id> copies a split on the account.
@@ -684,6 +744,8 @@ async def create_schedule(
             within_amount=_decimal_arg(within_amount, "within_amount"),
             within_percent=_decimal_arg(within_percent, "within_percent"),
             match_days=match_days,
+            payee_match=payee_match,
+            payee_match_text=payee_match_text,
             once=once,
             ends_on=date_type.fromisoformat(ends_on) if ends_on else None,
         )
@@ -745,6 +807,8 @@ async def update_schedule(
     difference_target: str | None = None,
     once: bool = False,
     ends_on: str | None = None,
+    payee_match: str | None = None,
+    payee_match_text: str | None = None,
 ) -> dict[str, Any]:
     """Edit a schedule's rule (write scope); only the fields sent change
     ("" clears payee or memo; a flat schedule keeps at least one).
@@ -763,7 +827,10 @@ async def update_schedule(
     once (`auto_confirmed` counts them); an edit that switches the amount
     kind (amount_type, or payment_amount on or off) and sends no
     amount_match takes the new kind's default. A new fixed amount emits
-    recurring.price_changed. lines, lines_from, on_difference and
+    recurring.price_changed. payee_match and payee_match_text are
+    create_schedule's (automatic clears the text); a change withdraws the
+    schedule's open match proposals whose bank row fails the rule. lines,
+    lines_from, on_difference and
     difference_target are create_schedule's: lines replaces the split
     lines (lines=[] clears them), difference_target="" clears the target;
     one call gives a paycheck its lines (lines_from=<its split row>).
@@ -817,6 +884,8 @@ async def update_schedule(
             within_amount=_decimal_arg(within_amount, "within_amount"),
             within_percent=_decimal_arg(within_percent, "within_percent"),
             match_days=match_days,
+            payee_match=payee_match,
+            payee_match_text=payee_match_text,
             once=once,
             ends_on=date_type.fromisoformat(ends_on) if ends_on else None,
             ends_on_set=ends_on is not None,
@@ -839,6 +908,7 @@ async def update_schedule(
             "payment_amount": schedule.payment_amount,
             "later_estimate": schedule.later_estimate,
             "amount_match": schedule.amount_match,
+            "payee_match": schedule.payee_match,
             "auto_confirmed": updated.auto_confirmed,
             "rrule": schedule.rrule,
             "dtstart": schedule.dtstart.isoformat(),
@@ -1104,9 +1174,19 @@ async def match(expected_id: str, posted_id: str) -> dict[str, Any]:
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
+@audited_tool(
+    kind="write",
+    entity="transaction",
+    scope="write",
+    emits=Emits(payee=True, rule_text=True),
+)
 async def confirm_transfer(
-    outgoing_id: str, incoming_id: str, remainder_category: str | None = None
+    outgoing_id: str,
+    incoming_id: str,
+    remainder_category: str | None = None,
+    create_rule: bool = False,
+    link_earlier: bool = False,
+    confirm_links: int | None = None,
 ) -> dict[str, Any]:
     """Confirm an opposite-amount pair as one transfer (write scope).
     Posted cross-account pairs within the household's transfer window (5 days
@@ -1137,24 +1217,31 @@ async def confirm_transfer(
     carries remainder and remainder_category. Never automatic; unlinking
     the transfer restores both bank rows.
 
-    An ordinary confirm also proposes a transfer_link rule for this account
-    pair, scoped to the payee, in the suggestions inbox (suggestion_id in the
-    result; repeat confirms refresh the same one). It links nothing until a
-    human accepts it with decide_suggestion and confirms its projected link
-    count when activating the rule; reject it to never see it again."""
+    A rule to link pairs like this automatically from now on: the answer
+    says repeats=true, with the drafted rule as a sentence, when the pattern
+    repeats (the payee was on another transfer of the pair in the last 400
+    days, or the rule would link another pair now): ask the person whether
+    to link it automatically. create_rule=true creates that transfer_link
+    rule, active, starting on this pair's date (rule_id in the answer);
+    link_earlier=true with confirm_links=N starts it with no date and links
+    every pair it covers now, later ones included (preview_link_rule answers
+    N as earlier). No second rule when one covers the pair (covered_by)."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import matching as service
 
         principal = _principal()
-        merged, suggestion = service.confirm_transfer_and_propose(
+        merged, outcome = service.confirm_transfer_linked(
             session,
             outgoing_id=uuid.UUID(outgoing_id),
             incoming_id=uuid.UUID(incoming_id),
             token=_token_row(session, principal),
             remainder_category_ref=remainder_category,
+            create_rule=create_rule,
+            link_earlier=link_earlier,
+            confirm_links=confirm_links,
         )
-        return service.transfer_confirmation(merged, suggestion)
+        return service.transfer_confirmation(session, merged, outcome)
 
     return await _run(op)
 
@@ -1630,46 +1717,62 @@ async def map_feed_accounts(
 
 
 @audited_tool(kind="write", entity="connection", scope="write", emits=NOTHING)
-async def trigger_sync(connection_id: str | None = None) -> dict[str, Any]:
-    """Fetch from SimpleFIN now (archive-first, then import). Omit
-    connection_id to sync every active connection."""
+async def trigger_sync(
+    connection_id: str | None = None, account: str | None = None
+) -> dict[str, Any]:
+    """Fetch from the bank feed now (archive-first, then import); bills and
+    transfers settle and rows are categorized shortly after the answer.
+    account (path or id) syncs the connection that feeds it, with every
+    account on it. Omit both to sync every active connection."""
 
     def op(session: Session) -> dict[str, Any]:
+        from purser import ledger as ledger_service
         from purser.feed import service as feed_service
-        from purser.models import Connection
 
         principal = _principal()
-        if connection_id is not None:
+        if account is not None:
+            if connection_id is not None:
+                raise ValueError("pass connection_id or account, not both")
+            target = ledger_service.resolve_account(session, account)
+            if target.connection_id is None:
+                raise ValueError(f"{target.path} has no bank connection; nothing to sync")
+            ids = [target.connection_id]
+        elif connection_id is not None:
             ids = [uuid.UUID(connection_id)]
         else:
-            ids = list(
-                session.execute(
-                    select(Connection.id).where(Connection.status != "disabled")
-                ).scalars()
-            )
+            ids = feed_service.live_connection_ids(session)
         results = []
-        for cid in ids:
-            try:
-                stats = feed_service.sync_connection(
-                    session, connection_id=cid, actor_token_id=principal.token_id
-                )
-                line: dict[str, Any] = {
-                    "connection_id": str(cid),
-                    "imported": stats["imported"],
-                    "ok": True,
+        for outcome in feed_service.sync_connections(
+            session, ids, actor_token_id=principal.token_id
+        ):
+            cid = str(outcome.connection_id)
+            if outcome.result is None:
+                results.append({"connection_id": cid, "ok": False, "error": outcome.message})
+                continue
+            line: dict[str, Any] = {
+                "connection_id": cid,
+                "imported": outcome.result["imported"],
+                "ok": True,
+            }
+            repair = outcome.result.get("gap_repair")
+            if repair:  # accounts back from an outage (#481)
+                line["gap_repair"] = {
+                    k: repair.get(k)
+                    for k in ("accounts", "imported", "deferred", "unreachable_before")
                 }
-                repair = stats.get("gap_repair")
-                if repair:  # accounts back from an outage (#481)
-                    line["gap_repair"] = {
-                        k: repair.get(k)
-                        for k in ("accounts", "imported", "deferred", "unreachable_before")
-                    }
-                results.append(line)
-            except feed_service.FeedError as exc:
-                results.append({"connection_id": str(cid), "ok": False, "error": str(exc)})
+            results.append(line)
         return {"synced": results}
 
-    return await _run(op)
+    answer = await _run(op)
+    # Matching can take a minute on a large ledger and categorization can
+    # wait on a model: both run on their own thread after the answer, as
+    # REST runs them behind its response.
+    import threading
+
+    from purser.feed import service as feed_service
+
+    threading.Thread(target=feed_service.after_sync, name="purser-after-sync", daemon=True).start()
+    return answer
 
 
 @audited_tool(kind="write", entity="connection", scope="write", emits=NOTHING)

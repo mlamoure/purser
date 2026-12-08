@@ -62,6 +62,9 @@ class ConfigValues(BaseModel):
     # The household's transfer window (#798, decision 195): 0 to 7 days, 5
     # by default.
     transfer_window_days: int
+    # The household's entry match window (#1186, decision 222): 0 to 14
+    # days, 5 by default.
+    entry_match_days: int
     ai_provider: str
     ai_model: str | None
     ai_base_url: str
@@ -89,6 +92,8 @@ class ConfigValues(BaseModel):
     # write-only (price_api_key_set below).
     price_provider: str
     price_fallback_provider: str = "none"
+    # Crypto prices (#1211): none (default) | coinbase. No key.
+    price_crypto_provider: str = "none"
     price_stale_days: int
     # Feed freshness (#480): days a bank balance may age before feed.stale.
     feed_stale_days: int
@@ -172,6 +177,23 @@ class ConfigUpdate(BaseModel):
         "DELETE /config/transfer_window_days returns to "
         f"{core_matching.TRANSFER_WINDOW_DEFAULT_DAYS}.",
     )
+    entry_match_days: (
+        Annotated[
+            int,
+            Field(strict=True, ge=0, le=core_matching.ENTRY_MATCH_MAX_DAYS),
+        ]
+        | None
+    ) = Field(
+        None,
+        description="How many days a bank row's date may be from a one-off entry's (an "
+        "expected row no schedule made: a hand entry, an uncleared imported row) and still "
+        "settle it. Such an entry matches a bank row on its account of exactly its amount "
+        "inside this window, whatever the payee: on its own when it is the only fit both "
+        "ways, otherwise a review. A hand entry entered after the fact is late once its date "
+        "is more than this many days plus 2 back. "
+        f"0 to {core_matching.ENTRY_MATCH_MAX_DAYS}; DELETE /config/entry_match_days returns "
+        f"to {core_matching.ENTRY_MATCH_DEFAULT_DAYS}.",
+    )
     split_backing_auto_attach: bool | None = Field(
         None,
         description="Retired (#1042): a split entry settles as an ordinary match, "
@@ -239,6 +261,12 @@ class ConfigUpdate(BaseModel):
     # Asked for what the provider cannot answer (#686, decision 139).
     price_fallback_provider: Literal["none", "tiingo", "eodhd"] | None = None
     price_fallback_api_key: str | None = None
+    price_crypto_provider: Literal["none", "coinbase"] | None = Field(
+        None,
+        description="Daily closes for symbols typed crypto (#1211): none (default) or "
+        "coinbase (public market data, no key). A crypto symbol is never sent to the "
+        "securities providers, a security never to this one.",
+    )
     # Write-only: stored Fernet-encrypted, never returned (only its presence).
     price_api_key: str | None = None
     price_stale_days: int | None = Field(None, ge=1, le=365)
@@ -342,6 +370,7 @@ def _config_out(session: Session) -> ConfigOut:
             sync_schedule=appsettings.sync_schedule(),
             auto_match=appsettings.auto_match(),
             transfer_window_days=appsettings.transfer_window_days(),
+            entry_match_days=appsettings.entry_match_days(),
             ai_provider=eff.ai_provider,
             ai_model=eff.ai_model,
             ai_base_url=eff.ai_base_url,
@@ -360,6 +389,7 @@ def _config_out(session: Session) -> ConfigOut:
             oidc_auto_provision=eff.oidc_auto_provision,
             price_provider=eff.price_provider,
             price_fallback_provider=eff.price_fallback_provider,
+            price_crypto_provider=eff.price_crypto_provider,
             price_stale_days=eff.price_stale_days,
             feed_stale_days=eff.feed_stale_days,
             timezone=eff.timezone,

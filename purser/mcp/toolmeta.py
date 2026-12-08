@@ -75,11 +75,28 @@ TOOLS: dict[str, ToolMeta] = {
     "card_statement_cycle": read("Card statement cycle", open_world=False),
     # tools_attention.py
     "needs_attention": read("Needs attention", open_world=False),
+    # destructive: reject rejects every open card of a type for good (#1192).
     # Not idempotent: a later snooze moves the day it shows again.
     "dismiss_recommendation": write(
-        "Hide a recommendation", destructive=False, idempotent=False, open_world=False
+        "Dismiss a recommendation", destructive=True, idempotent=False, open_world=False
     ),
     "attention_details": read("Needs attention details", open_world=False),
+    # tools_expected.py (#1188)
+    "payment_candidates": read("Find the payment for an expected row", open_world=False),
+    # destructive: posts the row, replacing its planned amount and date.
+    # idempotent: a repeat is refused (no longer open).
+    "settle_expected": write(
+        "Mark an expected row paid", destructive=True, idempotent=True, open_world=False
+    ),
+    # destructive: replaces the row's date and pins an occurrence.
+    # idempotent: the same date again changes nothing.
+    "reschedule_expected": write(
+        "Change an expected date", destructive=True, idempotent=True, open_world=False
+    ),
+    # Only hides the row from the attention list until the next day.
+    "remind_tomorrow": write(
+        "Remind me tomorrow", destructive=False, idempotent=True, open_world=False
+    ),
     # tools_analytics.py
     "spending_summary": read("Spending summary", open_world=False),
     "net_worth": read("Net worth", open_world=False),
@@ -136,6 +153,11 @@ TOOLS: dict[str, ToolMeta] = {
     ),
     # destructive: replaces an earlier manual close of that date.
     "record_price": write("Record a price", destructive=True, idempotent=False, open_world=False),
+    # destructive: a changed type or pair forgets what the providers answered.
+    # idempotent: the same settings again change nothing.
+    "set_symbol_settings": write(
+        "Set how a symbol is priced", destructive=True, idempotent=True, open_world=False
+    ),
     # tools_lots.py
     "list_lots": read("List tax lots", open_world=False),
     "list_awards": read("List equity awards", open_world=False),
@@ -191,6 +213,7 @@ TOOLS: dict[str, ToolMeta] = {
     # tools_rules.py
     "list_rules": read("List rules", open_world=False),
     "preview_rule": read("Preview a rule", open_world=False),
+    "preview_link_rule": read("Preview a link's rule", open_world=False),
     "propose_rule": write("Propose a rule", destructive=False, idempotent=False, open_world=False),
     # tools_skills.py
     "read_skill": read("Read an agent skill", open_world=False),

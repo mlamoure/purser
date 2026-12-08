@@ -148,8 +148,9 @@ write-only and encrypted at rest.
 | `PURSER_OIDC_CLIENT_SECRET` | unset | OIDC client secret (write-only secret). Or `PURSER_OIDC_CLIENT_SECRET_FILE`; see [Secrets in files](#secrets-in-files). |
 | `PURSER_OIDC_AUTO_PROVISION` | `false` | Auto-create a member account for an SSO identity whose email matches no account, ignoring letter case (requires the provider to assert `email_verified`). Off by default: such sign-ins get "account not provisioned" — pre-create users in the Purser UI (**Settings -> Users**) instead. |
 | `PURSER_GRAFANA_URL` | unset | Grafana base URL for deep links on tool responses; links omitted when unset. |
-| `PURSER_PRICE_PROVIDER` | `none` | Daily closes for holdings entered in Purser (and SimpleFIN holdings reported with no value): `none` (no provider; enter closes by hand), `tiingo` (US stocks, ETFs and mutual funds) or `eodhd` (exchanges worldwide and US mutual funds). The provider sees ticker symbols only. See [Enter holdings in Purser](../../how-to/manual-holdings/). |
+| `PURSER_PRICE_PROVIDER` | `none` | Daily closes for the stocks and funds entered in Purser (and SimpleFIN holdings reported with no value): `none` (no provider; enter closes by hand), `tiingo` (US stocks, ETFs and mutual funds) or `eodhd` (exchanges worldwide and US mutual funds). The provider sees ticker symbols only. Runtime-editable through **Settings -> Market data**, its **Stocks and funds** section, or `PUT /config` (`price_provider`). See [Enter holdings in Purser](../../how-to/manual-holdings/). |
 | `PURSER_PRICE_FALLBACK_PROVIDER` | `none` | A second provider asked for what the provider does not carry or fails to answer: `none`, `tiingo` or `eodhd`; choose one other than `PURSER_PRICE_PROVIDER` (**Settings -> Market data** and `PUT /config` refuse the same one). Runtime-editable through **Settings -> Market data** or `PUT /config` (`price_fallback_provider`). |
+| `PURSER_PRICE_CRYPTO_PROVIDER` | `none` | Daily closes for the symbols typed crypto: `none` (nothing is asked) or `coinbase` (public market data; no key; Coinbase's [Market Data Terms](https://www.coinbase.com/legal/market_data) apply and allow personal use). A crypto symbol is asked only of this provider and never of `PURSER_PRICE_PROVIDER` or the fallback; a stock or fund is never asked of it. Runtime-editable through **Settings -> Market data**, its **Crypto** section, or `PUT /config` (`price_crypto_provider`). See [Track cryptocurrency](../../how-to/crypto/). |
 | `PURSER_PRICE_STALE_DAYS` | `7` | A position entered in Purser whose newest close is older than this many days is flagged `stale` (and `price.stale` fires once). 1 to 365. |
 | `PURSER_FEED_STALE_DAYS` | `4` | A mapped SimpleFIN account whose bank balance date is more than this many days old is stale: `feed.stale` fires once per frozen date and `whats_new` lists it until the bank updates. 1 to 90. Runtime-editable through `PUT /config` (`feed_stale_days`). See [Connect a bank with SimpleFIN](../../how-to/simplefin/). |
 | `PURSER_EVENT_CALLBACK_ORIGINS` | unset | Where agents may have Purser send MCP event webhooks: exact `https` origins (scheme, host and port, no path), comma-separated, for example `https://agent-gateway.example.com,https://192.168.1.30:8443`. Empty by default, so webhook delivery is off until you name an origin; an agent can always poll for events instead. A callback URL is compared with the list by its origin exactly (a different port is a different origin), and the list is the destination check: your agent gateway may be on a private address on your home network, so Purser does not require a public one. An entry that is not an https origin stops startup with an `error:` line naming it. Taking an origin off the list ends the subscriptions that deliver to it. The check covers the whole origin: any agent with a `read` token may have Purser POST its signed verification challenge to any path on it, so list only an origin that does nothing but receive events (a dedicated port or host name for your gateway's event endpoint), never one that also serves an admin interface or other API. Runtime-editable through **Settings -> Agents & API -> Events** or `PUT /config` (`event_callback_origins`, a list). An origin an agent asked for need not be typed: the same tab lists it with an **Allow** button, and a token with the `admin` scope can allow it with `POST /events/callback-requests/{id}/approve`. See [Have your agent watch for events](../../how-to/watch-for-events/). |
@@ -192,6 +193,18 @@ their own, unless a `transfer_link` rule's own window covers the pair. Set it
 in **Settings -> General** beside the matching option or with `PUT /config`;
 `DELETE /config/transfer_window_days` returns to `5`. A file import's `[Account]`
 override pairs within 5 days unless its own `within_days` says otherwise.
+
+**Entry match window** (`entry_match_days`: a whole number from `0` to `14`,
+default `5`) is runtime-only too, with no environment variable: how many days
+a bank row's date may be from the date of a transaction you entered by hand (or
+an uncleared row from a file import) and still settle it. Such an entry matches
+a bank row on its account of exactly its amount inside this window, whatever
+the payee; see
+[How a manual entry finds its bank row](../../explanation/matching/#how-a-manual-entry-finds-its-bank-row).
+A purchase entered after the fact is listed under Unmatched entries once its
+date is more than this window plus 2 days back. Set it in **Settings -> General** beside the
+matching option (**Match a manual entry to a bank row within (days)**) or with
+`PUT /config`; `DELETE /config/entry_match_days` returns to `5`.
 
 ## Compose extras
 

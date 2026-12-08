@@ -124,6 +124,18 @@ export function formatMoney(value: string | null | undefined, options: MoneyOpti
   return `${prefix}${symbol}${digits}`;
 }
 
+/** A coin's unit price (#1211): the currency's places, or as many more as
+ * the price carries, up to ten, so a coin worth a fraction of a cent is not
+ * shown as $0.00: "0.0000123400" -> "$0.00001234", "97123.4500000000" ->
+ * "$97,123.45". Stocks and funds keep formatMoney's rounding. */
+export function formatCoinPrice(value: string | null | undefined, options: MoneyOptions = {}): string {
+  const parsed = value == null ? null : parse(value);
+  if (!parsed) return formatMoney(value, options);
+  const minor = currencyStyle((options.currency || "USD").toUpperCase()).places;
+  const carried = parsed.frac.replace(/0+$/, "").length;
+  return formatMoney(value, { ...options, places: Math.min(10, Math.max(minor, carried)) });
+}
+
 /** A real minus sign (U+2212): the widgets' amounts and every estimate. */
 export const MINUS_SIGN = "\u2212";
 

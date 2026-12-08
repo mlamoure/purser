@@ -13,7 +13,7 @@ script installs one, so that you or your AI agent can go straight on with the
 setup:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.3/scripts/install-docker-macos.sh
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.4/scripts/install-docker-macos.sh
 bash install-docker-macos.sh
 ```
 

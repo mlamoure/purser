@@ -59,15 +59,7 @@ class TestFieldsFitTheType:
 
     @pytest.mark.parametrize(
         "field",
-        [
-            "account_ids",
-            "match_field",
-            "match_mode",
-            "match_text",
-            "direction",
-            "amount_min",
-            "amount_max",
-        ],
+        ["account_ids", "direction", "amount_min", "amount_max"],
     )
     def test_a_pair_rule_takes_no_row_predicate(self, field: str) -> None:
         with pytest.raises(rules_service.RuleError, match="is for categorize and rename rules"):
@@ -190,8 +182,9 @@ class TestRestRefusesAWrongShape:
                 "payee_name is for type='rename'",
             ),
             (
+                # Its one text match is a payee prefix (decision 236).
                 {"type": "transfer_link", **pair, **PAYEE_MATCH},
-                "match_field is for categorize and rename rules",
+                "matches text only as a payee prefix",
             ),
             (
                 {"type": "transfer_link", **pair, "account_ids": [world[CHECKING]]},
@@ -360,7 +353,7 @@ class TestProposeRuleRefusesAWrongShape:
             ({**link, "category": DINING}, "category is for type='categorize'"),
             ({**link, "securities_trade": True}, "securities_trade is for type='categorize'"),
             ({**link, "payee_name": "Water Co"}, "payee_name is for type='rename'"),
-            ({**link, **PAYEE_MATCH}, "match_field is for categorize and rename rules"),
+            ({**link, **PAYEE_MATCH}, "matches text only as a payee prefix"),
             ({**link, "account": CHECKING}, "account is for categorize and rename rules"),
             ({**link, "direction": "debit"}, "direction is for categorize and rename rules"),
             # ...and a type without its own argument, or with half of one.

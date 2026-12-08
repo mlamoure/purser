@@ -331,7 +331,9 @@ export interface paths {
          *     position in that symbol exists, and 409 when the new position would hold
          *     shares on a day a CLOSED position in the symbol held them or sold out
          *     (positions never overlap: start the new one after it). With `quantity`,
-         *     it also records the opening `set_quantity` on `as_of`.
+         *     it also records the opening `set_quantity` on `as_of`. With `kind`, the
+         *     symbol's type is set first (audited `price.symbol_settings` when it
+         *     changes).
          */
         post: operations["create_position_accounts__account_id__positions_post"];
         delete?: never;
@@ -528,10 +530,16 @@ export interface paths {
         put?: never;
         /**
          * Dismiss
-         * @description Hide the Other uncategorized transactions recommendation (#796) for
-         *     30 days or for good, or show it again (write scope). Only the
-         *     recommendation goes: the count stays in GET /transactions/review-summary
-         *     (`uncategorized_other`).
+         * @description Dismiss a recommendation (write scope). Other uncategorized
+         *     transactions (#796): hide it for 30 days or for good, or show it again;
+         *     only the recommendation goes, the count stays in GET
+         *     /transactions/review-summary (`uncategorized_other`); answers `hidden`
+         *     and `until`. Recommended scheduled transactions and Category rules
+         *     (#1192): `reject` with `confirm_count` rejects every open card of the
+         *     type (snoozed ones left alone), exactly and for good, one audit row and
+         *     event each, as rejecting each card does: nothing suggests them again and
+         *     there is no undo; answers `dismissed`. The Problems and To decide types
+         *     are not dismissed.
          */
         post: operations["dismiss_attention_dismiss_post"];
         delete?: never;
@@ -551,13 +559,17 @@ export interface paths {
          * Attention Summary
          * @description How much needs attention, by type and level: counts only, no items,
          *     cheap enough to read on every page. `counted` adds the problem types
-         *     (late bills, reconciliation adjustments) and the decide types (payment
-         *     variations, possible transfers, uncategorized transactions dated within
-         *     the window, agent proposals, a suggestion kind added later);
-         *     recommendations and what was confirmed automatically report their own
-         *     counts and never add to it. Every type carries its title and help line,
-         *     so a client shows the same words as MCP needs_attention. `account` (id or
-         *     path) narrows every count to one account.
+         *     (late bills, reconciliation adjustments, bank sign changes, bank
+         *     connections, rules to closed accounts) and the decide types (payment
+         *     variations, possible transfers, split entries to merge — the accounts
+         *     with a combination the evidence supports, whose items `GET /merges`
+         *     lists — uncategorized transactions dated within the window, a
+         *     suggestion kind added later); recommendations and what was confirmed
+         *     automatically report their own counts and never add to it. A pending
+         *     row an API token wrote is no type: it is a pending row like any other.
+         *     Every type carries its title and help line, so a client shows the same
+         *     words as MCP needs_attention. `account` (id or path) narrows every count
+         *     to one account.
          */
         get: operations["attention_summary_attention_summary_get"];
         put?: never;
@@ -1526,6 +1538,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/connections/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Every Connection
+         * @description Sync every connection that is not removed, one after another (a
+         *     failure of one never stops the rest). The answer comes once the imports
+         *     are done; matching bills and transfers against the new rows, then
+         *     categorization, follow on their own (decision 237). One entry per
+         *     connection, in the order they were added; no connection is an empty
+         *     list.
+         */
+        post: operations["sync_every_connection_connections_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/connections/{connection_id}/backfill": {
         parameters: {
             query?: never;
@@ -1662,7 +1699,10 @@ export interface paths {
         put?: never;
         /**
          * Trigger Sync
-         * @description Fetch now (archive-first, then import). Agents may trigger syncs.
+         * @description Fetch now (archive-first, then import). The answer comes once the
+         *     import is done; matching bills and transfers against the new rows, then
+         *     categorization, follow on their own (decision 237). Agents may trigger
+         *     syncs.
          */
         post: operations["trigger_sync_connections__connection_id__sync_post"];
         delete?: never;
@@ -1800,6 +1840,177 @@ export interface paths {
          *     one (it needs an allowed origin and a token that can read).
          */
         delete: operations["remove_event_subscription_events_subscriptions__subscription_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Expected
+         * @description One expected row as its actions need it: what it is, which actions
+         *     fit (`connected`, `one_time`, `recurring`), the series' `next_date`, the
+         *     ledger day, and once it is no longer open what settled it
+         *     (`resolution`). Any row that counts (pending or posted) reads as
+         *     `posted`.
+         */
+        get: operations["get_expected_expected__transaction_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Candidates
+         * @description The posted bank rows that could settle an open expected row, best
+         *     first, for a person to compare and pick from: on one of its accounts, in
+         *     the same direction and currency, that nothing else has matched (the
+         *     matcher's own pool), dated at most `days` from it. A row of exactly the amount comes
+         *     first, then the rows whose payee, amount and date agree best. Each says
+         *     how far it is from the expected row. A pure read; POST
+         *     /expected/{transaction_id}/link settles against the one picked, at any
+         *     distance in date or amount. What settles on its own does not change.
+         */
+        get: operations["list_candidates_expected__transaction_id__candidates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link Expected
+         * @description Settle the expected row against the bank row a person picked (write
+         *     scope): the explicit match of POST /matching/match, taken under the
+         *     expected row's lock. 409 when the row is no longer open; 422 when the
+         *     bank row is not posted or was matched to something else meanwhile (read
+         *     the candidates again).
+         */
+        post: operations["link_expected_expected__transaction_id__link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/remind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Remind Expected
+         * @description Remind me tomorrow (write scope): Needs attention leaves the row out
+         *     of Late bills and Unmatched entries until the next ledger day
+         *     (`remind_on`). Nothing else changes: its date, the forecast and what may
+         *     match it are as before. 409 when the row is no longer open.
+         */
+        post: operations["remind_expected_expected__transaction_id__remind_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/reschedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reschedule Expected
+         * @description Change the expected date of this one row (write scope). A schedule's
+         *     occurrence keeps its slot and is pinned, so the series is unchanged and
+         *     the rule does not move it back; the forecast and the dates the matcher
+         *     checks follow the new date. 409 when the row is no longer open.
+         */
+        post: operations["reschedule_expected_expected__transaction_id__reschedule_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/settle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Settle Expected
+         * @description Record the expected row as paid with what was actually paid (write
+         *     scope): Mark paid, Mark received and Record transfer on an account no
+         *     bank feeds. `amount` and `date` replace the planned ones when they
+         *     differ (both legs of a transfer move), then the row itself is posted,
+         *     in one database transaction: once, whole, or not at all. 409 when the
+         *     row is no longer open. 422 on an account a bank feeds (find and link
+         *     the payment instead, or the bank's row would count it twice), for a
+         *     `date` after the ledger day, and for an `amount` of the opposite sign.
+         */
+        post: operations["settle_expected_expected__transaction_id__settle_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/expected/{transaction_id}/skip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Skip Expected
+         * @description Skip this occurrence of a series, or cancel a one-time payment (write
+         *     scope): the row is voided. A schedule's slot stays filled, so it does
+         *     not come back and the series goes on; a one-time schedule is finished.
+         *     409 when the row is no longer open.
+         */
+        post: operations["skip_expected_expected__transaction_id__skip_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2246,13 +2457,37 @@ export interface paths {
          * @description Merge a one-sided pair into ONE transfer (write scope). With
          *     `remainder_category` it is a split loan payment: exact cash and principal
          *     legs plus one interest/fee posting; the response then also carries
-         *     `remainder` and `remainder_category`. An ordinary confirm also proposes a
-         *     payee-scoped transfer_link rule in the suggestions inbox (never active
-         *     until accepted and its link count confirmed); the response then carries
-         *     that suggestion's `suggestion_id`. A pair with an open kind=transfer_pair
-         *     card accepts that card.
+         *     `remainder` and `remainder_category`. A pair with an open kind=transfer_pair
+         *     card accepts that card. With `create_rule` it also creates the
+         *     transfer_link rule that links pairs like it automatically from now on
+         *     (`rule_id`, `rule`, `linked_by_rule`; decision 241); without it the
+         *     response says whether the pattern `repeats`, with the drafted `rule`.
          */
         post: operations["confirm_transfer_matching_confirm_transfer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/matching/link-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link Preview
+         * @description What "Link these automatically from now on" would create for a link of
+         *     these rows, before the link (read scope; decision 241): the drafted
+         *     transfer_link rule (a sentence and its fields), a rule that already
+         *     covers the pair, whether the pattern `repeats` (the checkbox's default)
+         *     and why, and `earlier`, N for "Also link the N earlier ones".
+         */
+        post: operations["link_preview_matching_link_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2383,10 +2618,11 @@ export interface paths {
         /**
          * Transfer Partners
          * @description The rows a person may link `transaction_id` with by hand as a transfer
-         *     to `account`, whatever their dates: that account's live one-sided bank
-         *     rows of exactly the opposite amount, nearest date first, at most 5. A
-         *     pure read; POST /matching/confirm-transfer links the one picked. The
-         *     register asks this when "Transfer to" finds no row within the window.
+         *     to `account`, whatever their dates: that account's live one-sided rows
+         *     of exactly the opposite amount (bank rows, and rows entered by hand,
+         *     decision 242), nearest date first, at most 5. A pure read; POST
+         *     /matching/confirm-transfer links the one picked. The register asks this
+         *     when "Transfer to" finds no row within the window.
          */
         get: operations["transfer_partners_matching_transfer_partners_get"];
         put?: never;
@@ -2502,9 +2738,13 @@ export interface paths {
         };
         /**
          * Split Entries
-         * @description Waiting split entries per destination account, with the bank rows
-         *     that could settle them, side by side and never paired: what Needs
-         *     attention lists, and what the Merge action in a register offers.
+         * @description Every waiting split entry per destination account, with the bank rows
+         *     that could settle them: what the Merge action in a register offers.
+         *     `combinations` are the merges the evidence supports (one bank row, two
+         *     or more entries inside its row window, the same total exactly): Needs
+         *     attention lists an account only when it has one, or a merge the bank's
+         *     change took back. An entry with `no_counterpart` is historical: the
+         *     account's reconciliation lists it, with Keep.
          */
         get: operations["split_entries_merges_get"];
         put?: never;
@@ -2516,7 +2756,9 @@ export interface paths {
          *     entries and the rows sum exactly the same. Several entries for one row
          *     (a paycheck and a bonus check paid the same day, one plan contribution)
          *     is always this explicit call; one entry for one row is usually settled
-         *     by the matcher. `dry_run` checks everything and writes nothing.
+         *     by the matcher. `dry_run` checks everything and writes nothing. With
+         *     `create_rule` it also creates the transfer_link rule that settles entries
+         *     like these on its own from now on (decision 241).
          */
         post: operations["create_merge_merges_post"];
         delete?: never;
@@ -2537,9 +2779,10 @@ export interface paths {
         /**
          * Keep Entries
          * @description Keep split entries as they are: the feed will not send their row (a
-         *     plan that never reports the contribution). They stop waiting, so a
-         *     brokerage's balance true-up corrects them and Needs attention stops
-         *     listing them. No ledger change; `DELETE /merges/{id}` takes it back.
+         *     plan that never reports the contribution, or history from before the
+         *     feed). They stop waiting, so a brokerage's balance true-up corrects
+         *     them and the account's reconciliation stops listing them. No ledger
+         *     change; `DELETE /merges/{id}` takes it back.
          */
         post: operations["keep_entries_merges_keep_post"];
         delete?: never;
@@ -2588,6 +2831,31 @@ export interface paths {
          *     any historical date (postings <= T, latest holdings snapshot <= T).
          */
         get: operations["net_worth_networth_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/networth/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Net Worth History
+         * @description Net worth history for a chart: net worth on dates sampled across the
+         *     window, daily for a year, weekly for five, coarser beyond (at most 400
+         *     points), so ``all`` reaches the first day of history at any depth.
+         *     ``ranges`` lists the windows the history covers; a window it does not
+         *     cover answers as ``all``. ``change`` and ``change_pct`` are computed
+         *     server-side. For one point per day use ``/networth/series``.
+         */
+        get: operations["net_worth_history_networth_history_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3045,18 +3313,20 @@ export interface paths {
         get?: never;
         /**
          * Put Symbol Settings
-         * @description Set one symbol's price settings (#686): its ticker per provider, and
-         *     whether the providers are skipped for it (its closes are entered by hand).
+         * @description Set one symbol's price settings (#686): its ticker per provider,
+         *     whether the providers are skipped for it (its closes are entered by hand),
+         *     and its type (#1211: `security` or `crypto`, kept when omitted). An
+         *     existing symbol can be made crypto, its events and history unchanged.
          *     Changing a provider's alias makes the provider ask the corrected ticker
-         *     again.
-         *     Settings at their defaults remove the row.
+         *     again; changing the type makes the symbol's new provider ask for all its
+         *     dates. Settings at their defaults remove the row.
          */
         put: operations["put_symbol_settings_prices_symbols__symbol__put"];
         post?: never;
         /**
          * Delete Symbol Settings
          * @description Remove one symbol's price settings (#686): back to the provider's own
-         *     spelling, and asked of the provider again.
+         *     spelling, a security (#1211), and asked of the provider again.
          */
         delete: operations["delete_symbol_settings_prices_symbols__symbol__delete"];
         options?: never;
@@ -3151,8 +3421,10 @@ export interface paths {
          *     With a predicate: how many live rows it matches, plus a small sample.
          *     With `pair_account_a` and `pair_account_b`: a transfer_link rule for that
          *     pair (`amount_exact`, `effective_from` and `window_days` narrow or widen
-         *     it) — `links` is exactly the count activating such a rule would ask you
-         *     to confirm, with a sample of the pairs it would link.
+         *     it, or `payee_scope_id` / a payee prefix narrow it) — `links` is exactly
+         *     the count activating such a rule (or, with `rule_id`, saving that rule as
+         *     edited) would ask you to confirm, with a sample of the pairs it would
+         *     link; `split_entries` of them are split entries it would settle.
          */
         post: operations["preview_rule_rules_preview_post"];
         delete?: never;
@@ -3194,6 +3466,27 @@ export interface paths {
         put?: never;
         /** Apply History */
         post: operations["apply_history_rules__rule_id__apply_history_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/rules/{rule_id}/links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rule Links
+         * @description The links a transfer_link rule made that still stand, newest first
+         *     (decision 241): read from the links' own audit rows.
+         */
+        get: operations["rule_links_rules__rule_id__links_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3304,6 +3597,29 @@ export interface paths {
          * @description Materialize expected instances for all active schedules (idempotent).
          */
         post: operations["materialize_schedules_materialize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/schedules/payee-match-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Payee Match Preview
+         * @description What a schedule's payee rule would take (decision 224): the bank rows
+         *     on the account from the last 180 days, grouped by payee and description,
+         *     each marked with the rule's verdict. A read: nothing is stored, and the
+         *     rule need not exist yet.
+         */
+        get: operations["payee_match_preview_schedules_payee_match_preview_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3581,8 +3897,7 @@ export interface paths {
         };
         /**
          * Get Suggestion
-         * @description One suggestion with its full evidence (the occurrences behind it, or
-         *     for a transfer_link the confirmed pairs).
+         * @description One suggestion with its full evidence (the occurrences behind it).
          */
         get: operations["get_suggestion_suggestions__suggestion_id__get"];
         put?: never;
@@ -3605,9 +3920,7 @@ export interface paths {
         /**
          * Decide
          * @description accept / edit_then_accept apply the draft: a schedule suggestion
-         *     creates the schedule (active, materialized); a transfer_link suggestion
-         *     creates the rule as a DRAFT and returns `projected_links` — activate it
-         *     through POST /rules/{rule_id}/state with that count confirmed; a trade_rule
+         *     creates the schedule (active, materialized); a trade_rule
          *     suggestion creates its categorize rule as a DRAFT and returns
          *     `projected_matches` (activate it, then apply-history to mark history,
          *     dry run first). reject is
@@ -3617,18 +3930,20 @@ export interface paths {
          *     rejects it for good; it has nothing to edit. If its proposal is already
          *     gone the suggestion is withdrawn and the call answers 422. A
          *     transfer_pair suggestion's accept confirms the transfer (as POST
-         *     /matching/confirm-transfer does: `transfer` names the merged row and the
-         *     transfer_link suggestion it proposed) and reject remembers that the pair
+         *     /matching/confirm-transfer does: `transfer` names the merged row, and
+         *     with `create_rule` the transfer_link rule it made) and reject remembers that the pair
          *     is not a transfer — the automatic link paths leave it alone too; nothing
          *     to edit, and a pair whose rows moved on withdraws it with a 422. A split
          *     suggestion's accept splits the row with the draft's lines (or the
          *     edited `lines`, edit_then_accept) through PUT /transactions/{id}/split;
          *     a row that stopped being splittable answers 422. A sign_change
          *     suggestion's accept (or reject) acknowledges it; nothing else changes. A
-         *     split_backing suggestion's accept attaches its rows to the split line
-         *     without rewriting the split (`split_backing`), reject remembers they are
-         *     not its backing (exactly); nothing to edit, and rows that moved on
-         *     withdraw it with a 422.
+         *     split_backing suggestion's accept settles the split entry with its rows
+         *     (`split_backing`, with `create_rule` the rule too), reject remembers they
+         *     are not its row (exactly); nothing to edit, and rows that moved on
+         *     withdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`
+         *     go with accepting a transfer_pair or split_backing card only (decision
+         *     241).
          */
         post: operations["decide_suggestions__suggestion_id__decide_post"];
         delete?: never;
@@ -3729,7 +4044,9 @@ export interface paths {
         put?: never;
         /**
          * Create Transaction
-         * @description Create from the flat form, with the requested status (#436).
+         * @description Create from the flat form, with the requested status (#436). The
+         *     answer lists the row's transfer candidates (`transfer_candidates`,
+         *     decision 242).
          */
         post: operations["create_transaction_transactions_post"];
         delete?: never;
@@ -3765,6 +4082,26 @@ export interface paths {
          *     checks every row the same way and writes nothing.
          */
         post: operations["categorize_transactions_categorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/edits/{edit_id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Undo Historical Edit
+         * @description Restore the edit's source entries and matches with attributed corrections.
+         */
+        post: operations["undo_historical_edit_transactions_edits__edit_id__undo_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3940,7 +4277,8 @@ export interface paths {
          *     direction; a posted or bank-linked transfer is refused with how to
          *     correct it. securities_trade=true marks a feed-holdings brokerage row a
          *     securities trade and proposes a rule for rows like it in the inbox
-         *     (`suggestion_id`).
+         *     (`suggestion_id`). The answer lists the row's transfer candidates
+         *     (`transfer_candidates`, decision 242).
          */
         patch: operations["update_transaction_transactions__tx_id__patch"];
         trace?: never;
@@ -3966,6 +4304,46 @@ export interface paths {
          *     included: it never needs review).
          */
         post: operations["accept_adjustment_transactions__tx_id__accept_adjustment_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/{tx_id}/edit-apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply Historical Edit
+         * @description Apply the reviewed edit atomically. Reusing the retry key returns the original receipt.
+         */
+        post: operations["apply_historical_edit_transactions__tx_id__edit_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/{tx_id}/edit-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Historical Edit
+         * @description Review posted source entries, bank matches that must be removed, and exact account deltas.
+         */
+        post: operations["preview_historical_edit_transactions__tx_id__edit_preview_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4544,6 +4922,11 @@ export interface components {
              * @default false
              */
             feed_invert: boolean;
+            /**
+             * Feed Provider
+             * @description Where the account's transactions come from: the provider of its bank connection (simplefin, plaid), or null for an account with no bank feed. The register header reads 'Transactions: <provider>' or 'Manual account'. Where a brokerage account's holdings come from is holdings_source, separately.
+             */
+            feed_provider?: string | null;
             /** Feed Start */
             feed_start?: string | null;
             /** Hidden At */
@@ -4651,6 +5034,11 @@ export interface components {
              * @default false
              */
             feed_invert: boolean;
+            /**
+             * Feed Provider
+             * @description Where the account's transactions come from: the provider of its bank connection (simplefin, plaid), or null for an account with no bank feed. The register header reads 'Transactions: <provider>' or 'Manual account'. Where a brokerage account's holdings come from is holdings_source, separately.
+             */
+            feed_provider?: string | null;
             /** Feed Start */
             feed_start?: string | null;
             /** Hidden At */
@@ -4795,6 +5183,36 @@ export interface components {
              * @description A credit card only (422 otherwise): the day of the month its statement closes, 1..31 (a day past a month's end means that month's last day). Payments to the card whose schedule sets payment_amount are then sized from the statement cycle (decision 136) and resized at once. GET /accounts/{id}/statement-cycle suggests a day from the card's history. An explicit null clears it; absent leaves it unchanged. Write scope.
              */
             statement_close_day?: number | null;
+        };
+        /** ActionOut */
+        ActionOut: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /**
+             * Match Id
+             * @description link: the confirmed match
+             */
+            match_id?: string | null;
+            /**
+             * Posted Id
+             * @description link: the bank row
+             */
+            posted_id?: string | null;
+            /** Remind On */
+            remind_on?: string | null;
+            /**
+             * Status
+             * @description the expected row's status after the action
+             */
+            status: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
         };
         /** ActivityOut */
         ActivityOut: {
@@ -5333,7 +5751,7 @@ export interface components {
             help: string;
             /**
              * Key
-             * @description late_bills · reconciliation_adjustments · payment_variations · possible_transfers · uncategorized · agent_proposals · recommended_schedules · category_rules · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
+             * @description late_bills · reconciliation_adjustments · sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · possible_transfers · split_entries · uncategorized · recommended_schedules · category_rules · uncategorized_other · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
              */
             key: string;
             /**
@@ -5343,7 +5761,7 @@ export interface components {
             kinds: components["schemas"]["AttentionKindOut"][];
             /**
              * Legacy Keys
-             * @description the keys of links issued by earlier answers (/?attention=<old key>, before Needs attention had types) that open this type: e.g. match for payment_variations, auto_confirmed for confirmed_automatically. review is no type's: it showed both review reasons and the agent proposals, so attention=review opens the page unfiltered (with an account it forwards to that register).
+             * @description the keys of links issued by earlier answers (/?attention=<old key>, before Needs attention had types) that open this type: e.g. match for payment_variations, auto_confirmed for confirmed_automatically. review is no type's: it showed both review reasons, so attention=review opens the page unfiltered (with an account it forwards to that register).
              */
             legacy_keys: string[];
             /**
@@ -5870,6 +6288,8 @@ export interface components {
             points: components["schemas"]["HistoryPoint"][];
             /** Range */
             range: string | null;
+            /** Ranges */
+            ranges: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all")[];
             /**
              * Start
              * Format: date
@@ -6998,6 +7418,88 @@ export interface components {
              */
             token_name: string;
         };
+        /** CandidateOut */
+        CandidateOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /**
+             * Amount
+             * @description the bank row's leg on `account_id`, signed
+             */
+            amount: string;
+            /**
+             * Amount Difference
+             * @description bank amount minus expected amount
+             */
+            amount_difference: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /**
+             * Days Apart
+             * @description bank date minus expected date, in days
+             */
+            days_apart: number;
+            /** Description */
+            description: string | null;
+            /**
+             * In Automatic Window
+             * @description dated within the window the matcher checks on its own
+             */
+            in_automatic_window: boolean;
+            /** Payee */
+            payee: string | null;
+            /**
+             * Status
+             * @description posted: a pending bank row is not offered
+             */
+            status: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+        };
+        /** CandidatesOut */
+        CandidatesOut: {
+            /**
+             * Automatic Days
+             * @description the window the matcher checks on its own: the schedule's match_days, or the household's entry match window for a row no schedule made
+             */
+            automatic_days: number;
+            /**
+             * Days
+             * @description how far from the expected date this search reached
+             */
+            days: number;
+            /**
+             * Rows
+             * @description best first, at most 25
+             */
+            rows: components["schemas"]["CandidateOut"][];
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+            /**
+             * Truncated
+             * @description more rows were found than are listed
+             */
+            truncated: boolean;
+            /**
+             * Wider Days
+             * @description the `days` that searches more dates; null when this was the widest
+             */
+            wider_days: number | null;
+        };
         /** CaptureAwardIn */
         CaptureAwardIn: {
             /** Cancelled Quantity */
@@ -7562,6 +8064,59 @@ export interface components {
             /** File Closed On */
             file_closed_on: string | null;
         };
+        /** CombinationEntryOut */
+        CombinationEntryOut: {
+            /**
+             * Amount
+             * @description the leg the line books on the account
+             */
+            amount: string;
+            /** Date */
+            date: string | null;
+            /**
+             * Days From Row
+             * @description the split's date less the bank row's, in days (negative: dated before it)
+             */
+            days_from_row: number;
+            /** Line */
+            line: number;
+            /** Memo */
+            memo?: string | null;
+            /** Payee */
+            payee?: string | null;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+        };
+        /**
+         * CombinationOut
+         * @description A merge the evidence supports (decision 227): one unconfirmed bank
+         *     row and two or more waiting entries of the account, each dated so the
+         *     row is inside its row window, summing exactly to the row. Never merged
+         *     by Purser: `POST /merges` with these entries and this row merges it.
+         */
+        CombinationOut: {
+            /**
+             * Difference
+             * @description the row's amount less total: 0 for a combination
+             */
+            difference: string;
+            /** Entries */
+            entries: components["schemas"]["CombinationEntryOut"][];
+            row: components["schemas"]["MergeRowOut"];
+            /**
+             * Same Payee
+             * @description every entry's split names the same payee
+             */
+            same_payee: boolean;
+            /**
+             * Total
+             * @description the entries' sum
+             */
+            total: string;
+        };
         /** ConfigOut */
         ConfigOut: {
             /** Ai Api Key Set */
@@ -7639,6 +8194,11 @@ export interface components {
              */
             auto_match?: ("recommend" | "when_certain") | null;
             /**
+             * Entry Match Days
+             * @description How many days a bank row's date may be from a one-off entry's (an expected row no schedule made: a hand entry, an uncleared imported row) and still settle it. Such an entry matches a bank row on its account of exactly its amount inside this window, whatever the payee: on its own when it is the only fit both ways, otherwise a review. A hand entry entered after the fact is late once its date is more than this many days plus 2 back. 0 to 14; DELETE /config/entry_match_days returns to 5.
+             */
+            entry_match_days?: number | null;
+            /**
              * Event Callback Origins
              * @description Exact https origins (scheme, host and port) MCP event webhooks may be delivered to, e.g. https://agent-gateway.example.com; an empty list turns webhook delivery off
              */
@@ -7657,6 +8217,11 @@ export interface components {
             oidc_issuer?: string | null;
             /** Price Api Key */
             price_api_key?: string | null;
+            /**
+             * Price Crypto Provider
+             * @description Daily closes for symbols typed crypto (#1211): none (default) or coinbase (public market data, no key). A crypto symbol is never sent to the securities providers, a security never to this one.
+             */
+            price_crypto_provider?: ("none" | "coinbase") | null;
             /** Price Fallback Api Key */
             price_fallback_api_key?: string | null;
             /** Price Fallback Provider */
@@ -7720,6 +8285,8 @@ export interface components {
              * @enum {string}
              */
             auto_match: "recommend" | "when_certain";
+            /** Entry Match Days */
+            entry_match_days: number;
             /**
              * Event Callback Origins
              * @default []
@@ -7737,6 +8304,11 @@ export interface components {
             oidc_enabled: boolean;
             /** Oidc Issuer */
             oidc_issuer: string | null;
+            /**
+             * Price Crypto Provider
+             * @default none
+             */
+            price_crypto_provider: string;
             /**
              * Price Fallback Provider
              * @default none
@@ -7768,10 +8340,25 @@ export interface components {
         /** ConfirmTransferRequest */
         ConfirmTransferRequest: {
             /**
+             * Confirm Links
+             * @description with link_earlier: N, the count link-preview answered as `earlier`; refused (and nothing written) when the count is no longer N
+             */
+            confirm_links?: number | null;
+            /**
+             * Create Rule
+             * @description true: also create the transfer_link rule that links pairs like this one automatically from now on (decision 241): active, starting on the pair's date; POST /matching/link-preview shows it first. No second rule when one already covers the pair (`covered_by`)
+             */
+            create_rule?: boolean | null;
+            /**
              * Incoming Id
              * Format: uuid
              */
             incoming_id: string;
+            /**
+             * Link Earlier
+             * @description with create_rule: start the rule with no date and link every pair it covers now, later ones included (N = link-preview's `earlier`, sent as confirm_links)
+             */
+            link_earlier?: boolean | null;
             /**
              * Outgoing Id
              * Format: uuid
@@ -7806,6 +8393,168 @@ export interface components {
             provider: string;
             /** Status */
             status: string;
+        };
+        /**
+         * ConnectionSyncOut
+         * @description One connection's sync in ``POST /connections/sync`` (#1203): on
+         *     success the fields of a single sync, on failure ``error`` and null
+         *     counts.
+         */
+        ConnectionSyncOut: {
+            /**
+             * Accounts
+             * @default []
+             */
+            accounts: components["schemas"]["SyncAccountOut"][];
+            /**
+             * Balance True Ups
+             * @default []
+             */
+            balance_true_ups: components["schemas"]["TrueUpOut"][];
+            /**
+             * Connection Id
+             * Format: uuid
+             */
+            connection_id: string;
+            /** Error */
+            error?: string | null;
+            /**
+             * Errors
+             * @default []
+             */
+            errors: string[];
+            gap_repair?: components["schemas"]["GapRepairOut"] | null;
+            /** Gap Stats */
+            gap_stats?: {
+                [key: string]: number;
+            } | null;
+            /**
+             * Gap Windows
+             * @default 0
+             */
+            gap_windows: number;
+            /**
+             * Holdings Skipped Manual
+             * @default 0
+             */
+            holdings_skipped_manual: number;
+            /**
+             * Holdings Snapshots
+             * @default 0
+             */
+            holdings_snapshots: number;
+            /** Imported */
+            imported?: number | null;
+            investment_history?: components["schemas"]["InvestmentHistoryOut"] | null;
+            /**
+             * Issues
+             * @default []
+             */
+            issues: components["schemas"]["IssueOut"][];
+            /**
+             * Linked Trade Cash
+             * @default 0
+             */
+            linked_trade_cash: number;
+            /**
+             * Manual Period Rows Deleted
+             * @default 0
+             */
+            manual_period_rows_deleted: number;
+            /**
+             * Manual Period Tombstones
+             * @default 0
+             */
+            manual_period_tombstones: number;
+            /**
+             * Merges Carried
+             * @default 0
+             */
+            merges_carried: number;
+            /**
+             * Merges Undone
+             * @default 0
+             */
+            merges_undone: number;
+            /** Ok */
+            ok: boolean;
+            /** Provider */
+            provider: string;
+            /** Raw Fetch Id */
+            raw_fetch_id?: string | null;
+            /**
+             * Sign Changed
+             * @default 0
+             */
+            sign_changed: number;
+            /** Skipped */
+            skipped?: number | null;
+            /**
+             * Skipped Ambiguous Accounts
+             * @default 0
+             */
+            skipped_ambiguous_accounts: number;
+            /**
+             * Skipped Before Feed Start
+             * @default 0
+             */
+            skipped_before_feed_start: number;
+            /**
+             * Skipped Masked Duplicate
+             * @default 0
+             */
+            skipped_masked_duplicate: number;
+            /**
+             * Skipped Redescribed
+             * @default 0
+             */
+            skipped_redescribed: number;
+            /**
+             * Skipped Sign Changed
+             * @default 0
+             */
+            skipped_sign_changed: number;
+            /**
+             * Skipped Trade Cash Pending
+             * @default 0
+             */
+            skipped_trade_cash_pending: number;
+            /**
+             * Skipped Voided
+             * @default 0
+             */
+            skipped_voided: number;
+            /**
+             * Skipped Zero Amount
+             * @default 0
+             */
+            skipped_zero_amount: number;
+            /**
+             * Split Backing Attached
+             * @default 0
+             */
+            split_backing_attached: number;
+            /** Unmapped Accounts */
+            unmapped_accounts?: number | null;
+            /** Voided Pendings */
+            voided_pendings?: number | null;
+            /**
+             * Voids Reapplied
+             * @default 0
+             */
+            voids_reapplied: number;
+        };
+        /** CoveringRuleOut */
+        CoveringRuleOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Sentence */
+            sentence: string | null;
+            /** State */
+            state: string;
         };
         /**
          * CreateAccount
@@ -7991,20 +8740,15 @@ export interface components {
             /** @description match accepts on a fixed schedule whose bank row's amount differs from the schedule's (decision 197): offer it as the new amount */
             price_change_offer?: components["schemas"]["PriceChangeOfferOut"] | null;
             /**
-             * Projected Links
-             * @description transfer_link accepts: how many historical pairs activating that rule would link now — the count its activation asks you to confirm.
-             */
-            projected_links?: number | null;
-            /**
              * Projected Matches
              * @description trade_rule accepts: how many live rows the rule selects now — what its apply-history dry run would offer to mark as securities trades.
              */
             projected_matches?: number | null;
-            /** @description the rule an accept produced — a DRAFT. A transfer_link rule links nothing until activated with POST /rules/{rule_id}/state {state: active, confirm_links: projected_links}; a trade_rule's categorize rule marks nothing until activated (POST /rules/{rule_id}/state {state: active}), and history only through apply-history. */
+            /** @description the rule an accept produced — a DRAFT: a trade_rule's categorize rule marks nothing until activated (POST /rules/{rule_id}/state {state: active}), and history only through apply-history. */
             rule?: components["schemas"]["RuleOut"] | null;
             /** @description the schedule an accept produced (active, materialized) */
             schedule?: components["schemas"]["ScheduleOut"] | null;
-            /** @description split_backing accepts: the split the rows were attached to (it keeps its id: attaching writes no correction pair) and the rows */
+            /** @description split_backing accepts: the split whose entry the rows settled, the rows, and the rule (create_rule) or whether the pattern repeats */
             split_backing?: components["schemas"]["SplitBackingDecisionOut"] | null;
             /**
              * Split Transaction Id
@@ -8012,11 +8756,21 @@ export interface components {
              */
             split_transaction_id?: string | null;
             suggestion: components["schemas"]["SuggestionOut"];
-            /** @description transfer_pair accepts: the transfer the pair merged into and the transfer_link suggestion the confirm proposed */
+            /** @description transfer_pair accepts: the transfer the pair merged into, and its rule (create_rule) or whether the pattern repeats */
             transfer?: components["schemas"]["TransferPairDecisionOut"] | null;
         };
         /** DecisionRequest */
         DecisionRequest: {
+            /**
+             * Confirm Links
+             * @description with link_earlier: N, the count link-preview answered as `earlier`; refused (and nothing written) when the count is no longer N
+             */
+            confirm_links?: number | null;
+            /**
+             * Create Rule
+             * @description accepting a transfer_pair or split_backing card only: true: also create the transfer_link rule that links pairs like this one automatically from now on (decision 241): active, starting on the pair's date; POST /matching/link-preview shows it first. No second rule when one already covers the pair (`covered_by`)
+             */
+            create_rule?: boolean | null;
             /**
              * Decision
              * @enum {string}
@@ -8024,16 +8778,21 @@ export interface components {
             decision: "accept" | "reject" | "snooze" | "edit_then_accept";
             /**
              * Edits
-             * @description draft fields to change before applying (edit_then_accept). A schedule takes any draft field; a transfer_link takes amount_exact (a decimal string), window_days (0 to 14) and effective_from (YYYY-MM-DD) — its pair and payee are what it proposes. A split takes lines (the draft's line shape); a trade_rule takes match_field, match_mode, match_text and direction (debit, credit or null) — its account is what it proposes.
+             * @description draft fields to change before applying (edit_then_accept). A schedule takes any draft field. A split takes lines (the draft's line shape); a trade_rule takes match_field, match_mode, match_text and direction (debit, credit or null) — its account is what it proposes.
              */
             edits?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Link Earlier
+             * @description with create_rule: start the rule with no date and link every pair it covers now, later ones included (N = link-preview's `earlier`, sent as confirm_links)
+             */
+            link_earlier?: boolean | null;
             /** Note */
             note?: string | null;
             /**
              * Reject Scope
-             * @description exact = just this suggestion. counterparty = never suggest this (account, counterparty/payee) again — for a transfer_link, this account pair with any payee; for a trade_rule, any trade rule for this account. A match and a transfer_pair reject exactly.
+             * @description exact = just this suggestion. counterparty = never suggest this (account, counterparty/payee) again — for a trade_rule, any trade rule for this account. A match and a transfer_pair reject exactly.
              * @default exact
              * @enum {string}
              */
@@ -8172,29 +8931,47 @@ export interface components {
         /** DismissIn */
         DismissIn: {
             /**
+             * Account
+             * @description reject: only the cards on this account (id or path, either side), as the summary's account narrows the count
+             */
+            account?: string | null;
+            /**
+             * Confirm Count
+             * @description reject: the number of open cards of the type you read (the type's count in GET /attention/summary, with the same account); refused with the current number when it differs, so a card filed since is never dismissed unseen
+             */
+            confirm_count?: number | null;
+            /**
              * Decision
-             * @description snooze: hide it for 30 days · never: do not show it again · restore: show it again
+             * @description uncategorized_other: snooze hides it for 30 days · never: do not show it again · restore: show it again. recommended_schedules and category_rules: reject rejects every open card of the type, exactly and for good, as rejecting each card does (remembered, never suggested again, no undo)
              * @enum {string}
              */
-            decision: "snooze" | "never" | "restore";
+            decision: "snooze" | "never" | "restore" | "reject";
             /**
              * Kind
-             * @description the recommendation: Other uncategorized transactions (a suggestion is snoozed or rejected with POST /suggestions/{id}/decide)
-             * @constant
+             * @description the recommendation: uncategorized_other (Other uncategorized transactions), or a Recommendations type of suggestion cards, recommended_schedules or category_rules (one card is snoozed or rejected with POST /suggestions/{id}/decide)
+             * @enum {string}
              */
-            kind: "uncategorized_other";
+            kind: "uncategorized_other" | "recommended_schedules" | "category_rules";
         };
         /** DismissOut */
         DismissOut: {
-            /** Hidden */
-            hidden: boolean;
+            /**
+             * Dismissed
+             * @description reject: how many cards were rejected
+             */
+            dismissed?: number | null;
+            /**
+             * Hidden
+             * @description uncategorized_other: whether it is hidden now
+             */
+            hidden?: boolean | null;
             /** Kind */
             kind: string;
             /**
              * Until
-             * @description snooze: the day it shows again; null otherwise
+             * @description uncategorized_other snooze: the day it shows again; null otherwise
              */
-            until: string | null;
+            until?: string | null;
         };
         /** DisposalOut */
         DisposalOut: {
@@ -8272,6 +9049,59 @@ export interface components {
             realized_gain: string | null;
             /** Term */
             term: ("short" | "long") | null;
+        };
+        /** EditEntryOut */
+        EditEntryOut: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Description */
+            description: string | null;
+            /** Payee */
+            payee: string | null;
+            /** Postings */
+            postings: components["schemas"]["EditPostingOut"][];
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+        };
+        /** EditLine */
+        EditLine: {
+            /** Amount */
+            amount: number | string;
+            /** Backing Ids */
+            backing_ids?: string[];
+            /** Category */
+            category: string;
+            /** Memo */
+            memo?: string | null;
+        };
+        /** EditPostingOut */
+        EditPostingOut: {
+            /** Account */
+            account: string;
+            /** Amount */
+            amount: string;
+            /** Currency */
+            currency: string;
+            /** Memo */
+            memo?: string | null;
+        };
+        /** EditRemovalOut */
+        EditRemovalOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Kind */
+            kind: string;
+            /** Transaction Ids */
+            transaction_ids: string[];
         };
         /** EncryptionKeyOut */
         EncryptionKeyOut: {
@@ -8464,6 +9294,99 @@ export interface components {
             /** Path */
             path: string;
         };
+        /** ExpectedOut */
+        ExpectedOut: {
+            /**
+             * Account Id
+             * @description the account the row is listed on
+             */
+            account_id: string | null;
+            /** Account Name */
+            account_name: string | null;
+            /**
+             * Amount
+             * @description the leg on `account_id`, signed
+             */
+            amount: string | null;
+            /**
+             * Attention
+             * @description the Needs attention type that lists it today, if any
+             */
+            attention: ("late_bill" | "unmatched_entry") | null;
+            /**
+             * Connected
+             * @description one of the row's accounts has a bank feed: a bank row can come for it (find it with GET /expected/{transaction_id}/candidates). false: nothing will arrive, so POST /expected/{transaction_id}/settle records what was paid
+             */
+            connected: boolean;
+            /**
+             * Counterparty Name
+             * @description a transfer's other account
+             */
+            counterparty_name: string | null;
+            /** Currency */
+            currency: string | null;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Description */
+            description: string | null;
+            /**
+             * Flow
+             * @description what the money does, seen from `account_id`
+             * @enum {string}
+             */
+            flow: "payment" | "income" | "transfer";
+            /** Hand Entry */
+            hand_entry: boolean;
+            /** Late */
+            late: boolean;
+            /**
+             * Ledger Today
+             * Format: date
+             * @description the ledger day: date choices count from it
+             */
+            ledger_today: string;
+            /**
+             * Next Date
+             * @description recurring: when the series comes next after this occurrence
+             */
+            next_date: string | null;
+            /**
+             * One Time
+             * @description no series behind it: no schedule, or a one-time one
+             */
+            one_time: boolean;
+            /**
+             * Open
+             * @description still expected: every action applies only while true
+             */
+            open: boolean;
+            /** Payee */
+            payee: string | null;
+            /**
+             * Recurring
+             * @description an occurrence of a repeating schedule
+             */
+            recurring: boolean;
+            /**
+             * Remind On
+             * @description the ledger day Needs attention lists it again, while that is ahead
+             */
+            remind_on: string | null;
+            /** @description what settled it, once `open` is false */
+            resolution: components["schemas"]["ResolutionOut"] | null;
+            /** Schedule Id */
+            schedule_id: string | null;
+            /** Status */
+            status: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+        };
         /** FetchFailedOut */
         FetchFailedOut: {
             /** Reason */
@@ -8493,6 +9416,13 @@ export interface components {
             accounts_failed: number;
             /** Accounts Projected */
             accounts_projected: number;
+            /**
+             * Crypto Provider
+             * @default none
+             */
+            crypto_provider: string;
+            /** Crypto Skipped */
+            crypto_skipped?: string | null;
             /** Failed */
             failed: components["schemas"]["FetchFailedOut"][];
             /**
@@ -8779,6 +9709,13 @@ export interface components {
              * @default []
              */
             last_issues: components["schemas"]["IssueOut"][];
+            /** Next Fetch At */
+            next_fetch_at?: string | null;
+            /**
+             * One Login
+             * @default false
+             */
+            one_login: boolean;
             /** Protocol Version */
             protocol_version?: number | null;
             /** Provider */
@@ -8790,6 +9727,80 @@ export interface components {
              * @default true
              */
             supports_refetch: boolean;
+        };
+        /** HistoricalEditApplyIn */
+        HistoricalEditApplyIn: {
+            /** Account */
+            account?: string | null;
+            /** Amount */
+            amount?: number | string | null;
+            /** Category */
+            category?: string | null;
+            /** Date */
+            date?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Lines */
+            lines?: components["schemas"]["EditLine"][] | null;
+            /** Payee */
+            payee?: string | null;
+            /** Preview Token */
+            preview_token: string;
+            /**
+             * Remove Matches
+             * @default false
+             */
+            remove_matches: boolean;
+            /**
+             * Retry Key
+             * Format: uuid
+             */
+            retry_key: string;
+            /** Source Ids */
+            source_ids?: string[];
+        };
+        /** HistoricalEditIn */
+        HistoricalEditIn: {
+            /** Account */
+            account?: string | null;
+            /** Amount */
+            amount?: number | string | null;
+            /** Category */
+            category?: string | null;
+            /** Date */
+            date?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Lines */
+            lines?: components["schemas"]["EditLine"][] | null;
+            /** Payee */
+            payee?: string | null;
+            /** Source Ids */
+            source_ids?: string[];
+        };
+        /** HistoricalEditPreview */
+        HistoricalEditPreview: {
+            /** Affected */
+            affected: components["schemas"]["EditEntryOut"][];
+            /** Deltas */
+            deltas: components["schemas"]["EditPostingOut"][];
+            /** Preview Token */
+            preview_token: string;
+            /** Remove Matches */
+            remove_matches: components["schemas"]["EditRemovalOut"][];
+        };
+        /** HistoricalEditResult */
+        HistoricalEditResult: {
+            /**
+             * Edit Id
+             * Format: uuid
+             */
+            edit_id: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
         };
         /** HistoryActor */
         HistoryActor: {
@@ -9019,6 +10030,12 @@ export interface components {
             gain_pct: string | null;
             /** In Transit */
             in_transit: string | null;
+            /**
+             * Kind
+             * @default security
+             * @enum {string}
+             */
+            kind: "security" | "crypto";
             /** Market Value */
             market_value: string | null;
             /** Name */
@@ -10545,6 +11562,138 @@ export interface components {
             reminders: components["schemas"]["LeftOut"];
             zero_amount: components["schemas"]["LeftOut"];
         };
+        /** LinkIn */
+        LinkIn: {
+            /**
+             * Posted Id
+             * Format: uuid
+             * @description the bank row that paid it (a candidate)
+             */
+            posted_id: string;
+        };
+        /** LinkPreviewOut */
+        LinkPreviewOut: {
+            /**
+             * Automatic
+             * @description the household's matching option links on its own (when certain); false under Recommend, where a rule's later pairs are offered as cards
+             */
+            automatic: boolean;
+            /** @description a rule (any state but deleted) that already covers the pair's accounts and payee, whatever its window: no second rule is made */
+            covered_by: components["schemas"]["CoveringRuleOut"] | null;
+            /**
+             * Earlier
+             * @description N for 'Also link the N earlier ones': the pairs the rule would link now with its start unset, later ones included; the count link_earlier confirms. Null for a rule of the whole pair unless `counts`
+             */
+            earlier: number | null;
+            /**
+             * Later
+             * @description of those, the ones dated on or after the start: the ordinary pass links them once the rule exists (offers them as cards under Recommend); `earlier` less `later` are the ones before the start
+             */
+            later: number | null;
+            reason: components["schemas"]["LinkReasonOut"];
+            /**
+             * Repeats
+             * @description the pattern repeats: the checkbox's default (on). True when the rule would link another pair now or the payee was on another link of the pair in the last 400 days, no rule or active transfer schedule covers the pair, and the rows carry a payee
+             */
+            repeats: boolean;
+            /** @description the transfer_link rule the link would make; null when no rule can link these rows again (a split loan payment's unequal legs) */
+            rule: components["schemas"]["LinkRuleDraftOut"] | null;
+            /**
+             * Start
+             * @description the rule's start: the linked pair's date
+             */
+            start: string | null;
+        };
+        /** LinkPreviewRequest */
+        LinkPreviewRequest: {
+            /**
+             * Counts
+             * @description count `earlier`/`later` for a rule of the whole pair too (a pair with no payee): its counts are taken only when asked
+             * @default false
+             */
+            counts: boolean;
+            /**
+             * Transaction Ids
+             * @description the rows a link would join: two one-sided rows, a bank row and a transfer waiting for its other side, or a split and the bank row(s) that settle its entry
+             */
+            transaction_ids: string[];
+        };
+        /** LinkReasonOut */
+        LinkReasonOut: {
+            /**
+             * Linked Before
+             * @description other links of the pair with this payee in the last 400 days
+             */
+            linked_before: number;
+            /**
+             * Would Link
+             * @description pairs the rule would link now (`earlier`)
+             */
+            would_link: number;
+        };
+        /** LinkRuleDraftOut */
+        LinkRuleDraftOut: {
+            /** @description the rule as POST /rules fields; type transfer_link, created active */
+            fields: components["schemas"]["LinkRuleFieldsOut"];
+            /** Sentence */
+            sentence: string;
+        };
+        /** LinkRuleFieldsOut */
+        LinkRuleFieldsOut: {
+            /** Amount Exact */
+            amount_exact: string | null;
+            /** Effective From */
+            effective_from: string | null;
+            /** Match Field */
+            match_field: string | null;
+            /** Match Mode */
+            match_mode: string | null;
+            /** Match Text */
+            match_text: string | null;
+            /**
+             * Pair Account A
+             * Format: uuid
+             */
+            pair_account_a: string;
+            /**
+             * Pair Account B
+             * Format: uuid
+             */
+            pair_account_b: string;
+            /** Payee Scope Id */
+            payee_scope_id: string | null;
+            /** Window Days */
+            window_days: number | null;
+        };
+        /**
+         * LinkRuleOutcomeOut
+         * @description What a link answers about its transfer_link rule (decision 241).
+         */
+        LinkRuleOutcomeOut: {
+            /** @description a rule that already covers the pair: no second one was made */
+            covered_by?: components["schemas"]["CoveringRuleOut"] | null;
+            /**
+             * Linked By Rule
+             * @description earlier pairs the new rule linked at once (link_earlier)
+             */
+            linked_by_rule?: number | null;
+            /**
+             * Repeats
+             * @description no rule was made and the pattern repeats: ask whether to link it automatically (create_rule)
+             * @default false
+             */
+            repeats: boolean;
+            /**
+             * Rule
+             * @description that rule, or the one it would make, as a sentence
+             */
+            rule?: string | null;
+            /**
+             * Rule Id
+             * @description the rule create_rule made
+             */
+            rule_id?: string | null;
+        };
         /** LoginRequest */
         LoginRequest: {
             /**
@@ -11052,12 +12201,27 @@ export interface components {
              */
             account?: string | null;
             /**
+             * Confirm Links
+             * @description with link_earlier: N, the count link-preview answered as `earlier`; refused (and nothing written) when the count is no longer N
+             */
+            confirm_links?: number | null;
+            /**
+             * Create Rule
+             * @description true: also create the transfer_link rule that links pairs like this one automatically from now on (decision 241): active, starting on the pair's date; POST /matching/link-preview shows it first. No second rule when one already covers the pair (`covered_by`)
+             */
+            create_rule?: boolean | null;
+            /**
              * Dry Run
              * @default false
              */
             dry_run: boolean;
             /** Entries */
             entries: components["schemas"]["EntryIn"][];
+            /**
+             * Link Earlier
+             * @description with create_rule: start the rule with no date and link every pair it covers now, later ones included (N = link-preview's `earlier`, sent as confirm_links)
+             */
+            link_earlier?: boolean | null;
             /**
              * Row Ids
              * @description the destination's bank rows: their total equals the entries' total
@@ -11104,6 +12268,8 @@ export interface components {
             entries: components["schemas"]["MergeEntryOut"][];
             /** Kind */
             kind: string;
+            /** @description a merge made by POST /merges: its transfer_link rule (create_rule) or whether the pattern repeats (decision 241) */
+            link_rule?: components["schemas"]["LinkRuleOutcomeOut"] | null;
             /** Merge Id */
             merge_id?: string | null;
             /** Rows */
@@ -11154,6 +12320,52 @@ export interface components {
              * Format: uuid
              */
             transaction_id: string;
+        };
+        /**
+         * NetWorthHistoryOut
+         * @description Net worth for a chart (#1208): sampled points, the change worked out
+         *     here, and the named windows the ledger's history covers.
+         */
+        NetWorthHistoryOut: {
+            /** Change */
+            change: string;
+            /** Change Pct */
+            change_pct: string | null;
+            /** Current */
+            current: string;
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /** History Start */
+            history_start: string | null;
+            /** Interval Days */
+            interval_days: number;
+            /** Points */
+            points: components["schemas"]["NetWorthHistoryPoint"][];
+            /**
+             * Range
+             * @enum {string}
+             */
+            range: "1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all";
+            /** Ranges */
+            ranges: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all")[];
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+        };
+        /** NetWorthHistoryPoint */
+        NetWorthHistoryPoint: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Net Worth */
+            net_worth: string;
         };
         /** NetWorthOut */
         NetWorthOut: {
@@ -11467,6 +12679,57 @@ export interface components {
             /** New Password */
             new_password: string;
         };
+        /**
+         * PayeeMatchPreview
+         * @description Recent bank descriptions on an account, and which of them a payee
+         *     rule takes (decision 224).
+         */
+        PayeeMatchPreview: {
+            /**
+             * Matched
+             * @description how many of them the rule takes; 0 when it gives no verdict
+             */
+            matched: number;
+            /**
+             * Rows
+             * @description one per distinct payee and description, newest first, at most 25
+             */
+            rows: components["schemas"]["PayeeMatchPreviewRow"][];
+            /**
+             * Scanned
+             * @description bank rows read: the account's last 180 days
+             */
+            scanned: number;
+        };
+        /** PayeeMatchPreviewRow */
+        PayeeMatchPreviewRow: {
+            /**
+             * Count
+             * @description how many bank rows carry this payee and description
+             */
+            count: number;
+            /**
+             * Description
+             * @description the bank rows' description
+             */
+            description: string | null;
+            /**
+             * Last Date
+             * Format: date
+             * @description the newest of them
+             */
+            last_date: string;
+            /**
+             * Matches
+             * @description whether the rule takes them; null for automatic or with no text
+             */
+            matches: boolean | null;
+            /**
+             * Payee
+             * @description the bank rows' payee
+             */
+            payee: string | null;
+        };
         /** PlaidConfirmIn */
         PlaidConfirmIn: {
             /**
@@ -11689,6 +12952,12 @@ export interface components {
             /** In Transit */
             in_transit: string | null;
             /**
+             * Kind
+             * @default security
+             * @enum {string}
+             */
+            kind: "security" | "crypto";
+            /**
              * Manual Price
              * @default false
              */
@@ -11771,13 +13040,18 @@ export interface components {
              * @description Total cost basis of `quantity`, when known (for unrealized gain).
              */
             cost_basis?: number | string | null;
+            /**
+             * Kind
+             * @description `crypto` records the symbol as a cryptocurrency (#1211): priced only by the crypto provider (Coinbase, as its USD pair: the symbol's `coinbase` ticker, else the symbol when it reads as a pair such as `BTC-USD`, else `{SYMBOL}-USD`). It sets the symbol's type for every holding of it (`PUT /prices/symbols/{symbol}`). Omitted: the symbol keeps its type (a security unless set). To hold both the ETF `BTC` and bitcoin, record bitcoin as `BTC-USD`.
+             */
+            kind?: ("security" | "crypto") | null;
             /** Name */
             name?: string | null;
             /** Note */
             note?: string | null;
             /**
              * Quantity
-             * @description Shares held on `as_of`; records the opening `set_quantity` event. Omit to open the position empty and record its events separately.
+             * @description Shares (or coins) held on `as_of`, up to 10 decimal places; records the opening `set_quantity` event. Omit to open the position empty and record its events separately.
              */
             quantity?: number | string | null;
             /**
@@ -12001,7 +13275,9 @@ export interface components {
          * PositionOut
          * @description A position as it stands today, computed from its events and the close
          *     in effect (newest date first; manual, then provider, then feed-implied
-         *     only on a tie).
+         *     only on a tie). Quantities and prices are decimal strings of up to ten
+         *     places; a stored figure is sent at its column's ten (`"0.1234567800"`),
+         *     and trailing zeros carry no meaning (#1211).
          */
         PositionOut: {
             /**
@@ -12022,6 +13298,12 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Kind
+             * @default security
+             * @enum {string}
+             */
+            kind: "security" | "crypto";
             /** Market Value */
             market_value: string | null;
             /** Name */
@@ -12234,6 +13516,11 @@ export interface components {
         /** PriceStatusOut */
         PriceStatusOut: {
             /**
+             * Crypto Provider
+             * @default none
+             */
+            crypto_provider: string;
+            /**
              * Fallback Provider
              * @default none
              */
@@ -12256,13 +13543,14 @@ export interface components {
          * PriceTestIn
          * @description A provider key test (#682). Both fields are optional: absent, the
          *     configured provider and the stored key are tested. The key is used for
-         *     this one request and never stored, logged or echoed.
+         *     this one request and never stored, logged or echoed. `coinbase` (the
+         *     crypto provider, #1211) takes no key: it is asked for `BTC-USD`.
          */
         PriceTestIn: {
             /** Api Key */
             api_key?: string | null;
             /** Provider */
-            provider?: ("tiingo" | "eodhd") | null;
+            provider?: ("tiingo" | "eodhd" | "coinbase") | null;
         };
         /** PriceTestOut */
         PriceTestOut: {
@@ -13107,6 +14395,50 @@ export interface components {
             /** Unmapped Accounts */
             unmapped_accounts: string[];
         };
+        /** RescheduleIn */
+        RescheduleIn: {
+            /**
+             * Date
+             * Format: date
+             * @description the new expected date, for this row only
+             */
+            date: string;
+        };
+        /**
+         * ResolutionOut
+         * @description What settled an expected row that is no longer open.
+         */
+        ResolutionOut: {
+            /** Amount */
+            amount?: string | null;
+            /**
+             * Auto
+             * @description matched: the matcher decided it, not a person or an agent
+             */
+            auto?: boolean | null;
+            /** Date */
+            date?: string | null;
+            /** Description */
+            description?: string | null;
+            /**
+             * Kind
+             * @description matched: a bank row settled it · posted: it was recorded as paid (or counts as pending) · skipped: an occurrence of a series was skipped · cancelled: a one-time payment was cancelled or a hand entry deleted · removed: its schedule changed and no longer plans it · changed: anything else (a match undone since: its open copy is listed in its place)
+             * @enum {string}
+             */
+            kind: "matched" | "posted" | "skipped" | "cancelled" | "removed" | "changed";
+            /** Payee */
+            payee?: string | null;
+            /**
+             * Status
+             * @description posted: the row's status now
+             */
+            status?: string | null;
+            /**
+             * Transaction Id
+             * @description matched: the row that stands for the bank line now · posted: the row itself
+             */
+            transaction_id?: string | null;
+        };
         /**
          * RestoreResult
          * @description The row that counts again after a restore.
@@ -13114,7 +14446,10 @@ export interface components {
         RestoreResult: {
             /** Account Path */
             account_path: string | null;
-            /** Amount */
+            /**
+             * Amount
+             * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
+             */
             amount: string | null;
             /** Balance */
             balance?: string | null;
@@ -13270,6 +14605,17 @@ export interface components {
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /**
+             * Transfer Editable
+             * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
+             * @default false
+             */
+            transfer_editable: boolean;
+            /**
+             * Unmatched
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             */
+            unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
+            /**
              * Value Change
              * @default false
              */
@@ -13306,7 +14652,7 @@ export interface components {
             account_id: string;
             /**
              * Agent Pending
-             * @description an agent's pending rows on this account
+             * @description legacy count kept for transition (decision 226): pending rows an API token wrote; no longer a Needs attention type
              */
             agent_pending: number;
             /** Name */
@@ -13394,7 +14740,7 @@ export interface components {
             accounts: components["schemas"]["ReviewAccountSummary"][];
             /**
              * Agent Pending
-             * @description an agent's pending rows: a separate count, not a review reason
+             * @description legacy count kept for transition (decision 226): pending rows an API token wrote; no longer a Needs attention type
              */
             agent_pending: number;
             /**
@@ -13539,6 +14885,11 @@ export interface components {
             /** Payee Name */
             payee_name?: string | null;
             /**
+             * Payee Scope Id
+             * @description transfer_link rules: link only pairs where a side's payee is this payee or an alias of it (decision 67); not with a payee prefix
+             */
+            payee_scope_id?: string | null;
+            /**
              * Priority
              * @default 100
              */
@@ -13560,24 +14911,77 @@ export interface components {
              */
             window_days?: number | null;
         };
+        /** RuleLinkOut */
+        RuleLinkOut: {
+            /** Amount */
+            amount: string | null;
+            /** Date */
+            date: string | null;
+            /**
+             * Kind
+             * @description merge: two one-sided rows became one transfer; absorb: a bank row joined a transfer waiting for it; split: a bank row settled a split entry
+             * @enum {string}
+             */
+            kind: "merge" | "absorb" | "split";
+            /**
+             * Linked At
+             * Format: date-time
+             */
+            linked_at: string;
+            /**
+             * Merge Id
+             * @description split: undo with DELETE /merges/{merge_id}
+             */
+            merge_id: string | null;
+            /**
+             * Transaction Id
+             * @description the transfer (unlink: POST /transactions/{id}/unlink-transfer), or the split entry's bank row
+             */
+            transaction_id: string | null;
+        };
         /** RuleOut */
         RuleOut: {
             /** Action */
             action: string;
+            /** Amount Exact */
+            amount_exact?: string | null;
             /** Applied Count */
             applied_count: number;
+            /** Effective From */
+            effective_from?: string | null;
             /**
              * Id
              * Format: uuid
              */
             id: string;
+            /**
+             * Last Applied At
+             * @description when the rule last acted (a link, for a transfer_link rule)
+             */
+            last_applied_at?: string | null;
             /** Note */
             note: string | null;
+            /**
+             * Own Window Days
+             * @description transfer_link rules: the rule's own window; null = the household's transfer window (`window_days` is the one in effect)
+             */
+            own_window_days?: number | null;
+            /** Pair Account A */
+            pair_account_a?: string | null;
+            /** Pair Account B */
+            pair_account_b?: string | null;
+            /**
+             * Payee Prefix
+             * @description transfer_link rules: the payee prefix a side's payee starts with
+             */
+            payee_prefix?: string | null;
             /**
              * Payee Scope
              * @description transfer_link rules accepted from a transfer-link suggestion: the payee one of the pair's legs must carry — that payee or any alias of it. Null = the whole pair.
              */
             payee_scope?: string | null;
+            /** Payee Scope Id */
+            payee_scope_id?: string | null;
             /** Predicate */
             predicate: string;
             /** Priority */
@@ -13588,6 +14992,11 @@ export interface components {
              * @default false
              */
             securities_trade: boolean;
+            /**
+             * Sentence
+             * @description transfer_link rules: what the rule links, in one sentence
+             */
+            sentence?: string | null;
             /** State */
             state: string;
             /**
@@ -13628,6 +15037,13 @@ export interface components {
             pair_account_a?: string | null;
             /** Pair Account B */
             pair_account_b?: string | null;
+            /** Payee Scope Id */
+            payee_scope_id?: string | null;
+            /**
+             * Rule Id
+             * @description a transfer_link rule to preview as edited: `links` is the count saving the edit asks to confirm
+             */
+            rule_id?: string | null;
             /**
              * Window Days
              * @description transfer_link rules only: the most days apart the declared pair's two legs may post and still link, 0 to 14. Omit for the household's transfer window (Settings, 5 days unless changed); 0 means same-day legs only. Widening it puts more history in scope at activation, which the activation confirm counts.
@@ -13646,6 +15062,11 @@ export interface components {
             amount_min?: number | string | null;
             /** Category Id */
             category_id?: string | null;
+            /**
+             * Confirm Links
+             * @description an active transfer_link rule's edit that would link pairs now: that count, as the refusal (or POST /rules/preview with rule_id) states it; the links are made at once (decision 241)
+             */
+            confirm_links?: number | null;
             /** Direction */
             direction?: ("debit" | "credit") | null;
             /** Effective From */
@@ -13664,6 +15085,11 @@ export interface components {
             pair_account_b?: string | null;
             /** Payee Name */
             payee_name?: string | null;
+            /**
+             * Payee Scope Id
+             * @description transfer_link rules: link only pairs where a side's payee is this payee or an alias of it (decision 67); null for none. Not with a payee prefix
+             */
+            payee_scope_id?: string | null;
             /** Priority */
             priority?: number | null;
             /**
@@ -13676,6 +15102,223 @@ export interface components {
              * @description transfer_link rules only: the most days apart the declared pair's two legs may post and still link, 0 to 14. Omit for the household's transfer window (Settings, 5 days unless changed); 0 means same-day legs only. Widening it puts more history in scope at activation, which the activation confirm counts.
              */
             window_days?: number | null;
+        };
+        /**
+         * SavedTransactionDetail
+         * @description A create's or an edit's answer: the row, and its transfer candidates.
+         */
+        SavedTransactionDetail: {
+            /** Account Path */
+            account_path: string | null;
+            /**
+             * Amount
+             * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
+             */
+            amount: string | null;
+            /** Balance */
+            balance?: string | null;
+            /**
+             * Balance Adjustment
+             * @description Purser's post-sync balance true-up of a brokerage account (decision 119): cash put in step with the broker's balance less its holdings, against equity.securities. The register labels it 'Balance adjustment (invested cash)'.
+             * @default false
+             */
+            balance_adjustment: boolean;
+            /** Category Path */
+            category_path: string | null;
+            /** Category Source */
+            category_source?: string | null;
+            /** Content Hash */
+            content_hash: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string | null;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Description */
+            description: string | null;
+            /**
+             * Has Linked Originals
+             * @default false
+             */
+            has_linked_originals: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Transfer */
+            is_transfer: boolean;
+            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            merge?: components["schemas"]["MergeRecordOut"] | null;
+            /**
+             * Money Put In
+             * @default false
+             */
+            money_put_in: boolean;
+            /**
+             * Needs Review
+             * @description true when the row needs review (decision 141): the same test as GET /transactions?needs_review=true and the review counts
+             */
+            needs_review: boolean;
+            /**
+             * Opening Balance
+             * @default false
+             */
+            opening_balance: boolean;
+            /** Origin */
+            origin: string;
+            /** Payee */
+            payee: string | null;
+            /** Postings */
+            postings: components["schemas"]["PostingOut"][];
+            /** Remainder Amount */
+            remainder_amount?: string | null;
+            /** Reverses Id */
+            reverses_id: string | null;
+            /**
+             * Review Reason
+             * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
+             */
+            review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** Schedule Id */
+            schedule_id?: string | null;
+            /**
+             * Schedule Pinned
+             * @default false
+             */
+            schedule_pinned: boolean;
+            /**
+             * Securities Trade
+             * @description The row is a securities trade (a buy or sell: its other leg is the system account equity.securities, never spending or income). See securities_trade_locked.
+             * @default false
+             */
+            securities_trade: boolean;
+            /**
+             * Securities Trade Locked
+             * @description A securities trade whose cash a recorded trade holds (a position event, decision 103): it moves only with that trade — reverse the trade to correct it. false on a row a person, an agent or a rule marked (PATCH it with a category to change it back) and on a balance adjustment.
+             * @default false
+             */
+            securities_trade_locked: boolean;
+            /** Source Fetch Id */
+            source_fetch_id: string | null;
+            split?: components["schemas"]["SplitOut"] | null;
+            /**
+             * Split Account Path
+             * @description The account a split transaction splits (its real leg keeps the bank's amount); null for every other row.
+             */
+            split_account_path?: string | null;
+            /**
+             * Split Brief
+             * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
+             */
+            split_brief?: components["schemas"]["SplitBriefLine"][];
+            /**
+             * Split Card Id
+             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             */
+            split_card_id?: string | null;
+            /**
+             * Split Entry
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             */
+            split_entry?: string | null;
+            /**
+             * Split Lines
+             * @description Lines of a split transaction (category and [Account] lines, decisions 87 and 118); 0 for every other row.
+             * @default 0
+             */
+            split_lines: number;
+            /**
+             * Split Unbacked
+             * @description A split a person or an agent made has an [Account] line on a bank-connected account that no bank row backs, more than 7 days after its date (decision 180): the register's 'no matching row yet' badge. Filled by the register list; false elsewhere and on every other row.
+             * @default false
+             */
+            split_unbacked: boolean;
+            /**
+             * Starting Balance
+             * @default false
+             */
+            starting_balance: boolean;
+            /** Status */
+            status: string;
+            /**
+             * Suggestion Id
+             * @description PATCH with securities_trade=true: the trade_rule suggestion the mark proposed (or refreshed) in the inbox — a rule that marks rows like this one. Null when it proposed none (no payee or description, or a rule or rejection covers it).
+             */
+            suggestion_id?: string | null;
+            /** Superseded By */
+            superseded_by: string | null;
+            /** Transfer Account Path */
+            transfer_account_path: string | null;
+            /**
+             * Transfer Candidates
+             * @description rows this one may be the other side of a transfer with, nearest first, at most 3 (decision 242): the same pairs GET /matching/transfer-candidates lists for it. Empty for a transfer, a split, a schedule's occurrence and a row with none
+             */
+            transfer_candidates?: components["schemas"]["SavedTransferCandidateOut"][];
+            /**
+             * Transfer Editable
+             * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
+             * @default false
+             */
+            transfer_editable: boolean;
+            /**
+             * Unmatched
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             */
+            unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
+            /**
+             * Value Change
+             * @default false
+             */
+            value_change: boolean;
+            /** @description Set on a voided row (decision 174): the zero row a posted void left (the register's VOID row, hidden unless include_voided=true) and the row the void took out of the books. Restore with POST /transactions/{id}/restore. */
+            void?: components["schemas"]["VoidOut"] | null;
+        };
+        /**
+         * SavedTransferCandidateOut
+         * @description A row the saved row may be the other side of a transfer with
+         *     (decision 242): POST /matching/confirm-transfer with `outgoing_id` and
+         *     `incoming_id` links the two.
+         */
+        SavedTransferCandidateOut: {
+            /** Account Name */
+            account_name: string;
+            /**
+             * Account Path
+             * @description the other row's account
+             */
+            account_path: string;
+            /**
+             * Date
+             * Format: date
+             * @description the other row's date
+             */
+            date: string;
+            /** Days Apart */
+            days_apart: number;
+            /**
+             * Incoming Id
+             * Format: uuid
+             */
+            incoming_id: string;
+            /**
+             * Outgoing Id
+             * Format: uuid
+             */
+            outgoing_id: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             * @description the other row (for a transfer still waiting for this side: the transfer)
+             */
+            transaction_id: string;
         };
         /** ScheduleCreate */
         ScheduleCreate: {
@@ -13793,6 +15436,16 @@ export interface components {
              * @description who is paid or pays; required for a flat schedule without a memo
              */
             payee?: string | null;
+            /**
+             * Payee Match
+             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. Omitted: automatic
+             */
+            payee_match?: ("automatic" | "equals" | "contains") | null;
+            /**
+             * Payee Match Text
+             * @description the bank's text for payee_match equals or contains (required with them)
+             */
+            payee_match_text?: string | null;
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
@@ -13942,6 +15595,18 @@ export interface components {
              * @description who is paid or pays (#534)
              */
             payee?: string | null;
+            /**
+             * Payee Match
+             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row
+             * @default automatic
+             * @enum {string}
+             */
+            payee_match: "automatic" | "equals" | "contains";
+            /**
+             * Payee Match Text
+             * @description the bank's text for payee_match equals or contains; null for automatic
+             */
+            payee_match_text?: string | null;
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
@@ -14110,6 +15775,18 @@ export interface components {
              */
             payee?: string | null;
             /**
+             * Payee Match
+             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row
+             * @default automatic
+             * @enum {string}
+             */
+            payee_match: "automatic" | "equals" | "contains";
+            /**
+             * Payee Match Text
+             * @description the bank's text for payee_match equals or contains; null for automatic
+             */
+            payee_match_text?: string | null;
+            /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
              */
@@ -14224,6 +15901,16 @@ export interface components {
              */
             payee?: string | null;
             /**
+             * Payee Match
+             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. automatic clears the text. A change withdraws the schedule's open match proposals whose bank row fails the rule and decides those occurrences again
+             */
+            payee_match?: ("automatic" | "equals" | "contains") | null;
+            /**
+             * Payee Match Text
+             * @description the bank's text for payee_match equals or contains; sent alone it replaces the current rule's text
+             */
+            payee_match_text?: string | null;
+            /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
              */
@@ -14273,6 +15960,38 @@ export interface components {
             liabilities: string;
             /** Net Worth */
             net_worth: string;
+        };
+        /** SettleIn */
+        SettleIn: {
+            /**
+             * Amount
+             * @description what was actually paid: the leg on the row's account, signed as GET /expected/{transaction_id} shows `amount`; omit to keep the planned amount
+             */
+            amount?: number | string | null;
+            /**
+             * Date
+             * @description the day it was paid; omit to keep the planned date
+             */
+            date?: string | null;
+        };
+        /**
+         * SettledDetail
+         * @description The `detail` of a 409: the row is no longer open and nothing changed.
+         */
+        SettledDetail: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "expected_settled";
+            /** Message */
+            message: string;
+            /** @description what settled it, without payee, description or amount: GET /expected/{transaction_id} has them */
+            resolution: components["schemas"]["ResolutionOut"];
+        };
+        /** SettledError */
+        SettledError: {
+            detail: components["schemas"]["SettledDetail"];
         };
         /** SetupRequest */
         SetupRequest: {
@@ -14400,7 +16119,7 @@ export interface components {
         };
         /** SpendingSummaryOut */
         SpendingSummaryOut: {
-            /** @description Balance adjustments in the same dates, never counted in `groups` or `grand_total` (decision 182). Null when `category` cannot hold them, or names them itself (then they are the report). */
+            /** @description Balance adjustments in the same dates and account scope, outside `groups` and `grand_total` (decision 182). Null when `category` cannot hold them, or names them itself (then they are the report). */
             balance_adjustments?: components["schemas"]["BalanceAdjustmentsOut"] | null;
             /** Category */
             category: string | null;
@@ -14437,6 +16156,29 @@ export interface components {
         SplitBackingDecisionOut: {
             /** Backing Ids */
             backing_ids: string[];
+            /** @description a rule that already covers the pair: no second one was made */
+            covered_by?: components["schemas"]["CoveringRuleOut"] | null;
+            /**
+             * Linked By Rule
+             * @description earlier pairs the new rule linked at once (link_earlier)
+             */
+            linked_by_rule?: number | null;
+            /**
+             * Repeats
+             * @description no rule was made and the pattern repeats: ask whether to link it automatically (create_rule)
+             * @default false
+             */
+            repeats: boolean;
+            /**
+             * Rule
+             * @description that rule, or the one it would make, as a sentence
+             */
+            rule?: string | null;
+            /**
+             * Rule Id
+             * @description the rule create_rule made
+             */
+            rule_id?: string | null;
             /**
              * Transaction Id
              * Format: uuid
@@ -14468,8 +16210,9 @@ export interface components {
         };
         /**
          * SplitEntriesOut
-         * @description One destination account's waiting split entries and the bank rows
-         *     that could settle them, side by side and never paired (rule 4).
+         * @description One destination account's waiting split entries, the bank rows that
+         *     could settle them (for a merge made by hand) and the combinations the
+         *     evidence supports (decision 227).
          */
         SplitEntriesOut: {
             /** Account */
@@ -14481,13 +16224,33 @@ export interface components {
             account_id: string;
             /** Account Name */
             account_name: string;
-            /** Entries */
+            /**
+             * Combinations
+             * @description supported combinations, one at the most per bank row; Needs attention lists the account when there is one (or `undone` is not empty)
+             */
+            combinations?: components["schemas"]["CombinationOut"][];
+            /**
+             * Entries
+             * @description every waiting entry of the account
+             */
             entries: components["schemas"]["WaitingEntryOut"][];
             /** Oldest */
             oldest?: string | null;
-            /** Rows */
+            /**
+             * Reconcile Count
+             * @description how many entries carry no_counterpart: the account reconciliation's list
+             * @default 0
+             */
+            reconcile_count: number;
+            /**
+             * Rows
+             * @description the account's unconfirmed bank rows of the entries' sign (and every combination's row), from 7 days before the oldest entry
+             */
             rows: components["schemas"]["MergeRowOut"][];
-            /** Undone */
+            /**
+             * Undone
+             * @description merges the bank's change of a pending row took back in the last week
+             */
             undone?: components["schemas"]["UndoneOut"][];
         };
         /** SplitIn */
@@ -14990,7 +16753,7 @@ export interface components {
             decided_at: string | null;
             /**
              * Draft
-             * @description The typed draft accept applies unchanged. schedule: name, account, counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, category, autopost_policy. transfer_link: from_account, to_account, payee, payee_id, amount_exact, window_days, effective_from. match: expected_id, posted_id, account, label, expected_date, expected_amount, posted_date, posted_amount, variance (posted - expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount (moved, positive), outgoing_date, incoming_date, date_gap_days, outgoing_description, incoming_description. split: transaction_id, template_id, account, date, amount, template_amount, payee, lines ({target, amount, memo, backing_ids}); for a schedule's lines (decision 189) schedule_id, schedule and difference instead of the template. trade_rule: account, account_id, match_field, match_mode, match_text, direction. sign_change: account, account_id, feed_invert (the account's setting when last seen), count, skipped, imported, first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the line was one a person voided}: what the bank sent before and now, raw, before feed_invert; at most 20). split_backing: split_transaction_id, split_account, split_date, payee, line_target, line_amount (flat-form sign; the leg on account is its negation), account, rows ({id, date, amount, status}), automatic.
+             * @description The typed draft accept applies unchanged. schedule: name, account, counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, category, autopost_policy. match: expected_id, posted_id, account, label, expected_date, expected_amount, posted_date, posted_amount, variance (posted - expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount (moved, positive), outgoing_date, incoming_date, date_gap_days, outgoing_description, incoming_description. split: transaction_id, template_id, account, date, amount, template_amount, payee, lines ({target, amount, memo, backing_ids}); for a schedule's lines (decision 189) schedule_id, schedule and difference instead of the template. trade_rule: account, account_id, match_field, match_mode, match_text, direction. sign_change: account, account_id, feed_invert (the account's setting when last seen), count, skipped, imported, first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the line was one a person voided}: what the bank sent before and now, raw, before feed_invert; at most 20). split_backing: split_transaction_id, split_account, split_date, payee, line_target, line_amount (flat-form sign; the leg on account is its negation), account, rows ({id, date, amount, status}), automatic.
              */
             draft: {
                 [key: string]: unknown;
@@ -14999,7 +16762,10 @@ export interface components {
             evidence?: {
                 [key: string]: unknown;
             } | null;
-            /** Evidence Summary */
+            /**
+             * Evidence Summary
+             * @description count, first, last, amount_range, cadence; earlier_amount_range, latest_amount and price_changed for a detected schedule; note for an agent's proposal; projected_matches (trade_rule): how many the rule would mark now, as of the mark that filed or last refreshed the card (decision 234).
+             */
             evidence_summary: {
                 [key: string]: unknown;
             };
@@ -15015,7 +16781,7 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: proposed by a manual transfer confirm (draft = a transfer_link rule for that account pair, scoped to the payee and its aliases). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept attaches them, reject remembers they are not its backing). Only when the household turns automatic attach on is a certain row attached at import, recorded already accepted, source automatic.
+             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept settles the entry with them, reject remembers they are not its row). A certain row is settled on its own, recorded already accepted, source automatic.
              * @enum {string}
              */
             kind: "schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing";
@@ -15101,6 +16867,12 @@ export interface components {
         SymbolPriceOut: {
             /** Close */
             close: string | null;
+            /**
+             * Kind
+             * @default security
+             * @enum {string}
+             */
+            kind: "security" | "crypto";
             /** Price As Of */
             price_as_of: string | null;
             /** Source */
@@ -15113,14 +16885,23 @@ export interface components {
         /**
          * SymbolSettingIn
          * @description One symbol's price settings (#686). ``aliases`` maps a provider to
-         *     the symbol's ticker there (e.g. ``{"eodhd": "VOD.LSE"}``); an empty
-         *     alias clears it. Both at their defaults remove the setting.
+         *     the symbol's ticker there (e.g. ``{"eodhd": "VOD.LSE"}``,
+         *     ``{"coinbase": "BTC-USD"}``); an empty alias clears it. All at their
+         *     defaults remove the setting.
          */
         SymbolSettingIn: {
-            /** Aliases */
+            /**
+             * Aliases
+             * @description The symbol's ticker per provider. `coinbase` is the Coinbase pair of a crypto symbol and must be a USD pair (`BTC-USD`): a symbol recorded as `BITCOIN` needs it; `BAT` is asked as `BAT-USD` without one.
+             */
             aliases?: {
                 [key: string]: string;
             };
+            /**
+             * Kind
+             * @description The symbol's type (#1211): `security` (the default) or `crypto`. A crypto symbol is priced only by the crypto provider, a security never by it. Omitted: the stored type is kept. A crypto symbol with no `coinbase` ticker must read as a USD pair itself (`BTC-USD`) or be a bare coin (`BAT`, asked as `BAT-USD`); another quote currency is refused.
+             */
+            kind?: ("security" | "crypto") | null;
             /**
              * Skip Providers
              * @default false
@@ -15133,13 +16914,39 @@ export interface components {
             aliases: {
                 [key: string]: string;
             };
+            /**
+             * Kind
+             * @default security
+             * @enum {string}
+             */
+            kind: "security" | "crypto";
             /** Skip Providers */
             skip_providers: boolean;
             /** Symbol */
             symbol: string;
         };
+        /**
+         * SyncAccountOut
+         * @description One ledger account the connection feeds, after a sync (#1203).
+         */
+        SyncAccountOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Balance Date */
+            balance_date?: string | null;
+            /** Imported */
+            imported: number;
+        };
         /** SyncOut */
         SyncOut: {
+            /**
+             * Accounts
+             * @default []
+             */
+            accounts: components["schemas"]["SyncAccountOut"][];
             /**
              * Balance True Ups
              * @default []
@@ -15438,7 +17245,10 @@ export interface components {
         TransactionDetail: {
             /** Account Path */
             account_path: string | null;
-            /** Amount */
+            /**
+             * Amount
+             * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
+             */
             amount: string | null;
             /** Balance */
             balance?: string | null;
@@ -15583,6 +17393,17 @@ export interface components {
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /**
+             * Transfer Editable
+             * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
+             * @default false
+             */
+            transfer_editable: boolean;
+            /**
+             * Unmatched
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             */
+            unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
+            /**
              * Value Change
              * @default false
              */
@@ -15625,7 +17446,7 @@ export interface components {
          * @description Flat view: the real-account delta plus category path.
          *
          *     With a perspective account (the register view: `GET /transactions?account=X`)
-         *     the amount is that account's signed leg; without one, transfers present
+         *     the amount is that account's signed net movement; without one, transfers present
          *     their outgoing side with a positive amount (the historical shape).
          *
          *     A row is a transfer only when its postings are a shape Purser creates
@@ -15637,14 +17458,17 @@ export interface components {
          *     `split_lines` set to its line count (category and `[Account]` lines) and
          *     `split_account_path` set to the account it splits — the real leg that
          *     keeps the bank's amount. It is never a transfer. Seen from another
-         *     account one of its lines books to, the row shows that line's leg. The
+         *     account its lines book to, the row shows their signed net movement. The
          *     detail's `split` lists the lines; `PUT /transactions/{id}/split` edits
          *     them and `DELETE /transactions/{id}/split` removes the split.
          */
         TransactionOut: {
             /** Account Path */
             account_path: string | null;
-            /** Amount */
+            /**
+             * Amount
+             * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
+             */
             amount: string | null;
             /** Balance */
             balance?: string | null;
@@ -15771,6 +17595,17 @@ export interface components {
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /**
+             * Transfer Editable
+             * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
+             * @default false
+             */
+            transfer_editable: boolean;
+            /**
+             * Unmatched
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             */
+            unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
+            /**
              * Value Change
              * @default false
              */
@@ -15810,6 +17645,10 @@ export interface components {
             amount: string;
             /** Date Gap Days */
             date_gap_days: number;
+            /** Incoming Account Name */
+            incoming_account_name?: string | null;
+            /** Incoming Date */
+            incoming_date?: string | null;
             /** Incoming Description */
             incoming_description: string | null;
             /**
@@ -15817,6 +17656,13 @@ export interface components {
              * Format: uuid
              */
             incoming_id: string;
+            /**
+             * Outgoing Account Name
+             * @description the account the outgoing side stands for (a transfer waiting for a row: its account other than the row's)
+             */
+            outgoing_account_name?: string | null;
+            /** Outgoing Date */
+            outgoing_date?: string | null;
             /** Outgoing Description */
             outgoing_description: string | null;
             /**
@@ -15857,6 +17703,13 @@ export interface components {
         };
         /** TransferPairDecisionOut */
         TransferPairDecisionOut: {
+            /** @description a rule that already covers the pair: no second one was made */
+            covered_by?: components["schemas"]["CoveringRuleOut"] | null;
+            /**
+             * Linked By Rule
+             * @description earlier pairs the new rule linked at once (link_earlier)
+             */
+            linked_by_rule?: number | null;
             /**
              * Merged Transaction Id
              * Format: uuid
@@ -15864,10 +17717,21 @@ export interface components {
              */
             merged_transaction_id: string;
             /**
-             * Suggestion Id
-             * @description the payee-scoped transfer_link suggestion the confirm proposed (or refreshed) in the inbox, as POST /matching/confirm-transfer does (decision 67); null when it proposed none (no payee on either row, or a rule or rejection already covers it)
+             * Repeats
+             * @description no rule was made and the pattern repeats: ask whether to link it automatically (create_rule)
+             * @default false
              */
-            suggestion_id?: string | null;
+            repeats: boolean;
+            /**
+             * Rule
+             * @description that rule, or the one it would make, as a sentence
+             */
+            rule?: string | null;
+            /**
+             * Rule Id
+             * @description the rule create_rule made
+             */
+            rule_id?: string | null;
         };
         /** TransferPartnerOut */
         TransferPartnerOut: {
@@ -16028,6 +17892,16 @@ export interface components {
             /** Amount Estimated */
             amount_estimated?: boolean | null;
             /**
+             * Attention
+             * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
+             */
+            attention?: ("late_bill" | "unmatched_entry") | null;
+            /**
+             * Connected
+             * @description one of the row's accounts has a bank feed, so a bank row can come for it (GET /expected/{transaction_id}/candidates); false: POST /expected/{transaction_id}/settle records what was paid (expected only)
+             */
+            connected?: boolean | null;
+            /**
              * Date
              * Format: date
              */
@@ -16036,14 +17910,30 @@ export interface components {
             date_estimated?: boolean | null;
             /** Description */
             description: string | null;
+            /**
+             * Flow
+             * @description what the money does, seen from `account_id` (expected only)
+             */
+            flow?: ("payment" | "income" | "transfer") | null;
+            /**
+             * Hand Entry
+             * @description an expected row a person or an agent entered, with no schedule: dated today or earlier it is listed in the register's Unmatched view (status=unmatched), every other expected row in Upcoming (status=upcoming)
+             * @default false
+             */
+            hand_entry: boolean;
             /** Has Proposed Match */
             has_proposed_match: boolean;
             /**
              * Late
-             * @description a late bill: past its date (aging_days > 0), except that a hand entry (an expected row a person or an agent entered, with no schedule) dated on or before the day it was entered waits 7 days (the matcher's 5-day date window plus 2) for its bank row first; always false for posted
+             * @description a late bill: past its date (aging_days > 0), except that a hand entry (an expected row a person or an agent entered, with no schedule) dated on or before the day it was entered waits the household's entry match window (entry_match_days, 5 by default) plus 2 days for its bank row first; always false for posted
              * @default false
              */
             late: boolean;
+            /**
+             * One Time
+             * @description no series behind it: no schedule, or a one-time one (expected only)
+             */
+            one_time?: boolean | null;
             /** Payee */
             payee: string | null;
             /**
@@ -16056,6 +17946,11 @@ export interface components {
              * @description the bank row an open match proposal pairs this expected with; POST /matching/match with this pair confirms the proposal (decision 76)
              */
             proposed_posted_id?: string | null;
+            /**
+             * Remind On
+             * @description the ledger day Needs attention lists the row again, while that day is ahead (POST /expected/{transaction_id}/remind)
+             */
+            remind_on?: string | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /** Schedule Status */
@@ -16516,7 +18411,10 @@ export interface components {
         VoidResult: {
             /** Account Path */
             account_path: string | null;
-            /** Amount */
+            /**
+             * Amount
+             * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
+             */
             amount: string | null;
             /** Balance */
             balance?: string | null;
@@ -16666,6 +18564,17 @@ export interface components {
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /**
+             * Transfer Editable
+             * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
+             * @default false
+             */
+            transfer_editable: boolean;
+            /**
+             * Unmatched
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             */
+            unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
+            /**
              * Value Change
              * @default false
              */
@@ -16694,13 +18603,13 @@ export interface components {
             date: string | null;
             /** Line */
             line: number;
-            /**
-             * Long Waiting
-             * @description waiting longer than 21 days: Needs attention lists it, with Keep
-             */
-            long_waiting: boolean;
             /** Memo */
             memo?: string | null;
+            /**
+             * No Counterpart
+             * @description historical with no plausible counterpart (decision 228): dated more than 14 days before the ledger day, and no unconfirmed bank row fits it, alone (its amount exactly, inside its row window) or in a combination. Listed in the account's reconciliation with Keep (POST /merges/keep), never in Needs attention
+             */
+            no_counterpart: boolean;
             /** Payee */
             payee?: string | null;
             /**
@@ -16708,7 +18617,10 @@ export interface components {
              * Format: uuid
              */
             transaction_id: string;
-            /** Waiting Days */
+            /**
+             * Waiting Days
+             * @description days from the split's date to the ledger day
+             */
             waiting_days: number;
         };
         /** WebhookAuthHeaderIn */
@@ -17140,7 +19052,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description named window ending today; start/end override it */
-                range?: "1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "all";
+                range?: "1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all";
                 start?: string | null;
                 /** @description defaults to the ledger day */
                 end?: string | null;
@@ -19333,6 +21245,26 @@ export interface operations {
             };
         };
     };
+    sync_every_connection_connections_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionSyncOut"][];
+                };
+            };
+        };
+    };
     trigger_backfill_connections__connection_id__backfill_post: {
         parameters: {
             query?: never;
@@ -19754,6 +21686,297 @@ export interface operations {
                     "application/json": {
                         [key: string]: string;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_expected_expected__transaction_id__get: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExpectedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_candidates_expected__transaction_id__candidates_get: {
+        parameters: {
+            query?: {
+                /** @description how far from the expected date to search; omit for the window the matcher checks on its own. The response's `wider_days` is the value that searches more dates */
+                days?: number | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CandidatesOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    link_expected_expected__transaction_id__link_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remind_expected_expected__transaction_id__remind_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reschedule_expected_expected__transaction_id__reschedule_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RescheduleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    settle_expected_expected__transaction_id__settle_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SettleIn"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    skip_expected_expected__transaction_id__skip_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                transaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionOut"];
+                };
+            };
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledError"];
                 };
             };
             /** @description Validation Error */
@@ -20315,8 +22538,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        [key: string]: string;
+                        [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    link_preview_matching_link_preview_post: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkPreviewOut"];
                 };
             };
             /** @description Validation Error */
@@ -20487,7 +22746,7 @@ export interface operations {
     transfer_partners_matching_transfer_partners_get: {
         parameters: {
             query: {
-                /** @description the bank row to link */
+                /** @description the row to link: a bank row or one entered by hand */
                 transaction_id: string;
                 /** @description the other account, id or path */
                 account: string;
@@ -20864,6 +23123,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NetWorthOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    net_worth_history_networth_history_get: {
+        parameters: {
+            query?: {
+                /** @description named window ending on the ledger day; default 1y when history covers it, else all */
+                range?: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all") | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetWorthHistoryOut"];
                 };
             };
             /** @description Validation Error */
@@ -21894,6 +24185,41 @@ export interface operations {
             };
         };
     };
+    rule_links_rules__rule_id__links_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleLinkOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     set_rule_state_rules__rule_id__state_post: {
         parameters: {
             query?: never;
@@ -22102,6 +24428,44 @@ export interface operations {
                     "application/json": {
                         [key: string]: number;
                     };
+                };
+            };
+        };
+    };
+    payee_match_preview_schedules_payee_match_preview_get: {
+        parameters: {
+            query: {
+                /** @description account id or path */
+                account: string;
+                /** @description the rule to try: automatic | equals | contains */
+                mode?: "automatic" | "equals" | "contains";
+                /** @description the rule's text */
+                text?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayeeMatchPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -22405,6 +24769,14 @@ export interface operations {
                 limit?: number;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
             };
             header?: never;
             path?: never;
@@ -22749,7 +25121,7 @@ export interface operations {
                 q?: string | null;
                 start?: string | null;
                 end?: string | null;
-                /** @description statuses to return (default pending and posted): pending, posted, expected, void, and hand_entered — the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's row to match them (a manual import's uncleared rows are not among them). status=pending&status=posted&status=hand_entered is the register with its hand entries and status=hand_entered those alone. expected already includes them. */
+                /** @description statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's row to match them (a manual import's uncleared rows are not among them). unmatched: actual entries still waiting for the bank's row (each row's `unmatched` says which): hand entries dated today or earlier, pending transfers a person or an agent made whose side on a bank-fed account no bank row backs yet, and splits with an [Account] line still waiting for that account's row; with `account` naming a real account, the waiting side or line is on that account. upcoming: plans, every open expected row that is not an actual hand entry (schedule occurrences, a file import's uncleared rows, hand entries dated after today). status=pending&status=posted&status=unmatched is the register's All activity, status=unmatched its Unmatched view and status=upcoming its Upcoming view. expected already includes every expected row. */
                 status?: string[] | null;
                 include_collapsed?: boolean;
                 /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
@@ -22762,6 +25134,14 @@ export interface operations {
                 offset?: number;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
             };
             header?: never;
             path?: never;
@@ -22808,7 +25188,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TransactionDetail"];
+                    "application/json": components["schemas"]["SavedTransactionDetail"];
                 };
             };
             /** @description Validation Error */
@@ -22842,6 +25222,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CategorizeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    undo_historical_edit_transactions_edits__edit_id__undo_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                edit_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoricalEditResult"];
                 };
             };
             /** @description Validation Error */
@@ -23103,7 +25514,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TransactionDetail"];
+                    "application/json": components["schemas"]["SavedTransactionDetail"];
                 };
             };
             /** @description Validation Error */
@@ -23139,6 +25550,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AcceptAdjustmentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_historical_edit_transactions__tx_id__edit_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tx_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoricalEditApplyIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoricalEditResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_historical_edit_transactions__tx_id__edit_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tx_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoricalEditIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoricalEditPreview"];
                 };
             };
             /** @description Validation Error */

@@ -115,6 +115,24 @@ def _activate(client: TestClient, rule_id: str) -> int:
     return projected
 
 
+def _made(engine: Engine) -> dict[str, int]:
+    """The automatic links made so far, by kind: an activation makes its
+    confirmed count at once (decision 241), as the pass makes the rest."""
+    with engine.connect() as conn:
+        counts = dict(
+            conn.execute(
+                text(
+                    "SELECT action, COUNT(*) FROM audit_log WHERE action IN"
+                    " ('transfer.absorb', 'transfer.auto_link') GROUP BY action"
+                )
+            ).all()
+        )
+    return {
+        "transfers_absorbed": int(counts.get("transfer.absorb", 0)),
+        "transfers_auto_linked": int(counts.get("transfer.auto_link", 0)),
+    }
+
+
 def _sweep() -> dict[str, int]:
     """The nightly auto-link pass, committed — what activation feeds."""
     from purser import transfers
@@ -276,8 +294,9 @@ class TestDeclaredPairWindow:
         rule_id = _rule(client, seeded, **extra)
 
         assert _activate(client, rule_id) == links
-        stats = _sweep()
-        assert stats["transfers_auto_linked"] == links
+        # The confirmed count is linked at once (decision 241).
+        assert _made(migrated_engine)["transfers_auto_linked"] == links
+        assert _sweep()["transfers_auto_linked"] == 0
 
         merged = _merged_into(migrated_engine, out_id)
         assert (merged is not None) == bool(links)
@@ -289,34 +308,30 @@ class TestDeclaredPairWindow:
             assert row["status"] == "posted"
             assert Decimal(row["amount"]) in (Decimal("-184.50"), Decimal("184.50"))
 
-    def test_widening_a_disabled_rule_then_reactivating_links_the_pair(
+    def test_widening_an_active_rule_confirms_the_count_and_links_the_pair(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        """The edit path: an active rule's window is frozen, so widening goes
-        disable -> edit -> activate, and the re-activation confirm counts the
-        newly reachable pair."""
+        """The edit path (decision 241, replacing the freeze): an active
+        rule's window is edited directly; a change that would link pairs now
+        needs that count confirmed, and then links them at once."""
         out_id, _ = _pair(client, migrated_engine, "184.50", 0, 4)
         rule_id = _rule(client, seeded)
         assert _activate(client, rule_id) == 0
         _sweep()
         assert _merged_into(migrated_engine, out_id) is None
 
-        frozen = client.patch(f"/rules/{rule_id}", json={"window_days": 5})
-        assert frozen.status_code == 422
-        assert "disable it" in frozen.json()["detail"]
-        # Same window, spelled explicitly: nothing moves, so nothing is refused.
+        refused = client.patch(f"/rules/{rule_id}", json={"window_days": 5})
+        assert refused.status_code == 422
+        assert "confirm_links=1" in refused.json()["detail"]
+        # Same window, spelled explicitly: nothing more links, so it saves.
         assert client.patch(f"/rules/{rule_id}", json={"window_days": 3}).status_code == 200
         # A note is not scope.
         assert client.patch(f"/rules/{rule_id}", json={"note": "card autopay"}).status_code == 200
 
-        assert client.post(f"/rules/{rule_id}/state", json={"state": "disabled"}).status_code == 200
-        edited = client.patch(f"/rules/{rule_id}", json={"window_days": 5})
+        edited = client.patch(f"/rules/{rule_id}", json={"window_days": 5, "confirm_links": 1})
         assert edited.status_code == 200, edited.text
-        assert edited.json()["state"] == "disabled"
+        assert edited.json()["state"] == "active"
         assert edited.json()["window_days"] == 5
-
-        assert _activate(client, rule_id) == 1
-        assert _sweep()["transfers_auto_linked"] == 1
         assert _merged_into(migrated_engine, out_id) is not None
 
     def test_a_narrow_window_vouches_only_for_close_legs(
@@ -329,7 +344,7 @@ class TestDeclaredPairWindow:
         rule_id = _rule(client, seeded, window_days=1)
 
         assert _activate(client, rule_id) == 1
-        assert _sweep()["transfers_auto_linked"] == 1
+        assert _made(migrated_engine)["transfers_auto_linked"] == 1
         assert _merged_into(migrated_engine, close_out) is not None
         assert _merged_into(migrated_engine, far_out) is None
         # Not linked, still a confirm-first candidate in the standard window.
@@ -445,7 +460,7 @@ class TestStandardWindowUnchanged:
         rule_id = _rule(client, seeded, window_days=5)
 
         assert _activate(client, rule_id) == 1
-        assert _sweep() == {"transfers_absorbed": 0, "transfers_auto_linked": 1}
+        assert _made(migrated_engine) == {"transfers_absorbed": 0, "transfers_auto_linked": 1}
         merged = _merged_into(migrated_engine, out_id)
         assert merged is not None and merged != manual.json()["id"]
         assert _merged_into(migrated_engine, in_id) == merged
@@ -512,7 +527,7 @@ class TestPreviewEqualsCommit:
         projected = _activate(client, rule_id)
         assert projected == body["links"] == 3
 
-        stats = _sweep()
+        stats = _made(migrated_engine)
         assert stats["transfers_auto_linked"] + stats["transfers_absorbed"] == projected
         assert stats == {"transfers_absorbed": 1, "transfers_auto_linked": 2}
         assert _merged_into(migrated_engine, near_out) is not None

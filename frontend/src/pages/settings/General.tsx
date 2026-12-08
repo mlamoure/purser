@@ -77,13 +77,20 @@ function TimeZoneCard({ initial }: { initial: ConfigOut }) {
 
 type AutoMatch = ConfigOut["values"]["auto_match"];
 
+/** The entry match window's range (decision 222): whole days, 0 to 14. */
+const ENTRY_MATCH_MAX_DAYS = 14;
+
 function MatchingCard({ initial }: { initial: ConfigOut }) {
   const [mode, setMode] = useState<AutoMatch>(initial.values.auto_match);
   const [windowDays, setWindowDays] = useState(initial.values.transfer_window_days);
+  // Text while it is typed; sent as an integer.
+  const [entryDays, setEntryDays] = useState(String(initial.values.entry_match_days));
+  const entryDaysValid = /^\d{1,2}$/.test(entryDays.trim()) && Number(entryDays) <= ENTRY_MATCH_MAX_DAYS;
   const [error, setError] = useState<string | null>(null);
   const save = useSaveConfig(setError);
   const modeId = useId();
   const windowId = useId();
+  const entryId = useId();
 
   return (
     <Card>
@@ -94,8 +101,9 @@ function MatchingCard({ initial }: { initial: ConfigOut }) {
         exact opposite amount with a transfer word or a rule; for a scheduled bill, the payee, the
         date and an amount the schedule&apos;s &quot;Amount may differ&quot; allows (the exact
         amount for a fixed bill unless you change it, any amount for an estimate); for a
-        transaction you entered by hand, the payee, the date and the exact amount. A different
-        amount waits as a card that says the amount changed. Every match made on its own is listed
+        transaction you entered by hand, exactly its amount inside the days set below, when the
+        entry and the row are each other&apos;s only fit (its payee plays no part). Anything else
+        waits as a card. Every match made on its own is listed
         under Done for you or in the register, with Undo. A bank row for a transfer you recorded
         yourself is added to it when it is the only row of that amount within the transfer window;
         under Recommend it waits for your approval too.
@@ -135,16 +143,40 @@ function MatchingCard({ initial }: { initial: ConfigOut }) {
             ))}
           </select>
         </div>
+        <div className="space-y-1">
+          <Label htmlFor={entryId}>Match a manual entry to a bank row within (days)</Label>
+          <Input
+            id={entryId}
+            className="w-24"
+            type="number"
+            inputMode="numeric"
+            min={0}
+            max={ENTRY_MATCH_MAX_DAYS}
+            step={1}
+            aria-invalid={!entryDaysValid}
+            aria-describedby={`${entryId}-help`}
+            value={entryDays}
+            onChange={(e) => setEntryDays(e.target.value)}
+          />
+        </div>
         <Button
-          disabled={save.isPending}
+          disabled={save.isPending || !entryDaysValid}
           onClick={() => {
             setError(null);
-            save.mutate({ auto_match: mode, transfer_window_days: windowDays });
+            save.mutate({
+              auto_match: mode,
+              transfer_window_days: windowDays,
+              entry_match_days: Number(entryDays),
+            });
           }}
         >
           Save
         </Button>
       </div>
+      <p id={`${entryId}-help`} className="mt-2 text-sm text-muted-foreground">
+        A manual entry settles against the only bank row on its account with exactly its amount
+        inside this many days (0 to {ENTRY_MATCH_MAX_DAYS}; 5 by default).
+      </p>
       <Saved visible={save.isSuccess} />
       <ErrorText>{error}</ErrorText>
     </Card>

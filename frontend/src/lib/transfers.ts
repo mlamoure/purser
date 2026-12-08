@@ -15,13 +15,34 @@
  * Every list read without `account` (the Overview's cards, the Transactions
  * page) shows its rows through `acrossAccountsRow`, so a transfer is listed
  * under its outgoing account, reads "Transfer to <incoming account>" and
- * shows its amount as money out of that account. */
+ * shows its amount as money out of that account. That label is the row's
+ * name (#1186); its payee or description is the second line
+ * (`transferSecondLine`). */
 
 import type { components } from "../api/schema";
 import { absMoney, moneySign, negateMoney } from "./money";
 import { transferLabel, type MoneyDirection, type PathName } from "./names";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
+
+/** What a transfer row says under its "Transfer to X" name (#1186): its
+ * payee and its description, when they add something. The description Purser
+ * writes for a transfer entered without one ("Transfer Checking -> Savings")
+ * and text that only repeats the name are left out; null when nothing is left. */
+export function transferSecondLine(
+  t: Pick<TransactionOut, "payee" | "description">,
+  label: string,
+): string | null {
+  const said = new Set([label.trim().toLowerCase()]);
+  const parts: string[] = [];
+  for (const raw of [t.payee, t.description]) {
+    const text = raw?.trim();
+    if (!text || /^Transfer .+ -> .+$/.test(text) || said.has(text.toLowerCase())) continue;
+    said.add(text.toLowerCase());
+    parts.push(text);
+  }
+  return parts.length ? parts.join(" · ") : null;
+}
 
 /** What a row in a list across every account shows. */
 export type AcrossAccountsRow = {

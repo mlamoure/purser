@@ -75,6 +75,12 @@ def ledger_today() -> date:
     return ledger_now().date()
 
 
+def utc_today() -> date:
+    """The UTC calendar date. Not the ledger day: only for a frame that is
+    UTC by definition (a crypto exchange's daily candle, #1211)."""
+    return _utc_now().date()
+
+
 def ledger_date(instant: datetime) -> date:
     """The ledger day an instant falls on (a naive value is taken as UTC)."""
     if instant.tzinfo is None:

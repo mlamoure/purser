@@ -16,7 +16,8 @@ importing only the ones listed before it:
 - reporting: account_balances, category_rollup, spending summary and baseline
 - tx_create: the create forms and the _persist_transaction funnel
 - lifecycle: close_account and reopen_account
-- tx_read: get_transaction and search_transactions
+- tx_read: get_transaction, search_transactions and why a listed row is
+  unmatched (unmatched_kinds)
 - tx_update: edits, correction pairs, recategorize_posted, transition_status,
   and the row lock and corrected-row refusal every merge and correction runs
 
@@ -59,6 +60,7 @@ from purser.ledger.accounts import (
     has_clearing_leg,
     has_system_leg,
     held_by_trade,
+    historical_accounts,
     in_system_subtree,
     is_capital,
     is_category,
@@ -101,6 +103,7 @@ from purser.ledger.lifecycle import close_account, reopen_account
 from purser.ledger.payees import resolve_payee
 from purser.ledger.reporting import (
     SPENDING_BASELINES,
+    PostingAccountFilters,
     account_balances,
     category_labels,
     category_rollup,
@@ -117,7 +120,12 @@ from purser.ledger.tx_create import (
 )
 from purser.ledger.tx_create import _persist_transaction as _persist_transaction
 from purser.ledger.tx_create import _tx_audit_shape as _tx_audit_shape
-from purser.ledger.tx_read import did_you_mean, get_transaction, search_transactions
+from purser.ledger.tx_read import (
+    did_you_mean,
+    get_transaction,
+    search_transactions,
+    unmatched_kinds,
+)
 from purser.ledger.tx_update import _flat_legs as _flat_legs
 from purser.ledger.tx_update import _specs_of as _specs_of
 from purser.ledger.tx_update import (
@@ -147,6 +155,7 @@ __all__ = [
     "LedgerError",
     "NotFoundError",
     "PathConflictError",
+    "PostingAccountFilters",
     "RowBusy",
     "RowChanged",
     "account_balances",
@@ -171,6 +180,7 @@ __all__ = [
     "has_clearing_leg",
     "has_system_leg",
     "held_by_trade",
+    "historical_accounts",
     "in_system_subtree",
     "is_capital",
     "is_category",
@@ -206,6 +216,7 @@ __all__ = [
     "trade_cash_lineage_set",
     "trade_chain_ids",
     "transition_status",
+    "unmatched_kinds",
     "update_account",
     "update_category",
     "update_transaction",

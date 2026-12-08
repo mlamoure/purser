@@ -1,14 +1,18 @@
 /** Create / edit form for a scheduled transaction (#236). It is entered as a
  * payee and an optional memo (#534): the schedule's name is derived from them
  * on the server (memo, else payee, else a transfer's other account). The
- * cadence picker writes the RRULE. */
+ * cadence picker writes the RRULE. Under Advanced, a rule for the bank's
+ * payee text (#1186, decision 224), with a preview of the account's recent
+ * bank descriptions and which of them the rule takes. */
 
 import { useId, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
+import { formatDate } from "../../lib/dates";
+import { useDebouncedValue } from "../../lib/useDebouncedValue";
 import type { components } from "../../api/schema";
 import CategorySelect from "../../components/CategorySelect";
-import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
+import { Badge, Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import {
   buildRrule,
   type Cadence,
@@ -22,13 +26,24 @@ import {
   WEEKDAYS,
   withUntil,
 } from "./cadence";
+import { ChevronRight } from "lucide-react";
 import { AMOUNT_MATCH_LABELS } from "../../lib/labels";
+import { cn } from "../../lib/utils";
 import { moneyEditText, moneySign } from "../../lib/money";
 import ScheduleLines, { type LinesState, linesBody, linesProblem } from "./ScheduleLines";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 type ScheduleCreate = components["schemas"]["ScheduleCreate"];
 type AccountOut = components["schemas"]["AccountOut"];
+type PayeeMatch = ScheduleOut["payee_match"];
+
+const PAYEE_MATCH_LABELS: Record<PayeeMatch, string> = {
+  automatic: "Automatic",
+  equals: "Bank payee equals",
+  contains: "Bank payee contains",
+};
+// The preview asks once typing pauses this long.
+const PREVIEW_DEBOUNCE_MS = 300;
 
 /** Fixed or estimated, for the amount option (decision 197): a card payment
  * sized from its statement is estimated. */
@@ -68,6 +83,10 @@ type FormState = {
   within_amount: string;
   within_percent: string;
   match_days: number;
+  // The bank's payee text (decision 224): automatic is the payee similarity;
+  // equals and contains name the text a bank row must carry to match.
+  payee_match: PayeeMatch;
+  payee_match_text: string;
   // A payment to a credit card sized from its statement cycle (#674); "" = by the
   // estimate basis, as before.
   payment_amount: "" | "statement_balance" | "minimum_due" | "fixed" | "current_balance";
@@ -127,10 +146,78 @@ function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath
     within_amount: existing?.within_amount ? moneyEditText(existing.within_amount) : "",
     within_percent: existing?.within_percent ?? "",
     match_days: existing?.match_days ?? 3,
+    payee_match: existing?.payee_match ?? "automatic",
+    payee_match_text: existing?.payee_match_text ?? "",
     payment_amount: existing?.payment_amount ?? "",
     later_estimate: existing?.later_estimate ?? "statement_average",
     later_window: existing?.later_window ?? 6,
   };
+}
+
+/** The account's recent bank descriptions (GET /schedules/payee-match-preview),
+ * newest first, with the ones the rule takes marked. With Automatic or no
+ * text the server gives no verdict and the list is just the descriptions. */
+function PayeeMatchPreview({ account, mode, text }: { account: string; mode: PayeeMatch; text: string }) {
+  const typed = useDebouncedValue(text.trim(), PREVIEW_DEBOUNCE_MS);
+  const ruleText = mode === "automatic" ? "" : typed;
+  const preview = useQuery({
+    queryKey: ["schedules", "payee-match-preview", account, mode, ruleText],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/schedules/payee-match-preview", {
+        params: { query: { account, mode, ...(ruleText ? { text: ruleText } : {}) } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data;
+    },
+    enabled: !!account,
+    // The last answer stays while the next one loads, so the list does not blink.
+    placeholderData: (previous) => previous,
+  });
+  const rows = preview.data?.rows ?? [];
+  const verdict = rows.some((r) => r.matches !== null);
+  return (
+    <section aria-label="Recent bank descriptions on this account" className="rounded-md border border-border p-2 text-xs">
+      <p className="font-medium text-muted-foreground">Recent bank descriptions on this account</p>
+      {preview.error && <ErrorText>{`Could not load the bank descriptions: ${preview.error.message}`}</ErrorText>}
+      {preview.isPending && (
+        <p role="status" className="mt-1 text-muted-foreground">
+          Loading the bank descriptions…
+        </p>
+      )}
+      {preview.data && rows.length === 0 && (
+        <p className="mt-1 text-muted-foreground">No recent bank rows on this account.</p>
+      )}
+      {preview.data && verdict && (
+        <p role="status" className="mt-1">
+          The rule takes {preview.data.matched} of the {preview.data.scanned} recent bank{" "}
+          {preview.data.scanned === 1 ? "row" : "rows"}.
+        </p>
+      )}
+      {rows.length > 0 && (
+        <ul className="mt-1 max-h-56 space-y-0.5 overflow-y-auto">
+          {rows.map((r) => {
+            const name = r.payee || r.description || "no description";
+            return (
+              <li
+                key={`${r.payee ?? ""}|${r.description ?? ""}`}
+                className={cn("flex flex-wrap items-center gap-x-2", r.matches === false && "text-muted-foreground")}
+              >
+                <span className="break-words font-medium">{name}</span>
+                {r.payee && r.description && r.description !== r.payee && (
+                  <span className="break-words">{r.description}</span>
+                )}
+                <span className="text-muted-foreground">
+                  last {formatDate(r.last_date)} · {r.count === 1 ? "1 row" : `${r.count} rows`}
+                </span>
+                {r.matches === true && <Badge>matches</Badge>}
+                {r.matches === false && <span className="sr-only">does not match</span>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
 }
 
 export default function ScheduleForm({
@@ -195,6 +282,10 @@ export default function ScheduleForm({
     form.amount_match === "within" &&
     form.within_amount.trim() === "" &&
     form.within_percent.trim() === "";
+  // Advanced: closed unless the schedule already has a payee rule.
+  const [advanced, setAdvanced] = useState(form.payee_match !== "automatic");
+  const payeeRule = form.payee_match !== "automatic";
+  const needsPayeeText = payeeRule && form.payee_match_text.trim() === "";
 
   const save = useMutation({
     mutationFn: async () => {
@@ -235,6 +326,8 @@ export default function ScheduleForm({
             ? form.within_percent.trim()
             : null,
         match_days: form.match_days,
+        payee_match: form.payee_match,
+        payee_match_text: payeeRule ? form.payee_match_text.trim() : null,
         // A transfer schedule has no lines (#1079); a flat one sends its own.
         ...(isTransfer ? {} : linesBody(lines)),
         // Statement-cycle sizing (#674) only on a payment to a card; all three null
@@ -645,6 +738,66 @@ export default function ScheduleForm({
             you also buy from), choose &quot;Within an amount or percent&quot;.
           </p>
         </div>
+        <div className="md:col-span-3">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-expanded={advanced}
+            aria-controls={field("advanced")}
+            onClick={() => setAdvanced((open) => !open)}
+          >
+            <ChevronRight aria-hidden="true" className={cn("h-4 w-4 transition-transform", advanced && "rotate-90")} />
+            Advanced
+          </Button>
+          {advanced && (
+            <div id={field("advanced")} className="mt-2 space-y-2">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <Label htmlFor={field("payee_match")} className="block">
+                    Match the bank&apos;s payee
+                  </Label>
+                  <select
+                    id={field("payee_match")}
+                    className={selectClass}
+                    value={form.payee_match}
+                    onChange={(e) => set("payee_match", e.target.value as PayeeMatch)}
+                  >
+                    {Object.entries(PAYEE_MATCH_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {payeeRule && (
+                  <div className="min-w-48 flex-1 sm:max-w-80">
+                    <Label htmlFor={field("payee_match_text")}>Bank payee text (required)</Label>
+                    <Input
+                      id={field("payee_match_text")}
+                      required
+                      maxLength={200}
+                      aria-invalid={needsPayeeText || undefined}
+                      value={form.payee_match_text}
+                      onChange={(e) => set("payee_match_text", e.target.value)}
+                      placeholder="EXAMPLE GYM"
+                    />
+                  </div>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Automatic compares the bank row&apos;s payee with the schedule&apos;s. When a rule is set, only
+                bank rows whose payee or description pass it can match this schedule; case, accents and
+                punctuation are ignored. &quot;Contains&quot; looks for the text as whole words.
+              </p>
+              <PayeeMatchPreview
+                account={accounts.find((a) => a.path === form.account)?.id ?? form.account}
+                mode={form.payee_match}
+                text={form.payee_match_text}
+              />
+            </div>
+          )}
+        </div>
       </div>
       <p className="mt-3 text-xs text-muted-foreground">
         {/* Words only (#541): the raw rule is in the custom-rule input above. */}
@@ -655,6 +808,11 @@ export default function ScheduleForm({
       {needsTolerance && (
         <p className="mt-1 text-xs text-muted-foreground">Enter an amount or a percent to save.</p>
       )}
+      {needsPayeeText && (
+        <p className="mt-1 text-xs text-muted-foreground">
+          Enter the bank payee text to save, or set the bank&apos;s payee back to Automatic.
+        </p>
+      )}
       {error && <ErrorText>{error}</ErrorText>}
       <div className="mt-3 flex gap-2">
         <Button
@@ -662,6 +820,7 @@ export default function ScheduleForm({
             save.isPending ||
             needsPayee ||
             needsTolerance ||
+            needsPayeeText ||
             needsEnd ||
             !rrule ||
             (once && !form.dtstart) ||

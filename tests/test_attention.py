@@ -38,6 +38,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SUGGESTION_TSX = ROOT / "frontend/src/components/SuggestionCard.tsx"
 # The Needs attention types' own buttons (Other uncategorized transactions, #796).
 ATTENTION_TYPES_TSX = ROOT / "frontend/src/components/AttentionTypes.tsx"
+# A late bill's and an unmatched entry's buttons and More menu (#1188).
+LATE_BILL_ACTIONS_TSX = ROOT / "frontend/src/components/LateBillActions.tsx"
 # The register: its page and the row, header and table components (#824).
 REGISTER_TSX = [
     ROOT / "frontend/src/pages/AccountRegister.tsx",
@@ -122,9 +124,9 @@ def _feed_row(
 def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, Any]:
     """Every kind of attention item, once: two late bills (a schedule
     occurrence and a one-off expected row), a match card, a transfer_pair
-    card, a transfer_link card, a split card, an agent-proposed schedule, a
+    card, a split card, an agent-proposed schedule, a
     trade_rule card, rows to review for both reasons, and tokens."""
-    from purser import splits, transfers
+    from purser import rules, splits, transfers
 
     # Connections survive reset_db (raw_fetches holds them): a bank login an
     # earlier test left needing a new sign-in would be a "Bank connections"
@@ -172,6 +174,24 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
         ),
         201,
     )
+    # A match card: a schedule's bill six days ago and a bank row the matcher
+    # proposes for it (close payee and date, a far-off amount:
+    # test_matching's mid-score recipe). A schedule's occurrence, because a
+    # one-off entry matches by exact amount only (#1186 A).
+    _ok(
+        c.post(
+            "/schedules",
+            json={
+                "account": CHECKING,
+                "rrule": "FREQ=YEARLY",
+                "dtstart": (real_now - timedelta(days=6)).date().isoformat(),
+                "amount": "-180.00",
+                "payee": BILL_PAYEE,
+                "category": "expenses.utilities",
+            },
+        ),
+        201,
+    )
     clock.set(real_now)
     _ok(
         c.post(
@@ -188,22 +208,7 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
         201,
     )
 
-    # A match card: a bill and a bank row the matcher proposes (close payee
-    # and date, a far-off amount: test_matching's mid-score recipe).
-    _ok(
-        c.post(
-            "/transactions",
-            json={
-                "account": CHECKING,
-                "category": "expenses.utilities",
-                "amount": "-180.00",
-                "date": (today() - timedelta(days=6)).isoformat(),
-                "payee": BILL_PAYEE,
-                "status": "expected",
-            },
-        ),
-        201,
-    )
+    # The bank row the matcher proposes for the schedule's bill above.
     _imported(
         c, engine, CHECKING, "-95.00", today() - timedelta(days=3), payee="City Utilities Pmt"
     )
@@ -230,7 +235,20 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     assert stats["proposed"] == 2, stats
 
     # Two transfer candidates: one stays a transfer_pair card, the other is
-    # confirmed by hand, which proposes a transfer_link card.
+    # confirmed by hand after an earlier transfer of the pair confirmed by
+    # hand last month (a link files no rule card, decision 241).
+    before_out = _imported(
+        c, engine, CHECKING, "-290.00", today() - timedelta(days=34), payee="EXAMPLE ONLINE DEBIT"
+    )
+    before_in = _imported(
+        c, engine, CARD, "290.00", today() - timedelta(days=34), payee="EXAMPLE CREDIT RECEIVED"
+    )
+    _ok(
+        c.post(
+            "/matching/confirm-transfer",
+            json={"outgoing_id": before_out, "incoming_id": before_in},
+        )
+    )
     pair_out = _imported(
         c, engine, CHECKING, "-250.00", today() - timedelta(days=2), payee=PAIR_OUT
     )
@@ -244,6 +262,15 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     with purser.db.get_sessionmaker()() as session:
         transfers.auto_link_pass(session)
         transfers.sync_candidate_suggestions(session)
+        # Test rows each insert their own payee; the importer resolves one
+        # payee per name. Aliasing makes the two debits' payees one.
+        source, target = (
+            session.execute(
+                text("SELECT payee_id FROM transactions WHERE id = :id"), {"id": tx_id}
+            ).scalar_one()
+            for tx_id in (before_out, link_out)
+        )
+        rules.alias_payee(session, source_id=source, target_id=target, token=None)
         session.commit()
     _ok(
         c.post("/matching/confirm-transfer", json={"outgoing_id": link_out, "incoming_id": link_in})
@@ -302,7 +329,23 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     )
 
     # A trade_rule card: a row on a feed-holdings brokerage account marked
-    # as a securities trade.
+    # as a securities trade, like one marked last month.
+    earlier = _ok(
+        c.post(
+            "/transactions",
+            json={
+                "account": BROKER,
+                "category": "expenses.uncategorized",
+                "amount": "-200.00",
+                "date": (today() - timedelta(days=30)).isoformat(),
+                "payee": "YOU BOUGHT",
+                "description": "YOU BOUGHT 8 SHARES OF EXAMPLE FUND",
+                "status": "posted",
+            },
+        ),
+        201,
+    )
+    _ok(c.patch(f"/transactions/{earlier['id']}", json={"securities_trade": True}))
     trade = _ok(
         c.post(
             "/transactions",
@@ -337,8 +380,9 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     for name, scopes in (("reader", ["read"]), ("agent", ["read", "write"])):
         ids[name] = _ok(c.post("/tokens", json={"name": name, "scopes": scopes}), 201)["token"]
 
-    # An agent proposal: a pending row an agent wrote on savings.
-    ids["proposal"] = _ok(
+    # A pending row an API token wrote on savings: a pending row like any
+    # other (decision 226), no Needs attention item.
+    ids["token_pending"] = _ok(
         c.post(
             "/transactions",
             json={
@@ -428,6 +472,7 @@ def _all_groups(url: str, token: str, **args: Any) -> list[dict[str, Any]]:
 # deliberate change to this test: level, key, title, suggestion kinds held.
 SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("problem", "late_bills", "Late bills", ()),
+    ("problem", "unmatched_entries", "Unmatched entries", ()),
     ("problem", "reconciliation_adjustments", "Reconciliation adjustments", ()),
     ("problem", "sign_changes", "Bank sign changes", ("sign_change",)),
     ("problem", "bank_connections", "Bank connections", ()),
@@ -436,7 +481,6 @@ SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("decide", "possible_transfers", "Possible transfers", ("transfer_pair", "split_backing")),
     ("decide", "split_entries", "Split entries to merge", ()),
     ("decide", "uncategorized", "Uncategorized transactions", ()),
-    ("decide", "agent_proposals", "Agent proposals", ()),
     (
         "recommended",
         "recommended_schedules",
@@ -456,17 +500,17 @@ def _summary(c: TestClient, **params: Any) -> dict[str, Any]:
 
 def _reads(c: TestClient, account: str | None = None) -> list[tuple[str, str, int, list[str]]]:
     """Per type (SPEC order): key, level, count and the first ten item ids,
-    from the reads the web app makes: /matching/unmatched late with no
-    proposed match, /suggestions/counts and one page per kind oldest
+    from the reads the web app makes: /matching/unmatched by ``attention``
+    (late bills and unmatched entries), /suggestions/counts and one page per kind oldest
     first, the review summary and batch by reason, /matching/auto-confirmed."""
     params = {"account": account} if account else {}
-    late = [
+    unmatched = [
         b
         for b in _ok(c.get("/matching/unmatched", params={"direction": "expected"}))
-        if b["late"]
-        and not b["has_proposed_match"]
-        and (account is None or b["account_id"] == account)
+        if account is None or b["account_id"] == account
     ]
+    late = [b for b in unmatched if b["attention"] == "late_bill"]
+    entries = [b for b in unmatched if b["attention"] == "unmatched_entry"]
     counts = _ok(c.get("/suggestions/counts", params=params))
     summary = _ok(c.get("/transactions/review-summary"))
     block = (
@@ -492,18 +536,17 @@ def _reads(c: TestClient, account: str | None = None) -> list[tuple[str, str, in
             out.append((key, level, sum(counts[k] for k in kinds), ids[:10]))
         elif key == "late_bills":
             out.append((key, level, len(late), [b["transaction_id"] for b in late][:10]))
+        elif key == "unmatched_entries":
+            out.append((key, level, len(entries), [b["transaction_id"] for b in entries][:10]))
         elif key in ("uncategorized", "reconciliation_adjustments"):
             reason = "uncategorized" if key == "uncategorized" else "reconciliation_adjustment"
             count = int(block[key] if block else 0)
             out.append((key, level, count, [r["id"] for r in batch if r["reason"] == reason][:10]))
-        elif key == "agent_proposals":
-            out.append((key, level, int(block["agent_pending"] if block else 0), []))
         elif key == "split_entries":
-            # The web app's read: GET /merges (#1042), the accounts listed.
+            # The web app's read: GET /merges (#1042), the accounts with a
+            # supported combination or a merge the bank took back (#1186).
             waiting = _ok(c.get("/merges", params=params))
-            listed = [
-                w for w in waiting if w["rows"] or any(e["long_waiting"] for e in w["entries"])
-            ]
+            listed = [w for w in waiting if w["combinations"] or w["undone"]]
             out.append((key, level, len(listed), [w["account_id"] for w in listed][:10]))
         elif key == "rules_to_closed_accounts":
             # The web app's read: GET /rules, the active rules whose target
@@ -562,8 +605,8 @@ class TestTheTypes:
             assert attention.type_for_legacy_key(kind) == key
         assert attention.type_for_legacy_key("late_bills") == "late_bills"
         assert attention.type_for_legacy_key("auto_confirmed") == "confirmed_automatically"
-        # review showed both reasons and the proposals: it names no type, so
-        # its link opens the page unfiltered.
+        # review showed both reasons: it names no type, so its link opens
+        # the page unfiltered.
         assert attention.type_for_legacy_key("review") is None
         assert "review" not in attention.LEGACY_KEYS
         # A type key, or a kind added later, is its own type.
@@ -632,6 +675,7 @@ class TestThePicture:
         assert by_key["payment_variations"]["kinds"] == [{"kind": "match", "count": 2}]
         assert {k: t["legacy_keys"] for k, t in by_key.items()} == {
             "late_bills": ["late_bills"],
+            "unmatched_entries": [],
             "reconciliation_adjustments": [],
             "sign_changes": ["sign_change"],
             "bank_connections": [],
@@ -640,7 +684,6 @@ class TestThePicture:
             "possible_transfers": ["transfer_pair", "split_backing"],
             "split_entries": [],
             "uncategorized": [],
-            "agent_proposals": [],
             "recommended_schedules": ["schedule"],
             "category_rules": ["split", "transfer_link", "trade_rule"],
             "uncategorized_other": [],
@@ -682,30 +725,48 @@ class TestThePicture:
             assert summary["counted"] == out["total"], path
         _, on_card = _attention(live_server.url, world["reader"], account=CARD, limit=10)
         by_key = {g["key"]: g for g in on_card["groups"]}
-        assert "late_bills" not in by_key  # both late bills are on checking
+        # The late bill and the unmatched entry are both on checking.
+        assert "late_bills" not in by_key and "unmatched_entries" not in by_key
         assert [i["id"] for i in by_key["uncategorized"]["items"]] == [world["feed_row"]]
-        _, on_savings = _attention(live_server.url, world["reader"], account=SAVINGS)
-        (proposals,) = [g for g in on_savings["groups"] if g["key"] == "agent_proposals"]
-        assert proposals["count"] == 1 and proposals["items"] == []
-        assert [a["id"] for a in proposals["accounts"]] == [world[SAVINGS]]
+
+    def test_a_tokens_pending_row_is_not_a_needs_attention_item(
+        self, world: dict[str, Any], admin_client: TestClient, live_server: LiveServer
+    ) -> None:
+        """Decision 226: a pending row an API token wrote is a pending row.
+        No type lists or counts it; the review summary's legacy count,
+        ``agent_pending``, still does."""
+        _, on_savings = _attention(live_server.url, world["reader"], account=SAVINGS, limit=10)
+        assert "agent_proposals" not in [g["key"] for g in on_savings["groups"]]
+        listed = {i["id"] for g in on_savings["groups"] for i in g["items"]}
+        assert world["token_pending"] not in listed
+        _, whole = _attention(live_server.url, world["reader"])
+        assert "agent_proposals" not in [g["key"] for g in whole["groups"]]
+        assert "agent_proposals" not in [t["key"] for t in _summary(admin_client)["types"]]
+        with purser.db.get_sessionmaker()() as session:
+            counts = review.summary(session)
+        assert counts["agent_pending"] == 1
+        (savings,) = [a for a in counts["accounts"] if str(a["account_id"]) == world[SAVINGS]]
+        assert savings["agent_pending"] == 1
+        over_rest = _ok(admin_client.get("/transactions/review-summary"))
+        assert over_rest["agent_pending"] == 1
 
     def test_the_count_queries_agree_with_the_lists(self, world: dict[str, Any]) -> None:
-        """The summary counts late bills with one query; the picture lists
-        them from the unmatched report. Same rows, on every account."""
+        """The summary counts late bills and unmatched entries with one
+        query each; the picture lists them from the unmatched report. Same
+        rows, on every account: the schedule's occurrence is the late bill,
+        the purchase entered after the fact the unmatched entry (#1188)."""
         from purser import matching
 
         with purser.db.get_sessionmaker()() as session:
-            rows = [
-                r
-                for r in matching.list_unmatched(session, direction="expected")
-                if r["late"] and not r["has_proposed_match"]
-            ]
-            assert matching.late_expected_count(session) == len(rows) == 2
-            for path in (CHECKING, SAVINGS, CARD, BROKER):
-                account_id = uuid.UUID(world[path])
-                assert matching.late_expected_count(session, account_id=account_id) == len(
-                    [r for r in rows if r["account_id"] == account_id]
-                )
+            report = matching.list_unmatched(session, direction="expected")
+            for attention_key, entries in (("late_bill", False), ("unmatched_entry", True)):
+                rows = [r for r in report if r["attention"] == attention_key]
+                assert matching.late_expected_count(session, entries=entries) == len(rows) == 1
+                for path in (CHECKING, SAVINGS, CARD, BROKER):
+                    account_id = uuid.UUID(world[path])
+                    assert matching.late_expected_count(
+                        session, account_id=account_id, entries=entries
+                    ) == len([r for r in rows if r["account_id"] == account_id])
 
     def test_an_unknown_kind_is_its_own_counted_type(
         self, world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
@@ -729,7 +790,7 @@ class TestThePicture:
             out = attention.picture(session)
             summary = attention.summary(session)
         keys = [g["key"] for g in out["groups"]]
-        assert keys.index("schedule") == keys.index("agent_proposals") + 1
+        assert keys.index("schedule") == keys.index("uncategorized") + 1
         (group,) = [g for g in out["groups"] if g["key"] == "schedule"]
         assert (group["title"], group["level"], group["kinds"]) == (
             "Schedule",
@@ -753,7 +814,7 @@ class TestThePicture:
             live_server.url, world["reader"], [("needs_attention", {"kind": "bogus"})]
         )
         assert result.is_error
-        assert "kind must be one of late_bills, reconciliation_adjustments" in (
+        assert "kind must be one of late_bills, unmatched_entries, reconciliation_adjustments" in (
             result.content[0].text
         )
 
@@ -762,7 +823,7 @@ class TestThePicture:
     ) -> None:
         """An older copy of a skill may pass a pre-#750 group key: one that
         became exactly one type answers for that type; review, which became
-        three, is refused naming them."""
+        two, is refused naming them."""
         for old, key in (
             ("match", "payment_variations"),
             ("transfer_link", "category_rules"),
@@ -777,7 +838,7 @@ class TestThePicture:
         )
         assert result.is_error
         assert (
-            "it became uncategorized, reconciliation_adjustments, agent_proposals"
+            "it became uncategorized, reconciliation_adjustments; pass one"
             in result.content[0].text
         )
 
@@ -806,28 +867,29 @@ class TestCounting:
         text, out = _attention(live_server.url, world["reader"])
         by_key = {g["key"]: g for g in out["groups"]}
         assert by_key["recommended_schedules"]["count"] == 1
-        assert by_key["category_rules"]["count"] == 3
+        assert by_key["category_rules"]["count"] == 2
         assert by_key["recommended_schedules"]["counted"] == 0
         assert by_key["category_rules"]["counted"] == 0
-        # Problems: 2 late bills and 1 adjustment. To decide: 2 payment
-        # variations, 1 possible transfer, 1 uncategorized feed row and 1
-        # agent proposal.
-        problems = by_key["late_bills"]["count"] + by_key["reconciliation_adjustments"]["count"]
+        # Problems: 1 late bill, 1 unmatched entry and 1 adjustment. To
+        # decide: 2 payment variations, 1 possible transfer and 1
+        # uncategorized feed row. The pending row an API token wrote counts
+        # nowhere (decision 226).
+        problems = (
+            by_key["late_bills"]["count"]
+            + by_key["unmatched_entries"]["count"]
+            + by_key["reconciliation_adjustments"]["count"]
+        )
         decide = sum(
             by_key[k]["count"]
-            for k in (
-                "payment_variations",
-                "possible_transfers",
-                "uncategorized",
-                "agent_proposals",
-            )
+            for k in ("payment_variations", "possible_transfers", "uncategorized")
         )
-        assert out["total"] == problems + decide
+        assert out["total"] == problems + decide == 7
         assert text.startswith(
             f"{problems + decide} items need attention ({problems} problems, {decide} to decide): "
-            "Late bills 2; Reconciliation adjustments 1; Payment variations 2; "
-            "Possible transfers 1; Uncategorized transactions 1; Agent proposals 1. "
-            "Recommendations: Recommended scheduled transactions 1; Category rules 3; "
+            "Late bills 1; Unmatched entries 1; Reconciliation adjustments 1; "
+            "Payment variations 2; "
+            "Possible transfers 1; Uncategorized transactions 1. "
+            "Recommendations: Recommended scheduled transactions 1; Category rules 2; "
             "Other uncategorized transactions "
             f"{by_key['uncategorized_other']['items'][0]['rows']}."
         )
@@ -1113,6 +1175,15 @@ def _fill(action: dict[str, Any], engine: Engine, client: TestClient) -> dict[st
                 today() - timedelta(days=1),
                 payee="EXAMPLE PAID",
             )
+        elif name == "amount":
+            # What was actually paid: a late bill on an account with no feed.
+            arguments["amount"] = "-41.00"
+        elif name == "date":
+            # Paid yesterday (Mark paid), or expected tomorrow (Change
+            # expected date): either way the item leaves the list.
+            arguments["date"] = (
+                today() + timedelta(days=-1 if action["tool"] == "settle_expected" else 1)
+            ).isoformat()
         else:
             raise AssertionError(f"no test value for {name}")
     return arguments
@@ -1167,6 +1238,7 @@ def _source(type_key: str, item: dict[str, Any]) -> str:
         return str(item["kind"])
     return {
         "late_bills": attention.LATE_BILLS,
+        "unmatched_entries": attention.UNMATCHED_ENTRIES,
         "uncategorized": attention.REVIEW,
         "reconciliation_adjustments": attention.REVIEW,
         "uncategorized_other": attention.UNCATEGORIZED_OTHER,
@@ -1175,16 +1247,21 @@ def _source(type_key: str, item: dict[str, Any]) -> str:
 
 
 def _ids(item: dict[str, Any]) -> dict[str, Any]:
-    """What actions_for reads besides the item's own keys: a late bill's
-    schedule (only a schedule occurrence can be skipped)."""
+    """What actions_for reads besides the item's own keys: for a late bill
+    or an unmatched entry, the unmatched report's fields its actions follow
+    (its schedule, what the money does, whether a bank feeds the account,
+    whether a series stands behind it)."""
     if "aging_days" not in item:
         return {}
     with purser.db.get_sessionmaker()() as session:
-        from purser.models import Transaction
+        from purser import matching
 
-        tx = session.get(Transaction, uuid.UUID(item["id"]))
-        assert tx is not None
-        return {"schedule_id": tx.schedule_id}
+        (row,) = [
+            r
+            for r in matching.list_unmatched(session, direction="expected")
+            if str(r["transaction_id"]) == item["id"]
+        ]
+        return {k: row[k] for k in ("schedule_id", "flow", "connected", "one_time")}
 
 
 def test_actions_per_group(world: dict[str, Any], live_server: LiveServer) -> None:
@@ -1197,7 +1274,12 @@ def test_actions_per_group(world: dict[str, Any], live_server: LiveServer) -> No
             labels.setdefault(item.get("kind", key), []).append(
                 [a["label"] for a in item["actions"]]
             )
-    assert sorted(labels["late_bills"], key=len) == [["Mark paid"], ["Mark paid", "Skip"]]
+    # No account of this world has a bank feed, so the first action records
+    # what was paid; tests/test_expected_actions.py covers "Find payment".
+    assert labels["late_bills"] == [
+        ["Mark paid", "Change expected date", "Skip this payment", "Remind me tomorrow"]
+    ]
+    assert labels["unmatched_entries"] == [["Mark paid"]]
     assert labels["match"] == [["Confirm", "Not this one"]] * 2
     assert labels["transfer_pair"] == [["Link as transfer", "Snooze 30d", "Not a transfer"]]
     assert labels["split"] == [
@@ -1205,9 +1287,6 @@ def test_actions_per_group(world: dict[str, Any], live_server: LiveServer) -> No
     ]
     assert labels["schedule"] == [
         ["Create scheduled transaction", "Snooze 30d", "Reject this one", "Never for this payee"]
-    ]
-    assert labels["transfer_link"] == [
-        ["Create draft rule", "Snooze 30d", "Reject this one", "Never for this pair"]
     ]
     assert labels["trade_rule"] == [
         ["Create draft rule", "Snooze 30d", "Reject this one", "Never for this account"]
@@ -1221,7 +1300,6 @@ def test_actions_per_group(world: dict[str, Any], live_server: LiveServer) -> No
     for action in (a for i in review_items for a in i["actions"]):
         if action["label"] == "Set category":
             assert action["needs"] == ["category"]
-    assert groups["agent_proposals"]["items"] == []
 
 
 def test_a_merged_type_lists_its_kinds_in_order_and_pages_them_all(
@@ -1230,7 +1308,7 @@ def test_a_merged_type_lists_its_kinds_in_order_and_pages_them_all(
     """A type of several kinds lists them in its order, each oldest first;
     more pages the first kind with items left, and each later kind from
     offset 0: following it reaches every card."""
-    for key, kinds in (("category_rules", ["split", "transfer_link", "trade_rule"]),):
+    for key, kinds in (("category_rules", ["split", "trade_rule"]),):
         _, full = _attention(live_server.url, world["reader"], kind=key, limit=10)
         (group,) = full["groups"]
         assert [i["kind"] for i in group["items"]] == kinds
@@ -1247,9 +1325,10 @@ def test_a_merged_type_lists_its_kinds_in_order_and_pages_them_all(
                 "arguments": {"kind": kinds[limit], "sort": "oldest", "offset": 0},
             }
             # Follow more, then every later kind from offset 0.
+            keys = list(group["kinds"])
             calls = [("list_suggestions", more["arguments"])] + [
                 ("list_suggestions", {"kind": k, "sort": "oldest", "offset": 0})
-                for k in list(group["kinds"])[kinds.index(more["arguments"]["kind"]) + 1 :]
+                for k in keys[keys.index(more["arguments"]["kind"]) + 1 :]
             ]
             pages = _session_calls(live_server.url, world["reader"], calls)
             rest = [i["id"] for page in pages for i in page.structured_content["items"]]
@@ -1267,6 +1346,7 @@ def test_labels_are_the_admin_uis_words() -> None:
     sources = (
         SUGGESTION_TSX.read_text()
         + ATTENTION_TYPES_TSX.read_text()
+        + LATE_BILL_ACTIONS_TSX.read_text()
         + "".join(p.read_text() for p in REGISTER_TSX)
     )
     for label in attention.LABELS - {attention.SET_CATEGORY}:
@@ -1379,12 +1459,7 @@ def test_links_carry_ids_only_and_name_the_item(
                     review.UNCATEGORIZED_OTHER_QUERY,
                 ) or uuid.UUID(value)
         for account in group.get("accounts", []):
-            if key == "agent_proposals":
-                assert account["url"] == (
-                    f"{base}/?attention=review&account={account['id']}&status=pending"
-                )
-            else:
-                assert account["url"] == f"{base}/?attention=review&account={account['id']}"
+            assert account["url"] == f"{base}/?attention=review&account={account['id']}"
 
 
 def _account_of(item: dict[str, Any]) -> str:
@@ -1441,8 +1516,9 @@ def test_budget_holds_with_many_open_items_and_counts_stay_exact(
         + counts["match"]
         + counts["transfer_pair"]
         + summary["total"]
-        + summary["agent_pending"]
     )
+    # The pending row an API token wrote adds nothing (decision 226).
+    assert summary["agent_pending"] == 1
     assert out["total"] == counted == _summary(admin_client)["counted"]
     assert f"Recommended scheduled transactions {counts['schedule']}" in text
     # Each group lists its first items, and more pages on from them.
@@ -1455,8 +1531,8 @@ def test_budget_holds_with_many_open_items_and_counts_stay_exact(
         "offset": len(listed),
     }
     # Fair shares: a group with more to show never lists two fewer items
-    # than another (agent proposals list no items).
-    listing = [g for g in out["groups"] if g["key"] != "agent_proposals"]
+    # than another.
+    listing = out["groups"]
     open_lengths = [len(g["items"]) for g in listing if len(g["items"]) < min(g["count"], 10)]
     lengths = [len(g["items"]) for g in listing]
     assert not open_lengths or max(lengths) - min(open_lengths) <= 1
@@ -1471,11 +1547,13 @@ def test_budget_holds_with_many_open_items_and_counts_stay_exact(
 
 
 def build_busiest_world(c: TestClient, engine: Engine, ids: dict[str, Any]) -> dict[str, Any]:
-    """The world, with every one of the twelve types busy and the three review
+    """The world, with every type but split entries busy and the two review
     account lists full: uncategorized rows on four accounts, adjustments on
-    three, agent proposals on three, a rule confirmation this week, a bank
-    sign change on the brokerage account, a bank login that needs a new
-    sign-in (#688) and an active rule whose target account is closed (#1105)."""
+    three, a rule confirmation this week, a bank sign change on the
+    brokerage account, a bank login that needs a new sign-in (#688) and an
+    active rule whose target account is closed (#1105). It also holds
+    pending rows an API token wrote on three accounts, which no type lists
+    (decision 226)."""
     old = _ok(
         c.post(
             "/accounts",
@@ -1604,34 +1682,229 @@ def build_busiest_world(c: TestClient, engine: Engine, ids: dict[str, Any]) -> d
     return ids
 
 
+PLAN = "assets.plan"
+
+
+def build_split_combination(c: TestClient, ids: dict[str, Any]) -> None:
+    """A bank-connected plan account with two split entries (a paycheck's
+    and a bonus check's contribution, ten days ago) and the one bank row
+    that equals them: a supported combination (decision 227)."""
+    from purser.models import Connection
+
+    ids[PLAN] = _ok(
+        c.post("/accounts", json={"name": "Example Plan", "type": "savings", "path": PLAN}), 201
+    )["id"]
+    _ok(
+        c.post(
+            "/categories",
+            json={"name": "Salary", "type": "category_income", "path": "income.salary"},
+        ),
+        201,
+    )
+    with purser.db.get_sessionmaker()() as session:
+        conn = Connection(provider="simplefin", status="active")
+        session.add(conn)
+        session.flush()
+        session.execute(
+            text("UPDATE accounts SET connection_id = :c, external_id = 'EX-PLAN' WHERE id = :a"),
+            {"c": conn.id, "a": ids[PLAN]},
+        )
+        session.commit()
+    for amount, line in (("700.00", "-100.00"), ("1400.00", "-200.00")):
+        pay = _ok(
+            c.post(
+                "/transactions",
+                json={
+                    "account": CHECKING,
+                    "category": "income.salary",
+                    "amount": amount,
+                    "date": (today() - timedelta(days=10)).isoformat(),
+                    "payee": "Example Payroll",
+                    "status": "posted",
+                },
+            ),
+            201,
+        )
+        _ok(
+            c.put(
+                f"/transactions/{pay['id']}/split",
+                json={
+                    "lines": [
+                        {
+                            "category": "income.salary",
+                            "amount": str(Decimal(amount) - Decimal(line)),
+                        },
+                        {"category": f"[{PLAN}]", "amount": line},
+                    ]
+                },
+            )
+        )
+    ids["plan_row"] = _feed_row(
+        PLAN, "300.00", "EXAMPLE PLAN CONTRIBUTION", days_ago=1, category="income.salary"
+    )
+
+
 def test_every_busy_type_shows_its_first_item_at_the_default_limit(
     world: dict[str, Any],
     admin_client: TestClient,
     migrated_engine: Engine,
     live_server: LiveServer,
 ) -> None:
-    """Decision 148's rule, in practice (#750): with all ten types busy and
-    three review account lists, every type that lists items shows at least
-    its first one at the default limit, inside the budget."""
+    """Decision 148's rule, in practice (#750): with every type but split
+    entries busy (twelve) and both review account lists full, every type
+    shows at least its first item at the default limit, inside the budget."""
     from purser.mcp.tools_attention import BUDGET_CHARS, DEFAULT_LIMIT, size
 
     build_busiest_world(admin_client, migrated_engine, world)
     _, out = _attention(live_server.url, world["reader"])
     groups = {g["key"]: g for g in out["groups"]}
-    # All but split entries, which need a bank-connected account
-    # (tests/test_merges.py lists them).
+    # All but split entries, which need a bank-connected account (the next
+    # test adds one).
     assert list(groups) == [key for _, key, _, _ in SPEC if key != "split_entries"]
-    for key in ("uncategorized", "reconciliation_adjustments", "agent_proposals"):
+    for key in ("uncategorized", "reconciliation_adjustments"):
         assert len(groups[key]["accounts"]) == 3, key
     assert groups["uncategorized"]["account_count"] == 4
     for key, group in groups.items():
-        if key != "agent_proposals":
-            assert group["items"], key
+        assert group["items"], key
     assert size(out) <= BUDGET_CHARS
     # The budget binds here (later rounds are cut), yet no type went
     # without its first item.
     assert out["truncated"] is True
     assert max(len(g["items"]) for g in groups.values()) <= DEFAULT_LIMIT
+
+
+def test_a_split_combination_shows_its_evidence_inside_the_budget(
+    world: dict[str, Any],
+    admin_client: TestClient,
+    migrated_engine: Engine,
+    live_server: LiveServer,
+) -> None:
+    """All fourteen types busy (#1186, #1188): the split entries item, one
+    account with its combination's evidence, is listed inside the same
+    budget, and every type that counts (problems, to decide) and every
+    recommendation still shows its first item. The first round then
+    measures about 15,020 characters, so the last type, what was confirmed
+    automatically, gives way and ``truncated`` says so."""
+    from purser.mcp.tools_attention import BUDGET_CHARS, size
+
+    build_busiest_world(admin_client, migrated_engine, world)
+    build_split_combination(admin_client, world)
+    _, out = _attention(live_server.url, world["reader"])
+    groups = {g["key"]: g for g in out["groups"]}
+    assert list(groups) == [key for _, key, _, _ in SPEC]
+    assert size(out) <= BUDGET_CHARS and out["truncated"] is True
+    for key, group in groups.items():
+        if group["level"] != "done":
+            assert group["items"], key
+    merge_group = groups["split_entries"]
+    assert (merge_group["count"], merge_group["counted"]) == (1, 1)
+    (merge_item,) = merge_group["items"]
+    assert merge_item["id"] == world[PLAN] and merge_item["account"] == "Example Plan"
+    (combination,) = merge_item["combinations"]
+    assert combination["row"]["transaction_id"] == world["plan_row"]
+    assert combination["row"]["description"] == "SYNTHETIC FEED ROW"
+    assert sorted(Decimal(e["amount"]) for e in combination["entries"]) == [
+        Decimal("100.00"),
+        Decimal("200.00"),
+    ]
+    assert {(e["payee"], e["days_from_row"]) for e in combination["entries"]} == {
+        ("Example Payroll", -9)
+    }
+    assert Decimal(combination["total"]) == Decimal("300.00")
+    assert Decimal(combination["difference"]) == 0 and combination["same_payee"] is True
+    assert merge_item["actions"] == [
+        {
+            "label": "Merge",
+            "tool": "merge_split_entries",
+            "arguments": {"account": world[PLAN]},
+            "needs": ["entries", "row_ids"],
+        }
+    ]
+    assert size(merge_item) < 1000
+    # Withheld on request: no payee, description or single amount of the
+    # evidence reaches the answer, and the widget's read returns them.
+    _, hidden = _attention(
+        live_server.url,
+        world["reader"],
+        kind="split_entries",
+        withhold=["payee", "description", "amount"],
+    )
+    (lean,) = hidden["groups"][0]["items"]
+    (bare,) = lean["combinations"]
+    assert "amount" not in bare["row"] and "description" not in bare["row"]
+    assert "total" not in bare and "difference" not in bare
+    for entry in bare["entries"]:
+        assert "amount" not in entry and entry["payee"].startswith("py_")
+    assert lean["actions"] == merge_item["actions"]
+    (details,) = _session_calls(
+        live_server.url, world["reader"], [("attention_details", {"ids": [world[PLAN]]})]
+    )
+    (detail,) = details.structured_content["items"]
+    assert detail["combinations"] == merge_item["combinations"]
+
+
+def test_an_entry_no_row_fits_is_not_listed_and_get_transaction_marks_it(
+    world: dict[str, Any], admin_client: TestClient, live_server: LiveServer
+) -> None:
+    """Decision 228: a split entry thirty days old that no bank row fits is
+    history for the account's reconciliation. Needs attention never lists
+    it; ``GET /merges`` and ``get_transaction`` mark it ``no_counterpart``."""
+    c = admin_client
+    build_split_combination(c, world)
+    pay = _ok(
+        c.post(
+            "/transactions",
+            json={
+                "account": CHECKING,
+                "category": "income.salary",
+                "amount": "900.00",
+                "date": (today() - timedelta(days=30)).isoformat(),
+                "payee": "Example Payroll",
+                "status": "posted",
+            },
+        ),
+        201,
+    )
+    old = _ok(
+        c.put(
+            f"/transactions/{pay['id']}/split",
+            json={
+                "lines": [
+                    {"category": "income.salary", "amount": "975.00"},
+                    {"category": f"[{PLAN}]", "amount": "-75.00"},
+                ]
+            },
+        )
+    )["transaction_id"]
+    (listed,) = _ok(c.get("/merges", params={"account": PLAN}))
+    flags = {e["transaction_id"]: e["no_counterpart"] for e in listed["entries"]}
+    assert flags.pop(old) is True and set(flags.values()) == {False}
+    assert listed["reconcile_count"] == 1 and len(listed["combinations"]) == 1
+    # Needs attention: the account's one combination, and nothing of the
+    # old entry.
+    _, out = _attention(live_server.url, world["reader"], kind="split_entries")
+    (item,) = out["groups"][0]["items"]
+    (combination,) = item["combinations"]
+    assert old not in [e["transaction_id"] for e in combination["entries"]]
+    assert "Keep" not in [a["label"] for a in item["actions"]]
+    recent = combination["entries"][0]["transaction_id"]
+    marked, unmarked = _session_calls(
+        live_server.url,
+        world["reader"],
+        [
+            ("get_transaction", {"transaction_id": old}),
+            ("get_transaction", {"transaction_id": recent}),
+        ],
+    )
+    (old_line,) = [x for x in marked.structured_content["split"]["lines"] if "unbacked" in x]
+    assert old_line["no_counterpart"] is True
+    (recent_line,) = [x for x in unmarked.structured_content["split"]["lines"] if "unbacked" in x]
+    assert "no_counterpart" not in recent_line
+    # Keep (unchanged) takes it off the account's list.
+    _ok(c.post("/merges/keep", json={"entries": [{"transaction_id": old}]}))
+    (after,) = _ok(c.get("/merges", params={"account": PLAN}))
+    assert old not in [e["transaction_id"] for e in after["entries"]]
+    assert after["reconcile_count"] == 0
 
 
 def test_a_review_types_more_pages_every_row_of_that_type(
@@ -1707,11 +1980,12 @@ def test_a_narrowed_headline_leads_with_its_type_and_says_the_whole_picture(
     """kind keeps one type; total and levels stay whole-picture, and the
     headline says which is which."""
     _, whole = _attention(live_server.url, world["reader"])
-    context = "Everything together: 8 items need attention (3 problems, 5 to decide)."
+    context = "Everything together: 7 items need attention (3 problems, 4 to decide)."
     cases = {
         "uncategorized": "Uncategorized transactions (to decide): 1.",
-        "late_bills": "Late bills (problems): 2.",
-        "category_rules": "Category rules (recommendations, not counted): 3.",
+        "late_bills": "Late bills (problems): 1.",
+        "unmatched_entries": "Unmatched entries (problems): 1.",
+        "category_rules": "Category rules (recommendations, not counted): 2.",
         "confirmed_automatically": "Confirmed automatically: none.",
     }
     for kind, lead in cases.items():
@@ -1915,7 +2189,7 @@ class TestWidget:
         got = {i["id"]: i for i in items}
         assert got[world["feed_row"]]["payee"] == FEED_PAYEE
         assert Decimal(got[world["feed_row"]]["amount"]) == Decimal("-33.00")
-        late = [i for key, i in by_id.values() if key == "late_bills"]
+        late = [i for key, i in by_id.values() if key in ("late_bills", "unmatched_entries")]
         assert {got[i["id"]].get("payee") for i in late} == {LATE_PAYEE, ONE_OFF_PAYEE}
         match = next(i for _, i in by_id.values() if i.get("kind") == "match")
         assert BILL_PAYEE in got[match["id"]]["headline"]

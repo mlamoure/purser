@@ -2,8 +2,7 @@
 
 Read with `read`, decide with `write`. There is no create route: suggestions
 are made by detection, by the liability-added hook, by `create_schedule`
-with `propose=true`, by a manual transfer confirm (a `transfer_link`
-suggestion), by the matcher (a `match` card mirroring each open match
+with `propose=true`, by the matcher (a `match` card mirroring each open match
 proposal, decision 86) and by the matching pass after an import (a
 `transfer_pair` card for each recent transfer candidate, decision 102) —
 never by hand.
@@ -12,7 +11,6 @@ never by hand.
 import uuid
 from datetime import date as date_type
 from datetime import datetime
-from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -23,10 +21,17 @@ from purser import rules as rules_service
 from purser import suggestions as service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
-from purser.api.matching import MatchOut
+from purser.api.matching import (
+    CONFIRM_LINKS_DOC,
+    CREATE_RULE_DOC,
+    LINK_EARLIER_DOC,
+    LinkRuleOutcomeOut,
+    MatchOut,
+)
 from purser.api.rules import RuleOut, _Accounts
 from purser.api.schedules import ScheduleOut
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Match, Rule, Schedule, Transaction
 
@@ -50,8 +55,9 @@ class SuggestionOut(BaseModel):
     kind: SuggestionKind = Field(
         description=(
             "schedule: a recurring bill or transfer to expect (draft = a schedule). "
-            "transfer_link: proposed by a manual transfer confirm (draft = a transfer_link "
-            "rule for that account pair, scoped to the payee and its aliases). "
+            "transfer_link: retired (decision 241), listed as history only: it proposed a "
+            "transfer_link rule after a manual transfer confirm; a link now creates its rule "
+            "itself (create_rule). "
             "match: an open match proposal pairing an expected row with a bank row "
             "(draft = the pair; accept confirms it, reject rejects it for good). "
             "transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on "
@@ -68,9 +74,8 @@ class SuggestionOut(BaseModel):
             "and only a newly re-sent transaction opens it again). "
             "split_backing: a bank row (or one day's rows from one fetch) that may be the other "
             "side of a split's unbacked [Account] line (draft = the split, the line and the rows; "
-            "accept attaches them, reject remembers they are not its backing). Only when the "
-            "household turns automatic attach on is a certain row attached at import, recorded "
-            "already accepted, source automatic."
+            "accept settles the entry with them, reject remembers they are not its row). A "
+            "certain row is settled on its own, recorded already accepted, source automatic."
         )
     )
     status: str = Field(
@@ -94,8 +99,7 @@ class SuggestionOut(BaseModel):
         description=(
             "The typed draft accept applies unchanged. schedule: name, account, "
             "counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, "
-            "category, autopost_policy. transfer_link: from_account, to_account, payee, payee_id, "
-            "amount_exact, window_days, effective_from. match: expected_id, posted_id, account, "
+            "category, autopost_policy. match: expected_id, posted_id, account, "
             "label, expected_date, expected_amount, posted_date, posted_amount, variance (posted -"
             " expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount"
             " (moved, positive), outgoing_date, incoming_date, date_gap_days, "
@@ -112,7 +116,14 @@ class SuggestionOut(BaseModel):
             " date, amount, status}), automatic."
         )
     )
-    evidence_summary: dict[str, Any]
+    evidence_summary: dict[str, Any] = Field(
+        description=(
+            "count, first, last, amount_range, cadence; earlier_amount_range, latest_amount and "
+            "price_changed for a detected schedule; note for an agent's proposal; "
+            "projected_matches (trade_rule): how many the rule would mark now, as of the "
+            "mark that filed or last refreshed the card (decision 234)."
+        )
+    )
     evidence: dict[str, Any] | None = None
     snooze_until: date_type | None
     seen_count: int
@@ -131,9 +142,7 @@ class DecisionRequest(BaseModel):
         default=None,
         description=(
             "draft fields to change before applying (edit_then_accept). A schedule takes any "
-            "draft field; a transfer_link takes amount_exact (a decimal string), window_days "
-            "(0 to 14) and effective_from (YYYY-MM-DD) — its pair and payee are what it "
-            "proposes. A split takes lines (the draft's line shape); a trade_rule takes "
+            "draft field. A split takes lines (the draft's line shape); a trade_rule takes "
             "match_field, match_mode, match_text and direction (debit, credit or null) — its "
             "account is what it proposes."
         ),
@@ -143,25 +152,22 @@ class DecisionRequest(BaseModel):
         default="exact",
         description=(
             "exact = just this suggestion. counterparty = never suggest this (account, "
-            "counterparty/payee) again — for a transfer_link, this account pair with any payee; "
-            "for a trade_rule, any trade rule for this account. "
+            "counterparty/payee) again — for a trade_rule, any trade rule for this account. "
             "A match and a transfer_pair reject exactly."
         ),
     )
     snooze_until: date_type | None = Field(default=None, description="default today + 30d")
+    create_rule: bool | None = Field(
+        default=None,
+        description="accepting a transfer_pair or split_backing card only: " + CREATE_RULE_DOC,
+    )
+    link_earlier: bool | None = Field(default=None, description=LINK_EARLIER_DOC)
+    confirm_links: int | None = Field(default=None, description=CONFIRM_LINKS_DOC)
 
 
-class TransferPairDecisionOut(BaseModel):
+class TransferPairDecisionOut(LinkRuleOutcomeOut):
     merged_transaction_id: uuid.UUID = Field(
         description="the ONE transfer transaction the two bank rows became"
-    )
-    suggestion_id: uuid.UUID | None = Field(
-        default=None,
-        description=(
-            "the payee-scoped transfer_link suggestion the confirm proposed (or refreshed) in "
-            "the inbox, as POST /matching/confirm-transfer does (decision 67); null when it "
-            "proposed none (no payee on either row, or a rule or rejection already covers it)"
-        ),
     )
 
 
@@ -172,7 +178,7 @@ class AmountMatchOfferOut(BaseModel):
 
     schedule_id: uuid.UUID
     confirmed: int = Field(description="the schedule's confirmed matches, this one included")
-    suggested_percent: Decimal | None = Field(
+    suggested_percent: PlainDecimal | None = Field(
         description="the smallest of 1, 2, 5, 10 and 25 percent its last six differences all "
         "fit inside; null when one was larger (offer any amount)"
     )
@@ -184,11 +190,11 @@ class PriceChangeOfferOut(BaseModel):
     (PATCH /schedules/{schedule_id} with amount)."""
 
     schedule_id: uuid.UUID
-    from_amount: Decimal = Field(description="the schedule's amount now")
-    to_amount: Decimal = Field(description="what the bank posted, from the schedule's account")
+    from_amount: PlainDecimal = Field(description="the schedule's amount now")
+    to_amount: PlainDecimal = Field(description="what the bank posted, from the schedule's account")
 
 
-class SplitBackingDecisionOut(BaseModel):
+class SplitBackingDecisionOut(LinkRuleOutcomeOut):
     transaction_id: uuid.UUID
     backing_ids: list[uuid.UUID]
 
@@ -204,7 +210,7 @@ class AttachedAutomaticallyOut(BaseModel):
     line_target: str
     split_date: date_type
     posted_date: date_type = Field(description="the bank row's date (the first, for several)")
-    posted_amount: Decimal = Field(description="its leg on the line's account (their sum)")
+    posted_amount: PlainDecimal = Field(description="its leg on the line's account (their sum)")
     rows: int
     decided_at: datetime
 
@@ -217,18 +223,9 @@ class DecisionOut(BaseModel):
     rule: RuleOut | None = Field(
         default=None,
         description=(
-            "the rule an accept produced — a DRAFT. A transfer_link rule links nothing until "
-            "activated with POST /rules/{rule_id}/state {state: active, confirm_links: "
-            "projected_links}; a trade_rule's categorize rule marks nothing until activated "
-            "(POST /rules/{rule_id}/state {state: active}), and history only through "
-            "apply-history."
-        ),
-    )
-    projected_links: int | None = Field(
-        default=None,
-        description=(
-            "transfer_link accepts: how many historical pairs activating that rule would link "
-            "now — the count its activation asks you to confirm."
+            "the rule an accept produced — a DRAFT: a trade_rule's categorize rule marks "
+            "nothing until activated (POST /rules/{rule_id}/state {state: active}), and "
+            "history only through apply-history."
         ),
     )
     projected_matches: int | None = Field(
@@ -245,8 +242,8 @@ class DecisionOut(BaseModel):
     transfer: TransferPairDecisionOut | None = Field(
         default=None,
         description=(
-            "transfer_pair accepts: the transfer the pair merged into and the transfer_link "
-            "suggestion the confirm proposed"
+            "transfer_pair accepts: the transfer the pair merged into, and its rule "
+            "(create_rule) or whether the pattern repeats"
         ),
     )
     split_transaction_id: uuid.UUID | None = Field(
@@ -254,8 +251,8 @@ class DecisionOut(BaseModel):
     )
     split_backing: SplitBackingDecisionOut | None = Field(
         default=None,
-        description="split_backing accepts: the split the rows were attached to (it keeps its "
-        "id: attaching writes no correction pair) and the rows",
+        description="split_backing accepts: the split whose entry the rows settled, the rows, "
+        "and the rule (create_rule) or whether the pattern repeats",
     )
     price_change_offer: PriceChangeOfferOut | None = Field(
         default=None,
@@ -328,6 +325,7 @@ def suggestion_out(
                     "[].draft.rows[].amount",
                     "[].evidence_summary.amount_range",
                     "[].evidence_summary.latest_amount",
+                    "[].evidence_summary.earlier_amount_range",
                 ),
             )
         )
@@ -480,6 +478,7 @@ def suggestion_counts(
                     "draft.rows[].amount",
                     "evidence_summary.amount_range",
                     "evidence_summary.latest_amount",
+                    "evidence_summary.earlier_amount_range",
                     # Every kind's occurrences carry one row's amount; a
                     # detected schedule adds statistics of single amounts
                     # (its cv, a ratio, and price_changed stay).
@@ -488,14 +487,15 @@ def suggestion_counts(
                     "evidence.amount.latest",
                     "evidence.amount.low",
                     "evidence.amount.high",
+                    "evidence.amount.earlier_low",
+                    "evidence.amount.earlier_high",
                 ),
             )
         )
     ],
 )
 def get_suggestion(suggestion_id: uuid.UUID, token: ReadToken, session: DbSession) -> SuggestionOut:
-    """One suggestion with its full evidence (the occurrences behind it, or
-    for a transfer_link the confirmed pairs)."""
+    """One suggestion with its full evidence (the occurrences behind it)."""
     try:
         row = service.get_suggestion(session, suggestion_id)
     except LedgerError as exc:
@@ -555,9 +555,7 @@ def decide(
     suggestion_id: uuid.UUID, body: DecisionRequest, token: WriteToken, session: DbSession
 ) -> DecisionOut:
     """accept / edit_then_accept apply the draft: a schedule suggestion
-    creates the schedule (active, materialized); a transfer_link suggestion
-    creates the rule as a DRAFT and returns `projected_links` — activate it
-    through POST /rules/{rule_id}/state with that count confirmed; a trade_rule
+    creates the schedule (active, materialized); a trade_rule
     suggestion creates its categorize rule as a DRAFT and returns
     `projected_matches` (activate it, then apply-history to mark history,
     dry run first). reject is
@@ -567,18 +565,20 @@ def decide(
     rejects it for good; it has nothing to edit. If its proposal is already
     gone the suggestion is withdrawn and the call answers 422. A
     transfer_pair suggestion's accept confirms the transfer (as POST
-    /matching/confirm-transfer does: `transfer` names the merged row and the
-    transfer_link suggestion it proposed) and reject remembers that the pair
+    /matching/confirm-transfer does: `transfer` names the merged row, and
+    with `create_rule` the transfer_link rule it made) and reject remembers that the pair
     is not a transfer — the automatic link paths leave it alone too; nothing
     to edit, and a pair whose rows moved on withdraws it with a 422. A split
     suggestion's accept splits the row with the draft's lines (or the
     edited `lines`, edit_then_accept) through PUT /transactions/{id}/split;
     a row that stopped being splittable answers 422. A sign_change
     suggestion's accept (or reject) acknowledges it; nothing else changes. A
-    split_backing suggestion's accept attaches its rows to the split line
-    without rewriting the split (`split_backing`), reject remembers they are
-    not its backing (exactly); nothing to edit, and rows that moved on
-    withdraw it with a 422."""
+    split_backing suggestion's accept settles the split entry with its rows
+    (`split_backing`, with `create_rule` the rule too), reject remembers they
+    are not its row (exactly); nothing to edit, and rows that moved on
+    withdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`
+    go with accepting a transfer_pair or split_backing card only (decision
+    241)."""
     try:
         row, created = service.decide(
             session,
@@ -589,6 +589,9 @@ def decide(
             note=body.note,
             reject_scope=body.reject_scope,
             snooze_until=body.snooze_until,
+            create_rule=bool(body.create_rule),
+            link_earlier=bool(body.link_earlier),
+            confirm_links=body.confirm_links,
         )
     except service.SuggestionWithdrawn as exc:
         session.commit()  # the withdrawal stands; the card leaves the inbox
@@ -601,10 +604,7 @@ def decide(
         out.schedule = ScheduleOut.from_model(created)
     elif isinstance(created, Rule):
         out.rule = RuleOut.from_model(created, _Accounts(session))
-        if created.type == rules_service.TYPE_TRANSFER_LINK:
-            out.projected_links = rules_service.project_links(session, created)
-        else:
-            out.projected_matches = rules_service.project_matches(session, created)
+        out.projected_matches = rules_service.project_matches(session, created)
     elif isinstance(created, Match):
         out.match = MatchOut.from_model(created)
     if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
@@ -613,6 +613,11 @@ def decide(
         out.split_backing = SplitBackingDecisionOut(
             transaction_id=row.result_entity_id,
             backing_ids=[r["id"] for r in (row.draft or {}).get("rows", [])],
+            **(
+                created.outcome.fields(session)
+                if isinstance(created, service.SplitBackingAccepted)
+                else {}
+            ),
         )
     if (
         row.kind == service.KIND_MATCH
@@ -627,7 +632,6 @@ def decide(
             out.price_change_offer = PriceChangeOfferOut(**price_offer)
     if isinstance(created, service.TransferPairConfirmed):
         out.transfer = TransferPairDecisionOut(
-            merged_transaction_id=created.merged.id,
-            suggestion_id=created.proposed.id if created.proposed is not None else None,
+            merged_transaction_id=created.merged.id, **created.outcome.fields(session)
         )
     return out

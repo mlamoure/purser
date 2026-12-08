@@ -54,7 +54,7 @@ class TestAccountSet:
                 "symbol": "AAAX",
                 "description": "Example Equity Fund",
                 "currency": "USD",
-                "shares": "3.000000005",
+                "shares": "3.000000000004",
                 "market_value": "320.75",
                 "cost_basis": None,
             }

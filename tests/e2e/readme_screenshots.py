@@ -40,9 +40,10 @@ repository small, with one dark-scheme Overview (dashboard-dark.png);
 (they are not committed).
 
 needs-attention.png is taken after the other pages, on more synthetic data
-(seed_attention: a late bill, a payment variation, an agent proposal and a
-rule confirmation), so the pages above stay as described and the Needs
-attention page shows every level (#750).
+(seed_attention: a late bill, an entry the bank never matched, a payment
+variation, a pending row an API token wrote and a rule confirmation), so the
+pages above stay as described and the Needs attention page shows every level
+(#750) and a late bill's actions (#1188).
 
 conversation.png (the README's first image) is drawn from a page this script
 composes: three questions a person might ask their agent, each answered with
@@ -601,47 +602,61 @@ def csv_rows(session: Client, account: str, rows: list[tuple[Day, str, str]]) ->
 
 def seed_attention() -> None:
     """More for the Needs attention page (#750), added after every other
-    page is saved so they stay as described above: a late bill, a payment
-    that came in different from its plan, an agent's proposal, and a bill a
-    schedule's rule confirmed. With seed()'s reconciliation adjustment and
+    page is saved so they stay as described above: a late bill (a planned
+    one-time payment), an unmatched entry (a purchase typed in after the
+    fact that no bank row matched, #1188), a payment
+    that came in different from its plan, a pending row an API token wrote
+    (a pending row like any other, decision 226: no type lists it), and a
+    bill a schedule's rule confirmed. With seed()'s reconciliation adjustment and
     detected subscription, the page shows every level."""
     session = Client()
     session.json("POST", "/auth/login", {k: ADMIN[k] for k in ("email", "password")})
     today = Day.fromisoformat(session.json("GET", "/clock")["ledger_today"])  # type: ignore[index]
     ago = lambda n: today - timedelta(days=n)  # noqa: E731
-    # A late bill on an account with no bank rows near it (so the matcher
-    # leaves it alone), typed in by hand, so late only past the matcher's date
-    # window plus the feed's lag (#824: 7 days), and a bill the bank paid in a
-    # far-off amount under a close payee (tests/test_attention.py's recipe):
-    # the matcher proposes the pair instead of settling it.
-    for account, category, payee, amount, on in (
-        (
-            "assets.savings",
-            "expenses.housing",
-            "Geico",
-            "-450.00",
-            ago(9),
-        ),
-        (
-            "assets.checking",
-            "expenses.utilities.electric_gas",
-            "PowerCo",
-            "-180.00",
-            ago(6),
-        ),
-    ):
-        session.json(
-            "POST",
-            "/transactions",
-            {
-                "account": account,
-                "category": category,
-                "amount": amount,
-                "date": on.isoformat(),
-                "payee": payee,
-                "status": "expected",
-            },
-        )
+    # A late bill: a one-time planned payment three days past its date.
+    session.json(
+        "POST",
+        "/schedules",
+        {
+            "account": "assets.savings",
+            "payee": "Chimney Sweep",
+            "amount": "-220.00",
+            "category": "expenses.housing",
+            "once": True,
+            "dtstart": ago(3).isoformat(),
+        },
+    )
+    # An unmatched entry on an account with no bank rows near it (so the
+    # matcher leaves it alone): typed in by hand after the fact, so listed
+    # only past the matcher's date window plus the feed's lag (#824: 7 days).
+    # And a scheduled bill the bank paid in a far-off amount under a close
+    # payee: the matcher proposes the pair instead of settling it.
+    session.json(
+        "POST",
+        "/transactions",
+        {
+            "account": "assets.savings",
+            "category": "expenses.housing",
+            "amount": "-450.00",
+            "date": ago(9).isoformat(),
+            "payee": "Geico",
+            "status": "expected",
+        },
+    )
+    # The bill is a schedule's occurrence: an entry no schedule made matches a
+    # bank row of exactly its amount only (#1186), so it would get no card.
+    session.json(
+        "POST",
+        "/schedules",
+        {
+            "account": "assets.checking",
+            "payee": "PowerCo",
+            "amount": "-180.00",
+            "category": "expenses.utilities.electric_gas",
+            "rrule": "FREQ=MONTHLY",
+            "dtstart": today.isoformat(),
+        },
+    )
     gas = session.json(
         "POST",
         "/schedules",
@@ -690,9 +705,9 @@ def seed_attention() -> None:
     shown = {t["key"] for t in summary["types"] if t["count"]}
     want = {
         "late_bills",
+        "unmatched_entries",
         "reconciliation_adjustments",
         "payment_variations",
-        "agent_proposals",
         "recommended_schedules",
         "confirmed_automatically",
     }

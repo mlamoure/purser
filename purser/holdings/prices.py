@@ -36,14 +36,23 @@ from sqlalchemy.orm import Session
 
 from purser import appsettings, audit, balances, clock, events, inert, scheduler
 from purser.core import holdings as core
+from purser.decimals import plain
 from purser.holdings import overlay, projection
 from purser.holdings.providers import (
+    COINBASE,
+    CRYPTO,
+    CRYPTO_PROVIDERS,
     EODHD,
+    KINDS,
+    PROVIDERS,
+    SECURITY,
     TIINGO,
+    CoinbaseProvider,
     EodhdProvider,
     PriceFetchError,
     PriceProvider,
     TiingoProvider,
+    coinbase_pair,
 )
 from purser.holdings.service import checked, symbol_of
 from purser.ledger import LedgerError
@@ -141,7 +150,7 @@ def record_price(
         after={
             "symbol": normalized,
             "date": price_date.isoformat(),
-            "close": str(close),
+            "close": plain(close),
             "feed_accounts_revalued": len(feed_accounts),
         },
     )
@@ -510,8 +519,13 @@ class ProbeResult:
 PROBE_DAYS = 10  # a window that holds trading days whatever the calendar
 
 
-def make_provider(name: str, key: str, *, client: httpx.Client | None = None) -> PriceProvider:
-    """The provider class for ``name`` with ``key``."""
+def make_provider(
+    name: str, key: str | None, *, client: httpx.Client | None = None
+) -> PriceProvider:
+    """The provider class for ``name`` with ``key`` (Coinbase takes none)."""
+    if name == COINBASE:
+        return CoinbaseProvider(client=client)
+    assert key is not None
     if name == TIINGO:
         return TiingoProvider(key, client=client)
     if name == EODHD:
@@ -538,14 +552,16 @@ def probe_provider(
     key, and ``name`` or the configured provider. Stores nothing, writes no
     audit row: it changes nothing. A refused key is a ``PriceFetchError``
     like any fetch failure, so its status and fixed reason are all that is
-    reported."""
+    reported. ``coinbase`` (the crypto provider, #1211) takes no key and
+    asks for ``BTC-USD``."""
     today = today or clock.ledger_today()
     name = name or appsettings.effective().price_provider
     if name == "none":
         return ProbeResult(False, name, None, "no price provider is selected")
-    key = key or stored_key(name)
-    if not key:
-        return ProbeResult(False, name, None, "no API key is set")
+    if name != COINBASE:
+        key = key or stored_key(name)
+        if not key:
+            return ProbeResult(False, name, None, "no API key is set")
     try:
         provider = make_provider(name, key, client=client)
         closes = provider.closes(provider.probe_symbol, today - timedelta(days=PROBE_DAYS), today)
@@ -578,12 +594,25 @@ def configured_fallback(
     return _provider(name, "fallback provider", client)
 
 
+def configured_crypto_provider(
+    *, client: httpx.Client | None = None
+) -> tuple[PriceProvider | None, str | None]:
+    """The crypto price provider the config selects (#1211, decision 239),
+    or None with the reason: crypto prices are off by default."""
+    name = appsettings.effective().price_crypto_provider
+    if name == "none":
+        return None, "crypto prices are off (Settings, Market data)"
+    if name not in CRYPTO_PROVIDERS:
+        return None, f"unknown crypto price provider {name!r}"
+    return make_provider(name, None, client=client), None
+
+
 def _provider(
     name: str, role: str, client: httpx.Client | None
 ) -> tuple[PriceProvider | None, str | None]:
     if name == "none":
         return None, "no price provider is configured"
-    if name not in (TIINGO, EODHD):
+    if name not in PROVIDERS:
         return None, f"unknown price provider {name!r}"
     key = stored_key(name)
     if not key:
@@ -605,21 +634,50 @@ def set_symbol_settings(
     session: Session,
     *,
     symbol: str,
-    skip_providers: bool,
-    aliases: dict[str, str],
+    skip_providers: bool | None,
+    aliases: dict[str, str] | None,
     token: ApiToken | None,
+    kind: str | None = None,
+    today: date | None = None,
 ) -> SecuritySetting | None:
     """Set one symbol's price settings (#686, decision 139): its ticker as
-    each provider spells it, and whether the providers are skipped for it
-    (its closes are entered by hand; stored as ``price_by_hand``). A
-    provider whose alias changed forgets what it answered for the symbol
-    (its ``price_answered`` row), so the corrected ticker is asked again.
-    Settings back at their defaults delete the row (None is returned).
-    Audited ``price.symbol_settings``."""
+    each provider spells it, whether the providers are skipped for it (its
+    closes are entered by hand; stored as ``price_by_hand``), and its type
+    (#1211, decision 239): ``security`` or ``crypto``. A crypto symbol is
+    asked only of the crypto provider (Coinbase, as its USD pair:
+    ``providers.coinbase_pair``), a security never of it. A setting given as
+    None keeps what is stored. A provider whose alias changed, and every
+    provider when the type changed, forgets what it answered for the symbol
+    (its ``price_answered`` row), so the symbol is asked again. A type change
+    also deletes, in the same write, the closes the old type's providers
+    stored for the symbol (the securities providers' when it becomes crypto,
+    Coinbase's when it becomes a security; manual closes never), so they
+    never value it again, and re-projects its holders as
+    ``drop_provider_closes`` does. Settings back at their defaults delete
+    the row (None is returned). Audited ``price.symbol_settings``, the
+    deleted closes counted in it (``provider_closes_dropped``)."""
     normalized = symbol_of(symbol)
+    row = session.get(SecuritySetting, normalized, with_for_update=True)
+    previous = dict(row.aliases) if row is not None else {}
+    before = (
+        {
+            "symbol": normalized,
+            "kind": row.kind,
+            "skip_providers": row.price_by_hand,
+            "aliases": previous,
+        }
+        if row is not None
+        else None
+    )
+    if kind is None:
+        kind = row.kind if row is not None else SECURITY
+    if kind not in KINDS:
+        raise LedgerError(f"kind must be one of {', '.join(KINDS)}")
+    if skip_providers is None:
+        skip_providers = row.price_by_hand if row is not None else False
     clean: dict[str, str] = {}
-    for provider, alias in aliases.items():
-        if provider not in (TIINGO, EODHD):
+    for provider, alias in (previous if aliases is None else aliases).items():
+        if provider not in (*PROVIDERS, *CRYPTO_PROVIDERS):
             raise LedgerError(f"unknown price provider {provider!r}")
         alias = alias.strip()
         if not alias:
@@ -628,21 +686,28 @@ def set_symbol_settings(
             raise LedgerError(
                 f"the {provider} ticker must be 1-32 letters, digits or . - _ ^ = (e.g. VOD.LSE)"
             )
+        if provider == COINBASE:
+            alias = checked(coinbase_pair, normalized, alias)
         clean[provider] = alias
-    row = session.get(SecuritySetting, normalized, with_for_update=True)
-    before = (
-        {"symbol": normalized, "skip_providers": row.price_by_hand, "aliases": dict(row.aliases)}
-        if row is not None
-        else None
+    if kind == CRYPTO and COINBASE not in clean:
+        checked(coinbase_pair, normalized)  # the symbol itself must read as a USD pair
+    stored_kind = row.kind if row is not None else SECURITY
+    every = (*PROVIDERS, *CRYPTO_PROVIDERS)
+    changed = (
+        set(every) if kind != stored_kind else {p for p in every if previous.get(p) != clean.get(p)}
     )
-    previous = dict(row.aliases) if row is not None else {}
-    changed = {p for p in (TIINGO, EODHD) if previous.get(p) != clean.get(p)}
     if changed:
         session.execute(
             text("DELETE FROM price_answered WHERE symbol = :symbol AND source = ANY(:sources)"),
             {"symbol": normalized, "sources": sorted(changed)},
         )
-    default = not skip_providers and not clean
+    dropped: _Dropped | None = None
+    if kind != stored_kind:
+        old_providers = PROVIDERS if kind == CRYPTO else CRYPTO_PROVIDERS
+        dropped = _drop_closes(
+            session, normalized, old_providers, today=today or clock.ledger_today()
+        )
+    default = not skip_providers and not clean and kind == SECURITY
     if default:
         if row is not None:
             session.delete(row)
@@ -651,24 +716,60 @@ def set_symbol_settings(
         if row is None:
             row = SecuritySetting(symbol=normalized)
             session.add(row)
-        row.price_by_hand = skip_providers
-        row.aliases = clean
-        row.updated_at = datetime.now(UTC)
+        if (row.price_by_hand, row.aliases, row.kind) != (skip_providers, clean, kind):
+            row.price_by_hand = skip_providers
+            row.aliases = clean
+            row.kind = kind
+            row.updated_at = datetime.now(UTC)
         result = row
+    after: dict[str, Any] | None = (
+        {"symbol": normalized, "kind": kind, "skip_providers": skip_providers, "aliases": clean}
+        if not default
+        else None
+    )
+    if dropped is not None:
+        after = {
+            **(after or {"symbol": normalized, "kind": kind}),
+            "provider_closes_dropped": dropped.summary(),
+        }
     audit.record(
         session,
         actor_token_id=token.id if token else None,
         action="price.symbol_settings",
         entity_type="price",
         before=before,
-        after=(
-            {"symbol": normalized, "skip_providers": skip_providers, "aliases": clean}
-            if not default
-            else None
-        ),
+        after=after,
     )
     session.flush()
     return result
+
+
+def symbol_kind(session: Session, symbol: str) -> str:
+    """A symbol's type (decision 239): ``crypto`` or ``security`` (the
+    default, also for a symbol with no settings)."""
+    row = session.get(SecuritySetting, symbol)
+    return row.kind if row is not None else SECURITY
+
+
+def set_symbol_kind(session: Session, symbol: str, kind: str, *, token: ApiToken | None) -> None:
+    """Make ``symbol`` a ``kind`` (a new holding recorded as crypto, #1211):
+    its other settings are kept, and nothing is written when it is that
+    type already."""
+    if kind not in KINDS:
+        raise LedgerError(f"kind must be one of {', '.join(KINDS)}")
+    if symbol_kind(session, symbol_of(symbol)) != kind:
+        set_symbol_settings(
+            session, symbol=symbol, skip_providers=None, aliases=None, kind=kind, token=token
+        )
+
+
+def crypto_symbols(session: Session) -> frozenset[str]:
+    """The symbols typed crypto (decision 239)."""
+    return frozenset(
+        session.execute(select(SecuritySetting.symbol).where(SecuritySetting.kind == CRYPTO))
+        .scalars()
+        .all()
+    )
 
 
 @dataclass(frozen=True)
@@ -682,54 +783,62 @@ class ProviderClosesDropped:
     skip_providers: bool
 
 
-def drop_provider_closes(
-    session: Session, *, symbol: str, token: ApiToken | None, today: date | None = None
-) -> ProviderClosesDropped:
-    """Delete every close the price providers stored for ``symbol`` (#1017),
-    say the closes of a listed security that shares the ticker of a holding
-    priced by hand. Manual closes stay. What the providers answered for the
-    symbol is forgotten too (``price_answered``), so the next fetch asks
-    again unless the symbol is priced by hand (``set_symbol_settings``):
-    nothing is lost that a fetch cannot bring back. Every manual account
-    holding it is re-projected from the first dropped date, and net worth
-    heals from there. Audited ``price.drop_provider_closes``."""
-    today = today or clock.ledger_today()
-    normalized = symbol_of(symbol)
-    # The symbol, then its holders, as record_price (#415).
-    projection.lock_symbol(session, normalized)
+@dataclass(frozen=True)
+class _Dropped:
+    """What ``_drop_closes`` deleted and re-projected."""
+
+    dates: list[date]
+    sources: dict[str, int]
+    accounts: int
+    feed_accounts: int
+
+    @property
+    def first(self) -> date | None:
+        return self.dates[0] if self.dates else None
+
+    @property
+    def last(self) -> date | None:
+        return self.dates[-1] if self.dates else None
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "closes": len(self.dates),
+            "first": self.first.isoformat() if self.first else None,
+            "last": self.last.isoformat() if self.last else None,
+            "sources": self.sources,
+        }
+
+
+def _drop_closes(
+    session: Session, symbol: str, sources: Iterable[str] | None, *, today: date
+) -> _Dropped:
+    """Delete ``symbol``'s stored closes from ``sources`` (None: every
+    provider; manual closes never), then re-project every manual account
+    holding it from the first deleted date and mark net worth dirty from
+    there, also where a feed row is valued from those closes. Takes the
+    symbol's lock, then its holders', as ``record_price`` (#415)."""
+    projection.lock_symbol(session, symbol)
     accounts = projection.lock_accounts(
-        session, projection.manual_accounts_holding(session, normalized)
+        session, projection.manual_accounts_holding(session, symbol)
+    )
+    condition = (
+        SecurityPrice.source != core.SOURCE_MANUAL
+        if sources is None
+        else SecurityPrice.source.in_(sorted(sources))
     )
     rows = session.execute(
         delete(SecurityPrice)
-        .where(SecurityPrice.symbol == normalized, SecurityPrice.source != core.SOURCE_MANUAL)
+        .where(SecurityPrice.symbol == symbol, condition)
         .returning(SecurityPrice.price_date, SecurityPrice.source)
     ).all()
-    session.execute(
-        text("DELETE FROM price_answered WHERE symbol = :symbol"), {"symbol": normalized}
-    )
     dates = sorted(row.price_date for row in rows)
-    sources: dict[str, int] = {}
+    counts: dict[str, int] = {}
     for row in rows:
-        sources[row.source] = sources.get(row.source, 0) + 1
-    first, last = (dates[0], dates[-1]) if dates else (None, None)
-    audit.record(
-        session,
-        actor_token_id=token.id if token else None,
-        action="price.drop_provider_closes",
-        entity_type="price",
-        before={
-            "symbol": normalized,
-            "closes": len(dates),
-            "first": first.isoformat() if first else None,
-            "last": last.isoformat() if last else None,
-            "sources": sources,
-        },
-        after=None,
-    )
+        counts[row.source] = counts.get(row.source, 0) + 1
     feed_accounts: list[uuid.UUID] = []
-    if first is not None:
-        feed_accounts = overlay.accounts_valued_from(session, normalized, first)
+    if dates:
+        first = dates[0]
+        feed_accounts = overlay.accounts_valued_from(session, symbol, first)
         books = projection.price_books(
             session,
             projection.symbols_of(session, [a.id for a in accounts]),
@@ -745,14 +854,47 @@ def drop_provider_closes(
                 changed.append(result.changed_from)
         if changed:
             balances.mark_dirty(session, min(changed), networth_only=True)
+    return _Dropped(
+        dates=dates,
+        sources=counts,
+        accounts=len(accounts) if dates else 0,
+        feed_accounts=len(feed_accounts),
+    )
+
+
+def drop_provider_closes(
+    session: Session, *, symbol: str, token: ApiToken | None, today: date | None = None
+) -> ProviderClosesDropped:
+    """Delete every close the price providers stored for ``symbol`` (#1017),
+    say the closes of a listed security that shares the ticker of a holding
+    priced by hand. Manual closes stay. What the providers answered for the
+    symbol is forgotten too (``price_answered``), so the next fetch asks
+    again unless the symbol is priced by hand (``set_symbol_settings``):
+    nothing is lost that a fetch cannot bring back. Every manual account
+    holding it is re-projected from the first dropped date, and net worth
+    heals from there. Audited ``price.drop_provider_closes``."""
+    today = today or clock.ledger_today()
+    normalized = symbol_of(symbol)
+    dropped = _drop_closes(session, normalized, None, today=today)
+    session.execute(
+        text("DELETE FROM price_answered WHERE symbol = :symbol"), {"symbol": normalized}
+    )
+    audit.record(
+        session,
+        actor_token_id=token.id if token else None,
+        action="price.drop_provider_closes",
+        entity_type="price",
+        before={"symbol": normalized, **dropped.summary()},
+        after=None,
+    )
     setting = session.get(SecuritySetting, normalized)
     return ProviderClosesDropped(
         symbol=normalized,
-        dropped=len(dates),
-        first=first,
-        last=last,
-        accounts=len(accounts) if first is not None else 0,
-        feed_accounts=len(feed_accounts),
+        dropped=len(dropped.dates),
+        first=dropped.first,
+        last=dropped.last,
+        accounts=dropped.accounts,
+        feed_accounts=dropped.feed_accounts,
         skip_providers=setting is not None and setting.price_by_hand,
     )
 
@@ -911,7 +1053,7 @@ def emit_unpriced(session: Session, unpriced: list[overlay.Unpriced]) -> int:
             payload={
                 "account": u.account,
                 "symbol": u.symbol,
-                "quantity": str(u.quantity),
+                "quantity": plain(u.quantity),
                 "as_of": u.as_of.isoformat(),
                 # The symbol can never be a ticker: no recorded close values it.
                 "unpriceable": u.unpriceable,
@@ -1090,10 +1232,18 @@ def _commit_symbol(
     The symbol is locked first, as ``record_price`` and
     ``drop_provider_closes`` lock it, and one marked priced by hand since the
     run read its needs stores nothing (#1017): its provider closes may just
-    have been dropped, and nothing would remove them again."""
+    have been dropped, and nothing would remove them again. Nor does one
+    whose type changed since (decision 239): the provider asked no longer
+    prices it."""
     projection.lock_symbol(session, symbol)
     setting = session.get(SecuritySetting, symbol)
     if setting is not None and setting.price_by_hand:
+        session.rollback()
+        return []
+    # Retyped since the run read it (decision 239): a crypto symbol stores
+    # no securities provider's closes, a security no crypto provider's.
+    crypto = setting is not None and setting.kind == CRYPTO
+    if any((store.provider in CRYPTO_PROVIDERS) != crypto for store in stores):
         session.rollback()
         return []
     inserted: list[date] = []
@@ -1140,7 +1290,12 @@ class FetchResult:
     provider: str
     fallback: str = "none"  # the fallback provider (#686)
     fallback_skipped: str | None = None  # why the fallback was not asked, when selected
-    skipped: str | None = None  # why nothing was fetched, when nothing was
+    # Why the securities provider was not asked; None when no stock or fund
+    # needs a price (only coins do).
+    skipped: str | None = None
+    crypto_provider: str = "none"  # the crypto provider (#1211)
+    # Why the crypto symbols were not asked, when there are any.
+    crypto_skipped: str | None = None
     symbols: int = 0
     fetched: int = 0  # closes inserted
     failed: list[dict[str, Any]] = field(default_factory=list)
@@ -1224,7 +1379,9 @@ def run_fetch(
     today = today or clock.ledger_today()
     settings = appsettings.effective()
     result = FetchResult(
-        provider=settings.price_provider, fallback=settings.price_fallback_provider
+        provider=settings.price_provider,
+        fallback=settings.price_fallback_provider,
+        crypto_provider=settings.price_crypto_provider,
     )
     maker = get_sessionmaker()
 
@@ -1233,74 +1390,96 @@ def run_fetch(
         with maker() as session:
             needs, feed_only = all_needs(session, today=today)
             result.symbols = len(needs)
+            # A symbol's type routes it (decision 239): a crypto symbol is
+            # asked only of the crypto provider, a security never of it.
+            crypto = crypto_symbols(session)
+            securities = sorted(s for s in needs if s not in crypto)
+            coins = sorted(s for s in needs if s in crypto)
             provider, reason = configured_provider(client=shared)
-            result.skipped = reason
+            # Said only when a stock or fund needs a price, as crypto_skipped
+            # only when a coin does: an instance holding only coins misses
+            # nothing for want of a securities provider.
+            result.skipped = reason if securities else None
             fallback, fallback_reason = (
                 configured_fallback(client=shared) if provider is not None else (None, None)
             )
             result.fallback_skipped = fallback_reason
+            crypto_provider, crypto_reason = configured_crypto_provider(client=shared)
+            result.crypto_skipped = crypto_reason if coins else None
             aliases = {s: dict(v.aliases or {}) for s, v in symbol_settings(session).items()}
-            windows: dict[str, list[core.Range]] = {}
-            answered_fallback: dict[str, list[core.Range]] = {}
+            # Per symbol: its windows, the provider asked, the fallback asked
+            # for what it fails, and the ranges the fallback answered.
+            plans: list[
+                tuple[str, list[core.Range], PriceProvider, PriceProvider | None, list[core.Range]]
+            ] = []
             if provider is not None:
-                answered = _answered(session, provider.name, sorted(needs))
+                answered = _answered(session, provider.name, securities)
+                answered_fallback: dict[str, list[core.Range]] = {}
                 if fallback is not None:
                     # A window either provider answered is done (decision 139).
-                    answered_fallback = _answered(session, fallback.name, sorted(needs))
-                windows = {
-                    symbol: core.fetch_windows(
-                        needs[symbol],
-                        answered.get(symbol, []) + answered_fallback.get(symbol, []),
+                    answered_fallback = _answered(session, fallback.name, securities)
+                for symbol in securities:
+                    done = answered_fallback.get(symbol, [])
+                    plans.append(
+                        (
+                            symbol,
+                            core.fetch_windows(needs[symbol], answered.get(symbol, []) + done),
+                            provider,
+                            fallback,
+                            done,
+                        )
                     )
-                    for symbol in sorted(needs)
-                }
+            if crypto_provider is not None:
+                answered = _answered(session, crypto_provider.name, coins)
+                for symbol in coins:
+                    windows = core.fetch_windows(needs[symbol], answered.get(symbol, []))
+                    plans.append((symbol, windows, crypto_provider, None, []))
             session.rollback()  # read only: end the transaction before any provider call
 
-        if provider is not None:
-            for symbol, symbol_windows in windows.items():
-                names = aliases.get(symbol, {})
-                answers = _ask(provider, symbol, symbol_windows, ticker=names.get(provider.name))
-                if not answers:
-                    continue
-                stores = [_Store(provider.name, answers, handed_off=fallback is not None)]
-                if fallback is not None:
-                    failed_windows = [(a.start, a.end) for a in answers if a.failure is not None]
-                    retry = core.fetch_windows(failed_windows, answered_fallback.get(symbol, []))
-                    if retry:
-                        stores.append(
-                            _Store(
-                                fallback.name,
-                                _ask(fallback, symbol, retry, ticker=names.get(fallback.name)),
-                            )
+        for symbol, symbol_windows, asked, fallback, answered_by_fallback in plans:
+            names = aliases.get(symbol, {})
+            answers = _ask(asked, symbol, symbol_windows, ticker=names.get(asked.name))
+            if not answers:
+                continue
+            stores = [_Store(asked.name, answers, handed_off=fallback is not None)]
+            if fallback is not None:
+                failed_windows = [(a.start, a.end) for a in answers if a.failure is not None]
+                retry = core.fetch_windows(failed_windows, answered_by_fallback)
+                if retry:
+                    stores.append(
+                        _Store(
+                            fallback.name,
+                            _ask(fallback, symbol, retry, ticker=names.get(fallback.name)),
                         )
-                failed_before = len(result.failed)
-                try:
-                    with maker() as session:
-                        inserted = _commit_symbol(
-                            session,
-                            symbol,
-                            stores,
-                            today=today,
-                            failed=result.failed,
-                            actor_token_id=actor_token_id,
-                            feed_only=symbol in feed_only,
-                            not_covered=result.not_covered,
-                        )
-                except Exception:
-                    # The whole symbol rolled back: nothing of it is stored,
-                    # and it is asked again on the next run.
-                    log.exception("price.store_failed", symbol=symbol)
-                    del result.failed[failed_before:]
-                    _report_rolled_back(
-                        maker,
-                        provider.name,
+                    )
+            failed_before = len(result.failed)
+            try:
+                with maker() as session:
+                    inserted = _commit_symbol(
+                        session,
                         symbol,
-                        [a for store in stores for a in store.answers],
+                        stores,
                         today=today,
                         failed=result.failed,
+                        actor_token_id=actor_token_id,
+                        feed_only=symbol in feed_only,
+                        not_covered=result.not_covered,
                     )
-                    continue
-                result.fetched += len(inserted)
+            except Exception:
+                # The whole symbol rolled back: nothing of it is stored,
+                # and it is asked again on the next run.
+                log.exception("price.store_failed", symbol=symbol)
+                del result.failed[failed_before:]
+                _report_rolled_back(
+                    maker,
+                    asked.name,
+                    symbol,
+                    [a for store in stores for a in store.answers],
+                    today=today,
+                    failed=result.failed,
+                )
+                continue
+            result.fetched += len(inserted)
     finally:
         if client is None:
             shared.close()
@@ -1349,6 +1528,8 @@ def run_fetch(
                 "fallback": result.fallback,
                 "fallback_skipped": result.fallback_skipped,
                 "skipped": result.skipped,
+                "crypto_provider": result.crypto_provider,
+                "crypto_skipped": result.crypto_skipped,
                 "symbols": result.symbols,
                 "fetched": result.fetched,
                 "failed": result.failed,
@@ -1391,6 +1572,7 @@ class SymbolPrice:
     price_as_of: date | None
     source: str | None
     stale: bool
+    kind: str = SECURITY  # security | crypto (#1211)
 
 
 def next_run_at(now: datetime) -> datetime:
@@ -1409,6 +1591,7 @@ def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
     settings = appsettings.effective()
     books = watched_books(session, today=today)
     symbols = sorted(books)
+    crypto = crypto_symbols(session)
     rows: list[SymbolPrice] = []
     for symbol in symbols:
         book = books.get(symbol)
@@ -1421,6 +1604,7 @@ def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
                 source=point.source if point is not None else None,
                 stale=point is None
                 or core.stale(point.price_date, today, settings.price_stale_days),
+                kind=CRYPTO if symbol in crypto else SECURITY,
             )
         )
     last_fetched: datetime | None = session.execute(
@@ -1435,6 +1619,7 @@ def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
     return {
         "provider": settings.price_provider,
         "fallback_provider": settings.price_fallback_provider,
+        "crypto_provider": settings.price_crypto_provider,
         "stale_days": settings.price_stale_days,
         "last_fetched_at": last_fetched,
         "last_run_at": last_run,

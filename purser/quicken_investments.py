@@ -76,6 +76,7 @@ from purser.core import import_overrides as core_overrides
 from purser.core import ledger as core_ledger
 from purser.core import quicken_mac_investments as quicken
 from purser.core.numkey import number_key
+from purser.decimals import plain
 from purser.holdings import history, overlay, prices, projection
 from purser.ledger import LedgerError
 from purser.models import Account, ApiToken, HoldingsSnapshot, Posting, Schedule, Transaction
@@ -644,9 +645,9 @@ def _plan_account(
                         "security": item.name,
                         "symbol": symbol,
                         "file_on": steps[-1].on,
-                        "file_quantity": str(steps[-1].quantity),
+                        "file_quantity": plain(steps[-1].quantity),
                         "purser_on": later[0],
-                        "purser_quantity": str(later[1]),
+                        "purser_quantity": plain(later[1]),
                     }
                 )
         plan.plans.append(planned)
@@ -2081,7 +2082,7 @@ def _revalued(
                 "account": path,
                 "symbol": ticker,
                 "as_of": row.as_of.isoformat(),
-                "quantity": str(quantity),
+                "quantity": plain(quantity),
                 "value_before": _money(before) if before is not None else None,
                 "value_after": _money(after) if after is not None else None,
                 "change": _money((after or ZERO) - (before or ZERO)),
@@ -2118,7 +2119,7 @@ def downloaded_splits(
                     "symbol": symbols.get(security),
                     "on": split.on,
                     "ratio": f"{split.ratio.numerator}:{split.ratio.denominator}",
-                    "shares_before": str(before),
+                    "shares_before": plain(before),
                     "mapped": account in mapped,
                 }
             )

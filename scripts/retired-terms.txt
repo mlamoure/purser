@@ -338,3 +338,39 @@ reconciliation_moved
 reconciliation_conflict
 reconciliation_out_of_order
 reconciliation_affected
+
+# The Needs attention type for pending rows an API token wrote — retired by
+# #1186 (decision 226): such a row is a pending row like any other, with no
+# type, tab, count or button of its own. Only the type's forms are retired:
+# its key, its title (bold, in a table cell, or with a count in a headline)
+# and its help line. "agent proposals" stays ordinary prose for suggestions
+# an agent proposed (a proposed schedule or rule), and the legacy REST count
+# `agent_pending` keeps its name.
+agent_proposals
+\*\*agent proposals\*\*
+\| *agent proposals *\|
+agent proposals [0-9]
+transactions an agent proposed
+
+# Split entries "waiting long" and their 21-day rule, and the two sides
+# listed "never paired" — retired by #1186 (decisions 227 and 228): Needs
+# attention lists a merge only as a combination the evidence supports, and
+# an entry no bank row fits is the account reconciliation's, with Keep.
+# "waiting longer" stays ordinary prose.
+waiting long([^e]|$)
+long_waiting
+waiting (more|longer) than 21 days
+waiting over 21 days
+still waiting after 21 days
+never paired
+
+# The register's status filter options — replaced by the views All activity,
+# Unmatched and Upcoming (#1186, decisions 225 and 229).
+manual entry, not matched yet
+expected \(upcoming\)
+
+# The transfer-link suggestion card — retired by #1228 (decision 241): a link
+# offers its rule itself ("Link these automatically from now on").
+Never for this pair
+transfer[-_ ]link (suggestion|card)
+From a confirm to a rule

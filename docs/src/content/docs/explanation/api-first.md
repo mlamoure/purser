@@ -37,6 +37,22 @@ direct children of the subtree (top-level categories without one), so a
 caller drills down by passing a group's `path` as `category`. Payee names honour
 `withhold=payee` like the other read routes.
 
+Both interfaces accept `include_accounts` and `exclude_accounts` (account IDs
+from `GET /accounts` or `list_accounts`) and `include_account_types` and
+`exclude_account_types` (such as `checking`, `credit_card` and `brokerage`).
+For example, `GET /spending/summary?exclude_account_types=brokerage` excludes
+brokerage activity. A posting's owner must match each supplied inclusion and
+no exclusion. Omit the filters to use all accounts. Pass an empty inclusion
+array in MCP or a single empty query value in REST (`include_accounts=`) to
+match no accounts. For multiple REST values, repeat the parameter.
+
+The filters apply to the whole report, including current and baseline figures,
+balance adjustments, and the grand total before the group limit. Refunds
+reduce spending. A paycheck's income and deductions belong to the account the
+paycheck was split on, even after transactions on its other accounts settle
+the split's transfer lines. In the Spending page, use **Account filters** to
+keep the same selection while browsing periods, categories and transactions.
+
 ## Optional model integrations
 
 Purser can call a separately configured model to categorize transactions.

@@ -2,8 +2,7 @@
 
 import uuid
 from datetime import date as date_type
-from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
@@ -14,6 +13,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.positions import HoldingsSummaryLineOut
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.holdings.overlay import Holding
 from purser.ledger import LedgerError, NotFoundError
 
@@ -25,37 +25,37 @@ class BreakdownItem(BaseModel):
     account_id: uuid.UUID
     path: str
     type: str
-    value: Decimal
+    value: PlainDecimal
     method: str
 
 
 class NetWorthOut(BaseModel):
     as_of: date_type
-    assets: Decimal
-    liabilities: Decimal
-    net_worth: Decimal
+    assets: PlainDecimal
+    liabilities: PlainDecimal
+    net_worth: PlainDecimal
     breakdown: list[BreakdownItem]
 
 
 class SeriesPoint(BaseModel):
     as_of: date_type
-    assets: Decimal
-    liabilities: Decimal
-    net_worth: Decimal
+    assets: PlainDecimal
+    liabilities: PlainDecimal
+    net_worth: PlainDecimal
 
 
 class HoldingOut(BaseModel):
     account_id: uuid.UUID
     as_of: date_type
     symbol: str
-    quantity: Decimal | None
-    cost_basis: Decimal | None
-    market_value: Decimal | None  # null = no price (a manual position adds nothing then)
+    quantity: PlainDecimal | None
+    cost_basis: PlainDecimal | None
+    market_value: PlainDecimal | None  # null = no price (a manual position adds nothing then)
     # feed = a SimpleFIN snapshot; manual = projected from a position tracked
     # by hand (decision 88), which also carries the close it used and its date.
     source: str = "feed"
     position_id: uuid.UUID | None = None
-    price: Decimal | None = None
+    price: PlainDecimal | None = None
     price_as_of: date_type | None = None
     # A feed row the feed values at 0 (a plan-only fund), valued from a stored
     # close (decision 92): that close's source, `manual` or the provider.
@@ -68,7 +68,7 @@ class HoldingOut(BaseModel):
     # A manual row's trade cash not yet on the account (a sale's proceeds +,
     # a funded buy's cost -), included in market_value until the cash lands
     # (decision 104). Null when there is none.
-    in_transit: Decimal | None = None
+    in_transit: PlainDecimal | None = None
 
     @classmethod
     def from_model(cls, h: Holding) -> "HoldingOut":
@@ -124,13 +124,13 @@ class PotentialNetWorthOut(BaseModel):
     """
 
     as_of: date_type
-    owned_assets: Decimal
-    liabilities: Decimal
-    owned_net_worth: Decimal
-    unvested_value: Decimal | None
-    known_unvested_value: Decimal
-    potential_assets: Decimal | None
-    potential_net_worth: Decimal | None
+    owned_assets: PlainDecimal
+    liabilities: PlainDecimal
+    owned_net_worth: PlainDecimal
+    unvested_value: PlainDecimal | None
+    known_unvested_value: PlainDecimal
+    potential_assets: PlainDecimal | None
+    potential_net_worth: PlainDecimal | None
     complete: bool
     unvested_awards: int
     unknown_quantity_awards: int
@@ -167,6 +167,73 @@ def net_worth_series(
     return [SeriesPoint(**p) for p in points]
 
 
+class NetWorthHistoryPoint(BaseModel):
+    date: date_type
+    net_worth: PlainDecimal
+
+
+ChartRange = Literal["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"]
+
+
+class NetWorthHistoryOut(BaseModel):
+    """Net worth for a chart (#1208): sampled points, the change worked out
+    here, and the named windows the ledger's history covers."""
+
+    range: ChartRange  # the window answered: a range history does not cover answers as all
+    start: date_type
+    end: date_type
+    interval_days: int
+    history_start: date_type | None  # the first day the ledger has anything; null = no history
+    ranges: list[ChartRange]  # the windows history covers, shortest first; empty = no history
+    points: list[NetWorthHistoryPoint]
+    current: PlainDecimal
+    change: PlainDecimal
+    change_pct: PlainDecimal | None
+
+
+@router.get("/history", dependencies=[disclose(NOTHING)])
+def net_worth_history(
+    token: ReadToken,
+    session: DbSession,
+    range_: Annotated[
+        ChartRange | None,
+        Query(
+            alias="range",
+            description=(
+                "named window ending on the ledger day; default 1y when history covers it, else all"
+            ),
+        ),
+    ] = None,
+) -> NetWorthHistoryOut:
+    """Net worth history for a chart: net worth on dates sampled across the
+    window, daily for a year, weekly for five, coarser beyond (at most 400
+    points), so ``all`` reaches the first day of history at any depth.
+    ``ranges`` lists the windows the history covers; a window it does not
+    cover answers as ``all``. ``change`` and ``change_pct`` are computed
+    server-side. For one point per day use ``/networth/series``."""
+    today = clock.ledger_today()
+    first = service.history_start(session)
+    ranges = service.offered_ranges(first, today)
+    if range_ is None:
+        range_ = "1y" if "1y" in ranges else "all"
+    elif range_ not in ranges:
+        range_ = "all"
+    start = service.chart_window_start(range_, today, first)
+    history = service.net_worth_history(session, start=start, end=today)
+    return NetWorthHistoryOut(
+        range=range_,
+        start=history.start,
+        end=history.end,
+        interval_days=history.interval_days,
+        history_start=first,
+        ranges=ranges,
+        points=[NetWorthHistoryPoint(date=d, net_worth=v) for d, v in history.points],
+        current=history.current,
+        change=history.change,
+        change_pct=history.change_pct,
+    )
+
+
 @router.post("/materialize")
 def materialize(
     token: WriteToken,
@@ -197,20 +264,20 @@ class PortfolioAccountOut(BaseModel):
     currency: str
     as_of: date_type | None
     source: str  # feed | manual: where the newest set came from
-    cash: Decimal
-    market_value: Decimal
-    cost_basis: Decimal | None  # over the lines whose gain is known
-    unrealized_gain: Decimal | None
-    gain_pct: Decimal | None
-    total: Decimal  # cash + market value: the account's reported balance
+    cash: PlainDecimal
+    market_value: PlainDecimal
+    cost_basis: PlainDecimal | None  # over the lines whose gain is known
+    unrealized_gain: PlainDecimal | None
+    gain_pct: PlainDecimal | None
+    total: PlainDecimal  # cash + market value: the account's reported balance
     lines: list[PortfolioLineOut]
 
 
 class PortfolioTotalOut(BaseModel):
     currency: str
-    market_value: Decimal
-    cash: Decimal
-    total: Decimal
+    market_value: PlainDecimal
+    cash: PlainDecimal
+    total: PlainDecimal
 
 
 class PortfolioOut(BaseModel):

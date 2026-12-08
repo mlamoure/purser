@@ -200,6 +200,10 @@ def create_app() -> FastAPI:
 
     app.add_exception_handler(InertError, inert_handler)
     app.add_exception_handler(RequestValidationError, validation_handler)
+    from purser import expected as expected_service
+    from purser.api.expected import settled_handler
+
+    app.add_exception_handler(expected_service.AlreadySettled, settled_handler)
 
     from purser.admin.routes import audit_router, auth_router, tokens_router, users_router
     from purser.api.accounts import categories_router
@@ -211,7 +215,9 @@ def create_app() -> FastAPI:
     from purser.api.config import clock_router
     from purser.api.config import router as config_router
     from purser.api.csv_import import router as csv_router
+    from purser.api.expected import router as expected_router
     from purser.api.feed import router as feed_router
+    from purser.api.historical_edits import router as historical_edits_router
     from purser.api.lots import router as lots_router
     from purser.api.matching import router as matching_router
     from purser.api.merges import router as merges_router
@@ -244,9 +250,11 @@ def create_app() -> FastAPI:
     app.include_router(spending_router)
     app.include_router(assets_router)
     app.include_router(transactions_router)
+    app.include_router(historical_edits_router)
     app.include_router(feed_router)
     app.include_router(plaid_router)
     app.include_router(matching_router)
+    app.include_router(expected_router)
     app.include_router(merges_router)
     app.include_router(schedules_router)
     app.include_router(budgets_router)

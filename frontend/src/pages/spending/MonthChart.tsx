@@ -4,7 +4,7 @@ import { Card } from "../../components/ui";
 import { compareMoney, formatMoney, moneySign, percentOf } from "../../lib/money";
 import { cn } from "../../lib/utils";
 import { chartMonths, longMonth, monthLabel, monthOf, monthRange, type DayRange } from "./periods";
-import { EXPENSES, useSpendingSummary } from "./summary";
+import { EXPENSES, useFilteredSpendingSummary } from "./summary";
 
 /** Month by month (#828): a bar per month for the twelve months ending with
  * the period (every month of a longer one), the period's months marked.
@@ -25,7 +25,7 @@ export function MonthChart({
 }) {
   const months = chartMonths(period);
   const span = { start: monthRange(months[0]).start, end: period.end };
-  const series = useSpendingSummary({
+  const series = useFilteredSpendingSummary({
     group_by: "month",
     start: span.start,
     end: span.end,
@@ -33,7 +33,7 @@ export function MonthChart({
     limit: months.length,
   });
   // The picker offers the categories with spending in the chart's months.
-  const categories = useSpendingSummary({
+  const categories = useFilteredSpendingSummary({
     group_by: "category",
     rollup: true,
     start: span.start,

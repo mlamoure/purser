@@ -220,7 +220,10 @@ describe("Primary navigation (#542, #818)", () => {
   });
 
   it("opens the Accounts page from the sidebar, current and named", async () => {
-    signedIn(ADMIN, { "GET /accounts": ok([accountOut({ id: "a-1", name: "Everyday Checking" })]) });
+    signedIn(ADMIN, {
+      "GET /accounts": ok([accountOut({ id: "a-1", name: "Everyday Checking" })]),
+      "GET /connections": ok([]),
+    });
     renderWithProviders(<App />, { route: "/accounts" });
 
     // The account is in the sidebar and on the page, from one read.
@@ -376,6 +379,7 @@ describe("Settings area (#542)", () => {
       "Overview",
       "Connections",
       "Categories",
+      "Rules",
       "Market data",
       "Agents & API",
       "General",
@@ -418,6 +422,7 @@ describe("Settings area (#542)", () => {
       "Overview",
       "Connections",
       "Categories",
+      "Rules",
       "Market data",
       "Agents & API",
     ]);
@@ -491,9 +496,8 @@ describe("Settings, Categories tabs (#694)", () => {
     );
 
     expect(await screen.findByRole("heading", { name: "Transactions that need review" })).toBeInTheDocument();
-    expect(tabNames()).toEqual(["Categories", "Rules", "AI categorization"]);
+    expect(tabNames()).toEqual(["Categories", "AI categorization"]);
     expect(within(tabsNav()).getByRole("link", { name: "Categories" })).toHaveAttribute("aria-current", "page");
-    expect(within(tabsNav()).getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/settings/categories/rules");
     expect(within(tabsNav()).getByRole("link", { name: "AI categorization" })).toHaveAttribute("href", "/settings/categories/ai");
     await waitFor(() => expect(document.title).toBe("Categories · Settings · Purser"));
   });
@@ -508,27 +512,32 @@ describe("Settings, Categories tabs (#694)", () => {
       { route: "/settings/categories" },
     );
 
-    await user.click(await within(await screen.findByRole("navigation", { name: "Categories" })).findByRole("link", { name: "Rules" }));
-    expect(screen.getByTestId("where")).toHaveTextContent("/settings/categories/rules");
-    expect(await screen.findByText("No active rules yet.")).toBeInTheDocument();
-    expect(within(tabsNav()).getByRole("link", { name: "Rules" })).toHaveAttribute("aria-current", "page");
-    expect(within(tabsNav()).getByRole("link", { name: "Categories" })).not.toHaveAttribute("aria-current");
-    expect(within(settingsNav()).getByRole("link", { name: "Categories" })).toHaveAttribute("aria-current", "page");
-    await waitFor(() => expect(document.title).toBe("Rules · Categories · Settings · Purser"));
-
-    await user.click(within(tabsNav()).getByRole("link", { name: "AI categorization" }));
+    await user.click(
+      await within(await screen.findByRole("navigation", { name: "Categories" })).findByRole("link", {
+        name: "AI categorization",
+      }),
+    );
     expect(screen.getByTestId("where")).toHaveTextContent("/settings/categories/ai");
     expect(await screen.findByRole("heading", { name: "Minimum confidence" })).toBeInTheDocument();
     expect(screen.getByLabelText("Provider")).toHaveValue("none");
     await waitFor(() => expect(document.title).toBe("AI categorization · Categories · Settings · Purser"));
   });
 
-  it("offers a member the Categories and Rules tabs, with no review setting", async () => {
+  it("gives rules a section of their own, grouped, and sends the old tab there (decision 241)", async () => {
     signedIn(MEMBER, { "GET /categories": ok([]), "GET /rules": ok([]) });
-    renderWithProviders(<App />, { route: "/settings/categories/rules" });
+    renderWithProviders(
+      <>
+        <App />
+        <Where />
+      </>,
+      { route: "/settings/categories/rules" },
+    );
 
-    expect(await screen.findByText("No active rules yet.")).toBeInTheDocument();
-    expect(tabNames()).toEqual(["Categories", "Rules"]);
+    expect(await screen.findByRole("heading", { name: "Transfers" })).toBeInTheDocument();
+    expect(screen.getByTestId("where")).toHaveTextContent("/settings/rules");
+    expect(screen.getByRole("heading", { name: "Categorize" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Rename" })).toBeInTheDocument();
+    expect(within(settingsNav()).getByRole("link", { name: "Rules" })).toHaveAttribute("aria-current", "page");
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config");
   });
 
@@ -537,7 +546,7 @@ describe("Settings, Categories tabs (#694)", () => {
     renderWithProviders(<App />, { route: "/settings/categories/ai" });
 
     expect(await screen.findByText(/AI categorization is managed by an administrator/)).toBeInTheDocument();
-    expect(tabNames()).toEqual(["Categories", "Rules"]);
+    expect(tabNames()).toEqual(["Categories"]);
     // GET /config is unrouted: a call would fail this test.
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config");
   });
@@ -635,7 +644,10 @@ describe("Moved routes (#542)", () => {
     "GET /accounts": ok([]),
     "GET /networth": ok({ net_worth: "0.00", assets: "0.00", liabilities: "0.00" }),
     "GET /networth/potential": fail(503, "unavailable"),
-    "GET /networth/series": ok([]),
+    "GET /networth/history": ok({
+      range: "all", start: "2026-11-17", end: "2026-11-17", interval_days: 0, history_start: null,
+      ranges: [], points: [], current: "0", change: "0", change_pct: null,
+    }),
     "GET /spending/summary": fail(503, "unavailable"),
     "GET /budgets": ok([]),
     "GET /suggestions/counts": fail(503, "unavailable"),
@@ -651,9 +663,9 @@ describe("Moved routes (#542)", () => {
     ["/config", "/settings"],
     ["/config/simplefin", "/settings/connections"],
     ["/config/categories", "/settings/categories"],
-    ["/config/rules", "/settings/categories/rules"],
-    ["/settings/rules", "/settings/categories/rules"],
-    ["/settings/rules?from=bookmark", "/settings/categories/rules?from=bookmark"],
+    ["/config/rules", "/settings/rules"],
+    ["/settings/categories/rules", "/settings/rules"],
+    ["/settings/categories/rules?from=bookmark", "/settings/rules?from=bookmark"],
     ["/config/prices", "/settings/market-data"],
     ["/settings/prices", "/settings/market-data"],
     ["/config/settings", "/settings/general"],

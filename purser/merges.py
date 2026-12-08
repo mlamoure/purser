@@ -31,13 +31,28 @@ back to the destination and each row gets its category back.
 
 A ``kept`` merge records entries a person keeps as they are (the feed will
 never send their row): no ledger change; the entry stops waiting, so the
-brokerage true-up is free to correct it and Needs attention stops asking.
+brokerage true-up is free to correct it and the account's reconciliation
+stops listing it.
+
+What Purser shows of the entries still waiting (decisions 227 and 228,
+issue #1186; ``attention_items``):
+
+- Needs attention lists a merge only as a **supported combination**: one
+  unconfirmed bank row and two or more waiting entries of its account, each
+  dated inside the one-to-one row window of that row, whose legs sum exactly
+  to the row's (``supported_combinations``). The item carries the evidence;
+  Purser never merges one by itself.
+- A waiting entry whose row window closed with no unconfirmed row that fits
+  it, alone or in a combination, is **historical with no counterpart**
+  (``no_counterpart``): never in Needs attention, listed in the account's
+  reconciliation with Keep.
 
 LOCK ORDER (#1042 A10, folds #969): the destination account, then the
 splits by id, then the rows by id, then a ``split_backing`` card. The
 automatic passes take each with SKIP LOCKED and never wait for a person.
 """
 
+import itertools
 import uuid
 from collections import defaultdict
 from collections.abc import Callable
@@ -71,13 +86,16 @@ KIND_FEED_ROWS = "feed_rows"
 KIND_KEPT = "kept"
 KINDS = (KIND_FEED_ROWS, KIND_KEPT)
 
-# A waiting entry older than this shows in Needs attention (rule 5).
-WAIT_ATTENTION_DAYS = 21
 # A row settles an entry one-to-one when dated within these days of the
 # split (A2): feeds may date a contribution a few days before the pay date,
 # and plan feeds post 8 to 10 days after an early direct deposit.
 ROW_WINDOW_BEFORE_DAYS = 7
 ROW_WINDOW_AFTER_DAYS = 14
+# A supported combination (decision 227) is searched among at most this many
+# waiting entries per bank row, the nearest in date first, and holds at most
+# this many of them: 3,784 sums a row at the most.
+COMBINATION_CANDIDATES = 12
+COMBINATION_MAX_ENTRIES = 8
 # One request's bounds: each entry and each row costs a lock.
 MAX_ENTRIES = 50
 MAX_ROWS = 50
@@ -1034,7 +1052,9 @@ def _plan(
     account = _lock_account(session, account_id, skip_locked=skip_locked)
     if account.is_virtual:
         raise MergeError(f"{account.path} is a category, not an account")
-    if account.closed_at is not None:
+    if account.closed_at is not None and account.id not in session.info.get(
+        "historical_accounts", ()
+    ):
         raise MergeError(f"{account.path} is closed; reopen it to merge on it")
     # Then the splits by id, then the rows by id.
     head_ids = sorted(
@@ -1106,6 +1126,7 @@ def merge(
     converted: bool = False,
     suggestion_id: uuid.UUID | None = None,
     skip_locked: bool = False,
+    signal: str | None = None,
 ) -> dict[str, Any]:
     """Settle split entries with the destination's bank rows (decision 185):
     the entries' legs and the rows' category legs move to
@@ -1113,7 +1134,9 @@ def merge(
     dates and the money counts once. The entries and the rows sum exactly
     the same. ``dry_run`` checks everything and writes nothing.
     ``token=None`` is Purser itself (the automatic one-to-one match, the
-    upgrade's conversion). The caller owns the commit."""
+    upgrade's conversion). ``signal`` (``rule:<id>``) names the
+    transfer_link rule that settled it on its own (decision 241), recorded on
+    the audit row. The caller owns the commit."""
     _require_write(token, "a merge")
     plan = _plan(
         session,
@@ -1132,6 +1155,7 @@ def merge(
         automatic=automatic,
         converted=converted,
         suggestion_id=suggestion_id,
+        signal=signal,
     )
 
 
@@ -1143,6 +1167,7 @@ def _write_merge(
     automatic: bool,
     converted: bool,
     suggestion_id: uuid.UUID | None,
+    signal: str | None = None,
 ) -> dict[str, Any]:
     from purser import starting_balance
 
@@ -1247,6 +1272,7 @@ def _write_merge(
         **plan.out,
         "merge_id": str(record.id),
         "created_at": record.created_at,
+        "entries": covers(session, record),
         # The rows as they stand now: a posted row's record is its
         # correction's replacement.
         "rows": [
@@ -1270,6 +1296,7 @@ def _write_merge(
             "split_ids": [str(h.id) for h in heads],
             "row_ids": [str(r.id) for r in records],
             "amount": str(plan.out["amount"]),
+            **({"signal": signal} if signal is not None else {}),
         },
     )
     # The upgrade's conversion of historic lines (NIT 6 of the review) emits
@@ -1386,8 +1413,8 @@ def keep(
 ) -> dict[str, Any]:
     """Keep split entries as they are (#1042 A3: "the feed won't send this
     row"): they stop waiting, so the brokerage true-up is free to correct
-    them and Needs attention stops listing them. No ledger change; Unmerge
-    on the record takes it back."""
+    them and the account's reconciliation stops listing them. No ledger
+    change; Unmerge on the record takes it back."""
     _require_write(token, "keeping a split entry")
     plan = _plan(
         session, refs=entries, row_ids=[], account_ref=None, kind=KIND_KEPT, skip_locked=False
@@ -1889,7 +1916,8 @@ def _rows_by_keys(
 
 
 # ---------------------------------------------------------------------------
-# Needs attention (rule 4, A3, A4)
+# Needs attention and the account's reconciliation (rules 4 and 5, A3, A4;
+# decisions 227 and 228)
 # ---------------------------------------------------------------------------
 
 
@@ -1925,6 +1953,122 @@ def unconfirmed_rows(session: Session, account: Account, since: date) -> list[Tr
     return out
 
 
+def in_row_window(entry_date: date, row_date: date) -> bool:
+    """Whether a bank row dated ``row_date`` is inside the one-to-one window
+    of an entry dated ``entry_date``: from ``ROW_WINDOW_BEFORE_DAYS`` before
+    the split to ``ROW_WINDOW_AFTER_DAYS`` after it, the sense
+    ``split_backing.eligible_rows`` reads them in."""
+    return (
+        entry_date - timedelta(days=ROW_WINDOW_BEFORE_DAYS)
+        <= row_date
+        <= entry_date + timedelta(days=ROW_WINDOW_AFTER_DAYS)
+    )
+
+
+@dataclass(frozen=True)
+class Combination:
+    """One unconfirmed bank row and the waiting entries of its account whose
+    legs sum exactly to its leg there (decision 227)."""
+
+    row: Transaction
+    entries: tuple[Entry, ...]  # by date, then (transaction id, line)
+
+    @property
+    def total(self) -> Decimal:
+        return core.quantize(sum((e.leg for e in self.entries), Decimal(0)))
+
+    @property
+    def same_payee(self) -> bool:
+        """Every entry's split names one payee (and names one at all)."""
+        payees = {e.head.payee_id for e in self.entries}
+        return len(payees) == 1 and None not in payees
+
+
+def supported_combinations(
+    account_id: uuid.UUID, entries: list[Entry], rows: list[Transaction]
+) -> tuple[list[Combination], set[tuple[uuid.UUID, int]]]:
+    """The merges of several entries the evidence supports (decision 227),
+    one at the most per row of ``rows``, in their order: **two or more** of
+    ``entries`` (waiting entries of the account), each in the row's
+    direction and dated so that the row is inside its one-to-one window
+    (``in_row_window``), whose legs sum **exactly** to the row's leg on the
+    account. One entry that fits a row alone is no combination: that is the
+    one-to-one match's (``split_backing``).
+
+    When several subsets fit a row, the one with the fewest distinct splits
+    (the lines of one split belong together), then the smallest total of
+    days between each entry and the row, then the lowest sorted
+    (transaction id, line) keys: the same answer on every read.
+
+    Bounded: a row is read against at most ``COMBINATION_CANDIDATES``
+    entries, the nearest in date first (then by key), and a combination
+    holds at most ``COMBINATION_MAX_ENTRIES`` of them. Each row is read on
+    its own, so an entry can stand in two rows' combinations; merging one
+    takes it out of the other at the next read.
+
+    Also returns the keys of every entry that is in any subset that fits
+    any row, chosen or not: such an entry has a plausible counterpart
+    (decision 228). Nothing here writes: a combination is merged only by a
+    person's or an agent's ``merge``."""
+    chosen: list[Combination] = []
+    fitting: set[tuple[uuid.UUID, int]] = set()
+    for row in rows:
+        leg = _leg_on(row, account_id)
+        away = {e.key: abs((e.head.date - row.date).days) for e in entries}
+        near = sorted(
+            (
+                e
+                for e in entries
+                # Of the row's sign and smaller than it: every entry of a
+                # subset of two or more is.
+                if e.leg != 0
+                and (e.leg > 0) == (leg > 0)
+                and abs(e.leg) < abs(leg)
+                and in_row_window(e.head.date, row.date)
+            ),
+            key=lambda e: (away[e.key], e.key),
+        )[:COMBINATION_CANDIDATES]
+        best: tuple[tuple[int, int, list[tuple[uuid.UUID, int]]], tuple[Entry, ...]] | None = None
+        for size in range(2, min(len(near), COMBINATION_MAX_ENTRIES) + 1):
+            for subset in itertools.combinations(near, size):
+                if sum((e.leg for e in subset), Decimal(0)) != leg:
+                    continue
+                fitting.update(e.key for e in subset)
+                rank = (
+                    len({e.head.id for e in subset}),
+                    sum(away[e.key] for e in subset),
+                    sorted(e.key for e in subset),
+                )
+                if best is None or rank < best[0]:
+                    best = (rank, subset)
+        if best is not None:
+            chosen.append(
+                Combination(row, tuple(sorted(best[1], key=lambda e: (e.head.date, e.key))))
+            )
+    return chosen, fitting
+
+
+def _row_out(row: Transaction, leg: Decimal) -> dict[str, Any]:
+    return {
+        "transaction_id": str(row.id),
+        "date": row.date,
+        "amount": leg,
+        "status": row.status,
+        "description": row.description,
+    }
+
+
+def _entry_out(entry: Entry) -> dict[str, Any]:
+    return {
+        "transaction_id": str(entry.head.id),
+        "line": entry.line,
+        "date": entry.head.date,
+        "payee": entry.head.payee.name if entry.head.payee else None,
+        "amount": entry.leg,
+        "memo": entry.memo,
+    }
+
+
 def attention_items(
     session: Session,
     *,
@@ -1932,12 +2076,32 @@ def attention_items(
     today: date | None = None,
     everything: bool = False,
 ) -> list[dict[str, Any]]:
-    """Needs attention's split-entry items, one per destination account:
-    its waiting entries and its unconfirmed rows, side by side and never
-    paired (rule 4), when the account has both; its entries waiting longer
-    than ``WAIT_ATTENTION_DAYS`` (A3), each with Keep; and the merges a
-    pending's change undid in the last week (A4). Entries and rows an open
-    one-to-one card offers are left to that card."""
+    """The split entries still waiting, one item per destination account.
+
+    Needs attention (the default) lists an account only for a merge the
+    evidence supports (decision 227): its **combinations**
+    (``supported_combinations``, read without the entries and rows an open
+    one-to-one card offers: those are the card's), and the merges a
+    pending's change undid in the last week (A4). An account whose entries
+    and rows form no combination is not listed.
+
+    ``everything`` lists every account with a waiting entry (the register's
+    own list, ``GET /merges``), for a merge a person makes by hand.
+
+    Either way an item carries every waiting entry of the account, every
+    unconfirmed row that could settle one (of the entries' sign, or a
+    combination's, from ``ROW_WINDOW_BEFORE_DAYS`` before the oldest
+    entry), the combinations
+    with their evidence (the row; each entry with its days from the row;
+    ``total``, the entries' sum; ``difference``, the row less the total,
+    zero by construction; ``same_payee``, every entry's split names one
+    payee) and ``reconcile_count``: how many entries are **historical with
+    no counterpart** (decision 228; ``no_counterpart`` on each) — dated more
+    than ``ROW_WINDOW_AFTER_DAYS`` days before ``today`` (the row window
+    closed), with no unconfirmed row that fits alone (the entry's leg
+    exactly, inside its window), no fitting combination and no open
+    one-to-one card. Those are the account reconciliation's, with Keep,
+    and never Needs attention's."""
     from purser import split_backing
 
     today = today or clock.ledger_today()
@@ -1945,7 +2109,11 @@ def attention_items(
     by_account: dict[uuid.UUID, list[Entry]] = defaultdict(list)
     for entry in entries:
         by_account[entry.account.id].append(entry)
-    offered_rows, offered_entries = (set(), set()) if everything else split_backing.offered(session)
+    offered_rows: set[uuid.UUID] = set()
+    offered_entries: set[tuple[uuid.UUID, int]] = set()
+    if entries:
+        offered_rows, offered_entries = split_backing.offered(session)
+    historical_before = today - timedelta(days=ROW_WINDOW_AFTER_DAYS)
     undone_since = clock.ledger_now() - timedelta(days=7)
     undone = list(
         session.execute(
@@ -1962,19 +2130,34 @@ def attention_items(
         account = session.get(Account, acct_id)
         if account is None:
             continue
-        waiting = [e for e in by_account.get(acct_id, []) if e.key not in offered_entries]
+        waiting = by_account.get(acct_id, [])
         rows: list[Transaction] = []
         if waiting:
             since = min(e.head.date for e in waiting) - timedelta(days=ROW_WINDOW_BEFORE_DAYS)
-            rows = [
-                r for r in unconfirmed_rows(session, account, since) if r.id not in offered_rows
-            ]
-            sign = 1 if sum((e.leg for e in waiting), Decimal(0)) > 0 else -1
-            rows = [r for r in rows if (_leg_on(r, account.id) > 0) == (sign > 0)]
-        long_waiting = [e for e in waiting if (today - e.head.date).days > WAIT_ATTENTION_DAYS]
+            rows = unconfirmed_rows(session, account, since)
+        combinations, fitting = supported_combinations(
+            account.id,
+            [e for e in waiting if e.key not in offered_entries],
+            [r for r in rows if r.id not in offered_rows],
+        )
         recent_undone = [m for m in undone if m.account_id == acct_id]
-        if not (waiting and (rows or everything)) and not long_waiting and not recent_undone:
+        if not everything and not combinations and not recent_undone:
             continue
+        legs = {r.id: _leg_on(r, account.id) for r in rows}
+        # Historical with no counterpart (decision 228): the row window
+        # closed and nothing unconfirmed fits, alone or combined.
+        no_counterpart = {
+            e.key
+            for e in waiting
+            if e.head.date < historical_before
+            and e.key not in offered_entries
+            and e.key not in fitting
+            and not any(legs[r.id] == e.leg and in_row_window(e.head.date, r.date) for r in rows)
+        }
+        # The rows a person may merge by hand: those of the entries' sign,
+        # and every combination's row (the review opens on it).
+        sign = sum((e.leg for e in waiting), Decimal(0)) > 0
+        combined = {c.row.id for c in combinations}
         items.append(
             {
                 "account_id": str(account.id),
@@ -1982,42 +2165,69 @@ def attention_items(
                 "account_name": account.name,
                 "entries": [
                     {
-                        "transaction_id": str(e.head.id),
-                        "line": e.line,
-                        "date": e.head.date,
-                        "payee": e.head.payee.name if e.head.payee else None,
-                        "amount": e.leg,
-                        "memo": e.memo,
+                        **_entry_out(e),
                         "waiting_days": (today - e.head.date).days,
-                        "long_waiting": e in long_waiting,
+                        "no_counterpart": e.key in no_counterpart,
                     }
                     for e in waiting
                 ],
                 "rows": [
-                    {
-                        "transaction_id": str(r.id),
-                        "date": r.date,
-                        "amount": _leg_on(r, account.id),
-                        "status": r.status,
-                        "description": r.description,
-                    }
+                    _row_out(r, legs[r.id])
                     for r in rows
+                    if (legs[r.id] > 0) == sign or r.id in combined
+                ],
+                "combinations": [
+                    {
+                        "row": _row_out(c.row, legs[c.row.id]),
+                        "entries": [
+                            {**_entry_out(e), "days_from_row": (e.head.date - c.row.date).days}
+                            for e in c.entries
+                        ],
+                        "total": c.total,
+                        "difference": core.quantize(legs[c.row.id] - c.total),
+                        "same_payee": c.same_payee,
+                    }
+                    for c in combinations
                 ],
                 "undone": [
                     {"merge_id": str(m.id), "at": m.unmerged_at, "reason": m.unmerge_reason}
                     for m in recent_undone
                 ],
+                "reconcile_count": len(no_counterpart),
                 "oldest": min((e.head.date for e in waiting), default=None),
             }
         )
     return items
 
 
+def lines_without_counterpart(session: Session, head: Transaction) -> set[int]:
+    """The lines of split ``head`` (counting from 1) that are waiting
+    entries historical with no counterpart (decision 228), as their
+    account's list reads them (``attention_items``)."""
+    if head.origin not in USER_ORIGINS or head.date >= clock.ledger_today() - timedelta(
+        days=ROW_WINDOW_AFTER_DAYS
+    ):
+        return set()
+    accounts = {
+        e.account.id
+        for e in split_entries(session, head)
+        if e.merge_kind is None and not e.legacy and feed_connected(e.account)
+    }
+    return {
+        e["line"]
+        for account_id in sorted(accounts, key=str)
+        for item in attention_items(session, account_id=account_id, everything=True)
+        for e in item["entries"]
+        if e["transaction_id"] == str(head.id) and e["no_counterpart"]
+    }
+
+
 def attention_count(session: Session, *, account_id: uuid.UUID | None = None) -> int:
-    """How many accounts ``attention_items`` lists. One query when no split
-    entry of a person or an agent sits on a bank-connected account at all
-    (Needs attention's count runs on every page, #750); the whole reading
-    otherwise."""
+    """How many accounts Needs attention lists (``attention_items``): those
+    with a supported combination or a merge a pending's change undid in the
+    last week. One query when no split entry of a person or an agent sits
+    on a bank-connected account at all (Needs attention's count runs on
+    every page, #750); the whole reading otherwise."""
     entry = aliased(Transaction)
     destination = aliased(Account)
     leg = aliased(Posting)
@@ -2255,33 +2465,39 @@ def _keep_left(
             log.warning("backed split line to keep not found; left as it is", **found)
             return
         report.kept.append(found)
-        record = Merge(kind=KIND_KEPT, account_id=entry.account.id, created_by=None)
-        session.add(record)
-        session.flush()
-        root = bank_lineage.correction_roots(session, [current.id])[current.id]
-        session.add(
-            MergeEntry(
-                merge_id=record.id,
-                split_root=root,
-                position=entry.index,
-                amount=entry.leg,
-                memo=entry.memo,
-            )
+        record_legacy_keep(session, entry, actor_token_id=None, reason=f"upgrade: {why}")
+
+
+def record_legacy_keep(
+    session: Session, entry: Entry, *, actor_token_id: uuid.UUID | None, reason: str
+) -> None:
+    """Record an existing legacy settlement kept during conversion or restored by undo."""
+    record = Merge(kind=KIND_KEPT, account_id=entry.account.id, created_by=actor_token_id)
+    session.add(record)
+    session.flush()
+    session.add(
+        MergeEntry(
+            merge_id=record.id,
+            split_root=entry.root,
+            position=entry.index,
+            amount=entry.leg,
+            memo=entry.memo,
         )
-        session.flush()
-        audit.record(
-            session,
-            actor_token_id=None,
-            action="merge.keep",
-            entity_type="merge",
-            entity_id=record.id,
-            after={
-                "account_id": str(entry.account.id),
-                "split_ids": [str(current.id)],
-                "amount": str(entry.leg),
-                "reason": f"upgrade: {why}",
-            },
-        )
+    )
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="merge.keep",
+        entity_type="merge",
+        entity_id=record.id,
+        after={
+            "account_id": str(entry.account.id),
+            "split_ids": [str(entry.head.id)],
+            "amount": str(entry.leg),
+            "reason": reason,
+        },
+    )
 
 
 # Serializes the conversion across processes (serve and worker start

@@ -25,16 +25,18 @@ certain like a hand entry, unless the household option is "Recommend"
 (decision 186): then every pair is a card.
 
 Everything less certain is a card; **several entries for one row is never
-offered or automatic** (rule 4): Needs attention lists both sides
-(``merges.attention_items``) and a person or their agent merges.
+a card or automatic** (rule 4): Needs attention lists a combination the
+evidence supports (``merges.supported_combinations``, decision 227) for a
+person or their agent to review and merge.
 """
 
 import uuid
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -47,12 +49,15 @@ from purser.core import ledger as core
 from purser.logging import get_logger
 from purser.models import Account, ApiToken, Merge, Posting, Suggestion, Transaction
 
+if TYPE_CHECKING:
+    from purser.rules import DeclaredPair
+
 log = get_logger(__name__)
 
 KIND = suggestions_service.KIND_SPLIT_BACKING
 # The automatic step and the cards look at entries this recent: a first pass
-# over a long history never settles anything old on its own (older waiting
-# entries are Needs attention's, rule 5).
+# over a long history never settles anything old on its own (an older entry
+# no bank row fits is the register's account reconciliation, decision 228).
 LINE_WINDOW_DAYS = 45
 ROW_WINDOW_BEFORE_DAYS = merges.ROW_WINDOW_BEFORE_DAYS
 ROW_WINDOW_AFTER_DAYS = merges.ROW_WINDOW_AFTER_DAYS
@@ -123,12 +128,16 @@ class _Survey:
     exact_for: dict[uuid.UUID, set[tuple[uuid.UUID, int]]]
 
 
-def _survey(session: Session, lines: list[merges.Entry]) -> _Survey:
+def _survey(
+    session: Session, lines: list[merges.Entry], *, exclude: Collection[uuid.UUID] = ()
+) -> _Survey:
+    """``exclude`` leaves rows out, as if already settled or linked: a
+    preview of a link not made yet (decision 241)."""
     eligible: dict[tuple[uuid.UUID, int], list[Transaction]] = {}
     exact: dict[tuple[uuid.UUID, int], list[Transaction]] = {}
     exact_for: dict[uuid.UUID, set[tuple[uuid.UUID, int]]] = defaultdict(set)
     for line in lines:
-        rows = eligible_rows(session, line)
+        rows = [r for r in eligible_rows(session, line) if r.id not in exclude]
         eligible[line.key] = rows
         exact[line.key] = [r for r in rows if _leg(r, line.account.id) == line.leg]
         for row in exact[line.key]:
@@ -348,11 +357,12 @@ def _nearer_paycheck(session: Session, entry: merges.Entry, row: Transaction) ->
     )
 
 
-def _transfer_claims(session: Session) -> set[uuid.UUID]:
+def _transfer_claims(session: Session, declared: "list[DeclaredPair]") -> set[uuid.UUID]:
     """The rows the transfer planner finds a counterpart for: every row of a
     transfer candidate pair and every row the auto-link plan would absorb
-    or merge. Such a row gets a card, never an automatic settlement."""
-    from purser import rules as rules_service
+    or merge. Such a row gets a card, never an automatic settlement.
+    ``declared`` is the rules the plan runs with: the active set, or for a
+    projection that set with the rule being previewed (decision 241)."""
     from purser import transfers  # function-local: transfers imports matching
 
     claimed = {
@@ -360,9 +370,7 @@ def _transfer_claims(session: Session) -> set[uuid.UUID]:
         for _, outgoing, incoming in transfers.candidate_pairs(session, automatic=True)
         for row_id in (outgoing.id, incoming.id)
     }
-    plan = transfers.plan_auto_links(
-        session, rules_service.declared_pairs(rules_service.load_active(session))
-    )
+    plan = transfers.plan_auto_links(session, declared)
     claimed |= {a.row.id for a in plan.absorbs}
     claimed |= {row_id for m in plan.merges for row_id in (m.outgoing.id, m.incoming.id)}
     return claimed
@@ -415,41 +423,188 @@ def _certain_pairs(session: Session, survey: _Survey) -> list[tuple[merges.Entry
     return out
 
 
+@dataclass(frozen=True)
+class Settlement:
+    """An entry and the row that settles it on its own; ``rule_id`` is the
+    transfer_link rule that covers the pair (decision 241), None for the
+    certain-pair test (A2)."""
+
+    entry: merges.Entry
+    row: Transaction
+    rule_id: uuid.UUID | None = None
+
+
+def _covered(survey: _Survey, declared: "list[DeclaredPair]") -> list[Settlement]:
+    """The pairs an active transfer_link rule settles (decision 241): the
+    rule declares the split's own account and the entry's account, its
+    amount, start and payee test hold (on the split or the row), and the row
+    is inside the rule's window of the split. As for a transfer pair
+    (decision 205) the pair settles only as the only fit of both its sides:
+    every exact fit inside that window is a rival, covered or not."""
+    from purser import rules as rules_service
+
+    windows = {p.rule_id: p.window_days for p in declared}
+    line_of = {line.key: line for line in survey.lines}
+    out: list[Settlement] = []
+    for entry in survey.lines:
+        own = entry.head.split_account_id
+        if own is None or own == entry.account.id:
+            continue
+        for row in survey.exact[entry.key]:
+            gap = abs((row.date - entry.head.date).days)
+            rule_id = rules_service.pair_declared(
+                declared,
+                own,
+                entry.account.id,
+                entry.leg,
+                entry.head.date,
+                gap_days=gap,
+                legs=(entry.head, row),
+            )
+            if rule_id is None:
+                continue
+            window = windows[rule_id]
+            rival_rows = [
+                r
+                for r in survey.exact[entry.key]
+                if r.id != row.id and abs((r.date - entry.head.date).days) <= window
+            ]
+            rival_entries = [
+                key
+                for key in survey.exact_for[row.id]
+                if key != entry.key and abs((row.date - line_of[key].head.date).days) <= window
+            ]
+            if not rival_rows and not rival_entries:
+                out.append(Settlement(entry=entry, row=row, rule_id=rule_id))
+    return out
+
+
+def plan_settlements(
+    session: Session,
+    survey: _Survey,
+    declared: "list[DeclaredPair]",
+    *,
+    rule_id: uuid.UUID | None = None,
+) -> list[Settlement]:
+    """Every settlement the automatic step would make, without making any:
+    first the pairs a transfer_link rule covers (:func:`_covered`), then the
+    certain pairs (``_certain_pairs``) among what is left; each only when its
+    row is posted, no other paycheck from the split's payer is nearer to it,
+    the transfer planner claims no row of it (``declared`` is what the
+    planner runs with), and nobody rejected or took back that pair. With
+    ``rule_id``, only that rule's settlements: a rule's projection (the
+    activation confirm, the link preview) counts what the step then makes.
+    Whatever the household option says; the caller decides that."""
+    covered = _covered(survey, declared)
+    taken_entries = {s.entry.key for s in covered}
+    taken_rows = {s.row.id for s in covered}
+    pairs = covered + [
+        Settlement(entry=e, row=r)
+        for e, r in _certain_pairs(session, survey)
+        if e.key not in taken_entries and r.id not in taken_rows
+    ]
+    if rule_id is not None:
+        pairs = [p for p in pairs if p.rule_id == rule_id]
+    pairs = [p for p in pairs if p.row.status == "posted"]
+    pairs = [p for p in pairs if not _nearer_paycheck(session, p.entry, p.row)]
+    if not pairs:
+        return []
+    claimed = _transfer_claims(session, declared)
+    pairs = [p for p in pairs if p.row.id not in claimed]
+    keys = bank_keys(session, [p.row.id for p in pairs])
+    memory = memory_keys(session, [p.row.id for p in pairs])
+    out: list[Settlement] = []
+    for pair in pairs:
+        card = _card(session, _fingerprint(pair.entry, [keys[pair.row.id]]))
+        if card is not None and card.status == suggestions_service.STATUS_REJECTED:
+            continue  # "not this one", or undone before: remembered
+        if _rejected_any(session, pair.entry, memory[pair.row.id]):
+            continue
+        if card is not None and (card.draft or {}).get("taken_back"):
+            continue  # the re-check took it back once: the person decides
+        out.append(pair)
+    return out
+
+
+def project_rule(
+    session: Session,
+    declared: "list[DeclaredPair]",
+    *,
+    rule_id: uuid.UUID,
+    accounts: frozenset[uuid.UUID],
+    exclude: Collection[uuid.UUID] = (),
+) -> list[Settlement]:
+    """The settlements the rule ``rule_id`` (among ``declared``) would make
+    now, over the entries on its two ``accounts``; ``exclude`` names rows and
+    splits a link not made yet will take (decision 241)."""
+    lines = [
+        line
+        for line in open_lines(session)
+        if line.account.id in accounts and line.head.id not in exclude
+    ]
+    if not lines:
+        return []
+    survey = _survey(session, lines, exclude=exclude)
+    return plan_settlements(session, survey, declared, rule_id=rule_id)
+
+
 def settle_arrivals(session: Session) -> int:
-    """The automatic step (A2). First takes back any recent automatic
-    settlement whose row the transfer planner would now pair
-    (``recheck_automatic``); then settles every certain pair
-    (``_certain_pairs``) whose row is posted, claimed by no transfer, not
-    nearer another paycheck, and never rejected or taken back. A split, row
-    or card another writer holds is left for the next pass. Returns how many
-    entries it settled. The caller owns the commit. Under the household
-    option "Recommend" (decision 186) it settles nothing: every pair is a
-    card."""
+    """The automatic step (A2, decision 241). First takes back any recent
+    automatic settlement whose row the transfer planner would now pair
+    (``recheck_automatic``); then makes every settlement
+    :func:`plan_settlements` finds. A split, row or card another writer
+    holds is left for the next pass. Returns how many entries it settled.
+    The caller owns the commit. Under the household option "Recommend"
+    (decision 186) it settles nothing: every pair is a card."""
     recheck_automatic(session)
     if not appsettings.matches_on_its_own():
         return 0
     lines = open_lines(session)
     if not lines:
         return 0
-    survey = _survey(session, lines)
-    pairs = [(e, r) for e, r in _certain_pairs(session, survey) if r.status == "posted"]
-    pairs = [(e, r) for e, r in pairs if not _nearer_paycheck(session, e, r)]
-    if not pairs:
-        return 0
-    claimed = _transfer_claims(session)
-    pairs = [(e, r) for e, r in pairs if r.id not in claimed]
-    keys = bank_keys(session, [r.id for _, r in pairs])
-    memory = memory_keys(session, [r.id for _, r in pairs])
+    from purser import rules as rules_service
+
+    declared = rules_service.declared_pairs(rules_service.load_active(session))
+    return settle(session, plan_settlements(session, _survey(session, lines), declared))
+
+
+def settlement_key(pair: Settlement) -> tuple[str, uuid.UUID, uuid.UUID]:
+    """A settlement's identity across two plans: the entry's split (its
+    correction root) and the row (decision 241: what an edit adds)."""
+    return ("split", pair.entry.root, pair.row.id)
+
+
+def settle_for_rule(
+    session: Session,
+    rule_id: uuid.UUID,
+    accounts: frozenset[uuid.UUID],
+    *,
+    only: Collection[tuple[str, uuid.UUID, uuid.UUID]] | None = None,
+) -> int:
+    """Make the settlements the rule ``rule_id`` covers now (with ``only``,
+    those of them), whatever the household option: a person confirmed their
+    count (decision 241)."""
+    from purser import rules as rules_service
+
+    declared = rules_service.declared_pairs(rules_service.load_active(session))
+    declared.sort(key=lambda p: p.rule_id != rule_id)
+    pairs = project_rule(session, declared, rule_id=rule_id, accounts=accounts)
+    if only is not None:
+        pairs = [p for p in pairs if settlement_key(p) in only]
+    return settle(session, pairs)
+
+
+def settle(session: Session, pairs: list[Settlement]) -> int:
+    """Settle each pair as an automatic one-to-one match: the merge, its
+    card accepted with source ``automatic`` (created when it had none), and
+    for a rule's pair the rule's ``signal`` and ``applied_count``."""
+    from purser import rules as rules_service
+
+    keys = bank_keys(session, [p.row.id for p in pairs])
     settled = 0
-    for entry, row in pairs:
-        fingerprint = _fingerprint(entry, [keys[row.id]])
-        card = _card(session, fingerprint)
-        if card is not None and card.status == suggestions_service.STATUS_REJECTED:
-            continue  # "not this one", or undone before: remembered
-        if _rejected_any(session, entry, memory[row.id]):
-            continue
-        if card is not None and (card.draft or {}).get("taken_back"):
-            continue  # the re-check took it back once: the person decides
+    for pair in pairs:
+        entry, row = pair.entry, pair.row
+        card = _card(session, _fingerprint(entry, [keys[row.id]]))
         try:
             with session.begin_nested():
                 made = merges.merge(
@@ -461,6 +616,7 @@ def settle_arrivals(session: Session) -> int:
                     automatic=True,
                     skip_locked=True,
                     suggestion_id=card.id if card is not None else None,
+                    signal=f"rule:{pair.rule_id}" if pair.rule_id is not None else None,
                 )
                 if card is not None:
                     locked = _lock_card(session, card, skip_locked=True)
@@ -499,6 +655,8 @@ def settle_arrivals(session: Session) -> int:
             source=suggestions_service.SOURCE_AUTOMATIC,
             merge_id=merge_id,
         )
+        if pair.rule_id is not None:
+            rules_service.mark_applied(session, [pair.rule_id])
         settled += 1
     if settled:
         withdraw_stale(session, actor_token_id=None, skip_locked=True)

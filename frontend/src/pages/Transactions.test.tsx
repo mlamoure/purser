@@ -22,6 +22,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   transfer_account_path: null,
   is_transfer: false,
   has_linked_originals: false,
+  transfer_editable: false,
   needs_review: false,
   schedule_id: null,
   schedule_pinned: false,
@@ -98,7 +99,7 @@ describe("Transactions across every account (#825)", () => {
       "Actions",
     ]);
     expect(listQueries()[0]).toEqual({
-      status: ["pending", "posted", "hand_entered"],
+      status: ["pending", "posted", "unmatched"],
       with_category_provenance: true,
       limit: 50,
       offset: 0,
@@ -117,7 +118,7 @@ describe("Transactions across every account (#825)", () => {
     await waitFor(() => expect(where()).toBe("/transactions?q=blue+cup"));
     await user.selectOptions(screen.getByLabelText("Account"), "a-2");
     await user.selectOptions(screen.getByLabelText("Category"), "expenses.dining");
-    await user.selectOptions(screen.getByLabelText("Transaction status"), "hand");
+    await user.selectOptions(screen.getByLabelText("Transaction status"), "Unmatched");
     await user.type(screen.getByLabelText("Start date"), "2026-11-01");
     await user.type(screen.getByLabelText("End date"), "2026-11-30");
     await user.click(screen.getByRole("button", { name: /Needs review/ }));
@@ -126,7 +127,7 @@ describe("Transactions across every account (#825)", () => {
       q: "blue cup",
       account: "a-2",
       category: "expenses.dining",
-      status: "hand_entered",
+      status: "unmatched",
       start: "2026-11-01",
       end: "2026-11-30",
       needs_review: "true",
@@ -137,7 +138,7 @@ describe("Transactions across every account (#825)", () => {
         q: "blue cup",
         account: "a-2",
         category: "expenses.dining",
-        status: ["hand_entered"],
+        status: ["unmatched"],
         start: "2026-11-01",
         end: "2026-11-30",
         needs_review: true,
@@ -151,6 +152,39 @@ describe("Transactions across every account (#825)", () => {
     // Clearing a filter takes it out of the address.
     await user.selectOptions(screen.getByLabelText("Account"), "");
     await waitFor(() => expect(where()).not.toContain("account="));
+  });
+
+  it("offers the register's views as one status select, and reads links made before them (#1186)", async () => {
+    lists();
+    const { user } = render("/transactions?status=expected");
+    await screen.findByRole("link", { name: "Everyday Checking" });
+    const status = screen.getByLabelText("Transaction status");
+    expect(within(status).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All activity",
+      "Posted only",
+      "Pending only",
+      "Unmatched",
+      "Upcoming",
+    ]);
+    // `expected` opens Upcoming.
+    expect(status).toHaveDisplayValue("Upcoming");
+    expect(listQueries()[0]).toMatchObject({ status: ["upcoming"] });
+
+    await user.selectOptions(status, "Pending only");
+    await waitFor(() => expect(where()).toBe("/transactions?status=pending"));
+    await waitFor(() => expect(listQueries().at(-1)).toMatchObject({ status: ["pending"] }));
+    await user.selectOptions(status, "Upcoming");
+    await waitFor(() => expect(where()).toBe("/transactions?status=upcoming"));
+    await user.selectOptions(status, "All activity");
+    await waitFor(() => expect(where()).toBe("/transactions"));
+  });
+
+  it("opens a link to the hand entries made before the views on Unmatched", async () => {
+    lists();
+    render("/transactions?status=hand_entered");
+    await screen.findByRole("link", { name: "Everyday Checking" });
+    expect(screen.getByLabelText("Transaction status")).toHaveDisplayValue("Unmatched");
+    expect(listQueries()[0]).toMatchObject({ status: ["unmatched"] });
   });
 
   it("opens a Spending link: a category with its dates, and a payee", async () => {

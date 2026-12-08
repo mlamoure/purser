@@ -236,7 +236,7 @@ _METADATA_LIMIT = 256 * 1024
 # magnitude (as a power of ten) it may take: far beyond any amount, share
 # count, price or ratio, and small enough that no arithmetic on it is costly.
 _NUMBER_TEXT_LIMIT = 100
-# Below 10**13: what the ledger's NUMERIC(20, 6) columns (shares, prices)
+# Below 10**13: what the ledger's NUMERIC(24, 10) columns (shares, prices)
 # hold, and its NUMERIC(20, 4) amounts with room to spare.
 _NUMBER_LARGEST_EXPONENT = 12
 _NUMBER_SMALLEST_EXPONENT = -20

@@ -46,7 +46,8 @@ describe("ComingUpCard", () => {
     const rows = within(list).getAllByRole("listitem");
     expect(rows.map((r) => r.firstChild?.textContent)).toEqual(["Nov 18", "Nov 20", "Dec 10"]);
     const pay = within(rows[0]).getByRole("link", { name: "Northwind Payroll" });
-    expect(pay).toHaveAttribute("href", "/accounts/a-chk?status=expected&transaction=e1");
+    // A plan opens in its register's Upcoming view (#1186).
+    expect(pay).toHaveAttribute("href", "/accounts/a-chk?status=upcoming&transaction=e1");
     expect(within(rows[0]).getByText("+$2,400.00")).toHaveClass("text-success");
     expect(within(rows[1]).getByRole("link", { name: "Transfer to Savings" })).toBeInTheDocument();
     expect(within(rows[1]).getByText("Checking")).toBeInTheDocument();
@@ -65,6 +66,27 @@ describe("ComingUpCard", () => {
     expect(within(card).getByRole("link", { name: "Bills & income" })).toHaveAttribute("href", "/schedules");
     // Savings is not a checking account: no forecast read for it.
     expect(apiMock.GET).not.toHaveBeenCalledWith("/forecast", { params: { query: { account: "a-sav", days: 30 } } });
+  });
+
+  it("links an entry made by hand and dated today to Unmatched, where it waits for the bank (#1186)", async () => {
+    routeOverview({
+      accounts: [checking],
+      expected: [
+        expected(2, "2026-11-19", { payee: "Book Shop", origin: "human" }),
+        expected(1, "2026-11-17", { payee: "Corner Cafe", origin: "human" }),
+      ],
+    });
+    renderWithProviders(<ComingUpCard />);
+    const list = await screen.findByRole("list", { name: "Expected transactions" });
+    expect(await within(list).findByRole("link", { name: "Corner Cafe" })).toHaveAttribute(
+      "href",
+      "/accounts/a-chk?status=unmatched&transaction=e1",
+    );
+    // Dated ahead, it is a plan.
+    expect(within(list).getByRole("link", { name: "Book Shop" })).toHaveAttribute(
+      "href",
+      "/accounts/a-chk?status=upcoming&transaction=e2",
+    );
   });
 
   it("lists a transfer under its outgoing account as money out, an estimated one marked with its sign", async () => {
@@ -96,7 +118,7 @@ describe("ComingUpCard", () => {
     const [toSavings, toCard] = within(list).getAllByRole("listitem");
     expect(await within(toSavings).findByRole("link", { name: "Transfer to Savings" })).toHaveAttribute(
       "href",
-      "/accounts/a-chk?status=expected&transaction=e1",
+      "/accounts/a-chk?status=upcoming&transaction=e1",
     );
     expect(within(toSavings).getByText("Checking")).toBeInTheDocument();
     expect(within(toSavings).getByText("-$200.00")).not.toHaveClass("text-success");

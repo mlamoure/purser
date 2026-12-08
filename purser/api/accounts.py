@@ -16,8 +16,9 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.feed.snapshot import BankSnapshot, account_snapshot
-from purser.models import Account, ApiToken
+from purser.models import Account, ApiToken, Connection
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 categories_router = APIRouter(prefix="/categories", tags=["categories"])
@@ -54,8 +55,8 @@ class AssetOut(BaseModel):
     # Money put in (the purchase and transfers in or out) and gain (the sum of
     # its changes in value); together they are its value (#569). Ledger sums,
     # no tax computation.
-    money_put_in: Decimal | None = None
-    gain: Decimal | None = None
+    money_put_in: PlainDecimal | None = None
+    gain: PlainDecimal | None = None
 
 
 class AccountOut(BaseModel):
@@ -71,7 +72,14 @@ class AccountOut(BaseModel):
     # server for agents (DESIGN §9, #437).
     external_id: str | None
     connection_id: uuid.UUID | None
-    min_balance: Decimal | None
+    feed_provider: str | None = Field(
+        default=None,
+        description="Where the account's transactions come from: the provider of its bank "
+        "connection (simplefin, plaid), or null for an account with no bank feed. The "
+        "register header reads 'Transactions: <provider>' or 'Manual account'. Where a "
+        "brokerage account's holdings come from is holdings_source, separately.",
+    )
+    min_balance: PlainDecimal | None
     # The day a credit card's statement closes (#674, decision 136); null for
     # every other account and for a card without one.
     statement_close_day: int | None = None
@@ -103,7 +111,7 @@ class AccountOut(BaseModel):
         "post a labelled balance adjustment so cash plus holdings equal the broker's balance. "
         "Always false on other accounts.",
     )
-    balance: Decimal | None = None
+    balance: PlainDecimal | None = None
     # Holdings overlay (DESIGN §8, decision 50): open brokerage accounts
     # report their postings plus their latest holdings market value
     # (method "postings+holdings", `balance_as_of` = the snapshot date);
@@ -113,7 +121,7 @@ class AccountOut(BaseModel):
     # panel's balancing adjustment) keep seeing it.
     balance_method: str | None = None
     balance_as_of: date | None = None
-    postings_balance: Decimal | None = None
+    postings_balance: PlainDecimal | None = None
     last_reconciled_on: date | None = Field(
         default=None,
         description="The newest date the account was reconciled to, among the "
@@ -125,7 +133,7 @@ class AccountOut(BaseModel):
     # equity (value plus the open loans it secures, ledger sign) and those
     # loans. On a loan, the asset that secures it.
     asset: AssetOut | None = None
-    equity: Decimal | None = None
+    equity: PlainDecimal | None = None
     secured_loan_ids: list[uuid.UUID] = []
     secured_by_id: uuid.UUID | None = None
     # With include_proposed_feed_start (the bank-account mapping form): the
@@ -141,6 +149,7 @@ class AccountOut(BaseModel):
         a: Account,
         *,
         redacted: bool,
+        feed_provider: str | None = None,
         balance: Decimal | None = None,
         balance_method: str | None = None,
         balance_as_of: date | None = None,
@@ -162,6 +171,7 @@ class AccountOut(BaseModel):
             currency=a.currency.strip(),
             external_id=None if redacted else a.external_id,
             connection_id=None if redacted else a.connection_id,
+            feed_provider=feed_provider,
             min_balance=a.min_balance,
             statement_close_day=a.statement_close_day,
             hidden_at=a.hidden_at,
@@ -202,7 +212,7 @@ class AccountCreate(BaseModel):
     path: str | None = None
     currency: str = Field(default="USD", min_length=3, max_length=3)
     external_id: str | None = None
-    min_balance: Decimal | None = Field(
+    min_balance: PlainDecimal | None = Field(
         default=None,
         decimal_places=4,
         max_digits=20,
@@ -279,7 +289,7 @@ class AccountUpdate(BaseModel):
         "there); positions stay, read-only. Admin scope; brokerage accounts only (422 "
         "otherwise).",
     )
-    min_balance: Decimal | None = Field(
+    min_balance: PlainDecimal | None = Field(
         default=None,
         decimal_places=4,
         max_digits=20,
@@ -378,7 +388,7 @@ class CloseResult(BaseModel):
 
 class RollupOut(BaseModel):
     path: str
-    total: Decimal
+    total: PlainDecimal
     transaction_count: int
     start: date | None
     end: date | None
@@ -406,6 +416,24 @@ def _reconciliation_fields(
     return {
         account_id: {"last_reconciled_on": on}
         for account_id, on in reconciliation.last_reconciled(session, real).items()
+    }
+
+
+def _feed_providers(session: Session, accounts: list[Account]) -> dict[uuid.UUID, str]:
+    """account id -> the provider of its bank connection, for the accounts
+    that have one (one query for any number of accounts)."""
+    connections = {a.connection_id for a in accounts if a.connection_id is not None}
+    if not connections:
+        return {}
+    provider_of = dict(
+        session.execute(
+            select(Connection.id, Connection.provider).where(Connection.id.in_(connections))
+        ).all()
+    )
+    return {
+        a.id: provider_of[a.connection_id]
+        for a in accounts
+        if a.connection_id is not None and a.connection_id in provider_of
     }
 
 
@@ -481,6 +509,7 @@ def _account_out(session: Session, account: Account, token: ApiToken) -> Account
     return AccountOut.from_model(
         account,
         redacted=security.withholds_external_ids(token.kind, token.scopes),
+        feed_provider=_feed_providers(session, [account]).get(account.id),
         **fields[account.id],  # type: ignore[arg-type]
         **reconciled.get(account.id, {}),  # type: ignore[arg-type]
         **asset.get(account.id, {}),  # type: ignore[arg-type]
@@ -518,10 +547,12 @@ def list_accounts(
         proposed = feed_service.proposed_feed_starts(session, accounts)
     else:
         proposed = {}
+    providers = _feed_providers(session, accounts)
     return [
         AccountOut.from_model(
             a,
             redacted=redacted,
+            feed_provider=providers.get(a.id),
             **fields.get(a.id, {}),  # type: ignore[arg-type]
             **reconciled.get(a.id, {}),  # type: ignore[arg-type]
             **asset.get(a.id, {}),  # type: ignore[arg-type]
@@ -551,7 +582,7 @@ def get_account(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> 
 
 class StatementOut(BaseModel):
     close: date = Field(description="the statement's closing date")
-    owed: Decimal = Field(description="the balance owed at the close, posted rows only")
+    owed: PlainDecimal = Field(description="the balance owed at the close, posted rows only")
 
 
 class StatementCycleOut(BaseModel):
@@ -600,7 +631,7 @@ class BalanceAsOf(BaseModel):
     account_id: uuid.UUID
     path: str
     as_of: date
-    balance: Decimal
+    balance: PlainDecimal
     method: str  # "postings" | "postings+holdings"
     currency: str
     bank_snapshot: BankSnapshot
@@ -641,10 +672,10 @@ def balance_as_of(
 
 class BalancePoint(BaseModel):
     date: date
-    balance: Decimal
+    balance: PlainDecimal
     # Absent when the request withholds amounts: the series then has one
     # end-of-day point per day (a per-change series gives each amount away).
-    delta: Decimal | None = None
+    delta: PlainDecimal | None = None
     transaction_id: uuid.UUID | None = None
 
 
@@ -662,7 +693,7 @@ class BalanceSeries(BaseModel):
     # Always "postings": a holdings overlay has no per-change
     # grain. The reported balance over time is /balance/history.
     method: str
-    opening: Decimal
+    opening: PlainDecimal
     points: list[BalancePoint]
     truncated: bool
     withheld: list[str] | None = None  # ["amount"] when the request withheld amounts
@@ -749,7 +780,10 @@ def balance_series(
 
 class HistoryPoint(BaseModel):
     date: date
-    balance: Decimal
+    balance: PlainDecimal
+
+
+ChartRange = Literal["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"]
 
 
 class BalanceHistoryOut(BaseModel):
@@ -766,16 +800,15 @@ class BalanceHistoryOut(BaseModel):
     method: str  # "postings" | "postings+holdings"
     interval_days: int
     points: list[HistoryPoint]
-    current: Decimal
-    change: Decimal
-    change_pct: Decimal | None
+    current: PlainDecimal
+    change: PlainDecimal
+    change_pct: PlainDecimal | None
     low: HistoryPoint | None
     high: HistoryPoint | None
     first_activity: date | None
-
-
-ChartRange = Literal["1m", "3m", "6m", "ytd", "1y", "5y", "all"]
-_RANGE_DAYS: dict[str, int] = {"1m": 30, "3m": 91, "6m": 182, "1y": 365, "5y": 1826}
+    # The named windows the account's history covers on `end`, shortest
+    # first (#1208); empty when it has none.
+    ranges: list[ChartRange]
 
 
 @router.get("/{account_id}/balance/history", dependencies=[disclose(NOTHING)])
@@ -805,16 +838,16 @@ def balance_history(
     if account.is_virtual:
         raise HTTPException(422, f"{account.path} is a category; balances apply to real accounts")
     window_end = end or clock.ledger_today()
-    label: str | None = None if start is not None else range_
+    first = networth.account_first_activity(session, account)
+    ranges = networth.offered_ranges(first, window_end)
+    label: str | None = None
     if start is not None:
         window_start = start
-    elif range_ == "ytd":
-        window_start = window_end.replace(month=1, day=1)
-    elif range_ == "all":
-        first = networth.account_first_activity(session, account)
-        window_start = min(first, window_end) if first else window_end
     else:
-        window_start = window_end - timedelta(days=_RANGE_DAYS[range_])
+        # A window the history does not cover draws the same as all, and
+        # answers as all (#1208).
+        label = range_ if range_ in ranges else "all"
+        window_start = networth.chart_window_start(label, window_end, first)
     if window_end < window_start:
         raise HTTPException(422, "end must be >= start")
 
@@ -841,6 +874,7 @@ def balance_history(
         low=point(history.low),
         high=point(history.high),
         first_activity=history.first_activity,
+        ranges=ranges,
     )
 
 
@@ -1043,7 +1077,7 @@ class ReconcileRequest(BaseModel):
         description="The statement date: the balance is the one at the end of this day. "
         "Today (household time zone) or earlier; a future date is rejected."
     )
-    statement_balance: Decimal = Field(
+    statement_balance: PlainDecimal = Field(
         decimal_places=4,
         max_digits=20,
         description="The balance AS THE STATEMENT SHOWS IT. Checking, savings and cash: "
@@ -1079,13 +1113,13 @@ class ReconcileResult(BaseModel):
     as_of: date
     basis: Literal["posted", "pending_inclusive"]
     component: Literal["balance", "cash"]
-    statement_balance: Decimal
-    target_balance: Decimal
-    ledger_balance: Decimal  # the balance on as_of in this basis before the adjustment
-    adjustment: Decimal  # target_balance - ledger_balance; 0 = already in balance
+    statement_balance: PlainDecimal
+    target_balance: PlainDecimal
+    ledger_balance: PlainDecimal  # the balance on as_of in this basis before the adjustment
+    adjustment: PlainDecimal  # target_balance - ledger_balance; 0 = already in balance
     adjustment_tx_id: uuid.UUID | None  # null when nothing was (or would be) posted
     category: str | None  # where the adjustment posts; null when it is 0
-    balance_today: Decimal = Field(
+    balance_today: PlainDecimal = Field(
         description="The account's balance today in the chosen `basis` (posted by default, so "
         "it can differ from the pending-inclusive balance the account shows), with the "
         "adjustment: an earlier date reconciled after a later one moves today too. Ledger sign."
@@ -1180,10 +1214,10 @@ class StartingBalanceResult(BaseModel):
     # set: this call gave the account one. unchanged: it already had this one.
     # removed: this call took it out. none: there was none to remove.
     status: Literal["set", "unchanged", "removed", "none"]
-    amount: Decimal  # the entry's amount; 0 = the ledger already agreed, nothing posted
+    amount: PlainDecimal  # the entry's amount; 0 = the ledger already agreed, nothing posted
     entry_date: date | None  # the day before the account's earliest row; null = nothing posted
     basis: Literal["posted_only", "pending_inclusive"] | None
-    bank_balance: Decimal | None  # the bank's reported balance it is derived from
+    bank_balance: PlainDecimal | None  # the bank's reported balance it is derived from
     bank_balance_date: date | None
     transaction_id: uuid.UUID | None
     dry_run: bool

@@ -283,6 +283,9 @@ class Dictionary:
     refs: dict[str, str] = field(default_factory=dict)  # ref -> name
     # Schedule names, open suggestions' draft names and labels.
     narratives: set[str] = field(default_factory=set)
+    # Text that stands for a payee without being one's name: an open
+    # transfer-link card's stem (decision 236), withheld with the payee.
+    payee_texts: set[str] = field(default_factory=set)
     rule_texts: set[str] = field(default_factory=set)
     rule_amounts: set[str] = field(default_factory=set)
     # Single-item amounts narrative text quotes: schedule amounts and open
@@ -368,6 +371,7 @@ def _build_dictionary(session: Any) -> Dictionary:
     from sqlalchemy import select
 
     from purser import crypto
+    from purser.core import rules as core_rules
     from purser.models import Payee, Rule, Schedule, Suggestion, Transaction
 
     out = Dictionary()
@@ -376,6 +380,11 @@ def _build_dictionary(session: Any) -> Dictionary:
         out.refs[ref] = name
         if name:
             out.payees[name] = ref
+            # The stem a link drafts a prefix rule with (decisions 236, 241)
+            # is a payee's words: withheld like its name.
+            stem = core_rules.payee_stem(name)
+            if stem:
+                out.payee_texts.add(stem)
     for name, memo, amount in session.execute(
         select(Schedule.name, Schedule.memo, Schedule.amount)
     ):
@@ -401,6 +410,18 @@ def _build_dictionary(session: Any) -> Dictionary:
         for row in draft.get("rows") or []:
             if isinstance(row, dict) and row.get("amount") is not None:
                 out.item_amounts.add(str(row["amount"]))
+    # A transfer-link card scoped to a payee's stem (decision 236) carries the
+    # stem in its draft (``payee_prefix``, and ``payee``) and its headline,
+    # and its ``suggestion.created`` event names it: every such card, open or
+    # decided, since a decided card is still read (``status=all``, the
+    # single read, the decide answer) and its event is still replayed.
+    for (draft,) in session.execute(
+        select(Suggestion.draft).where(Suggestion.kind == "transfer_link")
+    ):
+        if isinstance(draft, dict) and isinstance(draft.get("payee_prefix"), str):
+            out.payee_texts |= {
+                t for t in (draft["payee_prefix"], draft.get("payee")) if isinstance(t, str) and t
+            }
     # Forecast events and bill labels name live expected and pending rows by
     # their description when they have one; that set is small (what is
     # still to come), unlike the whole ledger's descriptions, which only
@@ -489,8 +510,13 @@ class _Replacer:
     """One alternation regex over every name (case-insensitive) and one over
     every amount spelling, longest alternative first."""
 
-    def __init__(self, names: dict[str, str], amounts: set[str]) -> None:
+    def __init__(
+        self, names: dict[str, str], amounts: set[str], *, payee_texts: set[str] | None = None
+    ) -> None:
         self.names = {k.casefold(): v for k, v in names.items()}
+        # Folded text that is withheld as a payee, though it is no payee's
+        # name: what a replacement of it is reported as.
+        self.payee_texts = payee_texts or set()
         self.names_re = _alternation(
             [n for n in names if len(n) >= MIN_SUBSTRING],
             # Not inside a dotted token either: "mortgage" in assets.mortgage
@@ -506,8 +532,10 @@ class _Replacer:
         kinds: set[str] = set()
 
         def name(m: re.Match[str]) -> str:
-            replacement = self.names.get(m.group(0).casefold(), WITHHELD_TEXT)
-            kinds.add(PAYEE if replacement.startswith("py_") else DESCRIPTION)
+            found = m.group(0).casefold()
+            replacement = self.names.get(found, WITHHELD_TEXT)
+            payee = replacement.startswith("py_") or found in self.payee_texts
+            kinds.add(PAYEE if payee else DESCRIPTION)
             return replacement
 
         def amount(_: re.Match[str]) -> str:
@@ -588,6 +616,7 @@ class Scrubber:
                 if self.emits.rule_text:
                     names.update(dict.fromkeys(self.dictionary.rule_texts, WITHHELD_TEXT))
             if PAYEE in self.withheld and self.emits.payee:
+                names.update(dict.fromkeys(self.dictionary.payee_texts, WITHHELD_TEXT))
                 names.update(self.dictionary.payees)  # payees win over a same-named bill
             amounts: set[str] = set()
             if AMOUNT in self.withheld:
@@ -596,7 +625,16 @@ class Scrubber:
                 if self.emits.narrative:
                     amounts |= self.dictionary.item_amounts
             forms = amount_spellings(amounts)
-            return names, {k.casefold(): v for k, v in names.items()}, _Replacer(names, forms)
+            payee_texts = (
+                {t.casefold() for t in self.dictionary.payee_texts}
+                if PAYEE in self.withheld and self.emits.payee
+                else set()
+            )
+            return (
+                names,
+                {k.casefold(): v for k, v in names.items()},
+                _Replacer(names, forms, payee_texts=payee_texts),
+            )
 
         built: tuple[dict[str, str], dict[str, str], _Replacer] = self.dictionary.replacer(
             key, build
@@ -623,7 +661,8 @@ class Scrubber:
         if exact is None and DESCRIPTION in self.withheld and value in self.dropped_texts:
             exact = WITHHELD_TEXT
         if exact is not None:
-            self.hits.add(PAYEE if exact.startswith("py_") else DESCRIPTION)
+            payee = exact.startswith("py_") or value.casefold() in base.payee_texts
+            self.hits.add(PAYEE if payee else DESCRIPTION)
             return exact
         if _NUMBER_RE.match(stripped) or _IDENTIFIER_RE.match(stripped):
             # A number the tool chose to return (path drops did the rest), or

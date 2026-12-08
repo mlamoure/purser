@@ -2,7 +2,8 @@
 closed-account write guard (DESIGN §3.4)."""
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from datetime import date as date_type
 from decimal import Decimal
@@ -1126,10 +1127,45 @@ def ensure_category_path(
     return account
 
 
+@contextmanager
+def historical_accounts(session: Session, ids: set[uuid.UUID]) -> Iterator[None]:
+    """Scope the closed-account exception to one edit's legs, including its
+    correction pairs, released bank rows and restored expected. Reset before
+    another write can use this session; PostgreSQL also resets it on rollback.
+    """
+    prior = session.info.get("historical_accounts", frozenset())
+    closed = set(
+        session.scalars(
+            select(Account.id).where(Account.id.in_(ids), Account.closed_at.is_not(None))
+        )
+    )
+    if not closed - prior:
+        yield
+        return
+
+    def configure(accounts: set[uuid.UUID]) -> None:
+        session.execute(
+            text("SELECT set_config('purser.historical_accounts', :ids, true)"),
+            {"ids": ",".join(map(str, sorted(accounts)))},
+        )
+
+    allowed = prior | closed
+    with session.begin_nested():
+        configure(allowed)
+        session.info["historical_accounts"] = allowed
+        try:
+            yield
+            session.flush()
+            configure(prior)
+        finally:
+            session.info["historical_accounts"] = prior
+
+
 def _assert_accounts_open(session: Session, account_ids: set[uuid.UUID]) -> None:
     """The single read-only chokepoint: no write may post to a CLOSED real
     account (DESIGN §3.4). Categories (virtual) never close, so they're
     skipped in one joined query."""
+    account_ids = account_ids - session.info.get("historical_accounts", frozenset())
     if not account_ids:
         return
     closed = (

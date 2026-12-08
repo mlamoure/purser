@@ -1,8 +1,9 @@
 /* The attention widget's synthetic fixture (#720, #750): a type at every
- * level, a merged type, an action that needs a category, one that needs a
- * bank row, a kind the widget does not know, uncategorized rows with both
- * numbers and agent proposals by account. Decimal strings only; nothing real
- * (guardrail 1/7). */
+ * level, a merged type, an action that needs a category, a late bill with
+ * its actions (#1188: one needs a bank row, one a date, two need nothing)
+ * and an unmatched entry, split entries with a supported combination (#1186), a kind the
+ * widget does not know and uncategorized rows with both numbers, by account.
+ * Decimal strings only; nothing real (guardrail 1/7). */
 
 import type { NeedsAttentionResult } from "../lib/contracts";
 
@@ -19,15 +20,15 @@ const decide = (n: number, label: string, decision: string, scope?: string) => (
 export const DEMO: NeedsAttentionResult = {
   total: 7,
   levels: [
-    { key: "problem", title: "Problems", help: "Something may be wrong. Check these first.", count: 2, counted: 2 },
-    { key: "decide", title: "To decide", help: "Waiting for your decision. These count toward the total.", count: 8, counted: 5 },
+    { key: "problem", title: "Problems", help: "Something may be wrong. Check these first.", count: 3, counted: 3 },
+    { key: "decide", title: "To decide", help: "Waiting for your decision. These count toward the total.", count: 7, counted: 4 },
     { key: "recommended", title: "Recommendations", help: "Optional. Things Purser could do for you from now on.", count: 2, counted: 0 },
   ],
   groups: [
     {
       key: "late_bills",
       title: "Late bills",
-      help: "Past their date with no bank transaction yet. Check the account before acting.",
+      help: "Planned payments, deposits and transfers past their date with nothing recorded for them yet. Find the payment or say what happened.",
       level: "problem",
       count: 1,
       counted: 1,
@@ -42,8 +43,33 @@ export const DEMO: NeedsAttentionResult = {
           aging_days: 4,
           url: card("late_bills", 1),
           actions: [
-            { label: "Mark paid", tool: "match", arguments: { expected_id: id(1) }, needs: ["posted_id"] },
-            { label: "Skip", tool: "skip_instance", arguments: { transaction_id: id(1) } },
+            { label: "Find payment", tool: "match", arguments: { expected_id: id(1) }, needs: ["posted_id"] },
+            { label: "Change expected date", tool: "reschedule_expected", arguments: { transaction_id: id(1) }, needs: ["date"] },
+            { label: "Skip this payment", tool: "skip_instance", arguments: { transaction_id: id(1) } },
+            { label: "Remind me tomorrow", tool: "remind_tomorrow", arguments: { transaction_id: id(1) } },
+          ],
+        },
+      ],
+    },
+    {
+      key: "unmatched_entries",
+      title: "Unmatched entries",
+      help: "Entries you recorded that no bank transaction has matched, 2 days past the entry match window. Find the transaction or correct the entry.",
+      level: "problem",
+      count: 1,
+      counted: 1,
+      url: page("unmatched_entries"),
+      items: [
+        {
+          id: id(14),
+          payee: "Corner Hardware",
+          account: "Checking",
+          amount: "-23.40",
+          date: "2026-11-19",
+          aging_days: 9,
+          url: card("unmatched_entries", 14),
+          actions: [
+            { label: "Find transaction", tool: "match", arguments: { expected_id: id(14) }, needs: ["posted_id"] },
           ],
         },
       ],
@@ -94,6 +120,43 @@ export const DEMO: NeedsAttentionResult = {
       kinds: { match: 1, price_change: 0 },
     },
     {
+      key: "split_entries",
+      title: "Split entries to merge",
+      help: "A bank row that equals several split lines counted before it came. Review them and merge the row with the lines it covers.",
+      level: "decide",
+      count: 1,
+      counted: 1,
+      url: page("split_entries"),
+      items: [
+        {
+          id: id(10),
+          account: "Example 401(k)",
+          combinations: [
+            {
+              row: {
+                transaction_id: id(11),
+                date: "2026-11-16",
+                amount: "600.00",
+                status: "posted",
+                description: "EXAMPLE PLAN CONTRIBUTION",
+              },
+              entries: [
+                { transaction_id: id(12), line: 1, date: "2026-11-14", payee: "EXAMPLE PAYROLL", amount: "400.00", days_from_row: -2 },
+                { transaction_id: id(13), line: 2, date: "2026-11-14", payee: "EXAMPLE PAYROLL", memo: "Bonus", amount: "200.00", days_from_row: -2 },
+              ],
+              total: "600.00",
+              difference: "0.00",
+              same_payee: true,
+            },
+          ],
+          url: card("split_entries", 10),
+          actions: [
+            { label: "Merge", tool: "merge_split_entries", arguments: { account: id(10) }, needs: ["entries", "row_ids"] },
+          ],
+        },
+      ],
+    },
+    {
       key: "uncategorized",
       title: "Uncategorized transactions",
       help: "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.",
@@ -119,19 +182,6 @@ export const DEMO: NeedsAttentionResult = {
       ],
       more: { tool: "review_batch", arguments: { limit: 25 } },
       accounts: [{ id: id(9), name: "Card", count: 4, url: `${BASE}/?attention=review&account=${id(9)}` }],
-    },
-    {
-      key: "agent_proposals",
-      title: "Agent proposals",
-      help: "Transactions an agent proposed, pending in their account's register.",
-      level: "decide",
-      count: 2,
-      counted: 2,
-      url: page("agent_proposals"),
-      items: [],
-      accounts: [
-        { id: id(8), name: "Savings", count: 2, url: `${BASE}/?attention=review&account=${id(8)}&status=pending` },
-      ],
     },
     {
       key: "loyalty_offer",

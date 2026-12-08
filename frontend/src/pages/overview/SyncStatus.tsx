@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, errorDetail } from "../../lib/api";
+import { useQuery } from "@tanstack/react-query";
 import { useFormatTimestamp } from "../../lib/clock";
-import { useIsAdmin } from "../../lib/useIsAdmin";
 import { Hint } from "../../components/Tooltip";
-import { Button, ErrorText } from "../../components/ui";
+import { ErrorText } from "../../components/ui";
+import { SyncNowButton, SyncResult, connectionsQuery, isLive, useSyncNow } from "../../components/SyncNow";
 import { latest as newest, relativeTime } from "../../lib/relativeTime";
 
 /** The current time, refreshed each minute so "synced 2 minutes ago" moves. */
@@ -19,44 +18,14 @@ function useNow(): number {
 }
 
 /** The Overview header's bank feed line (#826): when any connection last
- * fetched, linking to Settings, Connections, and for an admin "Sync now",
- * which runs the existing sync for each connection. Nothing without a
- * connection. */
+ * fetched, linking to Settings, Connections, and "Sync now" for every
+ * connection in one request, offered to members as well as administrators
+ * (#1203, decision 237). Nothing without a connection. */
 export function SyncStatus() {
-  const isAdmin = useIsAdmin();
-  const qc = useQueryClient();
   const now = useNow();
   const formatTimestamp = useFormatTimestamp();
-  const [error, setError] = useState<string | null>(null);
-
-  const connections = useQuery({
-    queryKey: ["connections", "overview"],
-    queryFn: async () => {
-      const { data, error: err } = await api.GET("/connections");
-      if (err) throw new Error(errorDetail(err));
-      return data ?? [];
-    },
-  });
-
-  const sync = useMutation({
-    mutationFn: async (ids: string[]) => {
-      const failures: string[] = [];
-      for (const id of ids) {
-        const { error: err } = await api.POST("/connections/{connection_id}/sync", {
-          params: { path: { connection_id: id } },
-        });
-        if (err) failures.push(errorDetail(err));
-      }
-      if (failures.length) throw new Error(failures.join("; "));
-    },
-    onMutate: () => setError(null),
-    onError: (e) => setError(`Sync failed: ${e.message}`),
-    onSettled: () => {
-      // A sync can change every figure on the page.
-      for (const key of ["connections", "accounts", "networth", "transactions", "spending", "forecast", "attention", "budget-status"])
-        qc.invalidateQueries({ queryKey: [key] });
-    },
-  });
+  const connections = useQuery(connectionsQuery);
+  const sync = useSyncNow(null);
 
   const rows = connections.data ?? [];
   if (connections.error)
@@ -65,6 +34,7 @@ export function SyncStatus() {
 
   const latest = newest(rows.map((c) => c.last_fetch_at));
   const ago = latest ? relativeTime(latest, now) : null;
+  const live = rows.filter(isLive);
 
   return (
     <>
@@ -73,18 +43,8 @@ export function SyncStatus() {
           {ago ? `Bank feed synced ${ago}` : "Bank feed not synced yet"}
         </Link>
       </Hint>
-      {isAdmin && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={sync.isPending}
-          onClick={() => sync.mutate(rows.map((c) => c.id))}
-        >
-          {sync.isPending ? "Syncing…" : "Sync now"}
-        </Button>
-      )}
-      {error && <ErrorText>{error}</ErrorText>}
+      {live.length > 0 && <SyncNowButton sync={sync} connections={live} hint="Syncs every connected account" />}
+      <SyncResult sync={sync} />
     </>
   );
 }

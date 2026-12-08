@@ -10,14 +10,18 @@ other row is origin ``system``.
 
 **Late.** A purchase is entered after the fact (dated on or before the day it
 was entered), and the bank usually posts it a day or more later, so such an
-entry is not late until its date is further back than the matcher's date
-window plus ``HAND_ENTRY_LAG_DAYS``: a bank row dated at the window's edge
-still settles it, but it reaches the feed after its own date and matching runs
-once a day. An entry dated after the day it was entered (a one-off bill
+entry is not late until its date is further back than the household's entry
+match window (``appsettings.entry_match_days``, decision 222) plus
+``HAND_ENTRY_LAG_DAYS`` (``grace_days``): a bank row dated at the window's
+edge still settles it, but it reaches the feed after its own date and matching
+runs once a day. An entry dated after the day it was entered (a one-off bill
 recorded ahead) is late from the day after its date, as every other expected
 row is. ``is_late`` and ``late_clause`` are that one rule, in Python and in
 SQL; the late-bills count, the Needs attention list and the ``bill.late``
-event all read it.
+event all read it. A late row is one of two things in Needs attention
+(#1188, decision 232, ``purser.expected``): an entry entered after the fact
+(``waits_for_the_bank``) is an Unmatched entry, every other late row a Late
+bill.
 
 **Settled.** When a flat hand entry settles against a bank row, the bank row
 takes the entry's category (``take_entry_category``, decision 177): the person
@@ -30,7 +34,9 @@ the match gives the bank row back the category it had before
 **Transfers.** ``refuse_one_sided_transfer`` keeps out the expected transfer
 that would lose a side: with a bank feed on one account only, the matcher
 settles the entry against that account's one-sided row and the other account
-never gets its side.
+never gets its side. Such a transfer is recorded pending instead (decision
+223): it counts on both accounts at once, and the fed account's bank row
+joins it by the waiting-side rule (decision 196).
 """
 
 import uuid
@@ -42,8 +48,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import ColumnElement, Date, and_, cast, func, not_, or_, select
 from sqlalchemy.orm import Session
 
-from purser import audit, clock
-from purser.core import matching as core_matching
+from purser import appsettings, audit, clock
 from purser.models import Account, ApiToken, AuditLog, Posting, Transaction
 
 if TYPE_CHECKING:
@@ -56,11 +61,14 @@ HAND_ENTRY_ORIGINS = ("human", "agent")
 # edge still matches, but it arrives later than its date.
 HAND_ENTRY_LAG_DAYS = 2
 
-# Days past its date a hand entry entered after the fact waits for the bank
-# before it is late: the matcher's date window (the farthest a bank row's
-# date may lag the entry's and still be a candidate to settle it) plus the
-# feed's lag.
-HAND_ENTRY_GRACE_DAYS = core_matching.DATE_WINDOW_DAYS + HAND_ENTRY_LAG_DAYS
+
+def grace_days() -> int:
+    """Days past its date a hand entry entered after the fact waits for the
+    bank before it is late: the household's entry match window (the farthest
+    a bank row's date may be from the entry's and still settle it, decision
+    222) plus the feed's lag."""
+    return appsettings.entry_match_days() + HAND_ENTRY_LAG_DAYS
+
 
 # The provenance ``source`` the bank row's category carries once a hand entry
 # gave it (the register tags it "manual", #981).
@@ -128,7 +136,7 @@ def is_late(tx: Transaction, today: date_type) -> bool:
     entered after the fact once its date is more than the grace further
     back, any other row from the day after its date. Whether a proposal
     holds it is the caller's question."""
-    grace = HAND_ENTRY_GRACE_DAYS if waits_for_the_bank(tx) else 0
+    grace = grace_days() if waits_for_the_bank(tx) else 0
     return (today - tx.date).days > grace
 
 
@@ -141,12 +149,17 @@ def _entered_day() -> ColumnElement[date_type]:
     )
 
 
+def waits_clause() -> ColumnElement[bool]:
+    """``waits_for_the_bank`` as a WHERE clause on ``Transaction``."""
+    return and_(hand_entry_clause(), Transaction.date <= _entered_day())
+
+
 def late_clause(today: date_type) -> ColumnElement[bool]:
     """``is_late`` as a WHERE clause on ``Transaction``."""
-    waits = and_(hand_entry_clause(), Transaction.date <= _entered_day())
+    waits = waits_clause()
     return or_(
         and_(not_(waits), Transaction.date < today),
-        and_(waits, Transaction.date < today - timedelta(days=HAND_ENTRY_GRACE_DAYS)),
+        and_(waits, Transaction.date < today - timedelta(days=grace_days())),
     )
 
 
@@ -155,24 +168,30 @@ def late_clause(today: date_type) -> ColumnElement[bool]:
 # ---------------------------------------------------------------------------
 
 
+def feed_on_one_side(first: Account, second: Account) -> bool:
+    """Whether exactly one of a transfer's two accounts has a bank feed: the
+    shape whose ``expected`` entry would lose a side, because only one
+    bank's row can ever arrive for it."""
+    return (first.connection_id is not None) != (second.connection_id is not None)
+
+
 def one_sided_transfer_refusal(
     *, status: str, schedule_id: uuid.UUID | None, from_account: Account, to_account: Account
 ) -> str | None:
     """Why an ``expected`` transfer with no schedule between these accounts
     cannot be saved, or None when it can: a bank feed on exactly one of the
-    two accounts. Said in the register's Add form words."""
+    two accounts. It says what to do instead (decision 223): record it as
+    pending, so it counts on both accounts now and the fed account's bank
+    row joins it when it arrives (the waiting-side rule, decision 196)."""
     if status != "expected" or schedule_id is not None:
         return None
-    from_fed = from_account.connection_id is not None
-    to_fed = to_account.connection_id is not None
-    if from_fed == to_fed:
+    if not feed_on_one_side(from_account, to_account):
         return None
-    fed, unfed = (from_account, to_account) if from_fed else (to_account, from_account)
-    # Money leaves the fed account when it is the transfer's from side.
-    choice = f"{'Transfer to' if from_fed else 'Transfer from'} {unfed.name}"
+    fed = from_account if from_account.connection_id is not None else to_account
     return (
-        f"Only {fed.name} has a bank feed, so this can't wait for the bank. When the bank's "
-        f"row arrives on {fed.name}, choose “{choice}” as its category."
+        f"Only {fed.name} has a bank feed, so this can't wait for the bank. Record it as "
+        f"pending: it counts on both accounts now, and the bank's row on {fed.name} joins it "
+        "when it arrives."
     )
 
 
@@ -183,7 +202,8 @@ def refuse_one_sided_transfer(
     expected transfer that would lose a side: no schedule, and a bank feed on
     exactly one of its accounts. The matcher would settle it against that
     account's one-sided bank row and the other account would never get its
-    side. Schedule instances are not this rule's (decision 65 covers them)."""
+    side; recorded pending it keeps both (decision 223). Schedule instances
+    are not this rule's (decision 65 covers them)."""
     from purser.ledger.errors import LedgerError
 
     refusal = one_sided_transfer_refusal(

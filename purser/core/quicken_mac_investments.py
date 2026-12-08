@@ -102,8 +102,8 @@ from purser.core.quicken_mac import (
 __all__ = ["QuickenFileError", "read", "resolve_path", "to_date"]
 
 CENT = Decimal("0.01")
-SHARES = Decimal("0.000001")  # a share count, as Purser stores one
-PRICE = Decimal("0.000001")  # a close, as Purser stores one
+SHARES = Decimal("0.0000000001")  # a share count, as Purser stores one
+PRICE = Decimal("0.0000000001")  # a close, as Purser stores one
 ZERO = Decimal(0)
 
 # ``ZTRANSACTION.ZTYPE`` of an investment row -> what it is. The share-moving
@@ -388,12 +388,12 @@ def _rounded(value: Any, quant: Decimal) -> Decimal | None:
 
 
 def to_shares(value: Any) -> Decimal | None:
-    """A share count to six places, half to even; None for no number."""
+    """A share count to ten places, half to even; None for no number."""
     return _rounded(value, SHARES)
 
 
 def to_price(value: Any) -> Decimal | None:
-    """A close to six places, half to even; None for no number."""
+    """A close to ten places, half to even; None for no number."""
     return _rounded(value, PRICE)
 
 
@@ -424,7 +424,7 @@ def holdings_over_time(changes: Sequence[ShareChange]) -> list[Holding]:
     """The shares a position held at the end of every day its count changed,
     oldest first: the running sum of its rows in file order, a split
     multiplying what the position held when it applied. Counts are kept to
-    six places (half to even). A day whose rows cancel out is not a change
+    ten places, a split's result to six (half to even). A day whose rows cancel out is not a change
     and is left out; the first day always counts, so a history starts where
     the file's does. A count may be below zero where the file's is (shares
     removed before the row that added them): the caller decides."""
@@ -440,6 +440,8 @@ def holdings_over_time(changes: Sequence[ShareChange]) -> list[Holding]:
             change = ordered[index]
             if change.ratio is not None:
                 exact = Fraction(quantity) * change.ratio
+                # A split rounds to six places, as Purser's own split
+                # events do (core.holdings.SPLIT_QUANT, decision 239).
                 places = 10**6
                 quantity = Decimal(round(exact * places)).scaleb(-6).quantize(SHARES)
                 split = change.ratio if split is None else split * change.ratio

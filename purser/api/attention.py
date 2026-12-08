@@ -40,10 +40,11 @@ class AttentionKindOut(BaseModel):
 
 class AttentionTypeOut(BaseModel):
     key: str = Field(
-        description="late_bills · reconciliation_adjustments · payment_variations · "
-        "possible_transfers · uncategorized · agent_proposals · recommended_schedules · "
-        "category_rules · confirmed_automatically, or a suggestion kind added later "
-        "(its own type at level decide, titled from the kind)"
+        description="late_bills · reconciliation_adjustments · sign_changes · "
+        "bank_connections · rules_to_closed_accounts · payment_variations · "
+        "possible_transfers · split_entries · uncategorized · recommended_schedules · "
+        "category_rules · uncategorized_other · confirmed_automatically, or a suggestion "
+        "kind added later (its own type at level decide, titled from the kind)"
     )
     title: str
     help: str = Field(description="one short line: what the type holds")
@@ -64,9 +65,9 @@ class AttentionTypeOut(BaseModel):
         description="the keys of links issued by earlier answers (/?attention=<old key>, "
         "before Needs attention had types) that open this type: e.g. match for "
         "payment_variations, auto_confirmed for "
-        "confirmed_automatically. review is no type's: it showed both review reasons "
-        "and the agent proposals, so attention=review opens the page unfiltered (with "
-        "an account it forwards to that register)."
+        "confirmed_automatically. review is no type's: it showed both review reasons, "
+        "so attention=review opens the page unfiltered (with an account it forwards to "
+        "that register)."
     )
 
 
@@ -91,13 +92,17 @@ def attention_summary(
 ) -> AttentionSummaryOut:
     """How much needs attention, by type and level: counts only, no items,
     cheap enough to read on every page. `counted` adds the problem types
-    (late bills, reconciliation adjustments) and the decide types (payment
-    variations, possible transfers, uncategorized transactions dated within
-    the window, agent proposals, a suggestion kind added later);
-    recommendations and what was confirmed automatically report their own
-    counts and never add to it. Every type carries its title and help line,
-    so a client shows the same words as MCP needs_attention. `account` (id or
-    path) narrows every count to one account."""
+    (late bills, reconciliation adjustments, bank sign changes, bank
+    connections, rules to closed accounts) and the decide types (payment
+    variations, possible transfers, split entries to merge — the accounts
+    with a combination the evidence supports, whose items `GET /merges`
+    lists — uncategorized transactions dated within the window, a
+    suggestion kind added later); recommendations and what was confirmed
+    automatically report their own counts and never add to it. A pending
+    row an API token wrote is no type: it is a pending row like any other.
+    Every type carries its title and help line, so a client shows the same
+    words as MCP needs_attention. `account` (id or path) narrows every count
+    to one account."""
     try:
         return AttentionSummaryOut.model_validate(attention.summary(session, account_ref=account))
     except NotFoundError as exc:
@@ -107,34 +112,68 @@ def attention_summary(
 
 
 class DismissIn(BaseModel):
-    kind: Literal["uncategorized_other"] = Field(
-        description="the recommendation: Other uncategorized transactions (a suggestion is "
-        "snoozed or rejected with POST /suggestions/{id}/decide)"
+    kind: Literal["uncategorized_other", "recommended_schedules", "category_rules"] = Field(
+        description="the recommendation: uncategorized_other (Other uncategorized "
+        "transactions), or a Recommendations type of suggestion cards, recommended_schedules "
+        "or category_rules (one card is snoozed or rejected with POST /suggestions/{id}/decide)"
     )
-    decision: Literal["snooze", "never", "restore"] = Field(
-        description="snooze: hide it for 30 days · never: do not show it again · restore: "
-        "show it again"
+    decision: Literal["snooze", "never", "restore", "reject"] = Field(
+        description="uncategorized_other: snooze hides it for 30 days · never: do not show it "
+        "again · restore: show it again. recommended_schedules and category_rules: reject "
+        "rejects every open card of the type, exactly and for good, as rejecting each card "
+        "does (remembered, never suggested again, no undo)"
+    )
+    confirm_count: int | None = Field(
+        default=None,
+        ge=0,
+        description="reject: the number of open cards of the type you read (the type's count "
+        "in GET /attention/summary, with the same account); refused with the current number "
+        "when it differs, so a card filed since is never dismissed unseen",
+    )
+    account: str | None = Field(
+        default=None,
+        description="reject: only the cards on this account (id or path, either side), as "
+        "the summary's account narrows the count",
     )
 
 
 class DismissOut(BaseModel):
     kind: str
-    hidden: bool
-    until: str | None = Field(description="snooze: the day it shows again; null otherwise")
+    hidden: bool | None = Field(
+        default=None, description="uncategorized_other: whether it is hidden now"
+    )
+    until: str | None = Field(
+        default=None,
+        description="uncategorized_other snooze: the day it shows again; null otherwise",
+    )
+    dismissed: int | None = Field(default=None, description="reject: how many cards were rejected")
 
 
-@router.post("/dismiss")
+@router.post("/dismiss", response_model_exclude_unset=True)
 def dismiss(body: DismissIn, token: WriteToken, session: DbSession) -> DismissOut:
-    """Hide the Other uncategorized transactions recommendation (#796) for
-    30 days or for good, or show it again (write scope). Only the
-    recommendation goes: the count stays in GET /transactions/review-summary
-    (`uncategorized_other`)."""
+    """Dismiss a recommendation (write scope). Other uncategorized
+    transactions (#796): hide it for 30 days or for good, or show it again;
+    only the recommendation goes, the count stays in GET
+    /transactions/review-summary (`uncategorized_other`); answers `hidden`
+    and `until`. Recommended scheduled transactions and Category rules
+    (#1192): `reject` with `confirm_count` rejects every open card of the
+    type (snoozed ones left alone), exactly and for good, one audit row and
+    event each, as rejecting each card does: nothing suggests them again and
+    there is no undo; answers `dismissed`. The Problems and To decide types
+    are not dismissed."""
     from purser import appsettings
 
     try:
         out = attention.dismiss(
-            session, type_key=body.kind, decision=body.decision, actor_token_id=token.id
+            session,
+            type_key=body.kind,
+            decision=body.decision,
+            token=token,
+            confirm_count=body.confirm_count,
+            account_ref=body.account,
         )
+    except NotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except LedgerError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     session.commit()

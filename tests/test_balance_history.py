@@ -85,7 +85,9 @@ def test_postings_account_is_a_daily_series_with_change_and_extremes(
 
     body = _history(client, checking, range="1m")
     assert body["method"] == "postings"
-    assert body["range"] == "1m"
+    # Twenty days of history do not cover a month: it answers as all (#1208).
+    assert body["range"] == "all"
+    assert body["ranges"] == ["all"]
     # The start clamps forward to the first activity, so no flat run of zeros.
     assert body["first_activity"] == (today() - timedelta(days=20)).isoformat()
     assert body["start"] == body["first_activity"]
@@ -155,7 +157,9 @@ def test_ranges_and_explicit_windows(seeded: dict[str, str], client: TestClient)
     _post_row(client, checking, "5.00", today() - timedelta(days=1))
 
     ytd = _history(client, checking, range="ytd")
-    assert ytd["start"] == today().replace(month=1, day=1).isoformat()
+    # On January 1 the year to date is not offered, and answers as all (#1208).
+    jan1 = today().replace(month=1, day=1)
+    assert ytd["start"] == (jan1 if jan1 < today() else today() - timedelta(days=800)).isoformat()
     every = _history(client, checking, range="all")
     assert every["start"] == (today() - timedelta(days=800)).isoformat()
     assert every["range"] == "all"

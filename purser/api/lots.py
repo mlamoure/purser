@@ -13,7 +13,6 @@ index).
 import uuid
 from datetime import date as date_type
 from datetime import datetime
-from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
@@ -26,6 +25,7 @@ from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.holdings import awards as award_service
 from purser.holdings import captures, lots
 from purser.models import ApiToken, Award, AwardVest, HoldingsCapture, Lot, LotDisposition
@@ -89,11 +89,11 @@ class LotOut(BaseModel):
     external_ref: str | None
     external_ref_withheld: bool
     ordinal: int
-    quantity: Decimal  # when it began counting
-    remaining: Decimal
-    basis_per_share: Decimal | None  # null: unknown, never 0 by default
-    cost_basis: Decimal | None  # for `quantity`
-    remaining_basis: Decimal | None
+    quantity: PlainDecimal  # when it began counting
+    remaining: PlainDecimal
+    basis_per_share: PlainDecimal | None  # null: unknown, never 0 by default
+    cost_basis: PlainDecimal | None  # for `quantity`
+    remaining_basis: PlainDecimal | None
     basis_source: str | None
     origin: Literal["event", "capture"]
     opened_by_event_id: uuid.UUID | None
@@ -154,14 +154,14 @@ class FreshnessOut(BaseModel):
 class LotSummaryOut(BaseModel):
     position_id: uuid.UUID
     symbol: str
-    quantity: Decimal
+    quantity: PlainDecimal
     tracks_lots: bool
     open_lots: int
-    lots_quantity: Decimal
-    unallocated_quantity: Decimal
-    basis_known: Decimal
-    basis_unknown_quantity: Decimal
-    cost_basis: Decimal | None
+    lots_quantity: PlainDecimal
+    unallocated_quantity: PlainDecimal
+    basis_known: PlainDecimal
+    basis_unknown_quantity: PlainDecimal
+    cost_basis: PlainDecimal | None
     capture: FreshnessOut | None
 
     @classmethod
@@ -231,10 +231,10 @@ class DispositionOut(BaseModel):
     event_id: uuid.UUID
     lot_id: uuid.UUID | None  # null: the unallocated shares
     disposed_on: date_type
-    quantity: Decimal
-    cost_basis: Decimal | None
-    proceeds: Decimal | None
-    realized_gain: Decimal | None
+    quantity: PlainDecimal
+    cost_basis: PlainDecimal | None
+    proceeds: PlainDecimal | None
+    realized_gain: PlainDecimal | None
     term: Literal["short", "long"] | None
     method: str
     live: bool  # false once its event is reversed
@@ -297,8 +297,10 @@ class LotVoid(BaseModel):
 
 
 class LotBasisUpdate(BaseModel):
-    basis_per_share: Decimal | None = Field(default=None, ge=0, decimal_places=6, max_digits=20)
-    cost_basis: Decimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
+    basis_per_share: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
+    cost_basis: PlainDecimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -364,10 +366,10 @@ def correct_lot_basis(
 
 class CaptureLotIn(BaseModel):
     acquired_on: date_type
-    quantity: Decimal = Field(
+    quantity: PlainDecimal = Field(
         ge=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="Shares remaining in the lot on `as_of` (the broker's figure).",
     )
     external_ref: str | None = Field(
@@ -382,8 +384,10 @@ class CaptureLotIn(BaseModel):
         description="Without a reference, tells lots of one acquisition date and plan apart "
         "(required when there are several; keep it stable between captures).",
     )
-    basis_per_share: Decimal | None = Field(default=None, ge=0, decimal_places=6, max_digits=20)
-    cost_basis: Decimal | None = Field(
+    basis_per_share: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
+    cost_basis: PlainDecimal | None = Field(
         default=None,
         ge=0,
         decimal_places=4,
@@ -452,7 +456,7 @@ class PlanItemOut(BaseModel):
     kind: str  # a change kind, or a conflict code
     row: int | None = None
     lot_id: uuid.UUID | None = None
-    quantity: Decimal | None = None
+    quantity: PlainDecimal | None = None
     message: str | None = None
 
 
@@ -466,7 +470,7 @@ class SymbolPlanOut(BaseModel):
     unchanged: int
     skipped_zero: int
     not_in_capture: int
-    target_quantity: Decimal | None
+    target_quantity: PlainDecimal | None
 
 
 class CaptureOut(BaseModel):
@@ -628,14 +632,14 @@ class VestOut(BaseModel):
     id: uuid.UUID
     vest_date: date_type
     ordinal: int
-    quantity: Decimal  # scheduled units
+    quantity: PlainDecimal  # scheduled units
     status: Literal["scheduled", "vested", "forfeited"]
     lot_id: uuid.UUID | None
     vest_event_id: uuid.UUID | None
-    vested_gross: Decimal | None
-    vested_withheld: Decimal | None
-    vested_net: Decimal | None
-    vested_fmv: Decimal | None
+    vested_gross: PlainDecimal | None
+    vested_withheld: PlainDecimal | None
+    vested_net: PlainDecimal | None
+    vested_fmv: PlainDecimal | None
 
     @classmethod
     def from_model(cls, v: AwardVest) -> "VestOut":
@@ -662,23 +666,23 @@ class AwardOut(BaseModel):
     grant_ref_withheld: bool
     granted_on: date_type
     plan: str | None
-    granted_quantity: Decimal
-    cancelled_quantity: Decimal
+    granted_quantity: PlainDecimal
+    cancelled_quantity: PlainDecimal
     # The broker's reported vested baseline plus the vests Purser recorded
     # after its date (vests on or before it are counted in the baseline).
-    vested_quantity: Decimal
+    vested_quantity: PlainDecimal
     # Units not yet vested: granted - cancelled - vested when that can be
     # known, else the scheduled units (unvested_known false). Informational,
     # never net worth.
-    unvested_quantity: Decimal
+    unvested_quantity: PlainDecimal
     unvested_known: bool
-    scheduled_quantity: Decimal  # units on dated vests still to come
-    unscheduled_quantity: Decimal | None  # unvested units with no date yet; null: unknown
-    forfeited_quantity: Decimal
-    reported_vested_quantity: Decimal | None
+    scheduled_quantity: PlainDecimal  # units on dated vests still to come
+    unscheduled_quantity: PlainDecimal | None  # unvested units with no date yet; null: unknown
+    forfeited_quantity: PlainDecimal
+    reported_vested_quantity: PlainDecimal | None
     reported_as_of: date_type | None
     next_vest_date: date_type | None
-    next_vest_quantity: Decimal | None
+    next_vest_quantity: PlainDecimal | None
     due_unrecorded: int  # scheduled vests on or before today not yet recorded
     vests: list[VestOut] | None = None
 
@@ -717,14 +721,14 @@ class UnvestedOut(BaseModel):
     never counted in net worth, balances or holdings."""
 
     symbol: str
-    units: Decimal
-    value: Decimal | None
-    price: Decimal | None
+    units: PlainDecimal
+    value: PlainDecimal | None
+    price: PlainDecimal | None
     price_as_of: date_type | None
     next_vest_date: date_type | None
-    next_vest_units: Decimal | None
+    next_vest_units: PlainDecimal | None
     awards: int
-    unscheduled: Decimal  # of the units, those with no vest date yet
+    unscheduled: PlainDecimal  # of the units, those with no vest date yet
     complete: bool  # false: an award's remaining units are unknown (units = its scheduled ones)
 
 
@@ -817,8 +821,12 @@ def get_award(award_id: uuid.UUID, token: ReadToken, session: DbSession) -> Awar
 
 
 class AwardUpdate(BaseModel):
-    granted_quantity: Decimal | None = Field(default=None, gt=0, decimal_places=6, max_digits=20)
-    cancelled_quantity: Decimal | None = Field(default=None, ge=0, decimal_places=6, max_digits=20)
+    granted_quantity: PlainDecimal | None = Field(
+        default=None, gt=0, decimal_places=10, max_digits=24
+    )
+    cancelled_quantity: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -877,20 +885,20 @@ class VestRecord(BaseModel):
 
     vest_date: date_type
     ordinal: int | None = Field(default=None, ge=1)
-    gross_quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
-    withheld_quantity: Decimal = Field(
+    gross_quantity: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
+    withheld_quantity: PlainDecimal = Field(
         ge=0,
-        decimal_places=6,
-        max_digits=20,
+        decimal_places=10,
+        max_digits=24,
         description="Required explicit units withheld for tax (zero only when known); "
         "all of them (net 0) records the vest with no "
         "shares and no lot.",
     )
-    net_quantity: Decimal | None = Field(
-        default=None, ge=0, decimal_places=6, max_digits=20, description="Checked if given."
+    net_quantity: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24, description="Checked if given."
     )
-    fmv: Decimal | None = Field(
-        default=None, gt=0, decimal_places=6, max_digits=20, description="Per share at vest."
+    fmv: PlainDecimal | None = Field(
+        default=None, gt=0, decimal_places=10, max_digits=24, description="Per share at vest."
     )
     lot: str | None = Field(
         default=None,
@@ -913,9 +921,9 @@ class VestResultOut(BaseModel):
     linked: bool
     already_recorded: bool
     dry_run: bool
-    gross_quantity: Decimal
-    withheld_quantity: Decimal
-    net_quantity: Decimal
+    gross_quantity: PlainDecimal
+    withheld_quantity: PlainDecimal
+    net_quantity: PlainDecimal
 
 
 @router.post(
@@ -980,7 +988,7 @@ def record_vest(
 
 class CaptureVestIn(BaseModel):
     vest_date: date_type
-    quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
+    quantity: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
     ordinal: int | None = Field(default=None, ge=1)
 
 
@@ -988,10 +996,12 @@ class CaptureAwardIn(BaseModel):
     grant_ref: str = Field(min_length=1, max_length=200)
     symbol: str = Field(min_length=1, max_length=15)
     granted_on: date_type
-    granted_quantity: Decimal = Field(gt=0, decimal_places=6, max_digits=20)
-    cancelled_quantity: Decimal | None = Field(default=None, ge=0, decimal_places=6, max_digits=20)
-    vested_quantity: Decimal | None = Field(
-        default=None, ge=0, decimal_places=6, max_digits=20, description="As the broker reports."
+    granted_quantity: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
+    cancelled_quantity: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
+    vested_quantity: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24, description="As the broker reports."
     )
     plan: str | None = Field(default=None, max_length=200)
     schedule: list[CaptureVestIn] = Field(
@@ -1040,8 +1050,8 @@ class AwardPlanItemOut(BaseModel):
     award_id: uuid.UUID | None = None
     vest_id: uuid.UUID | None = None
     vest_date: date_type | None = None
-    quantity: Decimal | None = None
-    before: Decimal | None = Field(
+    quantity: PlainDecimal | None = None
+    before: PlainDecimal | None = Field(
         default=None,
         description="a change's figure before it (the granted units a grant_increase "
         "replaces, the units a reschedule re-estimates, the cancelled or reported vested "
@@ -1165,12 +1175,12 @@ def capture_awards(
 
 class TermOut(BaseModel):
     disposals: int
-    quantity: Decimal
-    proceeds: Decimal  # of dispositions with both basis and proceeds
-    cost_basis: Decimal
-    realized_gain: Decimal
-    unknown_basis_quantity: Decimal  # counted, never valued as 0
-    unknown_proceeds_quantity: Decimal
+    quantity: PlainDecimal
+    proceeds: PlainDecimal  # of dispositions with both basis and proceeds
+    cost_basis: PlainDecimal
+    realized_gain: PlainDecimal
+    unknown_basis_quantity: PlainDecimal  # counted, never valued as 0
+    unknown_proceeds_quantity: PlainDecimal
 
 
 class RealizedGainsOut(BaseModel):
@@ -1179,7 +1189,7 @@ class RealizedGainsOut(BaseModel):
     symbol: str | None
     short: TermOut
     long: TermOut
-    unallocated_quantity: Decimal  # disposed of from outside every lot: no basis, no term
+    unallocated_quantity: PlainDecimal  # disposed of from outside every lot: no basis, no term
     note: str = "Informational: Purser computes no tax."
 
 

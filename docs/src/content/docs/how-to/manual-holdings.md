@@ -82,7 +82,10 @@ curl -X POST https://purser.example.com/accounts/<id>/positions \
 In the Purser UI, the account page gains a **Positions** tab with
 **+ position** and a **Set quantity** editor on every row.
 
-- `quantity` is a decimal string, up to 6 places. `cost_basis` (optional) is the
+- `quantity` is a decimal string, up to 10 places (a coin's eight fit; see
+  [Track cryptocurrency](../crypto/)). REST answers give a stored figure at
+  its ten places (`"412.5000000000"`); trailing zeros mean nothing.
+  `cost_basis` (optional) is the
   TOTAL basis of that quantity; with it, positions report an unrealized gain.
   Left out, a re-count of the same number of shares keeps the basis, a
   changed count makes it unknown, and zero shares have a basis of zero. The
@@ -171,7 +174,7 @@ Positions tab. An agent calls
 
 - **Shares.** Every share held the day before becomes that many shares, at
   the start of the effective date: 40 shares in a 2-for-1 split become 80.
-  The result is rounded to six decimal places. Other events dated that day
+  The result is rounded to ten decimal places. Other events dated that day
   are in post-split shares.
 - **Basis.** The total cost basis stays the same, so the basis per share is
   divided by the ratio. If you track tax lots, every lot keeps its own total
@@ -448,8 +451,10 @@ and recording a close does not change it; correct the count instead.
 
 ### Configure a provider
 
-**Settings -> Market data** sets the provider, its API key and the staleness
-threshold. Market data prices the holdings of every account that isn't
+**Settings -> Market data** has two sections: **Stocks and funds** (the
+provider, its API key, the fallback and the staleness threshold) and
+**Crypto** (the crypto provider). Each has its own **Save**, and each states
+the chosen provider's terms of use with a link to the provider's own page. Market data prices the holdings of every account that isn't
 connected through SimpleFIN; SimpleFIN accounts are valued by the bank on
 each sync. The page shows when the daily job last ran and runs next, and
 names the symbols whose price is stale or missing. Every holding of every
@@ -457,13 +462,23 @@ brokerage account, with its price, is on the **Investments** page
 (`GET /holdings/portfolio`); a price entered by hand is marked
 **manual price** (`manual_price`). The settings:
 
-- **Provider**: `none` (the default: no provider; enter closes by hand), `tiingo` or
-  `eodhd`, both end-of-day closes with a free key from the provider's site.
-  Tiingo covers US stocks, ETFs and mutual funds. EODHD covers exchanges
+- **Provider** (Stocks and funds): `none` (the default: no provider; enter
+  closes by hand), `tiingo` or `eodhd`, both end-of-day closes with a free
+  key from the provider's site. Tiingo covers US stocks, ETFs and mutual
+  funds; [Tiingo's pricing page](https://www.tiingo.com/about/pricing) says
+  its free plan is for your own personal use only. EODHD covers exchanges
   worldwide (`VOD.LSE`, `SHOP.TO`) and US mutual funds; its free key allows
-  20 requests a day and one year of history, and a paid plan lifts both.
+  20 requests a day and one year of history, and a paid plan lifts both;
+  [EODHD's terms](https://eodhd.com/financial-apis/terms-conditions) apply.
   London (`.LSE`) closes are in pence. The provider sees ticker symbols
   only, never share counts, accounts or values.
+- **Provider** (Crypto): **Off** (`none`, the default) or **Coinbase**
+  (`coinbase`), the daily closes of the symbols typed crypto. No key;
+  Coinbase's [Market Data Terms](https://www.coinbase.com/legal/market_data)
+  apply and allow personal use. **Test crypto prices** checks that Coinbase
+  answers. Crypto symbols go only to Coinbase and never to the provider or
+  the fallback; everything else never goes to Coinbase. See
+  [Track cryptocurrency](../crypto/).
 - **Fallback provider**: optional, the other provider, with its own key. A
   date range the provider does not know a ticker for, or fails to answer
   (a refused key, its daily limit), is asked of the fallback, and counts as
@@ -480,8 +495,8 @@ brokerage account, with its price, is on the **Investments** page
   the provider you entered it for: after you choose another provider, enter
   that provider's key. Swapping the provider and the fallback keeps each key
   with its own provider.
-- **Stale after**: a position whose newest close is older than this many days
-  (default 7) is flagged `stale`.
+- **Stale after** (in Stocks and funds): a position whose newest close is
+  older than this many days (default 7) is flagged `stale`, coins included.
 
 The fetch runs daily at 06:40 UTC. It fetches every date your positions hold
 shares (from a week before each position's first day, so a weekend start
@@ -505,8 +520,18 @@ a longer suffix is taken as `TICKER.EXCHANGE` already (`VOD.LSE`).
 scope; `GET /prices/symbols`) covers what a provider's own spelling cannot:
 
 - **A ticker per provider**: the symbol as that provider spells it, such as
-  `VOD.LSE` at EODHD for a position recorded as `VOD`. Changing a ticker
+  `VOD.LSE` at EODHD for a position recorded as `VOD`, or the **Coinbase
+  pair** `BTC-USD` for a coin recorded as `BITCOIN`. A crypto symbol shows
+  the Coinbase pair in place of the Tiingo and EODHD tickers. Changing a ticker
   makes that provider ask for the symbol's dates again.
+- **Type** (`kind`): **Stock or fund** (`security`, the default) or
+  **Crypto** (`crypto`), also offered when you add a position. A crypto
+  symbol is priced only from Coinbase, as its USD pair, and is marked
+  **crypto** wherever holdings are listed; see
+  [Track cryptocurrency](../crypto/). Changing the type removes the
+  prices the old type's providers stored for the symbol (never the ones you
+  entered), re-values its holdings, and makes the new provider ask for its
+  dates.
 - **Don't fetch prices for this symbol** (`skip_providers`): the symbol is
   never sent to a provider. Use it for a plan-only fund or a ticker no
   provider carries, so the daily job does not ask for it; enter its closes

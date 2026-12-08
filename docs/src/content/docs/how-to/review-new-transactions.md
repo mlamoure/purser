@@ -124,9 +124,10 @@ account to its register narrowed that way.
 A row you add yourself never needs review. **Add transaction** in a register
 enters a row before the bank reports it; on an account a bank feed fills, it
 is tagged **Manual entry** and stays out of the balance until the bank's
-row matches it, and the status filter **Manual entry, not matched yet**
-lists those rows. How such a row settles:
-[Manual entry](../../explanation/matching/#manual-entry).
+row matches it, and the register's **Unmatched** view lists those rows
+(one you date ahead is under **Upcoming** until its date:
+[Register views](../../explanation/matching/#register-views)). How such a
+row settles: [Manual entry](../../explanation/matching/#manual-entry).
 
 To see where a row came from, use the **History** button beside its **More
 actions** menu (it shows when you point at or tab into the row, and always on
@@ -178,6 +179,20 @@ are in all; they just do not add to the number. That keeps the number about
 what is new after a first sync brings in years of history. See
 [What the number counts](../../how-to/suggestions/#what-the-number-counts)
 and [Change the look-back window](../../how-to/suggestions/#change-the-look-back-window).
+
+## Edit a posted transaction
+
+In the register, choose **More actions → Edit transaction** to change the date,
+amount, payee, description, or category of a posted transaction. For a split,
+open its lines to change the transaction amount or distribute it differently.
+You can correct an existing transaction in a hidden or closed account.
+
+Choose **Review edit** (or **Review split edit**) to see the balance changes.
+A description edit keeps an existing settlement. If the edited amount would
+break a match, the preview lists the entries that would be released, including
+any other paycheck covered by the same bank row. **Back to edit** keeps your
+draft. **Remove match and save edit** applies both changes together. After
+saving, **Undo edit** in the register reverses the edit.
 
 ## Void a duplicate or information-only row
 

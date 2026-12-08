@@ -6,9 +6,9 @@
  * - `/?attention=<key>&card=<id>`, the Dashboard links issued before #750,
  *   forward to the page with the same key as its type: the page resolves an
  *   old group key to its type through the summary's `legacy_keys`;
- * - `/?attention=review&account=<id>[&transaction=<id>][&status=pending]`
+ * - `/?attention=review&account=<id>[&transaction=<id>]`
  *   forwards to that account's register filtered to the rows that need
- *   review (or to an agent's pending rows), with the row scrolled into view.
+ *   review, with the row scrolled into view.
  *   The link lands on `/` because a browser that loads `/accounts/<id>`
  *   directly reaches the REST route of that path, not the Purser UI.
  * - `/?attention=feed&account=<id>` forwards to that account's page with its
@@ -49,9 +49,7 @@ export const linkedCardClass = "rounded-lg ring-2 ring-primary ring-offset-2";
 export function reviewRedirect(params: URLSearchParams): string | null {
   const account = params.get("account");
   if (params.get("attention") !== "review" || !account) return null;
-  const query = new URLSearchParams(
-    params.get("status") === "pending" ? { status: "pending" } : { needs_review: "true" },
-  );
+  const query = new URLSearchParams({ needs_review: "true" });
   const transaction = params.get("transaction");
   if (transaction) query.set("transaction", transaction);
   return `/accounts/${encodeURIComponent(account)}?${query}`;

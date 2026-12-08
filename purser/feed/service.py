@@ -8,6 +8,7 @@ re-derivable from it.
 import hashlib
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -15,7 +16,7 @@ import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, clock, crypto
+from purser import appsettings, audit, clock, crypto, inert
 from purser import ledger as ledger_service
 from purser.feed import drift, envelope, health, importer, providers, reconcile, simplefin
 from purser.feed.providers import simplefin as simplefin_provider
@@ -110,6 +111,26 @@ def _fetches_today(session: Session, connection_id: uuid.UUID) -> int:
     return count
 
 
+def next_fetch_at(session: Session, connection_id: uuid.UUID) -> datetime | None:
+    """When the day's limit is used, the moment a request is available
+    again: the fetch whose leaving the rolling 24 hours brings the count
+    under the limit, plus a day (#1203). ``None`` while requests remain.
+    The same for every provider: it reads ``raw_fetches`` as the limit
+    does."""
+    since = datetime.now(UTC) - timedelta(days=1)
+    window = list(
+        session.scalars(
+            select(RawFetch.fetched_at)
+            .where(RawFetch.connection_id == connection_id, RawFetch.fetched_at >= since)
+            .order_by(RawFetch.fetched_at)
+        )
+    )
+    over = len(window) - simplefin.BRIDGE_MAX_FETCHES_PER_DAY
+    if over < 0:
+        return None
+    return window[over] + timedelta(days=1)
+
+
 def _archive_payload(
     session: Session, connection_id: uuid.UUID, payload: dict[str, Any]
 ) -> RawFetch:
@@ -202,11 +223,80 @@ def sync_connection(
     of the sync is kept.
     """
     connection = get_connection(session, connection_id)
+    earlier = _fetches_since(session, connection.id)
     # The provider's own sync (#688): it checks the daily limit every
     # provider shares (every sync appends raw_fetches rows no code path may
     # trim), fetches, archives and imports.
     imported = providers.of_connection(connection).sync(session, connection, client=client)
-    return _finish_sync(session, connection, imported, actor_token_id=actor_token_id)
+    return _finish_sync(
+        session, connection, imported, actor_token_id=actor_token_id, earlier=earlier
+    )
+
+
+def _fetches_since(session: Session, connection_id: uuid.UUID) -> set[uuid.UUID]:
+    """The connection's fetches of the last day: what a sync's own fetches
+    are told apart from (the daily limit keeps it short)."""
+    since = datetime.now(UTC) - timedelta(days=1)
+    return set(
+        session.scalars(
+            select(RawFetch.id).where(
+                RawFetch.connection_id == connection_id, RawFetch.fetched_at >= since
+            )
+        )
+    )
+
+
+def _account_results(
+    session: Session,
+    connection: Connection,
+    payload: dict[str, Any],
+    *,
+    earlier: set[uuid.UUID],
+) -> list[dict[str, Any]]:
+    """Per ledger account the connection feeds (#1203): the rows this sync's
+    fetches brought onto it (every page and an outage repair), and when its
+    bank last reported its balance, from the account set every provider
+    converts to (null when it does not say)."""
+    fed = list(
+        session.execute(
+            select(Account.id, Account.external_id)
+            .where(Account.connection_id == connection.id, Account.external_id.is_not(None))
+            .order_by(Account.path)
+        )
+    )
+    if not fed:
+        return []
+    ours = _fetches_since(session, connection.id) - earlier
+    counts: dict[uuid.UUID, int] = (
+        dict(
+            session.execute(
+                select(Posting.account_id, func.count(func.distinct(Transaction.id)))
+                .join(Transaction, Transaction.id == Posting.transaction_id)
+                .where(
+                    Transaction.source_fetch_id.in_(ours),
+                    Posting.account_id.in_([account_id for account_id, _ in fed]),
+                )
+                .group_by(Posting.account_id)
+            )
+            .tuples()
+            .all()
+        )
+        if ours
+        else {}
+    )
+    reported = {
+        str(sf_account.get("id")): drift.parse_balance_date(sf_account.get("balance-date"))
+        for sf_account in payload.get("accounts") or []
+        if isinstance(sf_account, dict)
+    }
+    return [
+        {
+            "account_id": account_id,
+            "imported": counts.get(account_id, 0),
+            "balance_date": reported.get(str(external_id)),
+        }
+        for account_id, external_id in fed
+    ]
 
 
 def _finish_sync(
@@ -215,8 +305,10 @@ def _finish_sync(
     imported: providers.Synced,
     *,
     actor_token_id: uuid.UUID | None,
+    earlier: set[uuid.UUID],
 ) -> dict[str, Any]:
-    """What every sync runs after its import, whatever the provider."""
+    """What every sync runs after its import, whatever the provider.
+    ``earlier``: the connection's fetches from before this sync."""
     from purser import starting_balance
     from purser.feed import trueup
 
@@ -296,6 +388,7 @@ def _finish_sync(
         "errors": envelope.messages(payload),
         "issues": issues,
         **imported.result,
+        "accounts": _account_results(session, connection, payload, earlier=earlier),
     }
     if gap_repair:
         result["gap_repair"] = gap_repair
@@ -735,41 +828,81 @@ def backfill_connection(
     return result
 
 
-def sync_all_active() -> None:
-    """Scheduled daily sync for every active connection (worker/serve job)."""
-    from purser.db import get_sessionmaker
+@dataclass
+class SyncOutcome:
+    """One connection's part of ``sync_connections``: its sync's result, or
+    the error that stopped it."""
 
-    with get_sessionmaker()() as session:
-        ids = (
-            session.execute(select(Connection.id).where(Connection.status != "disabled"))
-            .scalars()
-            .all()
-        )
-        for connection_id in ids:
-            try:
-                sync_connection(session, connection_id=connection_id, actor_token_id=None)
-                session.commit()
-            except FeedError:
-                session.commit()  # keep status="error" + sync.failed event
-                log.warning("scheduled sync failed", connection_id=str(connection_id))
-            except Exception:
-                session.rollback()
-                log.exception("scheduled sync crashed", connection_id=str(connection_id))
+    connection_id: uuid.UUID
+    provider: str | None
+    result: dict[str, Any] | None = None
+    error: Exception | None = None
 
-        # The matching pass first (#1079, decision 189): a row a schedule or a
-        # hand entry settles takes its category before categorization asks
-        # about it. Its own session; this one reads afresh after it.
-        from purser.matching import run_matching_job
+    @property
+    def message(self) -> str | None:
+        """The error in the provider's own words; a crash nothing words says
+        only that (its details are in the server log, never an answer)."""
+        if self.error is None:
+            return None
+        if isinstance(self.error, FeedError | crypto.EncryptionKeyMissing):
+            return str(self.error)
+        return "the sync failed unexpectedly; the server log has the details"
 
-        run_matching_job()
-        session.expire_all()
 
-        # Post-sync categorization (DESIGN §11): deterministic memory first,
-        # configured model for misses — posted rows included (system actor).
-        # Isolated: a categorization failure never taints the sync itself.
+def sync_connections(
+    session: Session, connection_ids: list[uuid.UUID], *, actor_token_id: uuid.UUID | None
+) -> list[SyncOutcome]:
+    """Sync these connections one after another (decision 237): the one
+    routine behind every sync, however it was started (the scheduler,
+    ``POST /connections/{id}/sync``, ``POST /connections/sync``, MCP
+    ``trigger_sync``). Each sync is committed on its own; a failure of one
+    never stops the rest. A refusal keeps its error status and
+    ``sync.failed`` event (committed); a crash is rolled back and logged. A
+    copy started inert lets its refusal through (decision 200). What follows
+    a sync is ``after_sync``, which a caller with an answer to give runs
+    after its answer."""
+    outcomes = []
+    for connection_id in connection_ids:
+        provider = session.scalar(select(Connection.provider).where(Connection.id == connection_id))
+        outcome = SyncOutcome(connection_id=connection_id, provider=provider)
         try:
-            from purser import categorize
+            outcome.result = sync_connection(
+                session, connection_id=connection_id, actor_token_id=actor_token_id
+            )
+            session.commit()
+        except (FeedError, crypto.EncryptionKeyMissing) as exc:
+            session.commit()  # keep status="error" + the sync.failed event
+            outcome.error = exc
+            log.warning("sync failed", connection_id=str(connection_id))
+        except inert.InertError:
+            session.rollback()
+            raise
+        except Exception as exc:
+            session.rollback()
+            outcome.error = exc
+            log.exception("sync crashed", connection_id=str(connection_id))
+        outcomes.append(outcome)
+    return outcomes
 
+
+def after_sync() -> None:
+    """What follows every sync without a further request (decision 237), in
+    this order: the matching pass (``matching.run_matching_job``, #1079,
+    decision 189: a row a schedule or a hand entry settles takes its
+    category before categorization asks about it), the categorization pass
+    (DESIGN §11: rules, payee memory, then the configured model for misses,
+    posted rows included, as the system actor), then the net-worth watermark
+    (backdated feed rows dirty ``net_worth_daily``). Each in its own session.
+    Matching can take a minute on a large ledger and the model longer, so a
+    caller with an answer to give runs this after the answer. Never raises:
+    a failing pass never stops the next."""
+    from purser import categorize, networth
+    from purser.db import get_sessionmaker
+    from purser.matching import run_matching_job
+
+    run_matching_job()  # never raises: it rolls back and logs
+    with get_sessionmaker()() as session:
+        try:
             stats = categorize.run(session, token=None)
             session.commit()
             if any(stats.values()):
@@ -777,12 +910,29 @@ def sync_all_active() -> None:
         except Exception:
             session.rollback()
             log.exception("post-sync categorization failed")
-
-    # Backdated feed rows dirty net_worth_daily; consume the watermark inline
-    # (this is the scheduled job — there is no request to background off of).
-    from purser import networth
-
     networth.consume_watermark()
+
+
+def live_connection_ids(session: Session) -> list[uuid.UUID]:
+    """Every connection that still syncs (not removed), oldest first."""
+    return list(
+        session.scalars(
+            select(Connection.id)
+            .where(Connection.status != "disabled")
+            .order_by(Connection.created_at, Connection.id)
+        )
+    )
+
+
+def sync_all_active() -> None:
+    """Scheduled sync for every active connection (worker/serve job): the
+    same routine as a sync started by hand, then ``after_sync`` inline
+    (there is no request to background off of)."""
+    from purser.db import get_sessionmaker
+
+    with get_sessionmaker()() as session:
+        sync_connections(session, live_connection_ids(session), actor_token_id=None)
+    after_sync()
 
 
 def sync_owed_since(slot: datetime, session: Session | None = None) -> bool:
@@ -1342,6 +1492,7 @@ def connection_health(session: Session) -> list[dict[str, Any]]:
                 "last_issues": [issue.as_dict() for issue in envelope.issues(payload)],
                 "protocol_version": envelope.version(payload) if latest else None,
                 "fetches_today": _fetches_today(session, c.id),
+                "next_fetch_at": next_fetch_at(session, c.id),
                 "backfill_cursor": c.backfill_cursor,
                 "backfill_complete": c.backfill_complete,
             }

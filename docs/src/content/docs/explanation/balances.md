@@ -110,9 +110,12 @@ To chart what an account is worth day by day, use
 account's reported end-of-day balance by the same two methods (a brokerage
 account's cash plus its holdings), on dates sampled across
 the window: daily for a year, weekly for five, at most `max_points` (default
-400, up to 1000). `range` is one of `1m`, `3m`, `6m`, `ytd`, `1y`, `5y` or
-`all`, ending today; `start` and `end` override it. The window starts no
-earlier than the account's first activity. The response carries the change
+400, up to 1000). `range` is one of `1m`, `3m`, `6m`, `ytd`, `1y`, `5y`,
+`10y` or `all`, ending today; `start` and `end` override it. The window starts
+no earlier than the account's first activity. `ranges` lists the windows the
+account's history covers (a window is covered when the history begins before
+its first day), and a window it does not cover answers as `all`: the Purser UI
+offers only those. The response carries the change
 over the window (`change`, and `change_pct` when the window does not open at
 zero) and the `low` and `high`, all computed by the server. The account page
 in the Purser UI draws this series above the register.
@@ -213,6 +216,21 @@ The three questions and their tools:
 
 `net_worth(period="all")` starts at the ledger's earliest activity but at most
 ten years back, and its `series_uri` serves that same window day by day.
+
+### Charting net worth
+
+`GET /networth/history?range=5y` is net worth for a chart, sampled like an
+account's history: daily for a year, weekly for five, coarser beyond, at most
+400 points, so `all` reaches the first day of history however many years the
+ledger holds. `range` takes the same windows as an account's history; without
+one the answer opens at `1y` when the history covers a year, otherwise at
+`all`. `history_start` is the first day the ledger has anything (a transaction
+or a holdings snapshot), `ranges` the windows that history covers, and a window
+it does not cover answers as `all`. `change` and `change_pct` are computed by
+the server. The **Net worth** card on the Overview draws this series and offers
+only the windows in `ranges`; the one chosen is kept in the address
+(`?networth=10y`). For one point per day use `GET /networth/series`, which
+spans at most ten years.
 
 
 ## Future value on the Overview

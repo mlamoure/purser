@@ -80,9 +80,9 @@ UNVESTED_HOLDINGS = "unvested_holdings"
 # (open split_backing cards); a sync result no longer carries it.
 SPLIT_ENTRIES_WAITING = "split_entries_waiting"
 SPLIT_CARD_OPEN = SPLIT_ENTRIES_WAITING
-# The scales of holdings_snapshots.quantity (NUMERIC(20,6)) and
+# The scales of holdings_snapshots.quantity (NUMERIC(24,10)) and
 # market_value (NUMERIC(20,4)).
-QUANTITY_PLACES = Decimal("0.000001")
+QUANTITY_PLACES = Decimal("0.0000000001")
 VALUE_PLACES = Decimal("0.0001")
 
 

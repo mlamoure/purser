@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
@@ -33,6 +33,7 @@ const position = (over: Partial<PositionOut> = {}): PositionOut => ({
   events: 1,
   tracks_lots: false,
   open_lots: 0,
+  kind: "security",
   ...over,
 });
 
@@ -453,6 +454,7 @@ describe("PositionsPanel (#390)", () => {
     mockApi({
       ...CLOCK,
       "GET /accounts/{account_id}/positions": ok([]),
+      "GET /prices/symbols": ok([]),
       "POST /accounts/{account_id}/positions": fail(
         409,
         "assets.broker already has an open ACME position; record an event on it",
@@ -479,5 +481,130 @@ describe("fmtQuantity", () => {
     expect(fmtQuantity("100.000000")).toBe("100");
     expect(fmtQuantity("1234567890123.123456")).toBe("1234567890123.123456");
     expect(fmtQuantity(null)).toBe("—");
+  });
+  it("trims the API's ten places (#1211) and keeps a stock's short figures short", () => {
+    expect(fmtQuantity("0.1234567800")).toBe("0.12345678");
+    expect(fmtQuantity("10.0000000000")).toBe("10");
+    expect(fmtQuantity("0.0000000001")).toBe("0.0000000001");
+    expect(fmtQuantity("0.0000000000")).toBe("0");
+    expect(fmtQuantity("412.5000000000")).toBe("412.5");
+    expect(fmtQuantity("12.3400000000")).toBe("12.34");
+    expect(fmtQuantity("-1.5000000000")).toBe("-1.5");
+  });
+  it("writes a figure in exponent notation out in plain digits (#1211)", () => {
+    expect(fmtQuantity("0E-10")).toBe("0");
+    expect(fmtQuantity("-0E-10")).toBe("0");
+    expect(fmtQuantity("1E-10")).toBe("0.0000000001");
+    expect(fmtQuantity("1.000E-7")).toBe("0.0000001");
+    expect(fmtQuantity("1.5E+3")).toBe("1500");
+    expect(fmtQuantity("-2.5E-8")).toBe("-0.000000025");
+  });
+});
+
+describe("crypto positions (#1211)", () => {
+  const COIN = { symbol: "BTC-USD", skip_providers: false, aliases: {}, kind: "crypto" };
+
+  it("marks a crypto position and shows its quantity and price trimmed", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([
+        position(),
+        position({
+          id: "pos-2",
+          symbol: "BTC-USD",
+          kind: "crypto",
+          quantity: "0.1234567800",
+          price: "97123.4500000000",
+          price_source: "coinbase",
+          market_value: "11990.5100",
+        }),
+      ]),
+    });
+    renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    const coin = (await screen.findByText("BTC-USD")).closest("tr")!;
+    expect(within(coin).getByText("crypto")).toBeInTheDocument();
+    expect(within(coin).getByText("0.12345678")).toBeInTheDocument();
+    expect(within(coin).getByText("97123.45")).toBeInTheDocument();
+    const stock = screen.getByText("ACME").closest("tr")!;
+    expect(within(stock).queryByText("crypto")).not.toBeInTheDocument();
+  });
+
+  it("adds a holding as a stock or fund by default, sending no type", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([]),
+      "GET /prices/symbols": ok([COIN]),
+      "POST /accounts/{account_id}/positions": ok(position()),
+    });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await user.click(await screen.findByRole("button", { name: "+ position" }));
+    const type = screen.getByLabelText("Type");
+    expect(type).toHaveValue("security");
+    expect(within(type).getAllByRole("option").map((o) => o.textContent)).toEqual(["Stock or fund", "Crypto"]);
+    await user.type(screen.getByLabelText("Symbol"), "ACME");
+    await user.type(screen.getByLabelText("Quantity"), "10");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/positions", {
+        params: { path: { account_id: "acct-1" } },
+        body: { symbol: "ACME", quantity: "10", as_of: LEDGER_DAY },
+      }),
+    );
+  });
+
+  it("adds a coin as crypto, with ten places", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([]),
+      "GET /prices/symbols": ok([]),
+      "POST /accounts/{account_id}/positions": ok(position()),
+    });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await user.click(await screen.findByRole("button", { name: "+ position" }));
+    await user.type(screen.getByLabelText("Symbol"), "BAT");
+    await user.selectOptions(screen.getByLabelText("Type"), "crypto");
+    await user.type(screen.getByLabelText("Quantity"), "1234.1234567891");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/positions", {
+        params: { path: { account_id: "acct-1" } },
+        body: { symbol: "BAT", quantity: "1234.1234567891", as_of: LEDGER_DAY, kind: "crypto" },
+      }),
+    );
+  });
+
+  it("says when the symbol is already crypto, and leaves its type alone", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([]),
+      "GET /prices/symbols": ok([COIN]),
+      "POST /accounts/{account_id}/positions": ok(position()),
+    });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await user.click(await screen.findByRole("button", { name: "+ position" }));
+    await user.type(screen.getByLabelText("Symbol"), "btc-usd");
+    expect(await screen.findByText("BTC-USD is already crypto, priced from Coinbase.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Type")).toHaveValue("crypto");
+    await user.type(screen.getByLabelText("Quantity"), "0.5");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/accounts/{account_id}/positions", {
+        params: { path: { account_id: "acct-1" } },
+        body: { symbol: "btc-usd", quantity: "0.5", as_of: LEDGER_DAY },
+      }),
+    );
+  });
+
+  it("warns that adding a crypto symbol as a stock or fund changes it everywhere", async () => {
+    mockApi({
+      ...CLOCK,
+      "GET /accounts/{account_id}/positions": ok([]),
+      "GET /prices/symbols": ok([COIN]),
+    });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await user.click(await screen.findByRole("button", { name: "+ position" }));
+    await user.type(screen.getByLabelText("Symbol"), "BTC-USD");
+    await user.selectOptions(await screen.findByLabelText("Type"), "security");
+    expect(screen.getByText(/makes it one for every account that holds it/)).toBeInTheDocument();
   });
 });

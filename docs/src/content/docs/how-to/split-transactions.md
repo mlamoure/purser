@@ -107,6 +107,33 @@ MCP `get_transaction` lists a split's lines in the shape `split_transaction`
 takes, so an agent can start an edit from it; `search_transactions` rows
 carry `split` (the line count) instead of `category`.
 
+## Correct a posted deposit or combine imported fragments
+
+Use `POST /transactions/{id}/edit-preview` with write access. The path names
+the deposit to keep. For a fragmented import also send the additional posted
+`source_ids`, the intended signed `amount`, and the complete `lines`. Each
+line uses `category`, `amount`, an optional `memo`, and optional explicit
+`backing_ids` on an account line. Select each source from its history. Two
+checks from one payer on the same day are separate unless you select both.
+A zero-net deposit takes offsetting nonzero lines.
+
+Review the affected transactions, the change to each account balance, and
+every match the edit would remove. Omitting backing IDs preserves compatible
+settlements. If a shared contribution no longer fits, the preview includes
+every paycheck it covered and the original bank entry. Send the same edit
+to `POST /transactions/{id}/edit-apply` with its `preview_token` and a fresh
+UUID `retry_key`. Include `remove_matches: true` only after reviewing the
+listed removals. Reuse the same key to retry an interrupted request. A retry returns the
+original result's transaction ID, even if it was later edited or undone. A stale
+preview requires a fresh review.
+
+The receipt's `edit_id` identifies the whole operation for
+`POST /transactions/edits/{edit_id}/undo`. Undo preserves subsequent work by
+refusing if an affected entry has changed. The originals, including archived
+import data and bank dates, remain available in history. Historical edits
+also work on hidden or closed accounts. New bookings still require open
+accounts.
+
 ## Settle an account line
 
 Your 401(k) feed sends its own row for the contribution. Until it arrives,
@@ -133,18 +160,41 @@ and the bank's (Purser counts the money in transit).
   (also after the account's rows are purged and synced again, and for the
   posted row that replaces a pending one). A feed that sends one row per
   fund: a day's rows from one sync that together add up to the line exactly
-  are one card.
+  are one card. Matching one row to one entry offers **Link these
+  automatically from now on**: a transfer rule for the paycheck's account and the 401(k),
+  scoped to the paycheck's payee, that from then on settles such an entry on
+  its own when it covers it and the row is the only fit inside its window
+  (see [Split entries a pair rule covers](../../how-to/rules/#split-entries-a-pair-rule-covers)).
 - **One row for several entries** — a regular paycheck and a bonus check
   paid the same day, and the plan sends one contribution for both — is
-  never guessed: regular contributions repeat the same figure, so amount
-  guessing would pair the wrong checks. Needs attention's **Split entries to
-  merge** lists, per account, the waiting entries and the rows side by side;
-  tick the entries the row covers and the row, **Preview**, then **Merge**
-  (also **Merge…** in the account's register, `POST /merges` with
-  `dry_run`, or MCP `merge_split_entries`). The entries and the rows must
+  never merged by Purser: regular contributions repeat the same figure, so
+  only you can say which checks a row covers. Needs attention's **Split
+  entries to merge** lists an account only when the evidence supports a
+  merge: one bank row not yet matched to anything, and two or more waiting
+  entries, each dated so the row falls from 7 days before to 14 days after
+  it, that add up to the row exactly. It shows the row, each entry with its
+  date, payee, amount and how many days before or after the row it is dated,
+  the entries' total, its difference from the row (0.00) and "same payee"
+  when every entry comes from the same payee. **Review** opens the merge
+  with those entries and that row ticked; the merge shows the difference
+  between the ticked rows and the ticked entries as you change the ticks
+  (when the row covers other entries), then **Preview**, then **Merge**.
+  Nothing is merged before you choose Merge. When several sets of entries fit one row, Purser shows the set
+  from the fewest paychecks, then the one nearest the row's date. An
+  account whose entries and rows add up to no such combination is not in
+  Needs attention; **Merge…** in the account's register still lists every
+  waiting entry and row for a merge you choose yourself (also
+  `POST /merges` with `dry_run`, or MCP `merge_split_entries`;
+  `GET /merges` returns the entries, the rows and the `combinations`). The
+  entries and the rows must
   add up to exactly the same amount; a rounding difference stays an explicit
   line on the split. Several rows (one per fund) may settle several entries
-  together; the record shows on the latest row's date.
+  together; the record shows on the latest row's date. A preview returns
+  the current split and bank-row IDs before settlement, even if you supplied
+  an earlier ID in a correction chain. After settlement, use the returned
+  `entries[].transaction_id` and `rows[].transaction_id` to read the current
+  transactions. A later correction can replace those IDs again; reading
+  `GET /merges/{id}` resolves them from the saved lineage.
 - **Naming the rows yourself.** A line's `backing_ids` in a split write
   settle it with those rows (their amounts must add up to the line's amount
   with the sign flipped: a `-600.00` line takes rows totalling `+600.00`).
@@ -162,11 +212,18 @@ and the bank's (Purser counts the money in transit).
   posting to split clearing and restores the previous category on Unmerge.
   Unmerge first to void either row. You can reconcile the destination on any date,
   including between the paycheck and the bank deposit.
-- **A row that never comes.** Some plans never report the contribution. An
-  entry still waiting after 21 days shows in Needs attention with **Keep**
-  ("the feed won't send this row", `POST /merges/keep`, MCP
-  `keep_split_entries`): it stops waiting and nothing changes in the
-  balances. An account with no feed (an FSA you track yourself) never waits: the
+- **A row that never comes.** Some plans never report the contribution,
+  and an entry dated before the account's feed reaches has no row to wait
+  for. An entry more than 14 days old that no unmatched bank row fits,
+  alone (its exact amount, from 7 days before to 14 days after it) or in a
+  combination, is history with no counterpart. It is never in Needs
+  attention: the account's register lists it in its **Unmatched** view
+  under **Account reconciliation**, each entry with its date, payee and
+  amount and its own **Keep** ("the feed won't send this row",
+  `POST /merges/keep`, MCP `keep_split_entries`; `GET /merges?account=`
+  marks it `no_counterpart` and counts such entries in `reconcile_count`).
+  A kept entry stops waiting and nothing changes in the
+  balances; **Unmerge** in the split editor takes a Keep back. An account with no feed (an FSA you track yourself) never waits: the
   entry is simply its transaction.
 - **Pending rows.** A pending row may settle an entry. When the bank posts
   it, the posted row takes its place; if it posts for another amount, or

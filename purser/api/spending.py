@@ -9,7 +9,6 @@ negative for money received (``category=income``).
 """
 
 from datetime import date
-from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -18,7 +17,9 @@ from pydantic import BaseModel, Field
 from purser import ledger
 from purser.admin.auth import ReadToken
 from purser.api.disclosure import Emits, disclose
+from purser.api.posting_accounts import PostingAccountsQuery
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 
 router = APIRouter(prefix="/spending", tags=["spending"])
 
@@ -41,7 +42,7 @@ class SpendingGroupOut(BaseModel):
         description="The category has sub-categories to drill into (false for a payee, "
         "a month, and the subtree's own root when it is a group of its own)."
     )
-    total: Decimal = Field(
+    total: PlainDecimal = Field(
         description="Positive for spending in expense categories; income categories "
         "read negative for money received."
     )
@@ -56,7 +57,7 @@ class BalanceAdjustmentsOut(BaseModel):
     beside it; `total` is in the report's sign (positive: money out)."""
 
     category: str
-    total: Decimal
+    total: PlainDecimal
     transaction_count: int
 
 
@@ -69,15 +70,15 @@ class SpendingSummaryOut(BaseModel):
     groups: list[SpendingGroupOut] = Field(
         description="The largest groups first (months in date order), at most `limit`."
     )
-    grand_total: Decimal = Field(
+    grand_total: PlainDecimal = Field(
         description="Every matching group's total, even when `groups` is truncated."
     )
     group_count: int = Field(description="How many groups match, before `limit`.")
     truncated: bool
     balance_adjustments: BalanceAdjustmentsOut | None = Field(
         default=None,
-        description="Balance adjustments in the same dates, never counted in `groups` or "
-        "`grand_total` (decision 182). Null when `category` cannot hold them, or names them "
+        description="Balance adjustments in the same dates and account scope, outside `groups` "
+        "and `grand_total` (decision 182). Null when `category` cannot hold them, or names them "
         "itself (then they are the report).",
     )
 
@@ -86,6 +87,7 @@ class SpendingSummaryOut(BaseModel):
 def spending_summary(
     token: ReadToken,
     session: DbSession,
+    account_filters: PostingAccountsQuery,
     group_by: Annotated[GroupBy, Query()] = "category",
     start: Annotated[date | None, Query(description="First day counted.")] = None,
     end: Annotated[date | None, Query(description="Last day counted.")] = None,
@@ -118,6 +120,7 @@ def spending_summary(
             category_subtree=category,
             limit=limit,
             rollup=rollup,
+            account_filters=account_filters,
         )
     except ledger.LedgerError as exc:  # a malformed category path (#214)
         raise HTTPException(422, str(exc)) from exc

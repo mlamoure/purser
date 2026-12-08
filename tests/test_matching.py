@@ -290,20 +290,41 @@ def _imported(
     return str(tx_id)
 
 
+def _bill(client: TestClient, amount: str, on: date, payee: str = "City Utilities") -> str:
+    """A scheduled bill's occurrence on ``on`` (a one-time schedule), the
+    expected row the scored path decides: payee, date and amount weighed,
+    the amount softly. A row no schedule made (``_expected``) is not scored:
+    it matches a bank row of exactly its amount (decision 222)."""
+    resp = client.post(
+        "/schedules",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.utilities",
+            "once": True,
+            "dtstart": on.isoformat(),
+            "amount": amount,
+            "payee": payee,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    (instance,) = client.get(f"/schedules/{resp.json()['id']}").json()["instances"]
+    return str(instance["transaction_id"])
+
+
 class TestMatchingFlow:
     def test_utility_bill_auto_match_with_variance(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        expected_id = _expected(client, "-180.00", TODAY)
+        expected_id = _bill(client, "-180.00", today())
         posted_id = _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-214.00",
-            TODAY + timedelta(days=1),
+            today() + timedelta(days=1),
             payee="City Utilities",
         )
-        # A hand entry settles on its own only at its exact amount (decision
+        # A fixed bill settles on its own only at its exact amount (decision
         # 197): the different amount waits, saying so, and is confirmed.
         stats = client.post("/matching/run").json()
         assert (stats["auto_matched"], stats["proposed"]) == (0, 1)
@@ -333,13 +354,13 @@ class TestMatchingFlow:
     def test_variance_threshold_event_fires(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        _expected(client, "-100.00", TODAY)
+        _bill(client, "-100.00", today())
         _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-140.00",
-            TODAY,
+            today(),
             payee="City Utilities",
         )
         client.post("/matching/run")
@@ -354,13 +375,13 @@ class TestMatchingFlow:
     def test_mid_score_lands_in_review_queue(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        expected_id = _expected(client, "-180.00", TODAY, payee="City Utilities")
+        expected_id = _bill(client, "-180.00", today(), payee="City Utilities")
         _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",  # far-off amount
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",  # close-but-not-identical payee
         )
         stats = client.post("/matching/run").json()
@@ -371,7 +392,7 @@ class TestMatchingFlow:
         # Proposal context rides along for review surfaces (registers, dashboard).
         assert proposed[0]["expected_payee"] == "City Utilities"
         assert Decimal(proposed[0]["expected_amount"]) == Decimal("-180.00")
-        assert proposed[0]["expected_date"] == TODAY.isoformat()
+        assert proposed[0]["expected_date"] == today().isoformat()
 
         # Expected is NOT superseded until confirm.
         assert client.get(f"/transactions/{expected_id}").json()["status"] == "expected"
@@ -404,13 +425,13 @@ class TestMatchingFlow:
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
         # Skipping an expectation releases its bank row before another decision.
-        expected_id = _expected(client, "-180.00", TODAY, payee="City Utilities")
+        expected_id = _bill(client, "-180.00", today(), payee="City Utilities")
         posted_id = _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",
         )
         client.post("/matching/run")
@@ -466,13 +487,13 @@ class TestMatchingFlow:
         "mark paid" on exactly that pair used to refuse — and agents have no
         other way to decide a proposal. It now confirms it: same match row,
         the proposal's score and variance, the expected settled."""
-        expected_id = _expected(client, "-180.00", TODAY, payee="City Utilities")
+        expected_id = _bill(client, "-180.00", today(), payee="City Utilities")
         posted_id = _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",
         )
         client.post("/matching/run")
@@ -501,18 +522,18 @@ class TestMatchingFlow:
     def test_manual_match_refuses_a_row_proposed_for_another_expected(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        first = _expected(client, "-180.00", TODAY, payee="City Utilities")
+        first = _bill(client, "-180.00", today(), payee="City Utilities")
         posted_id = _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",
         )
         client.post("/matching/run")
         assert len(client.get("/matching/proposed").json()) == 1
-        second = _expected(client, "-95.00", TODAY + timedelta(days=2), payee="Other Payee")
+        second = _expected(client, "-95.00", today() + timedelta(days=2), payee="Other Payee")
         resp = client.post("/matching/match", json={"expected_id": second, "posted_id": posted_id})
         assert resp.status_code == 422
         assert "already has a live match" in resp.json()["detail"]
@@ -523,13 +544,13 @@ class TestMatchingFlow:
     def test_a_read_only_token_cannot_confirm(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        _expected(client, "-180.00", TODAY, payee="City Utilities")
+        _bill(client, "-180.00", today(), payee="City Utilities")
         _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",
         )
         client.post("/matching/run")
@@ -1494,13 +1515,13 @@ class TestManualVoidOfMatchedPending:
     def test_a_proposal_is_rescinded_and_the_bill_can_be_proposed_again(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
-        expected_id = _expected(client, "-180.00", TODAY, payee="City Utilities")
+        expected_id = _bill(client, "-180.00", today(), payee="City Utilities")
         pending = _imported(
             client,
             migrated_engine,
             "assets.checking",
             "-95.00",
-            TODAY + timedelta(days=3),
+            today() + timedelta(days=3),
             payee="City Utilities Pmt",
             status="pending",
         )
@@ -1527,7 +1548,7 @@ class TestManualVoidOfMatchedPending:
             migrated_engine,
             "assets.checking",
             "-96.00",
-            TODAY + timedelta(days=2),
+            today() + timedelta(days=2),
             payee="City Utilities Pmt",
         )
         assert client.post("/matching/run").json()["proposed"] == 1

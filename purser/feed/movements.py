@@ -36,8 +36,8 @@ from purser.core import ledger as core
 from purser.models import Account, RawFetch, ShareMovement
 
 SOURCE = "plaid"
-QUANTITY_PLACES = Decimal("0.000001")  # share_movements.quantity, NUMERIC(20,6)
-PRICE_PLACES = Decimal("0.000001")  # share_movements.price, NUMERIC(20,6)
+QUANTITY_PLACES = Decimal("0.0000000001")  # share_movements.quantity, NUMERIC(24,10)
+PRICE_PLACES = Decimal("0.0000000001")  # share_movements.price, NUMERIC(24,10)
 MONEY_PLACES = Decimal("0.0001")  # amount and fees, NUMERIC(20,4)
 CANCEL = "cancel"
 
@@ -85,7 +85,7 @@ def record(
     kind = str(spec["kind"])
     quantity = _stored(spec.get("quantity"), QUANTITY_PLACES) or Decimal(0)
     if kind != CANCEL and quantity == 0:
-        # Rounding a tiny quantity to the column's six places leaves
+        # Rounding a tiny quantity to the column's ten places leaves
         # nothing: no movement (the share count does not change at the
         # stored scale), and no row that would break the sign CHECK.
         return EXISTS

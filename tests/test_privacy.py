@@ -811,6 +811,9 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ("list_schedules", {}),
         ("get_schedule_occurrence", {"transaction_id": seeded["instance"]}),
         ("list_unmatched", {}),
+        # The bank rows that could settle the late bill (#1188): their
+        # payees, descriptions, amounts and each one's difference.
+        ("payment_candidates", {"transaction_id": seeded["late_bill"], "days": 365}),
         ("list_unmatched", {"direction": "posted"}),
         ("spending_summary", {}),
         ("spending_summary", {"group_by": "payee"}),
@@ -2452,6 +2455,50 @@ def _merge_calls(c: TestClient, engine: Any) -> list[tuple[str, dict[str, Any]]]
         rows.append(
             _sb_row(engine, "liabilities.card", line[1:], today(), "Merge Bank", "MERGE ROW")
         )
+    link = [
+        _sb_row(engine, "assets.checking", "-77.00", today(), PAYEES[1], "LINK OUT"),
+        _sb_row(engine, "liabilities.card", "77.00", today(), PAYEES[1], "LINK IN"),
+    ]
+    # A split entry whose payee a draft transfer rule already covers by its
+    # prefix (decision 241): merging it with create_rule names that rule as
+    # a sentence (covered_by), which quotes the rule's text.
+    r = c.post(
+        "/transactions",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.dining",
+            "amount": "-27.00",
+            "payee": f"{RULE_TEXT} Market",
+            "date": today().isoformat(),
+            "status": "posted",
+        },
+    )
+    assert r.status_code in (200, 201), r.text
+    r = c.put(
+        f"/transactions/{r.json()['id']}/split",
+        json={
+            "lines": [
+                {"category": "expenses.dining", "amount": "-10.00"},
+                {"category": "[liabilities.card]", "amount": "-17.00"},
+            ]
+        },
+    )
+    assert r.status_code == 200, r.text
+    covered_entry = str(r.json()["transaction_id"])
+    covered_row = _sb_row(engine, "liabilities.card", "17.00", today(), "Merge Bank", "MERGE ROW")
+    accounts = {a["path"]: a["id"] for a in c.get("/accounts").json()}
+    r = c.post(
+        "/rules",
+        json={
+            "type": "transfer_link",
+            "pair_account_a": accounts["assets.checking"],
+            "pair_account_b": accounts["liabilities.card"],
+            "match_field": "payee",
+            "match_mode": "prefix",
+            "match_text": RULE_TEXT,
+        },
+    )
+    assert r.status_code == 201, r.text
     made = c.post(
         "/merges", json={"entries": [{"transaction_id": entries[1]}], "row_ids": [rows[1]]}
     )
@@ -2466,6 +2513,17 @@ def _merge_calls(c: TestClient, engine: Any) -> list[tuple[str, dict[str, Any]]]
         ("keep_split_entries", {"entries": [{"transaction_id": entries[0]}], "dry_run": True}),
         ("unmerge", {"merge_id": merge_id, "dry_run": True}),
         ("get_transaction", {"transaction_id": record["transaction_id"]}),
+        # A link's rule (decision 241): its sentence names the payee.
+        ("preview_link_rule", {"transaction_ids": link}),
+        ("confirm_transfer", {"outgoing_id": link[0], "incoming_id": link[1]}),
+        (
+            "merge_split_entries",
+            {
+                "entries": [{"transaction_id": covered_entry}],
+                "row_ids": [covered_row],
+                "create_rule": True,
+            },
+        ),
     ]
 
 
@@ -2669,3 +2727,86 @@ class TestSplitBackingCanary:
                 if _amount_at(dumped, amount) >= 0:
                     leaks.append((answer["tool"], amount))
         assert not leaks, leaks
+
+
+# A link's rule scoped to a payee's stem (#1191, decision 236; #1228,
+# decision 241): the stem is no payee's name, so the scrubber must know it as
+# payee text, or ``withhold=payee`` hands it out in the drafted rule.
+STEMS = {
+    "ALEX EXAMPLE IAT": ("ALEX EXAMPLE IAT **********0817", "ALEX EXAMPLE IAT **********3000"),
+    "BLAIR SAMPLE IAT": ("BLAIR SAMPLE IAT XXXX1009", "BLAIR SAMPLE IAT XXXX2010"),
+}
+
+
+@pytest.fixture
+def stem_links(
+    seeded: dict[str, Any], admin_client: TestClient, migrated_engine: Any
+) -> dict[str, list[str]]:
+    """Per stem, a pair linked under one spelling and an unlinked pair under
+    the other, on a pair of accounts of their own (the seed's card payment
+    schedule covers Checking and Card, decision 234)."""
+    from tests.test_transfer_link_suggestions import _bank_row
+
+    r = admin_client.post(
+        "/accounts", json={"name": "Reserve", "type": "savings", "path": "assets.reserve"}
+    )
+    assert r.status_code in {200, 201}, r.text
+    pairs: dict[str, list[str]] = {}
+    for n, (stem, spellings) in enumerate(STEMS.items()):
+        for i, payee in enumerate(spellings):
+            on = today() - timedelta(days=40 - 20 * i)
+            amount = f"{150 + 10 * n + i}.00"
+            out_id = _bank_row(migrated_engine, "assets.checking", f"-{amount}", on, payee)
+            in_id = _bank_row(migrated_engine, "assets.reserve", amount, on, None)
+            pairs[stem] = [out_id, in_id]
+            if i == 0:
+                r = admin_client.post(
+                    "/matching/confirm-transfer",
+                    json={"outgoing_id": out_id, "incoming_id": in_id},
+                )
+                assert r.status_code == 200, r.text
+    return pairs
+
+
+def _no_stem(text: str) -> None:
+    lowered = text.lower()
+    for stem in STEMS:
+        assert stem.lower() not in lowered, (stem, text)
+
+
+def test_a_drafted_stem_is_withheld_with_the_payee(
+    seeded: dict[str, Any],
+    stem_links: dict[str, list[str]],
+    admin_client: TestClient,
+    live_server: LiveServer,
+) -> None:
+    token = {"Authorization": f"Bearer {seeded['token']}"}
+    for ids in stem_links.values():
+        resp = admin_client.post(
+            "/matching/link-preview",
+            params={"withhold": "payee"},
+            json={"transaction_ids": ids},
+            headers=token,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["rule"]["fields"]["match_mode"] == "prefix"
+        _no_stem(resp.text)
+    answers = _call_all(
+        live_server.url,
+        seeded["token"],
+        _private(
+            [("preview_link_rule", {"transaction_ids": ids}) for ids in stem_links.values()],
+            ["payee"],
+        ),
+    )
+    assert not [a for a in answers if a["error"]], answers
+    for answer in answers:
+        _no_stem(_dump(answer))
+
+    # Not asked to withhold: the stem is there to read.
+    plain = admin_client.post(
+        "/matching/link-preview",
+        json={"transaction_ids": stem_links["ALEX EXAMPLE IAT"]},
+        headers=token,
+    )
+    assert "alex example iat" in plain.text.lower()

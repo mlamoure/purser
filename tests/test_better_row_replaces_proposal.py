@@ -22,7 +22,6 @@ strings (guardrail 1).
 
 import uuid
 from datetime import date, timedelta
-from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -33,7 +32,6 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from purser import db, ledger, matching
-from purser.core import ledger as core
 from purser.ledger import LedgerError
 from purser.models import AuditLog, Match, Transaction
 from tests.conftest import ADMIN_SETUP, reset_db, today
@@ -366,23 +364,24 @@ def test_two_bills_from_one_payee_keep_their_rows(
 def test_a_second_charge_from_the_payee_does_not_take_the_bill(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
-    """A hand entry of 120.00; the 118.40 autopay three days early is
+    """A one-time bill of 120.00; the 118.40 autopay three days early is
     proposed. A 25.00 charge from the same payee on the bill's day scores a
-    little higher, and ambiguous: the bill keeps the autopay."""
-    with db.get_sessionmaker()() as session:
-        bill = ledger.create_flat_transaction(
-            session,
-            account_ref=CHECKING,
-            category_ref=CATEGORY,
-            amount=Decimal("-120.00"),
-            date=today(),
-            payee_name="City Power",
-            requested_status=core.Status.EXPECTED,
-            origin=core.Origin.SYSTEM,
-            token=None,
-        )
-        session.commit()
-        bill_id = str(bill.id)
+    little higher, and ambiguous: the bill keeps the autopay. (A scheduled
+    bill: a row no schedule made matches by exact amount, decision 222.)"""
+    resp = client.post(
+        "/schedules",
+        json={
+            "account": CHECKING,
+            "category": CATEGORY,
+            "once": True,
+            "dtstart": today().isoformat(),
+            "amount": "-120.00",
+            "payee": "City Power",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    (instance,) = client.get(f"/schedules/{resp.json()['id']}").json()["instances"]
+    bill_id = str(instance["transaction_id"])
     autopay = _row(client, migrated_engine, today(), ("-118.40", -3, "CITY POWER"))
     _run(client)
     assert [(m["expected_id"], m["posted_id"]) for m in _live(migrated_engine)] == [
@@ -615,11 +614,41 @@ def test_any_arrival_order_ends_with_a_settled_choice(
 # --------------------------------------------------------------------------
 
 
+def _scheduled_bill() -> uuid.UUID:
+    """A one-time schedule's occurrence today, of the amount and payee
+    ``Bills.bill`` uses: the scored path's bill (a row no schedule made
+    matches by exact amount and is never scored, decision 222)."""
+    from purser import schedules
+    from tests.test_matching_concurrency import AMOUNT, BILLS
+
+    with _session() as session:
+        schedule = schedules.create_schedule(
+            session,
+            account_ref=CHECKING,
+            rrule=None,
+            once=True,
+            dtstart=today(),
+            amount_type="fixed",
+            amount=AMOUNT,
+            payee_name="City Power",
+            category_path=BILLS,
+            token=None,
+        )
+        assert isinstance(schedule, schedules.Schedule)
+        session.commit()
+        bill: uuid.UUID = session.execute(
+            select(Transaction.id).where(
+                Transaction.schedule_id == schedule.id, Transaction.status == "expected"
+            )
+        ).scalar_one()
+        return bill
+
+
 def _replaceable(bills: Bills) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
-    """A plain bill (no schedule) with the matcher's proposal on a row two
+    """A one-time scheduled bill with the matcher's proposal on a row two
     days off, then a better row on the bill's day; both in the review tier
     (the payee does not agree). Returns (bill, old row, proposal, new row)."""
-    bill = bills.bill()
+    bill = _scheduled_bill()
     old = bills.bank(payee="Power Utility", days=2)
     with _session() as session:
         assert matching.run_matching(session)["proposed"] == 1

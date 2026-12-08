@@ -282,6 +282,13 @@ class TestSuggestion:
             core.MONTHLY, Decimal("15.99"), core.BASIS_SCHEDULED
         )
 
+    def test_a_scheduled_figure_under_half_a_cent_is_no_floor(self) -> None:
+        # #1235: it rounded to a monthly suggestion of 0.00.
+        assert core.suggest(self._facts(["0"], scheduled="0.0001")) is None
+        assert core.suggest(self._facts(["40", "40", "40"], scheduled="0.0040")) == core.Suggested(
+            core.MONTHLY, Decimal("40.00"), core.BASIS_MEDIAN
+        )
+
     @given(st.lists(amounts, min_size=1, max_size=36), amounts)
     def test_suggestions_stay_decimal(self, monthly: list[Decimal], scheduled: Decimal) -> None:
         facts = core.history_facts(monthly, [v != 0 for v in monthly], scheduled)

@@ -372,8 +372,9 @@ def plan_awards(
             conflicts.append(
                 Conflict(
                     "grant_changed",
-                    f"award {a.index}: the broker shows fewer granted units ({a.granted}) than "
-                    f"Purser ({k.granted}); Purser expects a grant only to grow (dividend units) — "
+                    f"award {a.index}: the broker shows fewer granted units ({a.granted:f}) "
+                    f"than Purser ({k.granted:f}); Purser expects a grant only to grow (dividend "
+                    "units) — "
                     "check the grant, or correct the award (PATCH /awards/{id}) if Purser's was "
                     "wrong",
                     a.index,
@@ -394,7 +395,7 @@ def plan_awards(
                     Conflict(
                         "cancelled_decrease",
                         f"award {a.index}: the broker shows fewer cancelled units "
-                        f"({a.cancelled}) than Purser ({k.cancelled}); cancelled units do not "
+                        f"({a.cancelled:f}) than Purser ({k.cancelled:f}); cancelled units do not "
                         "come back",
                         a.index,
                         k.id,

@@ -136,7 +136,10 @@ export function cadenceLabel(rrule: string, dtstart?: string | null): string {
 
 function repeatLabel(rrule: string, p: Record<string, string>): string {
   const interval = Number(p.INTERVAL ?? "1");
-  const days = p.BYMONTHDAY ? ` on the ${p.BYMONTHDAY.split(",").join(" & ")}` : "";
+  // -1 is the month's last day (#1189: detection drafts it for a month-end bill).
+  const days = p.BYMONTHDAY
+    ? ` on the ${p.BYMONTHDAY.split(",").map((d) => (d === "-1" ? "last day" : d)).join(" & ")}`
+    : "";
   const weekday = p.BYDAY ? ` on ${WEEKDAY_LABELS[p.BYDAY] ?? p.BYDAY}` : "";
   switch (p.FREQ) {
     case "WEEKLY":

@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import date as date_type
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -24,11 +25,12 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import balances, crypto, hand_entries
+from purser import balances, clock, crypto, hand_entries
 from purser.core import ledger as core
 from purser.core import search_query
 from purser.ledger.accounts import CATEGORY_TYPES, resolve_account
 from purser.ledger.errors import LedgerError, NotFoundError, check_path
+from purser.ledger.reporting import PostingAccountFilters, category_legs
 from purser.models import Account, Payee, Posting, Transaction
 
 # ---------------------------------------------------------------------------
@@ -71,6 +73,7 @@ def search_transactions(
     include_collapsed: bool = False,
     needs_review: bool | None = None,
     include_voided: bool = False,
+    posting_accounts: PostingAccountFilters | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[Transaction], int]:
@@ -102,7 +105,10 @@ def search_transactions(
                 return [], 0
             needs_review = query.needs_review
 
-    live: Any = _status_clause(statuses)
+    perspective: Account | None = None
+    if account_ref is not None:
+        perspective = resolve_account(session, account_ref)
+    live: Any = _status_clause(session, statuses, perspective)
     if include_voided:
         # A pending a person voided is a void row: listed with the voided
         # rows, so it can be seen and restored (decision 174).
@@ -122,15 +128,26 @@ def search_transactions(
             # A voided pending is a void row, which status already decides.
             stmt = stmt.where(or_(Transaction.status == "void", ~voided_clause()))
 
-    perspective: Account | None = None
-    if account_ref is not None:
-        perspective = resolve_account(session, account_ref)
+    if perspective is not None:
         stmt = stmt.where(
             Transaction.id.in_(
                 select(Posting.transaction_id).where(Posting.account_id == perspective.id)
             )
         )
-    if category_subtree is not None:
+    if posting_accounts is not None and posting_accounts.active:
+        # A Spending drill selects the rows that carry the report's category
+        # legs. The general Account filter still means any posting on that account.
+        from_where, params = category_legs(
+            subtree=check_path(category_subtree) if category_subtree is not None else None,
+            start=start,
+            end=end,
+            expense_only=category_subtree is None,
+            account_filters=posting_accounts,
+        )
+        stmt = stmt.where(
+            Transaction.id.in_(text(f"SELECT t.id {from_where}").bindparams(**params))
+        )
+    elif category_subtree is not None:
         stmt = stmt.where(
             Transaction.id.in_(
                 select(Posting.transaction_id)
@@ -199,25 +216,168 @@ def search_transactions(
     return list(rows), total
 
 
-# A status filter value that is not a stored status: the expected rows no
-# schedule made, entered by a person or an agent and waiting for the bank's
-# row to settle them (§5, ``purser.hand_entries``). The register's "Entered by
-# hand" filter. A manual import's uncleared rows are expected rows too, but
-# nobody entered them by hand; the copy an undone match leaves of a hand entry
-# keeps its origin, author and creation time, so it is one again (the copy of
-# any other row is origin system, and is not).
+# Status filter values that are not stored statuses (§5, decision 225).
+#
+# ``hand_entered``: the expected rows no schedule made, entered by a person or
+# an agent and waiting for the bank's row to settle them
+# (``purser.hand_entries``). A manual import's uncleared rows are expected
+# rows too, but nobody entered them by hand; the copy an undone match leaves
+# of a hand entry keeps its origin, author and creation time, so it is one
+# again (the copy of any other row is origin system, and is not).
 HAND_ENTERED = "hand_entered"
+# ``unmatched``: the register's Unmatched view, actual entries still waiting
+# for the bank's row (``UNMATCHED_KINDS``).
+UNMATCHED = "unmatched"
+# ``upcoming``: the register's Upcoming view, plans: every open expected row
+# that is not an actual hand entry (schedule occurrences, a file import's
+# uncleared rows, hand entries dated after the ledger day).
+UPCOMING = "upcoming"
+VIEW_STATUSES = frozenset({HAND_ENTERED, UNMATCHED, UPCOMING})
+
+# Why a row is unmatched, as ``TransactionOut.unmatched`` says it:
+# - ``hand_entry``: an actual hand entry, one dated on or before the ledger
+#   day (a later one is a plan, ``upcoming``);
+# - ``transfer_side``: a pending transfer a person or an agent made whose
+#   side on a bank-fed account no bank row backs yet
+#   (``transfers.waiting_fed_sides``);
+# - ``split_entry``: a split with a waiting entry, an ``[Account]`` line on a
+#   bank-fed account that its own bank row has not settled
+#   (``merges.is_waiting``).
+UNMATCHED_HAND_ENTRY = "hand_entry"
+UNMATCHED_TRANSFER_SIDE = "transfer_side"
+UNMATCHED_SPLIT_ENTRY = "split_entry"
+UNMATCHED_KINDS = (UNMATCHED_HAND_ENTRY, UNMATCHED_TRANSFER_SIDE, UNMATCHED_SPLIT_ENTRY)
 
 
-def _status_clause(statuses: list[str] | None) -> Any:
-    """``statuses`` as a WHERE clause: stored statuses, plus ``hand_entered``
-    for the hand entries (pending and posted by default). ``expected``
-    already includes them."""
+def _actual_hand_entry_clause() -> Any:
+    """SQL: a hand entry dated on or before the ledger day."""
+    return and_(hand_entries.hand_entry_clause(), Transaction.date <= clock.ledger_today())
+
+
+def _register_account(perspective: Account | None) -> uuid.UUID | None:
+    """The account whose side must be the waiting one: a real account's
+    register. A category (or no account) asks about every account."""
+    return None if perspective is None or perspective.is_virtual else perspective.id
+
+
+def _status_clause(
+    session: Session, statuses: list[str] | None, perspective: Account | None = None
+) -> Any:
+    """``statuses`` as a WHERE clause: stored statuses (pending and posted by
+    default), plus the view values ``hand_entered``, ``unmatched`` and
+    ``upcoming``. ``expected`` already includes every expected row a view
+    value names.
+
+    ``unmatched``'s transfers and splits are pending or posted rows, so they
+    are resolved to ids only when the request does not list both statuses
+    anyway (the register's All activity is pending, posted and unmatched):
+    one read of the waiting transfer sides, one of the waiting split
+    entries, on ``perspective``'s account when it is a real one."""
     wanted = set(statuses or ["pending", "posted"])
-    stored = Transaction.status.in_(sorted(wanted - {HAND_ENTERED}))
-    if HAND_ENTERED not in wanted or "expected" in wanted:
-        return stored
-    return or_(stored, hand_entries.hand_entry_clause())
+    stored = wanted - VIEW_STATUSES
+    clauses: list[Any] = [Transaction.status.in_(sorted(stored))]
+    if "expected" not in stored:
+        if HAND_ENTERED in wanted:
+            clauses.append(hand_entries.hand_entry_clause())
+        elif UNMATCHED in wanted:
+            clauses.append(_actual_hand_entry_clause())
+        if UPCOMING in wanted:
+            clauses.append(
+                and_(
+                    Transaction.status == "expected",
+                    Transaction.superseded_by.is_(None),
+                    not_(_actual_hand_entry_clause()),
+                )
+            )
+    if UNMATCHED in wanted and not {"pending", "posted"} <= stored:
+        waiting = _waiting_ids(session, _register_account(perspective))
+        if waiting:
+            clauses.append(
+                Transaction.id == any_(bindparam("unmatched_ids", waiting, type_=_UUID_ARRAY))
+            )
+    return clauses[0] if len(clauses) == 1 else or_(*clauses)
+
+
+def _waiting_ids(session: Session, account_id: uuid.UUID | None) -> list[uuid.UUID]:
+    """The pending and posted rows that are unmatched, on ``account_id`` or
+    on any account: transfers with a waiting fed side, and splits with a
+    waiting entry."""
+    from purser import merges, transfers
+
+    ids = set(transfers.waiting_fed_sides(session, account_id=account_id))
+    ids.update(
+        entry.head.id
+        for entry in merges.waiting_entries(
+            session, account_ids=None if account_id is None else [account_id]
+        )
+    )
+    return sorted(ids)
+
+
+def unmatched_kinds(
+    session: Session, rows: list[Transaction], account_id: uuid.UUID | None
+) -> dict[uuid.UUID, str]:
+    """``{row id: why it is unmatched}`` (``UNMATCHED_KINDS``) for the
+    ``rows`` of one page that ``status=unmatched`` selects, seen from
+    ``account_id``'s register (None: from any account). The filter's own
+    tests, run on the page's rows only: nothing is read for a page with no
+    hand-made pending transfer on a fed account and no split of a person's
+    or an agent's with a line still on one."""
+    from purser import merges, transfers
+
+    today = clock.ledger_today()
+    kinds: dict[uuid.UUID, str] = {
+        t.id: UNMATCHED_HAND_ENTRY
+        for t in rows
+        if hand_entries.is_hand_entry(t) and t.date <= today
+    }
+    for transfer_id in transfers.waiting_fed_sides(session, account_id=account_id, rows=rows):
+        kinds[transfer_id] = UNMATCHED_TRANSFER_SIDE
+
+    def may_wait(leg: Posting, split: Transaction) -> bool:
+        """A leg still on a fed account the split's line books to (a settled
+        entry's leg left its account for the clearing account)."""
+        return (
+            leg.account_id != split.split_account_id
+            and merges.feed_connected(leg.account)
+            and (account_id is None or leg.account_id == account_id)
+        )
+
+    splits = [
+        t
+        for t in rows
+        if t.split_account_id is not None
+        and t.origin in merges.USER_ORIGINS
+        and t.status in ("pending", "posted")
+        and t.superseded_by is None
+        and any(may_wait(leg, t) for leg in t.postings)
+    ]
+    if not splits:
+        return kinds
+    # A corrected original is not the split any more: its replacement is.
+    corrected = set(
+        session.execute(
+            select(Transaction.reverses_id).where(
+                Transaction.reverses_id.in_([t.id for t in splits])
+            )
+        ).scalars()
+    )
+    covers: dict[uuid.UUID, merges.Coverage] = {}
+    for t in splits:
+        if t.id in corrected:
+            continue
+        for entry in merges.split_entries(session, t):
+            if account_id is not None and entry.account.id != account_id:
+                continue
+            if not merges.feed_connected(entry.account):
+                continue
+            cover = covers.get(entry.account.id)
+            if cover is None:
+                cover = covers[entry.account.id] = merges.coverage(session, entry.account)
+            if merges.is_waiting(entry, cover):
+                kinds[t.id] = UNMATCHED_SPLIT_ENTRY
+                break
+    return kinds
 
 
 def _later(a: date_type | None, b: date_type | None) -> date_type | None:
@@ -232,6 +392,25 @@ def _contains(column: Any, value: str) -> Any:
     """A case-insensitive substring test on a plaintext column."""
     escaped = value.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return func.lower(column).like(f"%{escaped}%", escape="\\")
+
+
+def _amount_conditions(query: search_query.Query, signed_amount: Any) -> list[Any]:
+    conditions: list[Any] = []
+    magnitude = func.abs(signed_amount)
+    for bounds in query.amounts:
+        if bounds.minimum is not None:
+            conditions.append(
+                magnitude > bounds.minimum if bounds.min_exclusive else magnitude >= bounds.minimum
+            )
+        if bounds.maximum is not None:
+            conditions.append(
+                magnitude < bounds.maximum if bounds.max_exclusive else magnitude <= bounds.maximum
+            )
+    if query.direction == "debit":
+        conditions.append(signed_amount < Decimal(0))
+    elif query.direction == "credit":
+        conditions.append(signed_amount > Decimal(0))
+    return conditions
 
 
 def _structured(
@@ -275,42 +454,30 @@ def _structured(
         )
         stmt = stmt.where(not_(rows) if negated else rows)
     if query.amounts or query.direction is not None:
-        # One leg must satisfy every amount clause and the direction: the
-        # perspective account's leg, a split's own leg, else any account leg
-        # (a transfer seen from nowhere has one each way).
-        leg, leg_account, owner = aliased(Posting), aliased(Account), aliased(Transaction)
-        conditions: list[Any] = [
-            ~leg_account.is_virtual,
-            or_(owner.split_account_id.is_(None), leg.account_id == owner.split_account_id),
-        ]
         if perspective is not None and not perspective.is_virtual:
-            conditions.append(leg.account_id == perspective.id)
-        magnitude = func.abs(leg.amount)
-        for bounds in query.amounts:
-            if bounds.minimum is not None:
-                conditions.append(
-                    magnitude > bounds.minimum
-                    if bounds.min_exclusive
-                    else magnitude >= bounds.minimum
-                )
-            if bounds.maximum is not None:
-                conditions.append(
-                    magnitude < bounds.maximum
-                    if bounds.max_exclusive
-                    else magnitude <= bounds.maximum
-                )
-        if query.direction == "debit":
-            conditions.append(leg.amount < 0)
-        elif query.direction == "credit":
-            conditions.append(leg.amount > 0)
-        stmt = stmt.where(
-            Transaction.id.in_(
+            # Use the same net movement the register displays. Each settled
+            # split line now posts to clearing, leaving its bank row here.
+            matching = (
+                select(Posting.transaction_id)
+                .where(Posting.account_id == perspective.id)
+                .group_by(Posting.transaction_id)
+                .having(*_amount_conditions(query, func.sum(Posting.amount)))
+            )
+        else:
+            # Without a real account, one leg must satisfy all clauses: a
+            # split's own leg, or any real leg (a transfer has one each way).
+            leg, leg_account, owner = aliased(Posting), aliased(Account), aliased(Transaction)
+            matching = (
                 select(leg.transaction_id)
                 .join(leg_account, leg_account.id == leg.account_id)
                 .join(owner, owner.id == leg.transaction_id)
-                .where(*conditions)
+                .where(
+                    ~leg_account.is_virtual,
+                    or_(owner.split_account_id.is_(None), leg.account_id == owner.split_account_id),
+                    *_amount_conditions(query, leg.amount),
+                )
             )
-        )
+        stmt = stmt.where(Transaction.id.in_(matching))
     return stmt
 
 

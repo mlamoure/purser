@@ -49,7 +49,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import appsettings, audit, balances, clock, events, hand_entries, matching, voids
@@ -278,12 +278,24 @@ class _OpenLeg:
     amount: Decimal
     counterparty_account_id: uuid.UUID
     counterparty_name: str
+    entry_window: int | None = None
+    # Whether a row was already merged or absorbed into this side, a bank
+    # row or a hand row (decision 242): a hand row fits only a side with
+    # none, so one side never takes two of them; a bank row still fits a
+    # side that only a hand row filled (decision 196).
+    has_original: bool = False
 
 
-def _open_transfer_legs(session: Session, *, account_id: uuid.UUID | None = None) -> list[_OpenLeg]:
+def _open_transfer_legs(
+    session: Session,
+    *,
+    account_id: uuid.UUID | None = None,
+    among: Collection[uuid.UUID] | None = None,
+) -> list[_OpenLeg]:
     """Legs of live chain-head transfers that no voided import backs yet —
     of every transfer, or only of those with a leg on ``account_id`` (one
-    conversion's absorb target, #386 review: not the whole ledger's).
+    conversion's absorb target, #386 review: not the whole ledger's), or
+    only of the transfers ``among`` names (a narrowed plan's).
 
     Loads live chain-head transactions and filters to the PLAIN transfer
     shape (two real legs that cancel, no virtual) in Python — transfers are a
@@ -294,7 +306,11 @@ def _open_transfer_legs(session: Session, *, account_id: uuid.UUID | None = None
     rows = list(
         session.execute(
             select(Transaction)
-            .options(selectinload(Transaction.postings).selectinload(Posting.account))
+            .options(
+                selectinload(Transaction.postings).selectinload(Posting.account),
+                # A prefix rule reads the waiting transfer's payee name.
+                selectinload(Transaction.payee),
+            )
             .where(
                 Transaction.status.in_(matching.MATCHABLE_STATUSES),
                 Transaction.superseded_by.is_(None),
@@ -309,6 +325,7 @@ def _open_transfer_legs(session: Session, *, account_id: uuid.UUID | None = None
                         ),
                     )
                 ),
+                *(() if among is None else (Transaction.id.in_(among),)),
             )
         ).scalars()
     )
@@ -344,6 +361,13 @@ def _open_transfer_legs(session: Session, *, account_id: uuid.UUID | None = None
             if not p.account.is_virtual and child.superseded_by is not None:
                 backed.add((child.superseded_by, p.account_id))
     backed |= _converted_bank_lines(session, transfers)
+    filled = {
+        (child.superseded_by, p.account_id)
+        for child in children
+        for p in child.postings
+        if not p.account.is_virtual and child.superseded_by is not None
+    }
+    entry_days = appsettings.entry_match_days()
     legs: list[_OpenLeg] = []
     for t in transfers:
         for leg in t.postings:
@@ -359,9 +383,30 @@ def _open_transfer_legs(session: Session, *, account_id: uuid.UUID | None = None
                     amount=Decimal(leg.amount),
                     counterparty_account_id=other.account_id,
                     counterparty_name=other.account.name,
+                    entry_window=(
+                        entry_days
+                        if t.status == "pending"
+                        and t.schedule_id is None
+                        and t.origin in hand_entries.HAND_ENTRY_ORIGINS
+                        and leg.account.connection_id is not None
+                        and other.account.connection_id is None
+                        and (t.id, other.account_id) not in backed
+                        else None
+                    ),
+                    has_original=(t.id, leg.account_id) in filled,
                 )
             )
     return legs
+
+
+def _side_takes(leg: _OpenLeg, row: Transaction, hand: Collection[uuid.UUID]) -> bool:
+    """Whether ``row`` may join this waiting side at all (decision 242): a
+    bank row any unbacked side; a hand row only a side no row was merged or
+    absorbed into yet; an open hand entry none (it moves no money until it
+    is linked as a pair)."""
+    if row.status == "expected":
+        return False
+    return row.id not in hand or not leg.has_original
 
 
 def _emit_converted(
@@ -519,25 +564,28 @@ class _Instance:
     to_account_id: uuid.UUID
     amount: Decimal  # the transfer amount, positive
     date: date_type
+    payee_rule: tuple[str, str] | None
 
 
-def _transfer_schedule_ids(session: Session) -> set[uuid.UUID]:
+def _transfer_schedules(session: Session) -> dict[uuid.UUID, Schedule]:
     """Active schedules with a counterparty: the only ones that vouch."""
-    return set(
-        session.execute(
-            select(Schedule.id).where(
+    return {
+        schedule.id: schedule
+        for schedule in session.scalars(
+            select(Schedule).where(
                 Schedule.status == "active", Schedule.counterparty_account_id.is_not(None)
             )
-        ).scalars()
-    )
+        )
+    }
 
 
-def _as_instance(tx: Transaction, active: set[uuid.UUID]) -> _Instance | None:
+def _as_instance(tx: Transaction, active: Mapping[uuid.UUID, Schedule]) -> _Instance | None:
     if tx.schedule_id is None or tx.schedule_id not in active:
         return None
     if transfer_shape(tx) is not core.TransferShape.PLAIN:
         return None
     outgoing, incoming = sorted(tx.postings, key=lambda p: Decimal(p.amount))
+    schedule = active[tx.schedule_id]
     return _Instance(
         expected_id=tx.id,
         schedule_id=tx.schedule_id,
@@ -545,10 +593,13 @@ def _as_instance(tx: Transaction, active: set[uuid.UUID]) -> _Instance | None:
         to_account_id=incoming.account_id,
         amount=Decimal(incoming.amount),
         date=tx.date,
+        payee_rule=(schedule.payee_match, schedule.payee_match_text)
+        if schedule.payee_match != "automatic" and schedule.payee_match_text
+        else None,
     )
 
 
-def _open_instances(session: Session, active: set[uuid.UUID]) -> list[_Instance]:
+def _open_instances(session: Session, active: Mapping[uuid.UUID, Schedule]) -> list[_Instance]:
     """Unsettled instances of active transfer schedules, oldest first. A
     live *proposal* leaves an instance open; a confirmed match settles it."""
     if not active:
@@ -569,7 +620,7 @@ def _open_instances(session: Session, active: set[uuid.UUID]) -> list[_Instance]
 def _held_instances(
     holds: dict[uuid.UUID, matching.TransferHold],
     rows: tuple[Transaction, Transaction],
-    active: set[uuid.UUID],
+    active: Mapping[uuid.UUID, Schedule],
 ) -> list[_Instance]:
     """The instances the pair's own legs are held for (proposed or settled)."""
     out: list[_Instance] = []
@@ -586,8 +637,8 @@ def _vouching_instance(
     *,
     out_leg: Posting,
     in_leg: Posting,
-    out_date: date_type,
-    in_date: date_type,
+    outgoing: Transaction,
+    incoming: Transaction,
     days: int,
 ) -> _Instance | None:
     """The first instance that covers this pair, or None: the same two
@@ -607,8 +658,13 @@ def _vouching_instance(
             instance.from_account_id == out_leg.account_id
             and instance.to_account_id == in_leg.account_id
             and instance.amount == amount
-            and abs(instance.date - out_date) <= window
-            and abs(instance.date - in_date) <= window
+            and abs(instance.date - outgoing.date) <= window
+            and abs(instance.date - incoming.date) <= window
+            and (
+                instance.payee_rule is None
+                or matching.passes_payee_rule(*instance.payee_rule, outgoing)
+                or matching.passes_payee_rule(*instance.payee_rule, incoming)
+            )
         ):
             return instance
     return None
@@ -738,6 +794,7 @@ def plan_auto_links(
     declared: "list[DeclaredPair]",
     *,
     named: Mapping[uuid.UUID, uuid.UUID] | None = None,
+    only: Collection[uuid.UUID] | None = None,
 ) -> LinkPlan:
     """Every absorb and merge the auto-link pass would make, without making
     any. ``declared`` is ``rules.declared_pairs(...)`` — the active set, or for
@@ -776,6 +833,11 @@ def plan_auto_links(
     feed) to that account. Before stage 1's pairing, each pairs with the
     opposite row on that account (``_plan_named_merges``): the file's link
     is the signal a payee may not carry.
+
+    ``only`` narrows the pool to the rows named (``matching.transfer_pool``),
+    and the waiting sides to the transfers named: a projection that names
+    every row and transfer of the amounts it is about plans those rows
+    exactly as the whole household would (``rules.project_draft``).
     """
     from purser import rules as rules_service
 
@@ -798,15 +860,24 @@ def plan_auto_links(
     # pair is the only fit both ways (decision 205): a second candidate a
     # card would offer makes a pair uncertain. Only posted rows of the
     # automatic pool are linked.
-    everyone, holds = matching.transfer_pool(session)
+    everyone, holds = matching.transfer_pool(session, only=only)
     everyone = _one_per_bank_line(session, everyone)
     everyone.sort(key=lambda t: (t.date, t.created_at, t.id))
-    linkable = {r.id for r in everyone if r.status == "posted" and matching.automatic_head(r)}
+    # Hand rows (decision 242) are offered, never linked on their own —
+    # except a posted one in a pair an active transfer rule covers
+    # (``ruled``): the rule is the person's decision.
+    hand = matching.hand_rows(session, everyone)
+    linkable = {
+        r.id
+        for r in everyone
+        if r.status == "posted" and r.id not in hand and matching.automatic_head(r)
+    }
+    ruled = {r.id for r in everyone if r.status == "posted" and r.id in hand}
     pool = [r for r in everyone if r.id in linkable]
     # Open legs are taken from this one map by both stages, so a leg claimed
     # by the standard stage is gone before the widened one looks.
     open_legs: dict[tuple[uuid.UUID, Decimal], list[_OpenLeg]] = {}
-    for leg in _open_transfer_legs(session):
+    for leg in _open_transfer_legs(session, among=only):
         open_legs.setdefault((leg.account_id, leg.amount), []).append(leg)
     suppressed_absorbs = _unlinked_absorbs(session) if open_legs else set()
     # Unlinked or rejected ("not a transfer", #386): both stages skip them,
@@ -821,7 +892,7 @@ def plan_auto_links(
     )
     # Open instances of active transfer schedules, taken from this one list by
     # both stages: each covers one merge at most.
-    active = _transfer_schedule_ids(session)
+    active = _transfer_schedules(session)
     instances = _open_instances(session, active)
 
     def rest(taken: set[uuid.UUID]) -> list[Transaction]:
@@ -864,6 +935,7 @@ def plan_auto_links(
         suppressed_pairs=suppressed_pairs,
         sources=sources,
         same_import=same_import,
+        hand=hand,
     )
     taken = {a.row.id for a in absorbs}
     merges: list[PlannedMerge] = []
@@ -883,6 +955,7 @@ def plan_auto_links(
         days=days,
         linkable=linkable,
         others=joins,
+        ruled=ruled,
     )
     merges += more
     taken |= paired | set(joins)
@@ -895,7 +968,7 @@ def plan_auto_links(
             for r in rest_of_everyone(taken)
             if (real := matching._real_leg(r)) is not None and real.account_id in reachable
         ]
-        payee_of = {r.id: r.payee_id for r in far_rows}
+        row_of = {r.id: r for r in far_rows}
 
         def window(out: core_matching.MatchInput, inc: core_matching.MatchInput) -> int | None:
             assert out.account_id is not None and inc.account_id is not None
@@ -905,7 +978,7 @@ def plan_auto_links(
                 inc.account_id,
                 out.amount,
                 out.date,
-                payee_ids=(payee_of.get(out.id), payee_of.get(inc.id)),
+                legs=(row_of.get(out.id), row_of.get(inc.id)),
             )
             return far if far is not None and far > days else None
 
@@ -921,6 +994,7 @@ def plan_auto_links(
             suppressed_pairs=suppressed_pairs,
             sources=sources,
             same_import=same_import,
+            hand=hand,
         )
         far_absorbed = {a.row.id for a in far_absorbs}
         far_merges, _ = _plan_merges(
@@ -935,6 +1009,7 @@ def plan_auto_links(
             linkable=linkable,
             others=far_joins,
             window=window,
+            ruled=ruled,
         )
         absorbs += far_absorbs
         merges += far_merges
@@ -954,6 +1029,7 @@ def _plan_absorbs(
     suppressed_pairs: matching.LineagePairs = matching.NO_PAIRS,
     sources: dict[uuid.UUID, set[uuid.UUID]] | None = None,
     same_import: "SameFileImport | None" = None,
+    hand: Collection[uuid.UUID] = frozenset(),
 ) -> tuple[list[PlannedAbsorb], Counter[uuid.UUID]]:
     """Rows to void into a transfer's waiting side (an unbacked side), and
     every row with a fit. A row **fits** a waiting side on its account with
@@ -971,7 +1047,8 @@ def _plan_absorbs(
     ``open_legs``. A row never fits a transfer converted from the other side
     of a pair a human rejected or unlinked (``suppressed_pairs``, ``sources``
     = ``_conversion_sources``; #386 review), nor a transfer the same file
-    import booked (``same_import``, #848)."""
+    import booked (``same_import``, #848). A hand row (``hand``) fits only a
+    side no row filled yet, and is never linkable (decision 242)."""
     from purser import rules as rules_service
 
     if not open_legs:
@@ -983,7 +1060,7 @@ def _plan_absorbs(
             continue
         amount = Decimal(real.amount)
         for leg in open_legs.get((real.account_id, amount), []):
-            if leg.transfer.id == row.id:
+            if leg.transfer.id == row.id or not _side_takes(leg, row, hand):
                 continue
             if _absorb_unlinked(suppressed, leg.transfer, row):
                 continue
@@ -999,9 +1076,12 @@ def _plan_absorbs(
                 amount,
                 row.date,
                 gap_days=gap,
-                payee_ids=(row.payee_id, leg.transfer.payee_id),
+                legs=(row, leg.transfer),
             )
-            eligible = (gap > days and rule_id is not None) if widened else gap <= days
+            if leg.entry_window is not None:
+                eligible = not widened and gap <= leg.entry_window
+            else:
+                eligible = (gap > days and rule_id is not None) if widened else gap <= days
             if eligible and (same_import is None or not same_import(row, leg.transfer)):
                 fits.append((row, leg, rule_id, gap))
     sole = core_matching.sole_pairs([(row.id, id(leg)) for row, leg, _, _ in fits])
@@ -1117,11 +1197,12 @@ def _plan_merges(
     *,
     holds: dict[uuid.UUID, matching.TransferHold],
     instances: list[_Instance],
-    active: set[uuid.UUID],
+    active: Mapping[uuid.UUID, Schedule],
     days: int,
     linkable: Collection[uuid.UUID],
     others: Mapping[uuid.UUID, int],
     window: core_matching.PairWindow | None = None,
+    ruled: Collection[uuid.UUID] = frozenset(),
 ) -> tuple[list[PlannedMerge], set[uuid.UUID]]:
     """Opposite pairs to merge into one transfer, plus the id of every row
     with a fit — linked or not. ``pool`` is the candidate pool; only a pair
@@ -1133,7 +1214,9 @@ def _plan_merges(
     covering the pair links it — decision 65); a window function is the
     widened stage, which admits declared pairs only. A row in ``holds`` pairs
     only with its expected's other side. The instance a planned merge covers
-    is recorded for settlement and leaves ``instances``, so it covers one."""
+    is recorded for settlement and leaves ``instances``, so it covers one.
+    A ``ruled`` row (a posted hand row, decision 242) links only in a pair an
+    active transfer rule covers, never on a name signal or a schedule."""
     from purser import rules as rules_service
 
     # A suppressed pair (unlinked or rejected) is ruled out inside the
@@ -1152,7 +1235,8 @@ def _plan_merges(
     # exact candidate in the window, a rule's declared pair included (the
     # rule declares the accounts, not which row), is offered as a card.
     for pair in core_matching.sole_fits(fits):
-        if pair.outgoing_id not in linkable or pair.incoming_id not in linkable:
+        sides = (pair.outgoing_id, pair.incoming_id)
+        if any(side not in linkable and side not in ruled for side in sides):
             continue
         if others.get(pair.outgoing_id) or others.get(pair.incoming_id):
             continue
@@ -1166,7 +1250,7 @@ def _plan_merges(
             Decimal(out_leg.amount),
             outgoing.date,
             gap_days=pair.date_gap_days,
-            payee_ids=(outgoing.payee_id, incoming.payee_id),
+            legs=(outgoing, incoming),
         )
         # The instance a leg's match holds speaks first; then any open
         # instance of an active transfer schedule.
@@ -1174,12 +1258,14 @@ def _plan_merges(
             _held_instances(holds, (outgoing, incoming), active) + instances,
             out_leg=out_leg,
             in_leg=in_leg,
-            out_date=outgoing.date,
-            in_date=incoming.date,
+            outgoing=outgoing,
+            incoming=incoming,
             days=days,
         )
         if rule_id is not None:
             signal = f"rule:{rule_id}"
+        elif any(side in ruled for side in sides):
+            continue  # a hand row links on a rule only (decision 242)
         elif window is not None:
             continue  # the widened stage links declared pairs only
         elif core_matching.has_transfer_signal(
@@ -1219,7 +1305,6 @@ def auto_link_pass(
     import's: its one-leg rows and the account the file names for each
     (#985).
     """
-    stats = {"transfers_absorbed": 0, "transfers_auto_linked": 0}
     # Declared transfer pairs (#174, decision 46; windows, decision 66). A
     # transfer_link rule replaces the name-signal test for its pair and sets
     # that pair's date window — the amount, posted-only, cross-account and
@@ -1229,11 +1314,42 @@ def auto_link_pass(
     from purser import rules as rules_service
 
     declared = rules_service.declared_pairs(rules_service.load_active(session))
+    plan = plan_auto_links(session, declared, named=named)
+    if not appsettings.matches_on_its_own():
+        return {"transfers_absorbed": 0, "transfers_auto_linked": 0}
+    stats = execute_link_plan(session, plan)
+    if stats["transfers_absorbed"] or stats["transfers_auto_linked"]:
+        log.info("transfer auto-link pass", **stats)
+    return stats
+
+
+def link_key(op: "PlannedAbsorb | PlannedMerge") -> tuple[str, uuid.UUID, uuid.UUID]:
+    """A planned link's identity across two plans: the row absorbed and its
+    transfer, or the two rows merged (decision 241: what an edit adds)."""
+    if isinstance(op, PlannedAbsorb):
+        return ("absorb", op.row.id, op.leg.transfer.id)
+    return ("merge", op.outgoing.id, op.incoming.id)
+
+
+def execute_link_plan(
+    session: Session,
+    plan: LinkPlan,
+    *,
+    rule_id: uuid.UUID | None = None,
+    only: Collection[tuple[str, uuid.UUID, uuid.UUID]] | None = None,
+) -> dict[str, int]:
+    """Make the absorbs and merges of ``plan`` (``auto_link_pass``'s, or with
+    ``rule_id`` only that rule's, and with ``only`` only those links (by
+    :func:`link_key`): the links a person confirmed the count of,
+    decision 241). Whatever the household option says; the caller decides
+    that. The caller owns the commit."""
+    from purser import rules as rules_service
+
+    stats = {"transfers_absorbed": 0, "transfers_auto_linked": 0}
     # The trade-cash lineage (decision 103), read once for the pass: its
     # merges and re-matches neither make nor move a trade's cash (the pool
     # leaves trade cash out through matching.trade_cash_clause).
     claimed = ledger_service.trade_cash_lineage_set(session)
-    plan = plan_auto_links(session, declared, named=named)
 
     # A link a declaration made is one application of that rule (#314), the
     # way a categorize or rename rule counts each row it shapes: the rule the
@@ -1243,7 +1359,11 @@ def auto_link_pass(
     # A row a concurrent correction or merge changed after the plan read it
     # is refused before anything is written (RowChanged, under the row lock):
     # the pass leaves it and goes on, and the next pass sees it as it is.
-    for absorb in plan.absorbs if appsettings.matches_on_its_own() else []:
+    for absorb in plan.absorbs:
+        if rule_id is not None and absorb.rule_id != rule_id:
+            continue
+        if only is not None and link_key(absorb) not in only:
+            continue
         signal = absorb.signal
         try:
             # Never wait on a row another writer holds (a sale linking it):
@@ -1259,7 +1379,11 @@ def auto_link_pass(
         if absorb.rule_id is not None:
             rules_service.mark_applied(session, [absorb.rule_id])
 
-    for merge in plan.merges if appsettings.matches_on_its_own() else []:
+    for merge in plan.merges:
+        if rule_id is not None and merge.rule_id != rule_id:
+            continue
+        if only is not None and link_key(merge) not in only:
+            continue
         # The merge carries any match on its rows (decision 65); a covered
         # instance still open is then settled by the merge at once, so the
         # forecast never counts it beside the posted legs.
@@ -1287,9 +1411,6 @@ def auto_link_pass(
             instance = matching._load_tx(session, merge.settles)
             if instance.status == "expected":
                 matching._match_expected(session, instance, claimed=claimed)
-
-    if stats["transfers_absorbed"] or stats["transfers_auto_linked"]:
-        log.info("transfer auto-link pass", **stats)
     return stats
 
 
@@ -1319,9 +1440,15 @@ class _WaitingSides:
     read once: unlinked and rejected joins, and rows of the transfer's own
     file import, are left out, as in the plan."""
 
-    def __init__(self, session: Session, suppressed_pairs: matching.LineagePairs) -> None:
+    def __init__(
+        self,
+        session: Session,
+        suppressed_pairs: matching.LineagePairs,
+        among: Collection[uuid.UUID] | None = None,
+    ) -> None:
+        self.session = session
         self.by_side: dict[tuple[uuid.UUID, Decimal], list[_OpenLeg]] = {}
-        for leg in _open_transfer_legs(session):
+        for leg in _open_transfer_legs(session, among=among):
             self.by_side.setdefault((leg.account_id, leg.amount), []).append(leg)
         self.unlinked = _unlinked_absorbs(session) if self.by_side else set()
         self.suppressed_pairs = suppressed_pairs
@@ -1347,6 +1474,7 @@ class _WaitingSides:
         found: list[tuple[core_matching.TransferCandidate, Transaction, Transaction]] = []
         if not self.by_side:
             return found
+        hand = matching.hand_rows(self.session, rows)
         for row in rows:
             real = matching._real_leg(row)
             if real is None:
@@ -1355,12 +1483,20 @@ class _WaitingSides:
             for leg in self.by_side.get((real.account_id, amount), []):
                 if leg.transfer.id == row.id or _absorb_unlinked(self.unlinked, leg.transfer, row):
                     continue
+                if not _side_takes(leg, row, hand):
+                    continue
                 if self.suppressed_pairs and _pair_suppressed(
                     row.id, leg.transfer.id, self.sources, self.suppressed_pairs
                 ):
                     continue
                 gap = abs((row.date - leg.transfer.date).days)
-                if not above < gap <= reach(row, leg) or self.same_import(row, leg.transfer):
+                # A manual withdrawal has its own configured match window.
+                # Later transfer-rule and recommendation stages cannot widen it.
+                if leg.entry_window is not None:
+                    inside = above < 0 and gap <= leg.entry_window
+                else:
+                    inside = above < gap <= reach(row, leg)
+                if not inside or self.same_import(row, leg.transfer):
                     continue
                 outgoing, incoming = (leg.transfer, row) if amount > 0 else (row, leg.transfer)
                 found.append(
@@ -1397,6 +1533,7 @@ def waiting_side_pair(
         real = matching._real_leg(row)
         assert real is not None  # the pool guarantees it
         amount = Decimal(real.amount)
+        hand = matching.hand_rows(session, [row])
         side = next(
             (
                 leg
@@ -1404,6 +1541,7 @@ def waiting_side_pair(
                 if leg.transfer.id == transfer.id
                 and leg.account_id == real.account_id
                 and leg.amount == amount
+                and _side_takes(leg, row, hand)
             ),
             None,
         )
@@ -1442,6 +1580,7 @@ def join_waiting_side(
         raise LedgerError("a transfer joins one bank row with a single real-account leg")
     amount = Decimal(real.amount)
     pool, holds = matching.transfer_pool(session, only=[row.id])
+    hand = matching.hand_rows(session, [row])
     side = next(
         (
             leg
@@ -1449,13 +1588,15 @@ def join_waiting_side(
             if leg.transfer.id == transfer.id
             and leg.account_id == real.account_id
             and leg.amount == amount
+            and _side_takes(leg, row, hand)
         ),
         None,
     )
     if side is None or row.id not in {t.id for t in pool} or row.id in holds:
         raise LedgerError(
             "this row does not fit a waiting side of that transfer: it needs a live one-sided "
-            "bank row on the transfer's unbacked account with exactly that side's amount"
+            "row on the transfer's unbacked account with exactly that side's amount (a row "
+            "entered by hand only a side no row filled yet)"
         )
     _absorb_row(
         session,
@@ -1510,7 +1651,7 @@ def _declared_reach(
     ]
     if not declared:
         return None
-    payee_of = {r.id: r.payee_id for r in rows}
+    row_of = {r.id: r for r in rows}
 
     def reach(out: core_matching.MatchInput, inc: core_matching.MatchInput) -> int | None:
         if out.account_id is None or inc.account_id is None:
@@ -1521,7 +1662,7 @@ def _declared_reach(
             inc.account_id,
             out.amount,
             out.date,
-            payee_ids=(payee_of.get(out.id), payee_of.get(inc.id)),
+            legs=(row_of.get(out.id), row_of.get(inc.id)),
         )
         return far if far is not None and far > days else None
 
@@ -1529,7 +1670,11 @@ def _declared_reach(
 
 
 def candidate_pairs(
-    session: Session, *, extra: "list[Transaction] | None" = None, automatic: bool = False
+    session: Session,
+    *,
+    extra: "list[Transaction] | None" = None,
+    automatic: bool = False,
+    only: Collection[uuid.UUID] | None = None,
 ) -> list[tuple[core_matching.TransferCandidate, Transaction, Transaction]]:
     """Every transfer candidate over the whole history, as ``(pair,
     outgoing, incoming)``, in stages each over what the stages before left
@@ -1552,8 +1697,11 @@ def candidate_pairs(
     category (#798); ``automatic`` (an automatic caller's own reading, the
     split-entry step) leaves out a row a person or an agent categorized, as
     the auto-link plan does, and the later stages, which only a person or an
-    agent decides."""
-    rows, holds = matching.transfer_pool(session, automatic=automatic)
+    agent decides. ``only`` narrows the pool to the rows named
+    (``save_candidates``: every row of one exact amount, which yields that
+    amount's pairs exactly as the whole history does, since only exactly
+    opposite amounts ever pair)."""
+    rows, holds = matching.transfer_pool(session, automatic=automatic, only=only)
     days = appsettings.transfer_window_days()
     # ``extra``: rows read as if they were standalone bank rows in the pool
     # (the split attach's re-check asks whether a merged row would pair, with
@@ -1564,8 +1712,12 @@ def candidate_pairs(
         present = {r.id for r in rows}
         rows = [*rows, *(r for r in extra if r.id not in present)]
 
+    # A hand row is nothing the bank re-posts (decision 242): it pairs as a
+    # posted row does, never from what bank-pending rows leave.
+    hand = matching.hand_rows(session, rows)
+
     def is_posted(row: Transaction) -> bool:
-        return row.status == "posted" or row.id in extra_ids
+        return row.status == "posted" or row.id in extra_ids or row.id in hand
 
     # Positive merchant refunds and earned credits are not evidence of an
     # own-account transfer. Filter before pairing so a coincidental amount
@@ -1581,7 +1733,8 @@ def candidate_pairs(
     # fit within a transfer_link rule's own wider window; then the 7-day
     # band: joins, then one partner per row for pairs, posted rows first and
     # pending rows from what is left (#386).
-    sides = _WaitingSides(session, suppressed)
+    # Narrowed, the waiting sides are those of the transfers ``only`` names.
+    sides = _WaitingSides(session, suppressed, among=only)
     wait = {r.id for r in rows if not is_posted(r)}
     order = {row.id: index for index, row in enumerate(rows)}
     found: list[tuple[core_matching.TransferCandidate, Transaction, Transaction]] = []
@@ -1628,7 +1781,7 @@ def candidate_pairs(
                 leg.counterparty_account_id,
                 Decimal(real.amount),
                 row.date,
-                payee_ids=(row.payee_id, leg.transfer.payee_id),
+                legs=(row, leg.transfer),
             )
             return far if far is not None else -1
 
@@ -1650,6 +1803,77 @@ def candidate_pairs(
     return found
 
 
+# The most transfer candidates a save answers with (decision 242): nearest
+# first, a few, so the person (or the agent) sees the likely one at once.
+SAVE_CANDIDATES_LIMIT = 3
+
+
+@dataclass(frozen=True)
+class SaveCandidate:
+    """One row the saved row may be the other side of a transfer with: the
+    pair as ``confirm_transfer`` takes it, and the other row's account (a
+    waiting side's: the transfer's other account) and date."""
+
+    outgoing_id: uuid.UUID
+    incoming_id: uuid.UUID
+    other: Transaction
+    account: Account
+    days_apart: int
+
+
+def save_candidates(
+    session: Session, row: Transaction, *, limit: int = SAVE_CANDIDATES_LIMIT
+) -> list[SaveCandidate]:
+    """The transfer candidates of ``row`` (decision 242), for the answer to
+    the save that made or changed it: the whole-history candidate list's
+    pairs that name it (``candidate_pairs``), nearest first, at most
+    ``limit``. The pool is narrowed to the live rows of exactly its amount
+    either way, which yields those pairs exactly: only exactly opposite
+    amounts ever pair. A row not in the pool (a transfer, a split, a
+    schedule's occurrence) has none."""
+    real = matching._real_leg(row)
+    if real is None or row.split_account_id is not None:
+        return []
+    amount = Decimal(real.amount)
+    ids = set(
+        session.execute(
+            select(Transaction.id)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .where(
+                Transaction.status.in_([*matching.MATCHABLE_STATUSES, "expected"]),
+                Transaction.superseded_by.is_(None),
+                Posting.amount.in_((amount, -amount)),
+            )
+        ).scalars()
+    )
+    if row.id not in ids:
+        return []
+    mine = [
+        (pair, incoming if outgoing.id == row.id else outgoing)
+        for pair, outgoing, incoming in candidate_pairs(session, only=ids)
+        if row.id in (outgoing.id, incoming.id)
+    ]
+    mine.sort(key=lambda m: (m[0].date_gap_days, m[1].date, m[1].created_at, m[1].id))
+    out: list[SaveCandidate] = []
+    for pair, other in mine[:limit]:
+        account = next(
+            (p.account for p in matching._real_legs(other) if p.account_id != real.account_id),
+            None,
+        )
+        if account is None:
+            continue
+        out.append(
+            SaveCandidate(
+                outgoing_id=pair.outgoing_id,
+                incoming_id=pair.incoming_id,
+                other=other,
+                account=account,
+                days_apart=pair.date_gap_days,
+            )
+        )
+    return out
+
+
 def sync_candidate_suggestions(
     session: Session, *, actor_token_id: uuid.UUID | None = None
 ) -> dict[str, int]:
@@ -1662,9 +1886,15 @@ def sync_candidate_suggestions(
       ``transfer.candidate`` event (once per pair, ever) and a
       ``transfer_pair`` card — created, re-opened if it was withdrawn, or
       refreshed. Older pairs stay in the register's whole-history list. A
-      pair with a pending row waits, as the auto paths do (§5): the bank
-      posts a pending row as a new row, so its card would only churn —
+      pair with a BANK pending row waits, as the auto paths do (§5): the
+      bank posts a pending row as a new row, so its card would only churn —
       replaced, or withdrawn when the posted pair auto-links (#386 review).
+      A transfer a person or an agent made that no bank row backs
+      (``hand_made_unbacked``) is not such a row, whatever its status:
+      nothing re-posts it, so a posted bank row's join to its waiting side
+      is carded while the transfer is still pending (decision 223). Nor is a
+      hand row, or a pending transfer whose side on a fed account waits for
+      its bank row (``waiting_fed_sides``, decision 242).
     - An open card whose pair is no longer card-worthy at all (a row linked,
       absorbed, matched to a bill, corrected or voided; the pair unlinked; a
       closer row paired instead) is withdrawn. A card that merely aged past
@@ -1673,11 +1903,33 @@ def sync_candidate_suggestions(
     - Rejected pairs are suppressed, so they get neither."""
     stats = {"transfer_pair_cards_created": 0, "transfer_pair_cards_withdrawn": 0}
     cutoff = clock.ledger_today() - timedelta(days=suggestions_service.TRANSFER_PAIR_LOOKBACK_DAYS)
+    candidates = candidate_pairs(session)
+    # A hand-made transfer no bank row backs waits for nothing the bank will
+    # re-send: it is as settled a side as a posted row (decision 223).
+    unposted = [
+        row
+        for _pair, outgoing, incoming in candidates
+        for row in (outgoing, incoming)
+        if row.status != "posted"
+    ]
+    made = [row for row in unposted if is_transfer_shaped(row)]
+    # Nor does a hand row, or a transfer whose side on a fed account still
+    # waits for its bank row (a merge of a pending or expected hand row,
+    # decisions 225 and 242): only a bank pending row is re-sent.
+    hand_made = (
+        hand_made_unbacked(session, made)
+        | set(waiting_fed_sides(session, rows=made))
+        | matching.hand_rows(session, unposted)
+    )
+
+    def stays(row: Transaction) -> bool:
+        return row.status == "posted" or row.id in hand_made
+
     posted = [
         (pair, outgoing, incoming)
-        for pair, outgoing, incoming in candidate_pairs(session)
-        # a card waits until both rows post
-        if outgoing.status == "posted" and incoming.status == "posted"
+        for pair, outgoing, incoming in candidates
+        # a card waits until both of its bank rows post
+        if stays(outgoing) and stays(incoming)
     ]
     keys = matching.card_keys(session, [(p.outgoing_id, p.incoming_id) for p, _, _ in posted])
     live: set[str] = set()
@@ -1805,6 +2057,164 @@ def has_linked_originals(session: Session, tx_id: uuid.UUID) -> bool:
     )
 
 
+def backed_sides(
+    session: Session, transfers: list[Transaction]
+) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    """(transfer id, account id) of each side of these transfers that a bank
+    line backs: ``_open_transfer_legs``'s test, for the rows a caller chose
+    (a register page, the Unmatched view) instead of every live transfer. A
+    side is backed by a bank row merged or absorbed into the transfer (a row
+    holding its content hash, or one whose lineage holds an import row), or
+    by the transfer itself when it is a bank row converted to ``[account]``
+    (``_converted_bank_lines``). ``transfers`` are loaded with their
+    postings and accounts."""
+    if not transfers:
+        return set()
+    children = list(
+        session.execute(
+            select(Transaction)
+            .options(selectinload(Transaction.postings).selectinload(Posting.account))
+            .where(
+                Transaction.superseded_by.in_([t.id for t in transfers]),
+                Transaction.status == "void",
+                linked_original_clause(),
+            )
+        ).scalars()
+    )
+    lines = matching.bank_line_ids(
+        session, [c for c in children if c.content_hash is None and c.origin != "import"]
+    )
+    backed: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    for child in (c for c in children if c.content_hash is not None or c.id in lines):
+        for p in child.postings:
+            if not p.account.is_virtual and child.superseded_by is not None:
+                backed.add((child.superseded_by, p.account_id))
+    return backed | _converted_bank_lines(session, transfers)
+
+
+def hand_made_unbacked(session: Session, rows: list[Transaction]) -> set[uuid.UUID]:
+    """The ids of the ``rows`` that are hand-made transfers no bank row backs
+    (decision 230): live (expected, pending or posted, the current row of its
+    correction chain), made by a person or an agent, PLAIN (two real legs, no
+    split), with no linked original and no converted bank line behind either
+    side. Such a transfer is edited from either account and both legs move
+    together: in place while expected or pending (``set_amount_in_place``),
+    through the reviewed correction once posted (``historical_edits``). One
+    answer for a register page, in a fixed number of queries, none when the
+    page holds no hand-made transfer. ``rows`` are loaded with their postings
+    and accounts."""
+    live = (core.Status.EXPECTED.value, core.Status.PENDING.value, core.Status.POSTED.value)
+    made = [
+        t
+        for t in rows
+        if t.origin in hand_entries.HAND_ENTRY_ORIGINS
+        and t.status in live
+        and t.superseded_by is None
+        and is_transfer_shaped(t)
+    ]
+    if not made:
+        return set()
+    ids = [t.id for t in made]
+    out = set(ids)
+    # A linked original (a merged or absorbed row, whoever made it): the
+    # transfer is unlinked first, as before.
+    out -= set(
+        session.execute(
+            select(Transaction.superseded_by)
+            .where(
+                Transaction.superseded_by.in_(ids),
+                Transaction.status == "void",
+                linked_original_clause(),
+            )
+            .distinct()
+        ).scalars()
+    )
+    # A corrected original: its replacement is the row to edit.
+    out -= set(
+        session.execute(
+            select(Transaction.reverses_id).where(Transaction.reverses_id.in_(ids))
+        ).scalars()
+    )
+    out -= {
+        transfer_id
+        for transfer_id, _account in _converted_bank_lines(
+            session, [t for t in made if t.id in out]
+        )
+    }
+    return out
+
+
+def waiting_fed_sides(
+    session: Session,
+    *,
+    account_id: uuid.UUID | None = None,
+    rows: list[Transaction] | None = None,
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """``{transfer id: the accounts whose side of it waits for the bank's
+    row}`` (decision 225, the register's Unmatched view): pending PLAIN
+    transfers a person or an agent made, with a side on an open account that
+    has a bank feed and that no bank line backs yet (``backed_sides``). With
+    ``account_id`` only a side on that account counts.
+
+    Read for ``rows`` (a register page, loaded with postings and accounts)
+    or, without them, from the ledger: narrowed in SQL to pending rows of
+    origin human or agent with a leg on a fed account before any backing is
+    read, so the cost follows the handful of such rows, never the account's
+    history."""
+    if rows is None:
+        fed = select(Posting.transaction_id).join(Account, Account.id == Posting.account_id)
+        fed = fed.where(
+            Account.is_virtual.is_(False),
+            Account.connection_id.is_not(None),
+            Account.closed_at.is_(None),
+        )
+        if account_id is not None:
+            fed = fed.where(Posting.account_id == account_id)
+        rows = list(
+            session.execute(
+                select(Transaction)
+                .options(selectinload(Transaction.postings).selectinload(Posting.account))
+                .where(
+                    Transaction.status == core.Status.PENDING.value,
+                    Transaction.origin.in_(hand_entries.HAND_ENTRY_ORIGINS),
+                    Transaction.split_account_id.is_(None),
+                    Transaction.superseded_by.is_(None),
+                    Transaction.id.in_(fed),
+                )
+            ).scalars()
+        )
+
+    def waits(leg: Posting) -> bool:
+        return (
+            leg.account.connection_id is not None
+            and leg.account.closed_at is None
+            and (account_id is None or leg.account_id == account_id)
+        )
+
+    made = [
+        t
+        for t in rows
+        if t.status == core.Status.PENDING.value
+        and t.origin in hand_entries.HAND_ENTRY_ORIGINS
+        and t.superseded_by is None
+        and is_transfer_shaped(t)
+        and any(waits(leg) for leg in t.postings)
+    ]
+    if not made:
+        return {}
+    backed = backed_sides(session, made)
+    out: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for t in made:
+        sides = {
+            leg.account_id
+            for leg in t.postings
+            if waits(leg) and (t.id, leg.account_id) not in backed
+        }
+        if sides:
+            out[t.id] = sides
+    return out
+
+
 def _perspective_leg(session: Session, tx: Transaction, account_ref: str | None) -> Posting:
     """The leg an amount edit of a PLAIN transfer is read from: the side
     ``account_ref`` names, else a schedule instance's schedule account, else
@@ -1866,12 +2276,21 @@ def set_amount_in_place(
 
 
 def posted_edit_refusal(session: Session, tx: Transaction) -> str:
-    """Why a posted transfer cannot be edited, and what corrects it: a posted
-    transfer is never re-booked in place (DESIGN §3.3/§4)."""
+    """Why a posted transfer cannot be edited in place, and what corrects it:
+    a posted transfer is never re-booked in place (DESIGN §3.3/§4). One with
+    bank rows is unlinked; a hand-made one no bank row backs is corrected by
+    the reviewed edit, both legs together (decision 230); a bank row that was
+    converted to a transfer is converted back."""
     if has_linked_originals(session, tx.id):
         return (
             "a posted transfer is corrected by unlinking it: its bank rows come back "
             "as separate transactions to correct and link again"
+        )
+    if tx.id in hand_made_unbacked(session, [tx]):
+        return (
+            "a posted transfer is corrected by a reviewed edit: preview it with "
+            f"POST /transactions/{tx.id}/edit-preview (account names the side an amount "
+            "is for), then confirm with edit-apply; both legs are corrected together"
         )
     return (
         "a posted transfer cannot be edited; convert it back to a category "
@@ -1940,6 +2359,7 @@ def _absorb_target_for_convert(
     """
     amount = Decimal(real.amount)
     window = _window()
+    hand = matching.hand_rows(session, [row])
     in_reach = [
         leg
         for leg in _open_transfer_legs(session, account_id=real.account_id)
@@ -1948,6 +2368,7 @@ def _absorb_target_for_convert(
         and leg.counterparty_account_id == target_account_id
         and abs(row.date - leg.transfer.date) <= window
         and leg.transfer.id != row.id
+        and _side_takes(leg, row, hand)
     ]
     candidates, refused = in_reach, False
     if auto_pairing and in_reach:
@@ -2030,7 +2451,8 @@ def _other_fits(
             select(Transaction.id)
             .join(Posting, Posting.transaction_id == Transaction.id)
             .where(
-                Transaction.status.in_(matching.MATCHABLE_STATUSES),
+                # An open hand entry is a fit too, as in the plan (decision 242).
+                Transaction.status.in_([*matching.MATCHABLE_STATUSES, "expected"]),
                 Transaction.superseded_by.is_(None),
                 Posting.amount.in_((amount, -amount)),
                 Transaction.date >= min(dates) - window,
@@ -2100,7 +2522,11 @@ def _counterpart_in(
             selectinload(Transaction.payee),
         )
         .where(
-            Transaction.status.in_(matching.MATCHABLE_STATUSES),
+            # An open hand entry is a counterpart too (decision 242).
+            or_(
+                Transaction.status.in_(matching.MATCHABLE_STATUSES),
+                hand_entries.hand_entry_clause(),
+            ),
             Transaction.superseded_by.is_(None),
             bank_lineage.chain_head_clause(),
             ~matching.trade_cash_clause(),
@@ -2146,7 +2572,12 @@ def _counterpart_in(
         in_pool = {t.id for t in pool}
         suppressed = (pairs or SuppressedPairs()).get(session)
         eligible = [t for t in one_sided if t.id in in_pool]
-        refused = any((row.id, t.id) in suppressed for t in eligible)
+        # A row entered by hand there is the person's side, which the
+        # machine never takes (decision 242): converting in place would put a
+        # second copy beside it, so the answer waits as the pair's card.
+        refused = any((row.id, t.id) in suppressed for t in eligible) or bool(
+            matching._hand_rows(session, only=[t.id for t in one_sided])
+        )
         one_sided = [
             t
             for t in eligible
@@ -2181,16 +2612,17 @@ def transfer_partners(
 ) -> list[Transaction]:
     """The rows ``row`` may be linked with by hand as a transfer to
     ``account_id`` whatever their dates (#798, decision 195): that account's
-    live one-sided bank rows of exactly the opposite amount in the same
-    currency (the transfer pool, any category, a held leg included), nearest
-    date first, then the earlier created, at most PARTNERS_LIMIT. A pure
-    read: the person picks one, and ``confirm_transfer`` links it."""
+    live one-sided rows of exactly the opposite amount in the same currency
+    (the transfer pool: bank rows of any category, a held leg included, and
+    rows entered by hand, decision 242), nearest date first, then the
+    earlier created, at most PARTNERS_LIMIT. A pure read: the person picks
+    one, and ``confirm_transfer`` links it."""
     real = matching._real_leg(row)
     held, _ = matching.transfer_pool(session, only=[row.id])
     if real is None or row.id not in {t.id for t in held}:
-        # Only a row the transfer pool holds: a live one-sided bank row, never
-        # a split (decision 118), a merged or a voided one.
-        raise LedgerError("only a live one-sided bank row can be linked as a transfer")
+        # Only a row the transfer pool holds: a live one-sided row, never a
+        # split (decision 118), a merged or a voided one.
+        raise LedgerError("only a live one-sided row can be linked as a transfer")
     if real.account_id == account_id:
         raise LedgerError("transfer accounts must differ")
     amount = -Decimal(real.amount)
@@ -2199,7 +2631,10 @@ def transfer_partners(
             select(Transaction.id)
             .join(Posting, Posting.transaction_id == Transaction.id)
             .where(
-                Transaction.status.in_(matching.MATCHABLE_STATUSES),
+                or_(
+                    Transaction.status.in_(matching.MATCHABLE_STATUSES),
+                    hand_entries.hand_entry_clause(),
+                ),
                 Transaction.superseded_by.is_(None),
                 Transaction.id != row.id,
                 Posting.account_id == account_id,
@@ -2220,6 +2655,8 @@ def transfer_partners(
         if (leg := matching._real_leg(t)) is not None
         and leg.account_id == account_id
         and leg.currency.strip() == currency
+        # Two open hand entries are never a pair (decision 242).
+        and not (row.status == "expected" and t.status == "expected")
     ]
     found.sort(key=lambda t: (abs((t.date - row.date).days), t.created_at, t.id))
     return found[:PARTNERS_LIMIT]
@@ -2562,7 +2999,9 @@ def _prior_statuses_for(session: Session, transfer_id: uuid.UUID) -> dict[str, s
     prior: dict[str, str] = {}
     payloads = session.execute(
         select(Event.payload).where(
-            Event.entity_id == transfer_id,
+            Event.entity_id.in_(
+                bank_lineage.correction_chains(session, [transfer_id])[transfer_id]
+            ),
             Event.type.in_(["transfer.confirmed", "transfer.auto_linked", "transfer.absorbed"]),
         )
     ).scalars()
@@ -2583,7 +3022,9 @@ def _was_merge_created(session: Session, transfer_id: uuid.UUID) -> bool:
         session.execute(
             select(Event.id)
             .where(
-                Event.entity_id == transfer_id,
+                Event.entity_id.in_(
+                    bank_lineage.correction_chains(session, [transfer_id])[transfer_id]
+                ),
                 Event.type.in_(["transfer.confirmed", "transfer.auto_linked"]),
             )
             .limit(1)
@@ -2640,6 +3081,10 @@ def resurrect_original(
         source_fetch_id=child.source_fetch_id,
         content_hash=moved_hash,
     )
+    if status == core.Status.EXPECTED and hand_entries.entered_by_hand(child):
+        # An open hand entry back from a merge keeps the day it was first
+        # entered, which the late rule reads, as an undone match's copy does.
+        clone.entered_on = hand_entries.entered_on(child)
     # The clone carries the original's bank line on (#386 review): the
     # original now points at it, as a posted pending points at its
     # successor. So the clone's lineage reaches the original's — it stays a
@@ -2651,7 +3096,11 @@ def resurrect_original(
 
 
 def unlink_transfer(
-    session: Session, *, transfer_id: uuid.UUID, token: ApiToken | None
+    session: Session,
+    *,
+    transfer_id: uuid.UUID,
+    token: ApiToken | None,
+    released_expecteds: Collection[uuid.UUID] = (),
 ) -> dict[str, Any]:
     """Undo a merge/absorb: resurrect the voided originals as fresh rows.
 
@@ -2690,20 +3139,24 @@ def unlink_transfer(
     if tx.status not in matching.MATCHABLE_STATUSES:
         raise LedgerError(f"transaction is {tx.status}, not a live transfer")
     ledger_service.refuse_corrected(session, tx)
-    children = list(
-        session.execute(
-            select(Transaction)
-            .options(
-                selectinload(Transaction.postings).selectinload(Posting.account),
-                selectinload(Transaction.payee),
-            )
-            .where(
-                Transaction.superseded_by == tx.id,
-                Transaction.status == "void",
-                linked_original_clause(),
-            )
-        ).scalars()
+    originals = (
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            Transaction.superseded_by == tx.id,
+            Transaction.status == "void",
+            linked_original_clause(),
+        )
     )
+    if released_expecteds:
+        # A reviewed historical edit releases its settlements first, to
+        # journal their inverses. The old expected still points here after
+        # release; only the original bank rows are resurrected by the unlink.
+        originals = originals.where(Transaction.id.not_in(released_expecteds))
+    children = list(session.scalars(originals))
     if not children:
         raise LedgerError("nothing to unlink: this transfer has no linked originals")
 

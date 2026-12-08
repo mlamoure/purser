@@ -32,7 +32,7 @@ from purser.privacy import NOTHING, Emits
 # types busy, the fixed part (each type's title, help, level, counts, link,
 # paging call, and three review account lists) is about 4,750 characters
 # and the first items of the eight types that list items about 5,200 (a
-# suggestion with four actions is about 900; agent proposals list none), so
+# suggestion with four actions is about 900; one type then listed none), so
 # 12,000 lets every type show its first item with room for
 # longer public URLs, payees and headlines; tests pin it on that world.
 # With eleven types busy (sign changes, #638, and bank connections, #688,
@@ -41,7 +41,21 @@ from purser.privacy import NOTHING, Emits
 # the budget was 13,000. With twelve (Other uncategorized transactions,
 # #796: one item with its link and two actions, about 870 characters as a
 # group) the first round measures about 13,200, so the budget is 14,000.
-BUDGET_CHARS = 14000
+# Since #1186 (decisions 226 and 227) there are thirteen types: the type
+# for pending rows an API token wrote is gone, and a split entries item
+# carries its combinations' evidence (one two-entry combination is about
+# 880 characters, at most three are listed). With every type but split
+# entries busy the first round measures about 12,980; with all thirteen
+# about 14,160, and the budget stays 14,000: the last type (Confirmed
+# automatically, nothing to decide) then gives up its first item and
+# ``truncated`` says so (tests pin both worlds).
+# Since #1188 (decisions 231 and 232) there are fourteen: Unmatched entries
+# (about 770 characters as a group with its first item) and a late bill's
+# four ready calls in place of two (about 330 more). With all fourteen busy
+# the first round measures about 15,020 and with every type but split
+# entries about 13,840, so the budget is 15,000 and the same holds: only
+# the last type gives up its first item when every type is busy.
+BUDGET_CHARS = 15000
 DEFAULT_LIMIT = 3
 
 _ITEM = "groups[].items[]"
@@ -54,22 +68,41 @@ class AttentionMore(TypedDict):
     arguments: dict[str, Any]
 
 
-class AttentionSplitEntry(TypedDict):
-    """A split entry waiting for its account's bank row (#1042)."""
+class AttentionCombinationEntry(TypedDict):
+    """A waiting split entry of a supported combination (decision 227)."""
 
     transaction_id: str
     line: int
     date: str
+    payee: NotRequired[str]
+    memo: NotRequired[str]
     amount: NotRequired[str | None]
-    waiting_days: int
+    # The split's date less the bank row's, in days (negative: before it).
+    days_from_row: int
 
 
 class AttentionBankRow(TypedDict):
-    """A bank row that could settle waiting split entries (#1042)."""
+    """The unconfirmed bank row of a supported combination."""
 
     transaction_id: str
     date: str
     amount: NotRequired[str | None]
+    status: str
+    description: NotRequired[str]
+
+
+class AttentionCombination(TypedDict):
+    """One bank row and the two or more waiting entries of its account that
+    sum exactly to it, each dated inside the row window (decision 227):
+    the evidence for one merge. total is the entries' sum, difference the
+    row's amount less it (0), same_payee whether every entry's split names
+    the same payee."""
+
+    row: AttentionBankRow
+    entries: list[AttentionCombinationEntry]
+    total: NotRequired[str | None]
+    difference: NotRequired[str | None]
+    same_payee: bool
 
 
 class AttentionItem(TypedDict):
@@ -112,11 +145,12 @@ class AttentionItem(TypedDict):
     provider: NotRequired[str]
     code: NotRequired[str | None]
     action: NotRequired[str]
-    # Split entries to merge (#1042): one account's waiting entries and the
-    # bank rows that could settle them, never paired; ``undone`` counts the
-    # merges the bank's change of a pending row took back this week.
-    entries: NotRequired[list[AttentionSplitEntry]]
-    bank_rows: NotRequired[list[AttentionBankRow]]
+    # Split entries to merge (#1042, decision 227): one account's supported
+    # combinations (the first three; ``combination_count`` when there are
+    # more); ``undone`` counts the merges the bank's change of a pending row
+    # took back this week.
+    combinations: NotRequired[list[AttentionCombination]]
+    combination_count: NotRequired[int]
     undone: NotRequired[int]
     # Other uncategorized transactions (#796): its one item counts the rows
     # (rows, above), their first and last dates and the search that lists them.
@@ -158,7 +192,7 @@ class AttentionGroup(TypedDict):
     kinds: NotRequired[dict[str, int]]
     # Uncategorized transactions: the window, in days, of what it counts.
     days: NotRequired[int]
-    # The review types and agent proposals: accounts with their register links.
+    # The review types: accounts with their register links.
     accounts: NotRequired[list[AttentionAccount]]
     account_count: NotRequired[int]
 
@@ -340,13 +374,20 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
         payee=True,
         narrative=True,
         rule_text=True,
-        description=(f"{_ITEM}.description", f"{_ITEM}.label"),
+        description=(
+            f"{_ITEM}.description",
+            f"{_ITEM}.label",
+            f"{_ITEM}.combinations[].row.description",
+            f"{_ITEM}.combinations[].entries[].memo",
+        ),
         amount=(
             f"{_ITEM}.amount",
             f"{_ITEM}.posted_amount",
             f"{_ITEM}.variance",
-            f"{_ITEM}.entries[].amount",
-            f"{_ITEM}.bank_rows[].amount",
+            f"{_ITEM}.combinations[].row.amount",
+            f"{_ITEM}.combinations[].entries[].amount",
+            f"{_ITEM}.combinations[].total",
+            f"{_ITEM}.combinations[].difference",
         ),
         # Fixed words and ready-made calls: never value-scrubbed, so a payee
         # named like a label or an argument ("Skip", "match") cannot rewrite
@@ -380,10 +421,13 @@ async def needs_attention(
     one message per item with its actions as buttons).
 
     groups: one per type with something in it, in this order, each with
-    level, title and help. Problems (level problem): late_bills (expected
-    rows past their date with no bank row yet, a purchase entered by hand
-    after the fact only 7 days past it; check the account before acting),
-    reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
+    level, title and help. Problems (level problem): late_bills (planned
+    payments, deposits and transfers past their date with nothing recorded
+    yet: a schedule's occurrence, a one-off planned ahead, an uncleared
+    imported row), unmatched_entries (a purchase entered by hand after the
+    fact that no bank row has matched, only the entry match window plus 2
+    days past it (7 by default): nothing is owed, its bank row is what is
+    missing), reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
     rows with the opposite sign, so it may have changed how it signs
     amounts; the item carries pairs, advice and the account's settings_url;
     tell the person, never change a setting yourself; Acknowledge once they
@@ -399,12 +443,13 @@ async def needs_attention(
     (decide):
     payment_variations (suggestion kind match),
     possible_transfers (transfer_pair, then split_backing: a row that may be
-    the other side of a split's account line), uncategorized (bank rows with no
-    category), agent_proposals (an agent's pending rows: no items, its
-    accounts link to each register's pending rows), then any suggestion kind
+    the other side of a split's account line), split_entries (below),
+    uncategorized (bank rows with no category), then any suggestion kind
     added later (its own type, no actions). Recommendations (recommended,
     optional): recommended_schedules (schedule), category_rules (split, then
-    transfer_link, then trade_rule), uncategorized_other (rows with no
+    transfer_link, then trade_rule; when the person wants none of a type's
+    cards, dismiss_recommendation rejects them all for good, given its
+    count), uncategorized_other (rows with no
     category that need no review, such as imported history: count 1, one
     item with rows, oldest_date, newest_date and q, the search_transactions
     q that lists them; categorize them with update_transaction or a rule;
@@ -414,18 +459,24 @@ async def needs_attention(
     confirmed_automatically (what schedules' rules confirmed and the rows the
     import matched to a split entry in the last 7 days; nothing to decide —
     unmerge undoes a split_backing item's merge). split_entries (decide):
-    per account, split entries waiting for its bank row and the rows that
-    could settle them, never paired; Merge needs the entries and rows the
-    person chooses (merge_split_entries), Keep (an entry waiting over 21
-    days) keep_split_entries.
+    one item per account whose bank rows support a merge of several split
+    entries. combinations (the first 3; combination_count when more): each
+    is one unconfirmed bank row (row) and two or more waiting entries dated
+    within the row's window whose amounts sum exactly to it (entries, each
+    with days_from_row), with total, difference (0) and same_payee. Show
+    the person that evidence; Merge (merge_split_entries, dry_run=true
+    first) needs entries ([{transaction_id, line}]) and row_ids (the row's
+    transaction_id) of the combination they choose. Purser never merges
+    one itself. undone counts merges the bank's change of a pending row
+    took back this week.
 
     total counts the problem and decide types: what the web app shows on
     its Needs attention link. Uncategorized adds only its rows dated within
     its window (days, the attention_uncategorized_days setting): its count
     is every row, counted the recent ones. Every group has count and counted
     (what it adds to total; 0 for recommended and done); levels sums them
-    per level, each with its title and help line. The review types and
-    agent_proposals carry accounts (with their register links).
+    per level, each with its title and help line. The review types carry
+    accounts (with their register links).
 
     Each group lists its first items (at most limit, 1 to 10, default 3,
     fitted to the response budget; truncated when the budget left one out):
@@ -434,7 +485,7 @@ async def needs_attention(
     its kind. more is the existing call that lists the rest: list_suggestions
     with sort=oldest and offset for the first kind with items left (page on
     with offset; then call it for each later kind in kinds with offset 0),
-    list_unmatched (keep rows with late and no has_proposed_match),
+    list_unmatched (keep rows by attention: late_bill or unmatched_entry),
     review_batch with the type's reason and offset (page on with offset, 25
     a call).
 
@@ -444,12 +495,24 @@ async def needs_attention(
     for every name in needs (a category path for update_transaction, the bank
     row's id as posted_id for match). Labels are fixed words (the Purser UI's
     buttons) and never carry a payee, description or amount, so use them as
-    button text. A decision missing from actions (editing a draft first,
+    button text. A late bill's first action follows its account: with a bank
+    feed "Find payment" ("Find deposit", "Find transfer"; match, needs
+    posted_id: payment_candidates lists the bank rows to choose from, best
+    first, and the person compares payee, date and amount before you
+    match), with none "Mark paid" ("Mark received", "Record transfer";
+    settle_expected, needs the amount and date actually paid). Then "Change
+    expected date" (reschedule_expected, needs date: this payment only),
+    "Skip this payment" (an occurrence of a series) or "Cancel planned
+    payment" (a one-time one), and "Remind me tomorrow" (remind_tomorrow:
+    off this list until the next day, nothing else changes). An unmatched
+    entry has "Find transaction" (or the Mark paid call where no bank feeds
+    its account). A row settled since this read is refused, saying what
+    settled it. A decision missing from actions (editing a draft first,
     activating a draft rule, undo) is made through url.
 
     account (id or path) narrows every type to one account; kind keeps one
     type (a type key above; an old group key such as match is read as the
-    type it became, and review, which became three, is refused). total and
+    type it became, and review, which became two, is refused). total and
     levels always cover every type (of the account, when given), whatever
     kind keeps; with kind the headline
     leads with that type and its counts, then says the whole picture as
@@ -476,6 +539,8 @@ class AttentionDetail(TypedDict):
     label: NotRequired[str]
     posted_amount: NotRequired[str | None]
     variance: NotRequired[str | None]
+    # A split entries item: its combinations with their evidence.
+    combinations: NotRequired[list[AttentionCombination]]
 
 
 class AttentionDetailsResult(TypedDict):
@@ -497,15 +562,29 @@ class AttentionDetailsResult(TypedDict):
         payee=True,
         narrative=True,
         rule_text=True,
-        description=("items[].description", "items[].label"),
-        amount=("items[].amount", "items[].posted_amount", "items[].variance"),
+        description=(
+            "items[].description",
+            "items[].label",
+            "items[].combinations[].row.description",
+            "items[].combinations[].entries[].memo",
+        ),
+        amount=(
+            "items[].amount",
+            "items[].posted_amount",
+            "items[].variance",
+            "items[].combinations[].row.amount",
+            "items[].combinations[].entries[].amount",
+            "items[].combinations[].total",
+            "items[].combinations[].difference",
+        ),
     ),
 )
 async def attention_details(
     ids: list[str], account: str | None = None
 ) -> Annotated[CallToolResult, AttentionDetailsResult]:
     """For the needs_attention widget: the payees, descriptions, amounts and
-    headlines of the items ids names (at most 50), so the widget can draw
+    headlines of the items ids names (at most 50; a split entries item's
+    combinations with their evidence), so the widget can draw
     them for the person when needs_attention was called with withhold.
     Declared app-only (_meta.ui.visibility ["app"]): MCP Apps hosts keep it
     from the model. An agent has no use for it; call needs_attention
@@ -524,15 +603,33 @@ async def attention_details(
 
 @audited_tool(kind="write", entity="config", scope="write", emits=NOTHING)
 async def dismiss_recommendation(
-    decision: str, kind: str = attention.UNCATEGORIZED_OTHER
+    decision: str,
+    kind: str = attention.UNCATEGORIZED_OTHER,
+    confirm_count: int | None = None,
+    account: str | None = None,
 ) -> dict[str, Any]:
-    """Hide a recommendation that is not a suggestion (write scope): kind
-    uncategorized_other, Other uncategorized transactions, is the only one.
-    decision (required): snooze hides it for 30 days, never until restored,
-    restore shows it again. Only the recommendation goes: the count stays in describe's
-    review.uncategorized_other. Suggestions are snoozed or rejected with
-    decide_suggestion. Offer it only when the person says so (its
-    needs_attention item carries both as actions)."""
+    """Dismiss a recommendation (write scope). Offer it only when the person
+    says so.
+
+    kind uncategorized_other (Other uncategorized transactions, not a
+    suggestion): decision snooze hides it for 30 days, never until restored,
+    restore shows it again. Only the recommendation goes: the count stays in
+    describe's review.uncategorized_other. Its needs_attention item carries
+    both as actions.
+
+    kind recommended_schedules or category_rules (a Recommendations type of
+    suggestion cards): decision reject rejects every open card of the type
+    (snoozed ones are left alone) exactly and for good, as decide_suggestion
+    rejects one: nothing suggests them again and there is no undo. Pass
+    confirm_count, the type's count you read in needs_attention (with the
+    same account): when it differs, nothing is rejected and the error gives
+    the current count, so a card filed since is never dismissed unseen. Tell
+    the person the count and that it is for good, and call it only when they
+    agree. account (id or path) keeps the cards on that account. Answers
+    {kind, dismissed}.
+
+    No other type is dismissed: Problems and To decide wait for a decision.
+    One suggestion is snoozed or rejected with decide_suggestion."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.mcp._registry import _principal, _token_row
@@ -541,7 +638,9 @@ async def dismiss_recommendation(
             session,
             type_key=kind,
             decision=decision,
-            actor_token_id=_token_row(session, _principal()).id,
+            token=_token_row(session, _principal()),
+            confirm_count=confirm_count,
+            account_ref=account,
         )
 
     out = await _run(op)

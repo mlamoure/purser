@@ -66,6 +66,7 @@ export default function CategorySelect({
   id,
   securitiesTrade = false,
   transfers = true,
+  includeClosed = false,
   className,
   "aria-label": ariaLabel = "Category",
 }: {
@@ -85,6 +86,8 @@ export default function CategorySelect({
    * picker that takes categories only (a budget line, #706) turns them off,
    * and then reads no accounts at all. */
   transfers?: boolean;
+  /** Historical transaction edits can move money on a closed account. */
+  includeClosed?: boolean;
   id?: string;
   /** Classes merged over the default look (the register's text-like cell, #824). */
   className?: string;
@@ -94,10 +97,10 @@ export default function CategorySelect({
   const accounts = useQuery({
     // Transfer targets include HIDDEN accounts (you can still move money to a
     // decluttered account) but not CLOSED ones (they take no new postings).
-    queryKey: ["accounts", "transfer-targets"],
+    queryKey: ["accounts", includeClosed ? "historical-transfer-targets" : "transfer-targets"],
     queryFn: async () => {
       const { data, error } = await api.GET("/accounts", {
-        params: { query: { include_balances: true, include_hidden: true } },
+        params: { query: { include_balances: true, include_hidden: true, ...(includeClosed && { include_closed: true }) } },
       });
       if (error) throw new Error(errorDetail(error));
       return data ?? [];

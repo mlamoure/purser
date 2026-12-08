@@ -339,7 +339,9 @@ class TestTheMatcherPass:
                 tier=core_matching.Tier.AUTO,
             )
 
-        monkeypatch.setattr(matching, "_best_for_expected", stale_best)
+        # The bills are rows no schedule made: their decision is the entry
+        # rule's (decision 222).
+        monkeypatch.setattr(matching, "_best_for_entry", stale_best)
         with db.get_sessionmaker()() as session:
             stats = matching.run_matching(session)
             session.commit()

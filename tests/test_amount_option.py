@@ -3,8 +3,9 @@
 ``amount_match`` (exact | within | any) is the one option for both kinds: a
 fixed amount starts at ``exact``, an estimated one (and a card payment sized
 from its statement) at ``any``. A pair is certain when it is not ambiguous,
-its amount passes the option (``exact`` for an expected row no schedule made),
-and who and when are certain by the auto tier or by the schedule's path. A
+its amount passes the option, and who and when are certain by the auto tier
+or by the schedule's path (an expected row no schedule made matches by exact
+amount instead, decision 222). A
 pair that fails only the amount is a card saying the amount changed; on a
 fixed schedule accepting it offers the new amount. "If the amount changes"
 (``on_price_change``), its settings and the price-change card are gone.
@@ -327,13 +328,16 @@ def _entry(client: TestClient, amount: str) -> str:
 def test_a_hand_entry_settles_only_its_exact_amount(
     seeded: None, client: TestClient, migrated_engine: Engine, posted: str, settles: bool
 ) -> None:
+    """A row no schedule made matches a bank row of exactly its amount
+    (decision 222): another amount is no candidate at all, so there is no
+    card to say the amount changed."""
     _entry(client, "-50.00")
     _imported(client, migrated_engine, "assets.checking", posted, today(), payee=PAYEE)
     stats = _run(client)
     assert stats["auto_matched"] == (1 if settles else 0)
     if not settles:
-        (card,) = _match_cards(client)
-        assert card["draft"]["reason"] == "price_changed"
+        assert (stats["proposed"], stats["unmatched"]) == (0, 1)
+        assert _match_cards(client) == []
 
 
 # --------------------------------------------------------------------------

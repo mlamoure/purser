@@ -1,7 +1,9 @@
 import { cleanup, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { apiMock, mockApi, ok } from "../../test/api";
+import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
+import { connectionOut, syncEntry } from "../../test/overview";
+import { hoverTip } from "../../test/tooltip";
 import { meQuery } from "../../lib/me";
 import { renderWithProviders } from "../../test/render";
 import { AccountHeader } from "./AccountHeader";
@@ -20,12 +22,13 @@ describe("AccountHeader (#824)", () => {
     expect(crumbs).toHaveTextContent("Accounts›Everyday");
     expect(screen.getByRole("link", { name: "Accounts" })).toHaveAttribute("href", "/accounts");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Everyday");
-    expect(screen.getByText("Checking account · no minimum balance set")).toBeInTheDocument();
+    // An account no feed fills says so (#1186).
+    expect(screen.getByText("Checking account · Manual account · no minimum balance set")).toBeInTheDocument();
     expect(screen.getByText("$6,730.83")).toBeInTheDocument();
     expect(screen.queryByText("assets.checking")).not.toBeInTheDocument();
   });
 
-  it("says when the bank feed last synced", () => {
+  it("names the provider its transactions come from, and when it last synced (#1186)", () => {
     mockApi({
       "GET /connections": ok([
         {
@@ -37,12 +40,67 @@ describe("AccountHeader (#824)", () => {
         },
       ]),
     });
-    renderWithProviders(<AccountHeader account={accountOut({ connection_id: "conn-1", min_balance: "500.0000" })} />);
+    renderWithProviders(
+      <AccountHeader
+        account={accountOut({ connection_id: "conn-1", feed_provider: "simplefin", min_balance: "500.0000" })}
+      />,
+    );
+    // The provider is named before the connection answers.
+    expect(screen.getByText("Checking account · Transactions: SimpleFIN · minimum balance $500.00")).toBeInTheDocument();
     return waitFor(() =>
       expect(
-        screen.getByText("Checking account · from your bank feed, synced 2 hours ago · minimum balance $500.00"),
+        screen.getByText("Checking account · Transactions: SimpleFIN, synced 2 hours ago · minimum balance $500.00"),
       ).toBeInTheDocument(),
     );
+  });
+
+  it("names a brokerage account's holdings source as its own fact (#1186)", () => {
+    mockApi({ "GET /connections": ok([]) });
+    const brokerage = (over: Parameters<typeof accountOut>[0]) =>
+      accountOut({ name: "Example Brokerage", type: "brokerage", ...over });
+    // Transactions and holdings both from the feed.
+    const fed = renderWithProviders(
+      <AccountHeader account={brokerage({ connection_id: "conn-1", feed_provider: "plaid", holdings_source: "feed" })} />,
+    );
+    expect(screen.getByText("Brokerage account · Transactions: Plaid · Holdings: Plaid")).toBeInTheDocument();
+    fed.unmount();
+    // Transactions from the feed, holdings entered in Purser.
+    const mixed = renderWithProviders(
+      <AccountHeader
+        account={brokerage({ connection_id: "conn-1", feed_provider: "simplefin", holdings_source: "manual" })}
+      />,
+    );
+    expect(
+      screen.getByText("Brokerage account · Transactions: SimpleFIN · Holdings: entered in Purser"),
+    ).toBeInTheDocument();
+    mixed.unmount();
+    // No feed: no provider to name for the holdings either.
+    renderWithProviders(<AccountHeader account={brokerage({ holdings_source: "feed" })} />);
+    expect(screen.getByText("Brokerage account · Manual account")).toBeInTheDocument();
+  });
+
+  it("keeps the holdings switch working, naming the account's provider", async () => {
+    mockApi({ "GET /connections": ok([]), "PATCH /accounts/{account_id}": ok({}) });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const view = renderWithProviders(
+      <AccountHeader
+        account={accountOut({ type: "brokerage", connection_id: "conn-1", feed_provider: "plaid", holdings_source: "feed" })}
+      />,
+    );
+    const session: Record<string, unknown> = { scopes: ["admin"] };
+    view.queryClient.setQueryData(meQuery.queryKey, session);
+    await choose(view.user, "Holdings…");
+    const source = await screen.findByLabelText("Holdings source");
+    expect(source).toHaveDisplayValue("from Plaid");
+    await view.user.selectOptions(source, "entered in Purser");
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Its Plaid snapshots stay as history"));
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+        params: { path: { account_id: "a-1" } },
+        body: { holdings_source: "manual" },
+      }),
+    );
+    confirm.mockRestore();
   });
 
   it("keeps the hidden and closed badges, and the brokerage method line", () => {
@@ -225,5 +283,131 @@ describe("AccountHeader (#824)", () => {
       params: { path: { account_id: "a-1" } },
     });
     confirm.mockRestore();
+  });
+});
+
+describe("AccountHeader: Sync now (#1203)", () => {
+  // An open checking account the SimpleFIN connection conn-1 fills, beside
+  // another account on the same connection.
+  const fed = (over: Parameters<typeof accountOut>[0] = {}) =>
+    accountOut({ id: "a-1", connection_id: "conn-1", feed_provider: "simplefin", ...over });
+  const connection = (over: Parameters<typeof connectionOut>[0] = {}) =>
+    connectionOut({ id: "conn-1", last_fetch_at: new Date(Date.now() - 2 * 3_600_000).toISOString(), ...over });
+  const answer = (mine: number, balance_date: string | null = "2026-11-16", over: Parameters<typeof syncEntry>[0] = {}) => {
+    const { connection_id: _id, provider: _p, ok: _ok, error: _e, ...single } = syncEntry({
+      connection_id: "conn-1",
+      accounts: [
+        { account_id: "a-1", imported: mine, balance_date },
+        { account_id: "a-2", imported: 5, balance_date: "2026-11-17" },
+      ],
+      ...over,
+    });
+    return ok(single);
+  };
+
+  it("sits beside the synced line, saying a SimpleFIN sync covers the whole connection", async () => {
+    mockApi({ "GET /connections": ok([connection()]) });
+    renderWithProviders(<AccountHeader account={fed()} />);
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect(screen.getByText(/Transactions: SimpleFIN, synced 2 hours ago/)).toBeInTheDocument();
+    expect(button).not.toHaveAttribute("title");
+    expect((await hoverTip(button)).textContent).toBe("Syncs every account on this SimpleFIN connection");
+  });
+
+  it("says a Plaid sync covers every account at the bank login", async () => {
+    mockApi({ "GET /connections": ok([connection({ provider: "plaid", one_login: true })]) });
+    renderWithProviders(<AccountHeader account={fed({ feed_provider: "plaid" })} />);
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect((await hoverTip(button)).textContent).toBe("Syncs every account at this bank login");
+  });
+
+  it("is not offered for a manual account, a closed account or a removed connection", async () => {
+    const manual = renderWithProviders(<AccountHeader account={accountOut()} />);
+    expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/connections");
+    manual.unmount();
+
+    mockApi({ "GET /connections": ok([connection()]) });
+    const closed = renderWithProviders(<AccountHeader account={fed({ closed_at: "2026-11-02T00:00:00Z" })} />);
+    await screen.findByText(/synced 2 hours ago/);
+    expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
+    closed.unmount();
+
+    mockApi({ "GET /connections": ok([connection({ status: "disabled" })]) });
+    renderWithProviders(<AccountHeader account={fed()} />);
+    await screen.findByText(/synced 2 hours ago/);
+    expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
+  });
+
+  it("syncs the account's connection and says how many rows came in for this account", async () => {
+    mockApi({ "GET /connections": ok([connection()]), "POST /connections/{connection_id}/sync": answer(3) });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^3 new transactions$/);
+    expect(apiMock.POST).toHaveBeenCalledWith("/connections/{connection_id}/sync", {
+      params: { path: { connection_id: "conn-1" } },
+    });
+  });
+
+  it("says one new transaction in the singular", async () => {
+    mockApi({ "GET /connections": ok([connection()]), "POST /connections/{connection_id}/sync": answer(1) });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^1 new transaction$/);
+  });
+
+  it("says nothing is new and when the bank last reported, since a sync cannot make a bank report", async () => {
+    mockApi({ "GET /connections": ok([connection()]), "POST /connections/{connection_id}/sync": answer(0) });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /^No new transactions · Bank last reported Nov 16, 2026$/,
+    );
+  });
+
+  it("leaves the bank's date out when the bank does not say", async () => {
+    mockApi({ "GET /connections": ok([connection()]), "POST /connections/{connection_id}/sync": answer(0, null) });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^No new transactions$/);
+  });
+
+  it("links to Connections when the provider reported something with the sync", async () => {
+    mockApi({
+      "GET /connections": ok([connection()]),
+      "POST /connections/{connection_id}/sync": answer(0, null, { errors: ["Example Bank: a new login is needed"] }),
+    });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    const line = await screen.findByRole("status");
+    expect(line).toHaveTextContent("No new transactions · SimpleFIN reported with the latest sync: see Connections");
+    expect(screen.getByRole("link", { name: "see Connections" })).toHaveAttribute("href", "/settings/connections");
+  });
+
+  it("shows a refused sync in the server's own words", async () => {
+    mockApi({
+      "GET /connections": ok([connection()]),
+      "POST /connections/{connection_id}/sync": fail(422, "Bridge rate limit reached (24 fetches/day); try later"),
+    });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    await user.click(await screen.findByRole("button", { name: "Sync now" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Sync failed: Bridge rate limit reached (24 fetches/day); try later",
+    );
+  });
+
+  it("is switched off once the day's requests are used, saying when the next is available", async () => {
+    mockApi({
+      "GET /connections": ok([connection({ fetches_today: 24, next_fetch_at: "2099-01-02T15:30:00Z" })]),
+    });
+    const { user } = renderWithProviders(<AccountHeader account={fed()} />);
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect((await hoverTip(button)).textContent).toBe(
+      "Today's requests are used. Next request available Jan 2, 2099, 3:30 PM.",
+    );
+    // A click sends nothing (no route: an unrouted call would fail the test).
+    await user.click(button);
+    expect(apiMock.POST).not.toHaveBeenCalled();
   });
 });

@@ -210,7 +210,7 @@ def holdings_body(item_id: str = "item-example-1") -> dict[str, Any]:
             },
         ],
         "holdings": [
-            holding("acct-ira", "sec-aaax", "3.000000005", "106.91666", "320.75"),
+            holding("acct-ira", "sec-aaax", "3.000000000004", "106.91666", "320.75"),
             holding("acct-ira", "sec-usd", "0.01", "1", "0.01"),
             holding(
                 "acct-401k",
@@ -458,7 +458,7 @@ def ira_history(today: date) -> list[dict[str, Any]]:
             type_="buy",
             subtype="buy",
             amount="300",
-            quantity="3.000000005",
+            quantity="3.000000000004",  # finer than ten places: 3
             price="100",
             fees="2",
             security_id="sec-aaax",

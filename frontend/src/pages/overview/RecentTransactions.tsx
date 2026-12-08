@@ -6,7 +6,7 @@ import { api, errorDetail } from "../../lib/api";
 import { formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery, usePathNames } from "../../lib/names";
 import { splitCard, splitSummary, type SplitCardData } from "../../lib/splits";
-import { acrossAccountsRow } from "../../lib/transfers";
+import { acrossAccountsRow, transferSecondLine } from "../../lib/transfers";
 import { cn } from "../../lib/utils";
 import { Badge, Card, Table, Td, Th } from "../../components/ui";
 import { QueryState } from "../../components/QueryState";
@@ -20,7 +20,8 @@ type TransactionOut = components["schemas"]["TransactionOut"];
 const SHOWN = 8;
 
 /** The eight newest pending and posted transactions across every account
- * (#826), each linking to its register at that row. */
+ * (#826), each linking to its register at that row. A transfer is named
+ * "Transfer to <account>", its payee or description under it (#1186). */
 export function RecentTransactions() {
   const names = usePathNames();
   const accounts = useQuery(accountNamesQuery);
@@ -44,8 +45,10 @@ export function RecentTransactions() {
   const category = (
     t: TransactionOut,
     transfer: string | null,
+    named: boolean,
   ): { text: string; lines?: string; card?: SplitCardData | null } | null => {
-    if (transfer) return { text: transfer };
+    // A row named by its transfer says which account there: here, what it is.
+    if (transfer) return { text: named ? "Transfer" : transfer };
     if (t.split_lines) {
       const summary = splitSummary(t, names);
       return { text: summary.label, lines: summary.lines, card: splitCard(t, names) };
@@ -80,11 +83,18 @@ export function RecentTransactions() {
             <tbody>
               {rows.map((t) => {
                 const accountId = t.account_path ? accountIds.get(t.account_path) : undefined;
-                const payee = t.payee || t.description || "—";
                 // Read without an account: a transfer shows from its outgoing side.
                 const view = acrossAccountsRow(t, names);
                 const amount = view.amount;
-                const cat = category(t, view.transfer);
+                // A split keeps its payee, as in the register.
+                const transferName = t.split_lines ? null : view.transfer;
+                const payee = transferName ?? (t.payee || t.description || "—");
+                // One line under it, as the card names any other row: the
+                // payee, else the description.
+                const under = transferName
+                  ? transferSecondLine({ payee: t.payee, description: t.payee ? null : t.description }, transferName)
+                  : null;
+                const cat = category(t, view.transfer, !!transferName);
                 return (
                   <tr key={t.id} className="border-b border-border last:border-0">
                     <Td className="whitespace-nowrap pl-0 text-muted-foreground">{shortDay(t.date)}</Td>
@@ -99,6 +109,7 @@ export function RecentTransactions() {
                       ) : (
                         payee
                       )}
+                      {under && <span className="block text-[13px] text-muted-foreground">{under}</span>}
                     </Td>
                     <Td>
                       <span className="flex flex-wrap items-center gap-1.5">

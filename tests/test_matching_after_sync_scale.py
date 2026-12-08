@@ -3,14 +3,19 @@
 RUN_RELEASE_BENCHMARK=1 uv run pytest tests/test_matching_after_sync_scale.py -s
 
 Decision 189 runs ``matching.run_matching_job`` after every scheduled sync,
-which can be hourly, so its cost on a years-long ledger is worth knowing.
+which can be hourly, and decision 237 before the answer of every sync a
+person or an agent starts, so its cost on a years-long ledger is worth knowing.
 The fixture is synthetic: ten
 bank accounts with five years of imported history (about 36,000 rows),
 sixty monthly schedules, and one fresh bank row for each of today's
 occurrences. Timings are evidence, not a wall-clock pass/fail threshold.
 Measured 2026-12-03 on a 16-core desktop: 36,680 rows, 120 open expected,
 first pass 9.6 s, later passes 7.9 s (11,130 rows: 4.4 s): it grows with the
-history, and stays seconds a sync.
+history, and stays seconds a sync. Measured 2026-12-07 (#1203) with four
+accounts, three years and 36 schedules (8,868 rows), on a 16-core box busy
+with four other suites: first pass 8.6 s, later passes 7.8 s; of each pass
+about 3.6 s matching, 2.1 s the transfer auto-link sweep and 2.1 s the
+transfer candidate cards.
 """
 
 import os

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from purser import assets, ledger, networth
 from purser.admin.auth import WriteToken
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 
 router = APIRouter(tags=["assets"])
 
@@ -26,7 +27,7 @@ class ValueChangeCreate(BaseModel):
         description="The day the value changed: today (household time zone) or earlier. "
         "A backdated change moves every balance after it, like any transaction."
     )
-    amount: Decimal = Field(
+    amount: PlainDecimal = Field(
         decimal_places=4,
         max_digits=20,
         description="The change, signed in ledger sign: positive when an asset gained value or "
@@ -59,11 +60,11 @@ class ValueChangeOut(BaseModel):
     transaction_id: uuid.UUID  # the entry (or, for a reversal, its zero replacement)
     account_id: uuid.UUID
     as_of: date
-    amount: Decimal  # signed change on the asset
+    amount: PlainDecimal  # signed change on the asset
     kind: Literal["revaluation", "capital"]
     created: bool  # false: a repeated reference answered with the first change
     reversed: bool  # the change has been reversed
-    balance: Decimal  # the asset's value now (pending + posted, every date)
+    balance: PlainDecimal  # the asset's value now (pending + posted, every date)
 
 
 def _handle(exc: ledger.LedgerError) -> HTTPException:
@@ -144,10 +145,10 @@ class DisposeRequest(BaseModel):
 class DisposalOut(BaseModel):
     account_id: uuid.UUID
     as_of: date
-    value_before: Decimal  # the asset's value on as_of before the closing change
-    closing_change: Decimal  # posted against equity.revaluation; 0 = nothing posted
-    gain: Decimal  # all its changes in value, the closing one included
-    money_put_in: Decimal  # purchase and transfers before the closing change (proceeds out)
+    value_before: PlainDecimal  # the asset's value on as_of before the closing change
+    closing_change: PlainDecimal  # posted against equity.revaluation; 0 = nothing posted
+    gain: PlainDecimal  # all its changes in value, the closing one included
+    money_put_in: PlainDecimal  # purchase and transfers before the closing change (proceeds out)
     dry_run: bool
 
 

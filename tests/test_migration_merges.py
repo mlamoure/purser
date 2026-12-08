@@ -35,6 +35,18 @@ from tests.conftest import TEST_ENCRYPTION_KEY, today
 
 D = Decimal
 PREVIOUS = "0088"
+# Columns today's model has, on the tables the old-model ledger below writes,
+# that the schema at PREVIOUS lacks. The ORM names every column of a table in
+# its INSERT, so each is added for the build and dropped before any migration
+# runs; its own migration then adds it as it does on a real database.
+NEWER_COLUMNS = (("transactions", "remind_on", "DATE"),)  # migration 0106
+
+
+def _newer_columns(engine: sa.Engine, *, present: bool) -> None:
+    with engine.begin() as conn:
+        for table, column, type_ in NEWER_COLUMNS:
+            action = f"ADD COLUMN {column} {type_}" if present else f"DROP COLUMN {column}"
+            conn.execute(sa.text(f"ALTER TABLE {table} {action}"))
 
 
 @pytest.fixture
@@ -226,6 +238,7 @@ def test_backed_lines_become_merges_with_the_same_balances(
 ) -> None:
     cfg, engine = scratch_db
     command.upgrade(cfg, PREVIOUS)
+    _newer_columns(engine, present=True)
     with Session(bind=engine) as session:
         book = Ledger(session)
         # A posted contribution eight days after the paycheck.
@@ -292,6 +305,7 @@ def test_backed_lines_become_merges_with_the_same_balances(
         ids = {"a": a.id, "closed": closed_split.id}
         income_before = before["income.salary"]
         series_before = _plan_series(session, book.plan.id, middle)
+    _newer_columns(engine, present=False)
 
     # The preflight, with the new code on the database not yet upgraded:
     # every migration and the conversion inside one transaction, rolled back.

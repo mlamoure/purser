@@ -15,7 +15,7 @@ service path as REST ``POST /positions/{id}/events`` kind ``sell``,
 import json
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from mcp.types import CallToolResult
 from sqlalchemy import select
@@ -166,7 +166,8 @@ async def list_holdings(
     all (no_price: market_value null, adding nothing — never a silent 0), or
     a close at which the value is too large to store (value_out_of_range:
     check the share count; recording a close cannot fix it).
-    top itemizes the largest positions (symbol, quantity, market_value; a
+    top itemizes the largest positions (symbol, quantity, market_value,
+    crypto: true for a coin; a
     manual one adds price and price_as_of, unrealized_gain when its cost
     basis is known, stale: true when its close is old), fitted to the
     response budget; truncated says some were left out. totals.market_value
@@ -223,6 +224,8 @@ async def list_holdings(
                 ).scalars()
             )
 
+        from purser.holdings.service import symbol_kinds
+
         single = account is not None
         entries: list[dict[str, Any]] = []
         lines: list[list[tuple[Decimal, dict[str, Any]]]] = []
@@ -232,6 +235,8 @@ async def list_holdings(
             # sold-out tombstones); every row it returns counts in net worth,
             # unless the account is closed.
             rows = service.latest_holdings(session, acct.id)
+            kinds = symbol_kinds(session, {h.symbol for h in rows})
+            crypto = {s for s, k in kinds.items() if k == "crypto"}
             market = sum(
                 (Decimal(h.market_value) for h in rows if h.market_value is not None), Decimal(0)
             )
@@ -246,6 +251,8 @@ async def list_holdings(
                     "quantity": _plain(Decimal(h.quantity)) if h.quantity is not None else None,
                     "market_value": _cents(h.market_value),
                 }
+                if h.symbol in crypto:
+                    line["crypto"] = True  # a coin, priced by the crypto provider (#1211)
                 if h.in_transit:
                     # A trade's cash not on the account yet, inside
                     # market_value until it lands (decision 104).
@@ -450,13 +457,14 @@ async def record_position(
     name: str | None = None,
     note: str | None = None,
     source_note: str | None = None,
+    kind: Literal["security", "crypto"] | None = None,
 ) -> Annotated[CallToolResult, RecordPositionResult]:
     """Record that a brokerage account whose holdings are entered in Purser
     holds quantity shares of symbol on as_of (write scope). "I hold 412.5
     ACME as of 2026-10-14" is one call: it opens the position if the account has none
     open in that symbol, then records a set_quantity event. The account must
     be a brokerage account whose holdings_source is manual (an admin sets
-    that once). quantity is a decimal string (up to 6 places); as_of is
+    that once). quantity is a decimal string (up to 10 places); as_of is
     YYYY-MM-DD, today or earlier — a backdated call re-values history from
     that date, and is refused if it would leave the position below zero on
     a later date, or if the position would then hold shares on a day a
@@ -471,10 +479,16 @@ async def record_position(
     position adds nothing to net worth: no price yet (until record_price or
     the daily provider fetch supplies one), or value_out_of_range, a value
     too large to store at its close, where the share count is the likely
-    error (recording a close cannot fix it)."""
+    error (recording a close cannot fix it). kind="crypto" records a coin
+    (quantity in coins; enter it rounded to 10 places): it makes the symbol crypto for
+    every holding of it, priced from Coinbase as its USD pair (BTC-USD; BAT
+    is asked as BAT-USD; a symbol such as BITCOIN needs set_symbol_settings
+    with a coinbase ticker). To hold both the ETF BTC and bitcoin, record
+    bitcoin as BTC-USD. Omitted, the symbol keeps its type."""
 
     def op(session: Session) -> CallToolResult:
         from purser import appsettings
+        from purser.holdings import prices as price_service
         from purser.holdings import service as holdings_service
         from purser.models import Account
 
@@ -482,6 +496,10 @@ async def record_position(
         figure = _decimal(quantity, "quantity")
         if figure is None:
             raise ValueError("quantity is required")
+        if kind is not None:
+            price_service.set_symbol_kind(
+                session, symbol, kind, token=_token_row(session, principal)
+            )
         recorded = holdings_service.record_position(
             session,
             account_ref=account,
@@ -517,6 +535,7 @@ async def record_position(
             "price_as_of": price.price_date.isoformat() if price is not None else None,
             "market_value": _cents(state.market_value),
             "stale_price": state.stale_price,
+            "kind": state.kind,
         }
         verb = "Opened" if recorded.created else "Recorded"
         headline = (
@@ -1355,7 +1374,7 @@ async def reopen_position(position_id: str) -> Annotated[CallToolResult, ReopenP
 async def record_price(symbol: str, date: str, close: str) -> dict[str, Any]:
     """Record a symbol's closing price on a date by hand (write scope):
     symbol as the position spells it, date YYYY-MM-DD (today or earlier),
-    close a decimal string per share (up to 6 places). It replaces your
+    close a decimal string per share (up to 10 places). It replaces your
     earlier manual close of that date and wins over a provider's close of
     the SAME date; a newer close from any source still supersedes it (prices
     resolve newest date first). Every position entered in Purser in the
@@ -1386,6 +1405,56 @@ async def record_price(symbol: str, date: str, close: str) -> dict[str, Any]:
             "replaced": _plain(recorded.previous) if recorded.previous is not None else None,
             "accounts_revalued": recorded.accounts,
             "feed_accounts_revalued": recorded.feed_accounts,
+        }
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="price", scope="write", emits=NOTHING)
+async def set_symbol_settings(
+    symbol: str,
+    kind: Literal["security", "crypto"] | None = None,
+    coinbase: str | None = None,
+    skip_providers: bool | None = None,
+) -> dict[str, Any]:
+    """Set how a symbol is priced (write scope); an argument left out keeps
+    what is stored. kind: security (the default) or crypto. A crypto symbol
+    is priced only from Coinbase, as a USD pair, and never sent to the stock
+    providers; a security never to Coinbase. An existing symbol can be made
+    crypto: its holdings and history stay as they are. coinbase: the
+    symbol's Coinbase pair when the symbol is not one (BITCOIN -> BTC-USD);
+    without it a bare coin is asked as {SYMBOL}-USD (BAT -> BAT-USD) and a
+    pair such as BTC-USD as itself; USD pairs only; "" clears it. To hold
+    both the ETF BTC and bitcoin, record bitcoin as BTC-USD.
+    skip_providers: true when no provider is asked and the closes are
+    entered by hand (record_price), as for a coin Coinbase does not list.
+    Changing the pair asks for the symbol's dates again; changing the type
+    also removes the closes the old type's providers stored for the symbol
+    (never closes entered by hand) and asks the new provider for its dates."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser.holdings import prices as price_service
+        from purser.holdings.service import symbol_of
+
+        principal = _principal()
+        normalized = symbol_of(symbol)
+        current = price_service.symbol_settings(session).get(normalized)
+        aliases = dict(current.aliases) if current is not None else {}
+        if coinbase is not None:
+            aliases["coinbase"] = coinbase
+        row = price_service.set_symbol_settings(
+            session,
+            symbol=normalized,
+            skip_providers=skip_providers,
+            aliases=aliases,
+            kind=kind,
+            token=_token_row(session, principal),
+        )
+        return {
+            "symbol": normalized,
+            "kind": row.kind if row is not None else "security",
+            "coinbase": (row.aliases or {}).get("coinbase") if row is not None else None,
+            "skip_providers": row.price_by_hand if row is not None else False,
         }
 
     return await _run(op)

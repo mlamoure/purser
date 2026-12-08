@@ -3,7 +3,6 @@
 import uuid
 from datetime import date as date_value_type
 from datetime import datetime
-from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -18,6 +17,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import forecasting as core_forecasting
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Schedule, ScheduleLine, Suggestion
 
@@ -64,6 +64,7 @@ _LATER_ESTIMATE_DESCRIPTION = (
 )
 AutopostLiteral = Literal["auto_post", "wait_for_match", "reminder_only"]
 AmountMatchLiteral = Literal["exact", "within", "any"]
+PayeeMatchLiteral = Literal["automatic", "equals", "contains"]
 _AUTOPOST_DESCRIPTION = (
     "stored, not enacted; amount_match and the household's auto_match decide what happens"
 )
@@ -78,6 +79,16 @@ _AMOUNT_MATCH_DESCRIPTION = (
     "is estimated)"
 )
 
+
+_PAYEE_MATCH_DESCRIPTION = (
+    "how a bank row agrees on who (decision 224): automatic = the payee's similarity to the "
+    "schedule's; equals = payee_match_text is the bank row's payee or its description; "
+    "contains = payee_match_text is a whole-word run in either. Both sides are compared "
+    "normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a "
+    "bank row that fails it is no candidate for this schedule's occurrences, and one that "
+    "passes agrees on who. A merged transfer can match through the text of an original bank row"
+)
+_PAYEE_MATCH_TEXT_DESCRIPTION = "the bank's text for payee_match equals or contains"
 
 _ON_DIFFERENCE_DESCRIPTION = (
     "when a settled bank row's amount differs from the lines' total: line = add the "
@@ -95,7 +106,7 @@ class ScheduleLineIn(BaseModel):
     category: str = Field(
         description="category path or id, or '[account path or id]' for an account line"
     )
-    amount: Decimal = Field(
+    amount: PlainDecimal = Field(
         decimal_places=4,
         max_digits=20,
         description="the line's share in the schedule amount's sign (negative = money out)",
@@ -107,7 +118,7 @@ class ScheduleLineOut(BaseModel):
     category: str | None = Field(
         description="its target, as a split line writes it; null once that account was deleted"
     )
-    amount: Decimal
+    amount: PlainDecimal
     memo: str | None = None
 
 
@@ -135,7 +146,7 @@ class ScheduleOut(BaseModel):
     )
     date_type: Literal["fixed", "estimated"] = "fixed"
     amount_type: str
-    amount: Decimal | None
+    amount: PlainDecimal | None
     estimate_basis: str | None
     payment_amount: PaymentAmountLiteral | None = Field(
         default=None, description=_PAYMENT_AMOUNT_DESCRIPTION
@@ -150,14 +161,20 @@ class ScheduleOut(BaseModel):
     next_due: date_value_type | None
     autopost_policy: str = Field(description=_AUTOPOST_DESCRIPTION)
     amount_match: AmountMatchLiteral = Field(description=_AMOUNT_MATCH_DESCRIPTION)
-    within_amount: Decimal | None = Field(
+    within_amount: PlainDecimal | None = Field(
         default=None, description="within: the largest difference confirmed, in money"
     )
-    within_percent: Decimal | None = Field(
+    within_percent: PlainDecimal | None = Field(
         default=None, description="within: the largest difference confirmed, in percent"
     )
     match_days: int = Field(
         default=3, description="the largest date difference a rule confirms (0 to 5)"
+    )
+    payee_match: PayeeMatchLiteral = Field(
+        default="automatic", description=_PAYEE_MATCH_DESCRIPTION
+    )
+    payee_match_text: str | None = Field(
+        default=None, description=_PAYEE_MATCH_TEXT_DESCRIPTION + "; null for automatic"
     )
     source: str
     status: str
@@ -205,6 +222,8 @@ class ScheduleOut(BaseModel):
             within_amount=s.within_amount,
             within_percent=s.within_percent,
             match_days=s.match_days,
+            payee_match=s.payee_match,
+            payee_match_text=s.payee_match_text,
             source=s.source,
             status=s.status,
             ended_at=s.ended_at,
@@ -242,11 +261,11 @@ class InstanceOut(BaseModel):
     occurrence_date: date_value_type | None = Field(
         description="the rule slot the instance fills; differs from date after an edit"
     )
-    amount: Decimal | None
+    amount: PlainDecimal | None
     pinned: bool = Field(description="edited by a human/agent; exempt from rule refresh/resync")
     overdue: bool
     basis: AmountBasisLiteral = Field(description=_BASIS_DESCRIPTION)
-    statement_balance: Decimal | None = Field(
+    statement_balance: PlainDecimal | None = Field(
         default=None,
         description="the card statement balance recorded for this payment, as printed (owed)",
     )
@@ -256,7 +275,7 @@ class InstanceOut(BaseModel):
     statement_source: Literal["human", "agent"] | None = Field(
         default=None, description="who recorded the statement"
     )
-    minimum_due: Decimal | None = Field(
+    minimum_due: PlainDecimal | None = Field(
         default=None, description="the recorded statement's minimum payment, when given"
     )
 
@@ -316,7 +335,7 @@ class ScheduleCreate(BaseModel):
     )
     date_type: Literal["fixed", "estimated"] = "fixed"
     amount_type: Literal["fixed", "estimated"] = "fixed"
-    amount: Decimal | None = Field(default=None, decimal_places=4, max_digits=20)
+    amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
     payee: str | None = Field(
         default=None, description="who is paid or pays; required for a flat schedule without a memo"
     )
@@ -342,13 +361,21 @@ class ScheduleCreate(BaseModel):
     amount_match: AmountMatchLiteral | None = Field(
         default=None, description=_AMOUNT_MATCH_DESCRIPTION + ". Omitted: the kind's default"
     )
-    within_amount: Decimal | None = Field(
+    within_amount: PlainDecimal | None = Field(
         default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
     )
-    within_percent: Decimal | None = Field(
+    within_percent: PlainDecimal | None = Field(
         default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
     )
     match_days: int | None = Field(default=None, ge=0, le=5, description="default 3")
+    payee_match: PayeeMatchLiteral | None = Field(
+        default=None, description=_PAYEE_MATCH_DESCRIPTION + ". Omitted: automatic"
+    )
+    payee_match_text: str | None = Field(
+        default=None,
+        max_length=service.PAYEE_MATCH_TEXT_MAX,
+        description=_PAYEE_MATCH_TEXT_DESCRIPTION + " (required with them)",
+    )
     note: str | None = Field(
         default=None,
         max_length=200,
@@ -398,7 +425,7 @@ class ScheduleUpdate(BaseModel):
     )
     date_type: Literal["fixed", "estimated"] | None = None
     amount_type: Literal["fixed", "estimated"] | None = None
-    amount: Decimal | None = Field(default=None, decimal_places=4, max_digits=20)
+    amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
     payee: str | None = Field(default=None, description='"" clears it (a memo must remain)')
     memo: str | None = Field(default=None, max_length=200, description='"" clears it')
     category: str | None = None
@@ -422,14 +449,26 @@ class ScheduleUpdate(BaseModel):
         "or any confirms the schedule's waiting proposals the rule covers at once. An edit "
         "that switches the amount kind and sends none takes the new kind's default",
     )
-    within_amount: Decimal | None = Field(
+    within_amount: PlainDecimal | None = Field(
         default=None, ge=0, decimal_places=4, max_digits=20, description="within only"
     )
-    within_percent: Decimal | None = Field(
+    within_percent: PlainDecimal | None = Field(
         default=None, gt=0, le=100, decimal_places=2, max_digits=5, description="within only"
     )
     match_days: int | None = Field(
         default=None, ge=0, le=5, description="default 3; sent alone it adjusts the current rule"
+    )
+    payee_match: PayeeMatchLiteral | None = Field(
+        default=None,
+        description=_PAYEE_MATCH_DESCRIPTION
+        + ". automatic clears the text. A change withdraws the schedule's open match "
+        "proposals whose bank row fails the rule and decides those occurrences again",
+    )
+    payee_match_text: str | None = Field(
+        default=None,
+        max_length=service.PAYEE_MATCH_TEXT_MAX,
+        description=_PAYEE_MATCH_TEXT_DESCRIPTION
+        + "; sent alone it replaces the current rule's text",
     )
     lines: list[ScheduleLineIn] | None = Field(default=None, description=_LINES_DESCRIPTION)
     lines_from: uuid.UUID | None = Field(default=None, description=_LINES_FROM_DESCRIPTION)
@@ -446,18 +485,18 @@ class ForecastRangeOut(BaseModel):
     """An estimated amount's band (#247, decision 85), in this account's
     sign: min/max of the schedule's newest settled amounts and this one."""
 
-    low: Decimal
-    high: Decimal
+    low: PlainDecimal
+    high: PlainDecimal
 
 
 class ForecastPointOut(BaseModel):
     date: date_value_type
-    balance: Decimal
+    balance: PlainDecimal
 
 
 class ForecastEventOut(BaseModel):
     label: str
-    amount: Decimal
+    amount: PlainDecimal
     transaction_id: uuid.UUID | None
     projected: bool = Field(
         default=False, description="expanded from the rule; no instance row exists yet"
@@ -473,13 +512,13 @@ class ForecastEventOut(BaseModel):
 
 class ForecastDayOut(BaseModel):
     date: date_value_type
-    balance: Decimal
+    balance: PlainDecimal
     events: list[ForecastEventOut]
-    low: Decimal | None = Field(
+    low: PlainDecimal | None = Field(
         default=None,
         description="pessimistic balance: every ranged event at its worst; null without a band",
     )
-    high: Decimal | None = Field(
+    high: PlainDecimal | None = Field(
         default=None,
         description="optimistic balance: every ranged event at its best; null without a band",
     )
@@ -500,7 +539,7 @@ class ForecastCoverage(BaseModel):
             "bank row already in the opening balance (decision 76)"
         ),
     )
-    matches_pending_net: Decimal | None = Field(
+    matches_pending_net: PlainDecimal | None = Field(
         default=None, description="net of the left-out instances' legs; null when zero"
     )
 
@@ -508,8 +547,8 @@ class ForecastCoverage(BaseModel):
 class ForecastOut(BaseModel):
     account_id: uuid.UUID
     account_path: str
-    start_balance: Decimal
-    min_balance: Decimal | None
+    start_balance: PlainDecimal
+    min_balance: PlainDecimal | None
     first_shortfall: date_value_type | None
     coverage: ForecastCoverage
     days: list[ForecastDayOut]
@@ -594,6 +633,8 @@ def create_schedule(
             within_amount=body.within_amount,
             within_percent=body.within_percent,
             match_days=body.match_days,
+            payee_match=body.payee_match,
+            payee_match_text=body.payee_match_text,
             once=body.once,
             ends_on=body.ends_on,
         )
@@ -622,7 +663,7 @@ def create_schedule(
             Emits(
                 payee=True,
                 narrative=True,
-                description=("[].name", "[].memo", "[].lines[].memo"),
+                description=("[].name", "[].memo", "[].lines[].memo", "[].payee_match_text"),
                 amount=("[].amount", "[].lines[].amount"),
             )
         )
@@ -644,6 +685,58 @@ def list_schedules(
     if status_in:
         stmt = stmt.where(Schedule.status.in_(status_in))
     return [ScheduleOut.from_model(s) for s in session.execute(stmt).scalars()]
+
+
+class PayeeMatchPreviewRow(BaseModel):
+    payee: str | None = Field(description="the bank rows' payee")
+    description: str | None = Field(description="the bank rows' description")
+    last_date: date_value_type = Field(description="the newest of them")
+    count: int = Field(description="how many bank rows carry this payee and description")
+    matches: bool | None = Field(
+        description="whether the rule takes them; null for automatic or with no text"
+    )
+
+
+class PayeeMatchPreview(BaseModel):
+    """Recent bank descriptions on an account, and which of them a payee
+    rule takes (decision 224)."""
+
+    rows: list[PayeeMatchPreviewRow] = Field(
+        description="one per distinct payee and description, newest first, at most "
+        f"{service.PAYEE_PREVIEW_GROUPS}"
+    )
+    scanned: int = Field(
+        description=f"bank rows read: the account's last {service.PAYEE_PREVIEW_DAYS} days"
+    )
+    matched: int = Field(description="how many of them the rule takes; 0 when it gives no verdict")
+
+
+@router.get(
+    "/payee-match-preview",
+    dependencies=[disclose(Emits(payee=True, description=("rows[].description",)))],
+)
+def payee_match_preview(
+    token: ReadToken,
+    session: DbSession,
+    account: Annotated[str, Query(description="account id or path")],
+    mode: Annotated[
+        PayeeMatchLiteral, Query(description="the rule to try: automatic | equals | contains")
+    ] = "automatic",
+    text: Annotated[
+        str | None,
+        Query(max_length=service.PAYEE_MATCH_TEXT_MAX, description="the rule's text"),
+    ] = None,
+) -> PayeeMatchPreview:
+    """What a schedule's payee rule would take (decision 224): the bank rows
+    on the account from the last 180 days, grouped by payee and description,
+    each marked with the rule's verdict. A read: nothing is stored, and the
+    rule need not exist yet."""
+    try:
+        return PayeeMatchPreview(
+            **service.payee_match_preview(session, account_ref=account, mode=mode, text=text)
+        )
+    except LedgerError as exc:
+        raise _handle(exc) from exc
 
 
 def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
@@ -668,6 +761,7 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
                     "name",
                     "memo",
                     "lines[].memo",
+                    "payee_match_text",
                     "instances[].certainty.amount.note",
                     "instances[].certainty.date.note",
                     "matched_instances[].certainty.amount.note",
@@ -749,6 +843,8 @@ def update_schedule(
             within_amount=body.within_amount,
             within_percent=body.within_percent,
             match_days=body.match_days,
+            payee_match=body.payee_match,
+            payee_match_text=body.payee_match_text,
             once=body.once is True,
             ends_on=body.ends_on,
             ends_on_set="ends_on" in body.model_fields_set,
@@ -843,7 +939,7 @@ class StatementBalanceIn(BaseModel):
     Address the payment instance by `transaction_id`, or by the card
     (`account`) plus the statement's `due_date`."""
 
-    statement_balance: Decimal = Field(
+    statement_balance: PlainDecimal = Field(
         decimal_places=4,
         max_digits=20,
         description="as the statement prints it: the amount owed, positive",
@@ -853,7 +949,7 @@ class StatementBalanceIn(BaseModel):
         description="the statement's closing date (today or earlier); checked against the "
         "card's statement_close_day",
     )
-    minimum_due: Decimal | None = Field(
+    minimum_due: PlainDecimal | None = Field(
         default=None,
         decimal_places=4,
         max_digits=20,
@@ -874,7 +970,7 @@ class StatementBalanceIn(BaseModel):
 
 class StatementBalanceOut(InstanceOut):
     schedule_id: uuid.UUID
-    previous_amount: Decimal = Field(
+    previous_amount: PlainDecimal = Field(
         description="the schedule account's leg before the statement was recorded"
     )
     close_day_hint: str | None = Field(

@@ -59,12 +59,19 @@ reverse that trade to correct it.
 
 ## Let a rule mark the next ones
 
-When you mark a row, Purser proposes a rule in the
+When you mark a row, Purser drafts a rule for the
 [suggestions inbox](../../how-to/suggestions/) (Needs attention, under **Category
 rules**): rows on this account whose payee or description starts with the same
 first two words, in the same direction (money out for a buy, money in for a
-sale), become securities trades. The response to the mark carries its
-`suggestion_id`; marking more rows like it refreshes the same card.
+sale), become securities trades. It files the card when the rule has
+something to do: it would mark at least one other row in your history now,
+or it matches another row you marked within the last 400 days. So the first
+mark of a kind of row you have never marked before, with nothing else like
+it, files nothing; the second files the card with both rows as its evidence.
+The card says how many rows the rule would mark now. The response to the
+mark carries its `suggestion_id` (null when no card was filed); marking more
+rows like it refreshes the same card. A card whose rows you have all changed
+back is withdrawn by the nightly detection pass.
 
 On the card:
 

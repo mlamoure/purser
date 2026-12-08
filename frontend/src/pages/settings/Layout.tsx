@@ -48,17 +48,22 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     path: "categories",
     label: "Categories",
-    description: "Your category list, the rules that file transactions, and optional AI categorization.",
+    description: "Your category list and optional AI categorization.",
     group: "finances",
     adminOnly: false,
-    // How transactions get their categories, in one place (#694): the
-    // category set, the rules that file rows (once a section of its own) and
-    // the optional AI categorizer.
+    // The category set and the optional AI categorizer; the rules that file
+    // rows are a section of their own (decision 241).
     tabs: [
       { path: "", label: "Categories", adminOnly: false },
-      { path: "rules", label: "Rules", adminOnly: false },
       { path: "ai", label: "AI categorization", adminOnly: true },
     ],
+  },
+  {
+    path: "rules",
+    label: "Rules",
+    description: "What Purser does on its own: link transfers, file and rename transactions.",
+    group: "finances",
+    adminOnly: false,
   },
   {
     path: "market-data",

@@ -22,7 +22,7 @@ import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { formatMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
-import { attentionPath, type AttentionType } from "../lib/attention";
+import { ATTENTION_KEY, attentionPath, type AttentionType } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { EstimatedAmount } from "./EstimatedAmount";
 import { Hint } from "./Tooltip";
@@ -35,11 +35,11 @@ import {
 } from "./SuggestionCard";
 import { Badge, Button, buttonVariants, Card, ErrorText } from "./ui";
 import { attentionCardId, linkedCardClass, useScrollToCard } from "./attentionLink";
+import { type Bill, BillButtons, billName, BillNotices, BillPanel, billPath, useBillActions } from "./LateBillActions";
 import { inventoryQuery } from "../pages/settings/FeedStatus";
 import { type Rule, rulesQuery } from "../pages/settings/Rules";
 import { type SplitEntries } from "./register/Merge";
 
-type Bill = components["schemas"]["UnmatchedOut"];
 type ReviewSummary = components["schemas"]["ReviewSummary"];
 type ReviewAccount = components["schemas"]["ReviewAccountSummary"];
 type RuleConfirmed = components["schemas"]["RuleConfirmedOut"];
@@ -60,7 +60,6 @@ const CARD_KINDS: readonly string[] = [
   "transfer_pair",
   "split",
   "schedule",
-  "transfer_link",
   "trade_rule",
   "sign_change",
   "split_backing",
@@ -72,10 +71,10 @@ const CARD_KINDS: readonly string[] = [
  * not suggestions, whose components predate #750. */
 export function bodyOf(type: AttentionType):
   | "late_bills"
+  | "unmatched_entries"
   | "auto_confirmed"
   | "uncategorized"
   | "reconciliation_adjustments"
-  | "agent_proposals"
   | "bank_connections"
   | "rules_to_closed_accounts"
   | "split_entries"
@@ -87,9 +86,9 @@ export function bodyOf(type: AttentionType):
       return "late_bills";
     case "confirmed_automatically":
       return "auto_confirmed";
+    case "unmatched_entries":
     case "uncategorized":
     case "reconciliation_adjustments":
-    case "agent_proposals":
     case "bank_connections":
     case "rules_to_closed_accounts":
     case "split_entries":
@@ -101,8 +100,11 @@ export function bodyOf(type: AttentionType):
 
 /* ---------------------------------------------------------------- reads */
 
-/** Expected payments past their date with no proposed match. */
-export function useLateBills() {
+/** The unmatched report's expected rows: one read for the two types made
+ * from it. `attention` is the server's rule (#1188, decision 231): which
+ * type lists a late row today, none while a proposal holds it or it waits
+ * for "Remind me tomorrow". */
+function useExpectedRows(attention: NonNullable<Bill["attention"]>) {
   return useQuery({
     queryKey: ["late-bills"],
     queryFn: async () => {
@@ -110,14 +112,20 @@ export function useLateBills() {
         params: { query: { direction: "expected" } },
       });
       if (error) throw new Error(errorDetail(error));
-      // `late` is the server's rule (#824): past its date, or for an entry
-      // made by hand, past the matcher's date window.
-      return (data ?? []).filter((b) => b.late && !b.has_proposed_match);
+      return data ?? [];
     },
+    select: (rows) => rows.filter((b) => b.attention === attention),
   });
 }
 
-/** Rows that need review and agents' pending rows, per account. */
+/** Planned payments, deposits and transfers past their date with nothing
+ * recorded for them yet. */
+export const useLateBills = () => useExpectedRows("late_bill");
+
+/** Entries recorded after the fact that no bank transaction has matched. */
+export const useUnmatchedEntries = () => useExpectedRows("unmatched_entry");
+
+/** Rows that need review, per account. */
 export function useReviewSummary() {
   return useQuery({
     queryKey: ["needs-review", "summary"],
@@ -236,34 +244,34 @@ export function BodyState<T>({
   );
 }
 
-/** Where a late bill's Review expectation opens: the expected row in its
- * register, or the scheduled transactions when it has no account. */
-function lateBillPath(b: Bill): string {
-  return b.account_id
-    ? `/accounts/${b.account_id}?status=expected&start=${b.date}&end=${b.date}&transaction=${b.transaction_id}`
-    : "/schedules";
-}
-
 const daysAgo = (n: number) => `${n} ${n === 1 ? "day" : "days"} ago`;
-
-const lateBillName = (b: Bill) => b.description || b.payee || "Expected payment";
 
 /** A late bill's amount (an estimate reads as one), date and lateness.
  * `unbroken`: each part stays on one line, so a narrow card breaks the line
  * only between them ("12 / days ago" never splits). */
-function LateBillFacts({ bill: b, unbroken = false }: { bill: Bill; unbroken?: boolean }) {
+function LateBillFacts({
+  bill: b,
+  unbroken = false,
+  entry = false,
+}: {
+  bill: Bill;
+  unbroken?: boolean;
+  /** An unmatched entry happened on its date; a bill was expected then. */
+  entry?: boolean;
+}) {
   const amount = b.amount_estimated ? <EstimatedAmount value={b.amount} /> : formatMoney(b.amount);
+  const when = `${entry ? "dated" : "expected"} ${formatDate(b.date)}`;
   if (unbroken)
     return (
       <>
         <span className="whitespace-nowrap">{amount}</span> ·{" "}
-        <span className="whitespace-nowrap">expected {formatDate(b.date)}</span> ·{" "}
+        <span className="whitespace-nowrap">{when}</span> ·{" "}
         <span className="whitespace-nowrap">{daysAgo(b.aging_days)}</span>
       </>
     );
   return (
     <>
-      {amount} · expected {formatDate(b.date)} · {daysAgo(b.aging_days)}
+      {amount} · {when} · {daysAgo(b.aging_days)}
     </>
   );
 }
@@ -272,36 +280,69 @@ function LateBillFacts({ bill: b, unbroken = false }: { bill: Bill; unbroken?: b
 function LateBillBadges({ bill: b }: { bill: Bill }) {
   return (
     <>
-      {(b.amount_estimated || b.date_estimated) && <Badge variant="amber">Estimate — verify details</Badge>}
+      {(b.amount_estimated || b.date_estimated) && <Badge variant="amber">Estimate</Badge>}
       {b.schedule_status === "paused" && <Badge>Scheduled transaction paused</Badge>}
     </>
   );
 }
 
-/** Late bills: each with Review expectation, as on the card before #750. */
-export function LateBillsList({ bills, focus }: { bills: Bill[]; focus: string | null }) {
+const nameLink = "font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm";
+
+/** Late bills, or with `entries` unmatched entries (#1188, decision 231):
+ * each row's name opens its entry in the register, and its actions are
+ * here: find the payment (or say what was paid where no bank feeds the
+ * account), change its date, and More; an entry has Find transaction and
+ * Edit entry. The open action's panel sits under its row. What an action
+ * did, and what turned out to be settled already, is said above the list,
+ * so it outlives the row. `empty` is shown when no row is left. */
+export function LateBillsList({
+  bills,
+  focus,
+  entries = false,
+  empty = null,
+}: {
+  bills: Bill[];
+  focus: string | null;
+  entries?: boolean;
+  empty?: React.ReactNode;
+}) {
   useScrollToCard(focus, bills.some((b) => b.transaction_id === focus));
+  const actions = useBillActions(entries);
   return (
-    <ul className="divide-y divide-border">
-      {bills.map((b) => (
-        <li
-          key={b.transaction_id}
-          id={attentionCardId(b.transaction_id)}
-          className={`flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
-        >
-          <div className="min-w-0 break-words">
-            <p className="font-medium">{lateBillName(b)}</p>
-            <p className="text-xs text-muted-foreground">
-              {b.account_name} · <LateBillFacts bill={b} />
-            </p>
-            <LateBillBadges bill={b} />
-          </div>
-          <Link className="text-primary underline" to={lateBillPath(b)}>
-            Review expectation
-          </Link>
-        </li>
-      ))}
-    </ul>
+    <div className="space-y-2">
+      <BillNotices actions={actions} />
+      {bills.length === 0 ? (
+        empty
+      ) : (
+        <ul className="divide-y divide-border">
+          {bills.map((b) => (
+            <li
+              key={b.transaction_id}
+              id={attentionCardId(b.transaction_id)}
+              className={`space-y-2 py-2 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 break-words">
+                  <p>
+                    <Link className={nameLink} to={billPath(b)}>
+                      {billName(b, entries)}
+                    </Link>
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {b.account_name} · <LateBillFacts bill={b} entry={entries} />
+                  </p>
+                  <LateBillBadges bill={b} />
+                </div>
+                <BillButtons bill={b} actions={actions} />
+              </div>
+              {actions.active?.id === b.transaction_id && (
+                <BillPanel key={actions.active.panel} bill={b} panel={actions.active.panel} actions={actions} />
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -413,49 +454,42 @@ export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: str
   );
 }
 
+/** The two review reasons a type lists per account. */
+type ReviewKey = "uncategorized" | "reconciliation_adjustments";
+
 /** The accounts a review type has rows in, each with its count in words
  * and a link that opens the account's register filtered the way the card's
- * links always did. The register cannot narrow to one reason (or to an
- * agent's rows among the pending ones), so the link promises no number. */
+ * links always did. The register cannot narrow to one reason, so the link
+ * promises no number. */
 export function reviewAccounts(
   summary: ReviewSummary | undefined,
-  key: "uncategorized" | "reconciliation_adjustments" | "agent_proposals",
+  key: ReviewKey,
   account: string,
 ): { account: ReviewAccount; count: number }[] {
-  const field = key === "agent_proposals" ? "agent_pending" : key;
   return (summary?.accounts ?? [])
     .filter((a) => !account || a.account_id === account)
-    .map((a) => ({ account: a, count: a[field] }))
+    .map((a) => ({ account: a, count: a[key] }))
     .filter((a) => a.count > 0);
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** One account's count, in words, for a review type. */
-function reviewCount(key: "uncategorized" | "reconciliation_adjustments" | "agent_proposals", n: number) {
+function reviewCount(key: ReviewKey, n: number) {
   if (key === "uncategorized") return `${n} with no category`;
-  if (key === "reconciliation_adjustments")
-    return plural(n, "reconciliation adjustment", "reconciliation adjustments");
-  return plural(n, "proposal", "proposals");
+  return plural(n, "reconciliation adjustment", "reconciliation adjustments");
 }
-
-type ReviewKey = "uncategorized" | "reconciliation_adjustments" | "agent_proposals";
 
 /** Where a review type's Open in register goes: the account's register
- * filtered to the rows that need review, or to the pending rows for an
- * agent's proposals. */
-function registerPath(type: ReviewKey, accountId: string): string {
-  return type === "agent_proposals"
-    ? `/accounts/${accountId}?status=pending`
-    : `/accounts/${accountId}?needs_review=true`;
-}
+ * filtered to the rows that need review. */
+const registerPath = (accountId: string) => `/accounts/${accountId}?needs_review=true`;
 
 export function ReviewAccountLinks({
   rows,
   type,
 }: {
   rows: { account: ReviewAccount; count: number }[];
-  type: "uncategorized" | "reconciliation_adjustments" | "agent_proposals";
+  type: ReviewKey;
 }) {
   return (
     <ul className="divide-y divide-border">
@@ -468,7 +502,7 @@ export function ReviewAccountLinks({
           <Link
             className="text-primary underline"
             aria-label={`Open in register: ${a.name}`}
-            to={registerPath(type, a.account_id)}
+            to={registerPath(a.account_id)}
           >
             Open in register
           </Link>
@@ -565,6 +599,93 @@ export function UncategorizedOther({
       )}
       {dismiss.error && <ErrorText>{dismiss.error.message}</ErrorText>}
     </div>
+  );
+}
+
+/** What Dismiss all says on the two Recommendations types of suggestion
+ * cards (#1192, decision 235), the only types the server dismisses whole. */
+const DISMISS_ALL: Record<string, { one: string; many: string; yoursOne: string; yoursMany: string }> = {
+  recommended_schedules: {
+    one: "recommended scheduled transaction",
+    many: "recommended scheduled transactions",
+    yoursOne: "you can still add it yourself",
+    yoursMany: "you can still add any of them yourself",
+  },
+  category_rules: {
+    one: "category rule recommendation",
+    many: "category rule recommendations",
+    yoursOne: "you can still create that rule yourself",
+    yoursMany: "you can still create any of those rules yourself",
+  },
+};
+
+/** The question Dismiss all asks: the count and what it means, in the type's words. */
+export function dismissAllPrompt(key: string, n: number): string | null {
+  const words = DISMISS_ALL[key];
+  if (!words) return null;
+  return n === 1
+    ? `Dismiss 1 ${words.one}? Purser won't suggest it again; ${words.yoursOne}.`
+    : `Dismiss all ${n} ${words.many}? Purser won't suggest them again; ${words.yoursMany}.`;
+}
+
+/** Dismiss all on a Recommendations type of suggestion cards (#1192): one
+ * confirmation that names the count shown (with the page's account), then
+ * every open card of the type is rejected for good, as Reject this one
+ * rejects each; snoozed cards stay. The count goes with the call, so a card
+ * filed since the page read it is refused rather than dismissed unseen. */
+export function DismissAll({ type, account }: { type: AttentionType; account: string }) {
+  const qc = useQueryClient();
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const dismiss = useMutation({
+    mutationFn: async (count: number) => {
+      const { data, error, response } = await api.POST("/attention/dismiss", {
+        body: {
+          kind: type.key as "recommended_schedules" | "category_rules",
+          decision: "reject",
+          confirm_count: count,
+          ...(account ? { account } : {}),
+        },
+      });
+      // Refused because the count changed since the page read it: a card
+      // was filed or decided meanwhile. Said for a person, not the API's
+      // "re-send with confirm_count" words.
+      if (error && response.status === 422 && errorDetail(error).includes("confirm_count="))
+        throw new Error("The list changed since this page loaded. Check it and dismiss again.");
+      if (error) throw new Error(errorDetail(error));
+      return data!;
+    },
+    onSuccess: (out) => setDismissed(out.dismissed ?? 0),
+    // Either way the count and the cards are read again, so a refused click
+    // leaves the heading with the count the next try confirms.
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["suggestions"] });
+      void qc.invalidateQueries({ queryKey: ATTENTION_KEY });
+    },
+  });
+  const prompt = dismissAllPrompt(type.key, type.count);
+  if (!prompt) return null;
+  return (
+    <>
+      {type.count > 0 && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={dismiss.isPending}
+          onClick={() => {
+            if (window.confirm(prompt)) dismiss.mutate(type.count);
+          }}
+        >
+          Dismiss all
+        </Button>
+      )}
+      {dismissed !== null && type.count === 0 && (
+        <span role="status" className="text-sm text-muted-foreground">
+          {`Dismissed ${dismissed}.`}
+        </span>
+      )}
+      {dismiss.error && <ErrorText>{dismiss.error.message}</ErrorText>}
+    </>
   );
 }
 
@@ -835,9 +956,10 @@ export function CompactCard({
   );
 }
 
-/** Split entries to merge (#1042) as small cards: one per destination
- * account, its two sides counted, and Review, which opens the page on that
- * account's item (its Merge and Keep are there). */
+/** Split entries to merge (#1042, #1186) as small cards: one per
+ * destination account, its supported combinations counted, and Review, which
+ * opens the page on that account's item (each combination's evidence and
+ * its own Review are there). */
 export function SplitEntriesCards({ groups }: { groups: SplitEntries[] }) {
   return (
     <CompactGrid>
@@ -845,8 +967,12 @@ export function SplitEntriesCards({ groups }: { groups: SplitEntries[] }) {
         <CompactCard
           key={g.account_id}
           name={g.account_name}
-          fact={`${plural(g.entries.length, "split entry", "split entries")} · ${plural(g.rows.length, "bank row", "bank rows")}`}
-          badges={g.entries.some((e) => e.long_waiting) ? <Badge variant="amber">waiting long</Badge> : undefined}
+          fact={[
+            (g.combinations ?? []).length > 0 && plural((g.combinations ?? []).length, "combined match", "combined matches"),
+            (g.undone ?? []).length > 0 && `${plural((g.undone ?? []).length, "merge", "merges")} undone by the bank`,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
           action={
             <Link
               className={buttonLink}
@@ -862,33 +988,56 @@ export function SplitEntriesCards({ groups }: { groups: SplitEntries[] }) {
   );
 }
 
-/** Late bills as small cards, each with its Review expectation link. */
-export function LateBillCards({ bills }: { bills: Bill[] }) {
+/** Late bills (or with `entries` unmatched entries) as small cards, each
+ * with the same name link and actions as the page's list. The open action's
+ * panel takes the full width below the cards. */
+export function LateBillCards({
+  bills,
+  entries = false,
+  empty = null,
+}: {
+  bills: Bill[];
+  entries?: boolean;
+  empty?: React.ReactNode;
+}) {
+  const actions = useBillActions(entries);
+  const open = actions.active ? bills.find((b) => b.transaction_id === actions.active?.id) : undefined;
   return (
-    <CompactGrid>
-      {bills.map((b) => (
-        <CompactCard
-          key={b.transaction_id}
-          name={lateBillName(b)}
-          account={b.account_name}
-          fact={<LateBillFacts bill={b} unbroken />}
-          badges={
-            b.amount_estimated || b.date_estimated || b.schedule_status === "paused" ? (
-              <LateBillBadges bill={b} />
-            ) : undefined
-          }
-          action={
-            <Link
-              className={buttonLink}
-              to={lateBillPath(b)}
-              aria-label={`Review expectation: ${lateBillName(b)}`}
-            >
-              Review expectation
-            </Link>
-          }
+    <div className="space-y-3">
+      <BillNotices actions={actions} />
+      {bills.length === 0 ? (
+        empty
+      ) : (
+        <CompactGrid>
+          {bills.map((b) => (
+            <CompactCard
+              key={b.transaction_id}
+              name={
+                <Link className={nameLink} to={billPath(b)}>
+                  {billName(b, entries)}
+                </Link>
+              }
+              account={b.account_name}
+              fact={<LateBillFacts bill={b} unbroken entry={entries} />}
+              badges={
+                b.amount_estimated || b.date_estimated || b.schedule_status === "paused" ? (
+                  <LateBillBadges bill={b} />
+                ) : undefined
+              }
+              action={<BillButtons bill={b} actions={actions} />}
+            />
+          ))}
+        </CompactGrid>
+      )}
+      {open && actions.active && (
+        <BillPanel
+          key={`${open.transaction_id}-${actions.active.panel}`}
+          bill={open}
+          panel={actions.active.panel}
+          actions={actions}
         />
-      ))}
-    </CompactGrid>
+      )}
+    </div>
   );
 }
 
@@ -909,7 +1058,7 @@ export function ReviewAccountCards({
           name={a.name}
           fact={reviewCount(type, count)}
           action={
-            <Link className={buttonLink} aria-label={`Open in register: ${a.name}`} to={registerPath(type, a.account_id)}>
+            <Link className={buttonLink} aria-label={`Open in register: ${a.name}`} to={registerPath(a.account_id)}>
               Open in register
             </Link>
           }
@@ -1028,7 +1177,7 @@ export function ClosedTargetRulesList({ rules }: { rules: Rule[] }) {
       {rules.map((r) => (
         <li key={r.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <span>{closedTargetMessage(r)}</span>
-          <Link className="text-primary underline" to="/settings/categories/rules">
+          <Link className="text-primary underline" to="/settings/rules">
             Rules
           </Link>
         </li>

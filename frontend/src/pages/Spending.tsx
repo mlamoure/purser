@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { PageHeader } from "../components/PageHeader";
+import { PostingAccountFilters } from "../components/PostingAccountFilters";
 import { QueryState } from "../components/QueryState";
 import { StatTile } from "../components/StatTile";
 import { Card, CardTitle, ErrorText, Input, Label } from "../components/ui";
 import { useSettledToday } from "../lib/clock";
 import { formatMoney, moneySign, negateMoney, percentOf } from "../lib/money";
+import { readPostingAccounts, writePostingAccounts } from "../lib/postingAccounts";
 import { MonthChart } from "./spending/MonthChart";
 import {
   PERIOD_OPTIONS,
@@ -18,7 +20,7 @@ import {
   type Period,
   type PeriodKey,
 } from "./spending/periods";
-import { changeText, moneyDifference, useSpendingSummary } from "./spending/summary";
+import { changeText, moneyDifference, useFilteredSpendingSummary, useSpendingSummary } from "./spending/summary";
 import { WhereItWent, type WhereView } from "./spending/WhereItWent";
 
 /* The address carries the page's state (#828), so a link or a reload opens
@@ -129,10 +131,10 @@ function Tiles({ period, before }: { period: Period; before: string }) {
     end: range.end,
     ...(category ? { category, limit: 1 } : { limit: 200 }),
   });
-  const spending = useSpendingSummary(totals(period));
-  const spendingBefore = useSpendingSummary(totals(period.previous));
-  const income = useSpendingSummary(totals(period, "income"));
-  const incomeBefore = useSpendingSummary(totals(period.previous, "income"));
+  const spending = useFilteredSpendingSummary(totals(period));
+  const spendingBefore = useFilteredSpendingSummary(totals(period.previous));
+  const income = useFilteredSpendingSummary(totals(period, "income"));
+  const incomeBefore = useFilteredSpendingSummary(totals(period.previous, "income"));
   const all = [spending, spendingBefore, income, incomeBefore];
   const failed = all.find((q) => q.error);
   if (failed) return <QueryState query={failed} what="income and spending" />;
@@ -235,7 +237,15 @@ export default function Spending() {
     <PageHeader
       title="Spending"
       subtitle={describeRange(period)}
-      actions={<PeriodPicker period={period} onChange={setParams} />}
+      actions={
+        <>
+          <PostingAccountFilters
+            filters={readPostingAccounts(params)}
+            onChange={(filters) => update((next) => writePostingAccounts(next, filters))}
+          />
+          <PeriodPicker period={period} onChange={setParams} />
+        </>
+      }
     />
   );
 
@@ -252,7 +262,7 @@ export default function Spending() {
               Transactions
             </Link>{" "}
             or with{" "}
-            <Link to="/settings/categories/rules" className="font-medium text-primary hover:underline">
+            <Link to="/settings/rules" className="font-medium text-primary hover:underline">
               rules
             </Link>
             .

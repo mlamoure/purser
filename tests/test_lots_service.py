@@ -276,6 +276,42 @@ class TestCaptureAndBasis:
         fresh = lots.freshness(db_session, account.id, symbol)
         assert fresh is not None and fresh.as_of == _as_of() + timedelta(days=5)
 
+    def test_a_capture_from_before_ten_places_sent_again_records_nothing_twice(
+        self, db_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1211 (decision 239): a capture's hashes spell its quantities and
+        prices at the columns' scale. One committed while the scale was six
+        places (simulated by the old quants) and sent again unchanged after
+        the change to ten is not recognised as a retry or a repeat, and its
+        plan is empty: no event, no lot, nothing recorded twice."""
+        from purser.core import holdings as core
+
+        six = Decimal("0.000001")
+        with monkeypatch.context() as old:
+            old.setattr(core, "QUANTITY_QUANT", six)
+            old.setattr(core, "PRICE_QUANT", six)
+            account, symbol = _three_lots(db_session)
+        same = _capture(
+            account,
+            symbol,
+            [
+                _lot("R1", "10", date(2023, 1, 5), "10"),
+                _lot("R2", "10", date(2024, 6, 5), "30"),
+                _lot("R3", "5", date(2024, 6, 5), "20"),
+            ],
+        )
+        events_before = db_session.execute(select(func.count(PositionEvent.id))).scalar_one()
+        lots_before = db_session.execute(select(func.count(Lot.id))).scalar_one()
+        preview = captures.preview(db_session, same)
+        assert preview.already_applied is None and preview.repeat_of is None
+        assert all(not s.plan.changes and not s.plan.conflicts for s in preview.symbols)
+        applied = captures.commit(db_session, same, expect_hash=preview.plan_hash, token=None)
+        assert applied.retry is False and applied.result["counts"] == {}
+        assert (
+            db_session.execute(select(func.count(PositionEvent.id))).scalar_one() == events_before
+        )
+        assert db_session.execute(select(func.count(Lot.id))).scalar_one() == lots_before
+
     def test_stale_hash_is_refused(self, db_session: Session) -> None:
         account, symbol = _three_lots(db_session)
         capture = _capture(

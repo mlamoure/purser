@@ -1606,7 +1606,7 @@ class TestDownloadedSplits:
                 "symbol": "EXA",
                 "on": date(y, 6, 3).isoformat(),
                 "ratio": "20:1",
-                "shares_before": "3.000000",
+                "shares_before": "3.0000000000",
                 "mapped": False,
             }
         ]
@@ -1616,7 +1616,7 @@ class TestDownloadedSplits:
 # Property: any history imports to the file's own counts, and imports once
 # ---------------------------------------------------------------------------
 
-_units = st.decimals(min_value=D("-40"), max_value=D("60"), places=6).filter(lambda u: u != 0)
+_units = st.decimals(min_value=D("-40"), max_value=D("60"), places=8).filter(lambda u: u != 0)
 _ratios = st.sampled_from([(2, 1), (3, 2), (1, 4), (10, 1), (1, 10)])
 _rows = st.lists(
     st.tuples(st.integers(min_value=5, max_value=400), _units | _ratios), min_size=1, max_size=14
@@ -1672,7 +1672,8 @@ def test_any_history_imports_to_the_files_counts_and_only_once(
                     )
                     cash_by_day[day] = cash_by_day.get(day, D(0)) + spent
                     exact = running + Fraction(what)
-                running = Fraction(round(exact * 10**6), 10**6)
+                places = 10**6 if isinstance(what, tuple) else 10**10
+                running = Fraction(round(exact * places), places)
                 counts[day] = max(D(running.numerator) / D(running.denominator), D(0))
             expected[symbol] = counts
             closes[symbol] = {}
@@ -1760,7 +1761,7 @@ def test_any_history_imports_to_the_files_counts_and_only_once(
                             HoldingsSnapshot.symbol == symbol,
                         )
                     ).scalar_one()
-                    close = closes[symbol][day].quantize(D("0.000001"))
+                    close = closes[symbol][day].quantize(D("0.0000000001"))
                     assert value == (held * close).quantize(MONEY), (symbol, day)
                 day += timedelta(days=1)
 
@@ -3024,7 +3025,7 @@ class TestWhatTheImportChangesBeyondTheFile:
                 "account": "assets.brokerage_one",
                 "symbol": "EXA",
                 "as_of": today().isoformat(),
-                "quantity": "28.750000",
+                "quantity": "28.7500000000",
                 "value_before": None,
                 "value_after": str(value),
                 "change": str(value),

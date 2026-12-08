@@ -3,21 +3,25 @@
  * sense, to find it quickly."
  *
  * On an account a bank feed fills, the entry is saved as `expected`: it stays
- * out of the balance, tagged "Manual entry", until the matching engine
- * settles it against the bank's row (DESIGN §5). On an account with no feed
- * there is no bank row to wait for, so it is saved as `posted`. The payee is
- * required for an entry that waits: the matcher finds the bank's row mostly
- * by it.
+ * out of the balance, tagged "Manual entry", until a bank row with exactly
+ * its amount arrives within the household's entry match window and settles
+ * it (DESIGN §5, decision 222). On an account with no feed there is no bank
+ * row to wait for, so it is saved as `posted`. The payee is optional either
+ * way: it plays no part in the match.
  *
  * Choosing an account in the category picker makes it a transfer (POST
- * /transactions/transfer). It waits for the bank only when both accounts have
- * a feed (each bank's row arrives and the two are linked into the transfer
- * the entry settles against). With a feed on one side only the matcher would
- * settle the entry against that side's one-sided row and the other account
- * would never get its side, so the form does not save it: it says to wait for
- * the bank's row and make that row the transfer. The server refuses the same
- * row from every path, in these words (DESIGN §5). With no feed on either side
- * it is posted. Amounts stay decimal strings. */
+ * /transactions/transfer). With a feed on both accounts it waits for the
+ * banks (`expected`: each bank's row arrives and the two are linked into the
+ * transfer the entry settles against). With a feed on one side only (a cash
+ * withdrawal to an account kept by hand) it is saved `pending`: it counts on
+ * both accounts now, and the fed account's bank row joins it when it arrives
+ * (decision 223). With no feed on either side it is posted. Amounts stay
+ * decimal strings.
+ *
+ * A saved row answers its transfer candidates (#1229, decision 242): they go
+ * straight into the register's list of possible transfers, so the new row
+ * shows "Looks like a transfer from <account> on <date>" with Link at once,
+ * before the list is read again. */
 
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -30,6 +34,36 @@ import { Segmented } from "../Segmented";
 import { Button, ErrorText, Input } from "../ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
+type TransferCandidateOut = components["schemas"]["TransferCandidateOut"];
+type SavedTransactionDetail = components["schemas"]["SavedTransactionDetail"];
+
+/** The register's list entries (GET /matching/transfer-candidates) for the
+ * candidates a save answered: the saved row on `account`, the other side as
+ * the answer names it. */
+export function savedCandidates(
+  saved: Pick<SavedTransactionDetail, "id" | "date" | "amount" | "description" | "transfer_candidates">,
+  account: Pick<AccountOut, "name">,
+): TransferCandidateOut[] {
+  return (saved.transfer_candidates ?? []).map((c) => {
+    const mineIn = c.incoming_id === saved.id;
+    const mine = { name: account.name, date: saved.date, description: saved.description ?? null };
+    const other = { name: c.account_name, date: c.date, description: null };
+    const [out, inc] = mineIn ? [other, mine] : [mine, other];
+    return {
+      outgoing_id: c.outgoing_id,
+      incoming_id: c.incoming_id,
+      amount: (saved.amount ?? "").replace(/^-/, ""),
+      date_gap_days: c.days_apart,
+      outgoing_description: out.description,
+      incoming_description: inc.description,
+      outgoing_account_name: out.name,
+      incoming_account_name: inc.name,
+      outgoing_date: out.date,
+      incoming_date: inc.date,
+      suggestion_id: null,
+    };
+  });
+}
 
 /** A positive decimal with at most four places (NUMERIC(20,4)). */
 const AMOUNT = /^\d{1,16}(\.\d{1,4})?$/;
@@ -45,9 +79,17 @@ type Fed = Pick<AccountOut, "connection_id">;
 
 /** How an entry on `account` is saved: `waits` for the bank's row
  * (`expected`), `posts` now, or, for a transfer with a bank feed on only one
- * of its accounts, `one-side` (not saved). `other` is a transfer's other
- * account. */
-export function entryMode(account: Fed, other?: Fed | null): "waits" | "posts" | "one-side" {
+ * of its accounts, `one-side` (`pending`: it counts now and the fed side's
+ * bank row joins it). `other` is a transfer's other account. */
+export type EntryMode = "waits" | "posts" | "one-side";
+
+const SAVED_AS: Record<EntryMode, "expected" | "posted" | "pending"> = {
+  waits: "expected",
+  posts: "posted",
+  "one-side": "pending",
+};
+
+export function entryMode(account: Fed, other?: Fed | null): EntryMode {
   const here = !!account.connection_id;
   if (other === undefined || other === null) return here ? "waits" : "posts";
   const there = !!other.connection_id;
@@ -56,28 +98,15 @@ export function entryMode(account: Fed, other?: Fed | null): "waits" | "posts" |
   return "one-side";
 }
 
-/** What to do instead of entering a transfer with a bank feed on one side
- * only: wait for the fed account's bank row and make it the transfer, with
- * the category that row's picker offers ("Transfer to X" on money out). */
-function oneSideAdvice(account: AccountOut, other: AccountOut, direction: Direction) {
-  const hereFed = !!account.connection_id;
-  const fed = hereFed ? account : other;
-  const unfed = hereFed ? other : account;
-  // Money out of this account is money out on the fed side when the fed
-  // side is this account, and money in on the other side otherwise.
-  const fedOut = (direction === "out") === hereFed;
-  const choice = `${fedOut ? "Transfer to" : "Transfer from"} ${unfed.name}`;
-  return `Only ${fed.name} has a bank feed, so this can't wait for the bank. When the bank's row arrives on ${fed.name}, choose “${choice}” as its category.`;
-}
-
 export function AddTransaction({
   account,
   onDone,
   onCancel,
 }: {
   account: AccountOut;
-  /** Saved: `waiting` says whether it waits for the bank's row. */
-  onDone: (waiting: boolean) => void;
+  /** Saved: `waiting` says whether it waits for the bank's row, `ahead`
+   * whether it is dated after today (a plan, listed under Upcoming). */
+  onDone: (waiting: boolean, ahead: boolean) => void;
   onCancel: () => void;
 }) {
   const qc = useQueryClient();
@@ -111,16 +140,14 @@ export function AddTransaction({
   const mode = transferTo && !other ? null : entryMode(account, other);
   const waiting = mode === "waits";
   const trimmed = amount.trim();
-  const valid =
-    !!date &&
-    category !== "" &&
-    AMOUNT.test(trimmed) &&
-    moneySign(trimmed) !== 0 &&
-    (mode === "posts" || (mode === "waits" && payee.trim() !== ""));
+  // A transfer's mode is unknown until its other account has loaded.
+  const valid = !!date && category !== "" && AMOUNT.test(trimmed) && moneySign(trimmed) !== 0 && mode !== null;
+  // The account of a one-feed transfer that has the feed.
+  const fedName = account.connection_id ? account.name : other?.name;
 
   const save = useMutation({
     mutationFn: async () => {
-      const status = waiting ? "expected" : "posted";
+      const status = SAVED_AS[mode ?? "posts"];
       const text = {
         ...(payee.trim() ? { payee: payee.trim() } : {}),
         ...(description.trim() ? { description: description.trim() } : {}),
@@ -134,7 +161,7 @@ export function AddTransaction({
         if (err) throw new Error(errorDetail(err));
         return;
       }
-      const { error: err } = await api.POST("/transactions", {
+      const { data, error: err } = await api.POST("/transactions", {
         body: {
           account: account.path,
           category,
@@ -145,13 +172,21 @@ export function AddTransaction({
         },
       });
       if (err) throw new Error(errorDetail(err));
+      return data;
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       setError(null);
+      const found = saved ? savedCandidates(saved, account) : [];
+      if (found.length > 0) {
+        qc.setQueryData<TransferCandidateOut[]>(["transfer-candidates"], (old) => [
+          ...(old ?? []).filter((c) => !found.some((f) => f.outgoing_id === c.outgoing_id && f.incoming_id === c.incoming_id)),
+          ...found,
+        ]);
+      }
       // Everything a new row can move (the forecast, budgets, net worth,
       // proposed matches, the sidebar's attention count...), as a row action does.
       qc.invalidateQueries();
-      onDone(waiting);
+      onDone(waiting, date > today);
     },
     onError: (e) => setError(e.message),
   });
@@ -171,14 +206,8 @@ export function AddTransaction({
           <Input className="h-9 w-40" type="date" required value={date} onChange={(e) => setDate(e.target.value)} />
         </label>
         <label className="flex min-w-40 grow flex-col gap-1 text-xs text-muted-foreground sm:max-w-56">
-          {waiting ? "Payee (required)" : "Payee (optional)"}
-          <Input
-            className="h-9"
-            autoFocus
-            required={waiting}
-            value={payee}
-            onChange={(e) => setPayee(e.target.value)}
-          />
+          Payee (optional)
+          <Input className="h-9" autoFocus value={payee} onChange={(e) => setPayee(e.target.value)} />
         </label>
         <label className="flex min-w-40 grow flex-col gap-1 text-xs text-muted-foreground sm:max-w-64">
           Description (optional)
@@ -219,23 +248,19 @@ export function AddTransaction({
           Cancel
         </Button>
       </div>
-      {mode === "one-side" && other ? (
-        <p role="alert" className="text-xs text-warning">
-          {oneSideAdvice(account, other, direction)}
-        </p>
-      ) : (
-        <p className="text-xs text-muted-foreground">
-          {mode === "waits" &&
-            (transferTo
-              ? "Both accounts have a bank feed, so the transfer waits for the banks: tagged “Manual entry”, it stays out of both balances until their rows arrive and match it."
-              : "A bank feed fills this account, so the entry waits for the bank: tagged “Manual entry”, it stays out of the balance until the bank's row arrives and matches it by its payee.")}
-          {mode === "posts" &&
-            (transferTo
-              ? "Neither account has a bank feed, so the transfer is posted and counts in both balances now."
-              : "No bank feed fills this account, so the entry is posted and counts in the balance now.")}
-          {trimmed !== "" && !AMOUNT.test(trimmed) && " Enter an amount such as 25.00, without a sign."}
-        </p>
-      )}
+      <p className="text-xs text-muted-foreground">
+        {mode === "waits" &&
+          (transferTo
+            ? "Both accounts have a bank feed, so the transfer waits for the banks: tagged “Manual entry”, it stays out of both balances until their rows arrive and match it."
+            : "A bank feed fills this account, so the entry waits for the bank: tagged “Manual entry”, it stays out of the balance until a bank row with the same amount arrives within the match window and settles it.")}
+        {mode === "one-side" &&
+          `Only ${fedName} has a bank feed, so the transfer counts on both accounts now; ${fedName}'s bank row joins it when it arrives.`}
+        {mode === "posts" &&
+          (transferTo
+            ? "Neither account has a bank feed, so the transfer is posted and counts in both balances now."
+            : "No bank feed fills this account, so the entry is posted and counts in the balance now.")}
+        {trimmed !== "" && !AMOUNT.test(trimmed) && " Enter an amount such as 25.00, without a sign."}
+      </p>
       {error && <ErrorText>{error}</ErrorText>}
     </form>
   );

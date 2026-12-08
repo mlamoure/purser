@@ -713,17 +713,19 @@ def suggest(facts: HistoryFacts) -> Suggested | None:
     lookback), and with none positive (refunds netting it out) there is no
     suggestion. The median is
     deliberate: a mean is skewed by one large purchase. Rounded to cents."""
-    scheduled = max(facts.scheduled_monthly, ZERO)
+    # In cents before it is compared: a figure that rounds to nothing is no
+    # floor, and would otherwise be suggested at 0.00 (#1235).
+    scheduled = cents(max(facts.scheduled_monthly, ZERO))
     if facts.months == 0:
         if scheduled > 0:
-            return Suggested(MONTHLY, cents(scheduled), BASIS_SCHEDULED)
+            return Suggested(MONTHLY, scheduled, BASIS_SCHEDULED)
         return None
     regular = facts.months_active * 2 > facts.months
     yearly = cents(max(facts.yearly, ZERO))
     monthly = cents(max(facts.median, ZERO))
     below_floor = scheduled > facts.median if regular else yearly < scheduled * 12
     if scheduled > 0 and below_floor:
-        return Suggested(MONTHLY, cents(scheduled), BASIS_SCHEDULED)
+        return Suggested(MONTHLY, scheduled, BASIS_SCHEDULED)
     if regular and monthly > 0:
         return Suggested(MONTHLY, monthly, BASIS_MEDIAN)
     if yearly > 0:

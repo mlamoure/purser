@@ -143,6 +143,32 @@ def _cards(client: TestClient, status: str = "all") -> list[dict[str, Any]]:
     return list(resp.json())
 
 
+def _paid_before(client: TestClient, engine: Engine, *, like: str) -> None:
+    """An earlier transfer from checking to the card from the payee of the
+    bank row ``like``, confirmed by hand: the payee repeats on the pair, so
+    confirms there file a transfer_link card (decision 234: a card only for
+    a rule with something to do). Too old to be a transfer_pair card."""
+    from purser import rules as rules_service
+    from purser.db import get_sessionmaker
+
+    out_id, in_id = _pair(client, engine, "90.00", 100, 100)
+    # The test inserts a payee per row; the importer resolves one payee per
+    # name. Aliasing makes the two rows' payees one, as it would be.
+    with get_sessionmaker()() as session:
+        source, target = (
+            session.execute(
+                text("SELECT payee_id FROM transactions WHERE id = :id"), {"id": tx_id}
+            ).scalar_one()
+            for tx_id in (out_id, like)
+        )
+        rules_service.alias_payee(session, source_id=source, target_id=target, token=None)
+        session.commit()
+    resp = client.post(
+        "/matching/confirm-transfer", json={"outgoing_id": out_id, "incoming_id": in_id}
+    )
+    assert resp.status_code == 200, resp.text
+
+
 def _only_card(client: TestClient) -> dict[str, Any]:
     (card,) = _cards(client)
     return card
@@ -336,6 +362,7 @@ class TestTheCard:
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
     ) -> None:
         out_id, in_id = _pair(client, migrated_engine, "250.00", 3, 2)
+        _paid_before(client, migrated_engine, like=out_id)
         _pass()
         card = _only_card(client)
 
@@ -361,14 +388,12 @@ class TestTheCard:
         for original in (out_id, in_id):
             detail = _tx(client, original)
             assert (detail["status"], detail["superseded_by"]) == ("void", merged_id)
-        # The confirm proposed the payee-scoped rule, as a register confirm does.
-        link = client.get(f"/suggestions/{body['transfer']['suggestion_id']}").json()
-        assert (link["kind"], link["status"], link["source"]) == (
-            "transfer_link",
-            "open",
-            "confirm",
-        )
-        assert len(_event_keys(migrated_engine, "transfer.confirmed")) == 1
+        # The pattern repeats (the earlier pair), as a register confirm says;
+        # no rule card is filed (decision 241).
+        assert body["transfer"]["repeats"] is True
+        assert client.get("/suggestions", params={"kind": "transfer_link"}).json() == []
+        # The earlier pair's confirm and this one.
+        assert len(_event_keys(migrated_engine, "transfer.confirmed")) == 2
         # One decision, one audit row: the merge's hook skipped the card being decided.
         assert len(_audit(client, "suggestion.decide")) == 1
         decided = client.get("/events", params={"type": "suggestion.decided"}).json()
@@ -552,8 +577,9 @@ class TestTheCard:
         _pass()
         _only_card(client)
 
+        # The activation links its confirmed count at once (decision 241).
         assert _activate(client, _rule(client, seeded)) == 1
-        assert _pass()["transfers_auto_linked"] == 1
+        assert _pass()["transfers_auto_linked"] == 0
 
         assert _merged_into(migrated_engine, out_id) is not None
         assert _only_card(client)["status"] == "withdrawn"
@@ -743,7 +769,8 @@ class TestSuppression:
         stats = _pass()
 
         assert projected == 1
-        assert stats["transfers_auto_linked"] == projected
+        # The activation linked its confirmed count at once (decision 241).
+        assert stats["transfers_auto_linked"] == 0
         assert _merged_into(migrated_engine, control[0]) is not None
         assert _merged_into(migrated_engine, rejected[0]) is None
         assert _merged_into(migrated_engine, rejected[1]) is None
@@ -2067,7 +2094,8 @@ class TestSuppressionInsideThePairing:
         stats = _pass()
 
         assert projected == 1
-        assert stats["transfers_auto_linked"] == projected
+        # The activation linked its confirmed count at once (decision 241).
+        assert stats["transfers_auto_linked"] == 0
         assert _merged_into(migrated_engine, out_id) == _merged_into(migrated_engine, other_in)
         assert _merged_into(migrated_engine, rejected_in) is None
         # The candidate list pairs the same way: nothing is left to flag.
@@ -2301,73 +2329,6 @@ class TestConcurrentCreation:
         assert first_id == second_id
         (row,) = _cards(client)
         assert (row["id"], row["status"]) == (str(first_id), "rejected")
-
-    def test_two_confirms_racing_to_propose_one_rule_keep_both_pairs(
-        self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-    ) -> None:
-        """Round 3, item 9: two confirmed pairs of one account pair and payee
-        both propose the same transfer_link suggestion at once; the one that
-        loses the insert adds its pair to the winner's evidence instead of
-        dropping it."""
-        from purser import matching, suggestions
-        from purser.models import ApiToken
-
-        operator = client.post("/tokens", json={"name": "operator", "scopes": ["read", "write"]})
-        assert operator.status_code == 201, operator.text
-        token_id = uuid.UUID(operator.json()["id"])
-        merges: list[tuple[str, str, str]] = []
-
-        def row(account: str, amount: str, days: int) -> str:
-            # One payee for every row (resolved by name): one rule to propose.
-            created = client.post(
-                "/transactions",
-                json={
-                    "account": account,
-                    "category": "expenses.utilities",
-                    "amount": amount,
-                    "date": _ago(days).isoformat(),
-                    "payee": "Example Credit Union",
-                    "status": "posted",
-                },
-            )
-            assert created.status_code == 201, created.text
-            return str(created.json()["id"])
-
-        for amount, out_ago in (("250.00", 6), ("130.00", 3)):
-            out_id = row(CHECKING, f"-{amount}", out_ago)
-            in_id = row(CARD, amount, out_ago - 1)
-            with purser.db.get_sessionmaker()() as session:
-                merged = matching._confirm_transfer_pair(
-                    session,
-                    outgoing=matching._load_tx(session, uuid.UUID(out_id)),
-                    incoming=matching._load_tx(session, uuid.UUID(in_id)),
-                    token=None,
-                )
-                session.commit()
-                merges.append((out_id, in_id, str(merged.id)))
-        turn = iter(merges)
-
-        def propose(session: Session) -> uuid.UUID:
-            out_id, in_id, merged_id = next(turn)
-            token = session.get(ApiToken, token_id)
-            assert token is not None
-            row = suggestions.propose_transfer_link(
-                session,
-                outgoing=matching._load_tx(session, uuid.UUID(out_id)),
-                incoming=matching._load_tx(session, uuid.UUID(in_id)),
-                merged=matching._load_tx(session, uuid.UUID(merged_id)),
-                token=token,
-            )
-            assert row is not None
-            return row.id
-
-        first, second = _race(migrated_engine, propose)
-
-        assert first == second
-        evidence = client.get(f"/suggestions/{first}").json()["evidence"]
-        assert sorted(o["transaction_id"] for o in evidence["occurrences"]) == sorted(
-            merged_id for _, _, merged_id in merges
-        )
 
     def test_creating_cards_takes_no_savepoint(
         self, seeded: dict[str, str], client: TestClient, migrated_engine: Engine
@@ -2617,8 +2578,9 @@ class TestCorrectedBankLines:
         _categorize_pass()
         out_head = _head(out_id)
 
+        # The activation links its confirmed count at once (decision 241).
         assert _activate(client, _rule(client, seeded)) == 1
-        assert _pass()["transfers_auto_linked"] == 1
+        assert _pass()["transfers_auto_linked"] == 0
 
         assert _merged_into(migrated_engine, out_head) is not None
         assert _merged_into(migrated_engine, out_id) is None
@@ -2886,6 +2848,7 @@ class TestOverMcp:
         live_server: LiveServer,
     ) -> None:
         accept_out, accept_in = _pair(client, migrated_engine, "250.00", 3, 2)
+        _paid_before(client, migrated_engine, like=accept_out)
         reject_out, reject_in = _pair(client, migrated_engine, "130.00", 3, 2, to=SAVINGS)
         _pass()
         operator = client.post("/tokens", json={"name": "operator", "scopes": ["read", "write"]})
@@ -2929,7 +2892,7 @@ class TestOverMcp:
         assert accepted["status"] == "accepted", accepted
         merged_id = accepted["transfer"]["merged_transaction_id"]
         assert _tx(client, accept_in)["superseded_by"] == merged_id
-        assert accepted["transfer"]["suggestion_id"]  # the chained transfer_link
+        assert "suggestion_id" not in accepted["transfer"]  # no rule card (decision 241)
         assert rejected["status"] == "rejected", rejected
         assert "transfer" not in rejected
         assert _tx(client, reject_in)["status"] == "posted"

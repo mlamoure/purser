@@ -78,12 +78,13 @@ const MOVED_ROUTES: [string, string][] = [
   ["/config", "/settings"],
   ["/config/simplefin", "/settings/connections"],
   ["/config/categories", "/settings/categories"],
-  ["/config/rules", "/settings/categories/rules"],
+  ["/config/rules", "/settings/rules"],
   ["/config/prices", "/settings/market-data"],
   // Settings, Prices was renamed Market data (#678).
   ["/settings/prices", "/settings/market-data"],
-  // Rules became a tab of Settings, Categories (#694).
-  ["/settings/rules", "/settings/categories/rules"],
+  // Rules were a tab of Settings, Categories (#694) until they got a
+  // section of their own (decision 241).
+  ["/settings/categories/rules", "/settings/rules"],
   ["/config/settings", "/settings/general"],
   // Advanced's one card, the Needs attention window, moved to General (#1066).
   ["/settings/advanced", "/settings/general"],
@@ -184,9 +185,9 @@ export default function App() {
           <Route path="connections" element={<Connections />} />
           <Route path="categories" element={<SettingsTabs />}>
             <Route index element={<Categories />} />
-            <Route path="rules" element={<Rules />} />
             <Route path="ai" element={<AiCategorization />} />
           </Route>
+          <Route path="rules" element={<Rules />} />
           <Route path="market-data" element={<MarketData />} />
           <Route path="agents" element={<SettingsTabs />}>
             <Route index element={<AgentsApi />} />

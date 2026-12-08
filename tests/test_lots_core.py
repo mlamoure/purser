@@ -16,8 +16,16 @@ from purser.core import lots
 D0 = date(2025, 1, 6)
 _T0 = datetime(2025, 1, 1, tzinfo=UTC)
 
-quantities = st.decimals(
-    min_value=Decimal("0.000001"), max_value=Decimal("100000"), places=6, allow_nan=False
+quantities = st.one_of(
+    *(
+        st.decimals(
+            min_value=Decimal("0.0000000001"),
+            max_value=Decimal("100000"),
+            places=p,
+            allow_nan=False,
+        )
+        for p in (8, 10)
+    )
 )
 bases = st.decimals(min_value=Decimal("0"), max_value=Decimal("9999999"), places=4, allow_nan=False)
 
@@ -468,7 +476,7 @@ class TestBasisInput:
         ps = lots.normalize_basis(q, Decimal("10.123456"), None)
         assert ps.cost_basis == Decimal("30.3704") and ps.source == "per_share"
         tot = lots.normalize_basis(q, None, Decimal("30.37"))
-        assert tot.basis_per_share == Decimal("10.123333")
+        assert tot.basis_per_share == Decimal("10.1233333333")
         both = lots.normalize_basis(q, Decimal("10.123456"), Decimal("30.37"))
         assert both.source == "both"
         with pytest.raises(lots.LotError):

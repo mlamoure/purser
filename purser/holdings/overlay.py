@@ -139,7 +139,7 @@ def stored_points(
     newest date before it (the close in effect when the window opens).
     Resolution is newest date first (decision 89), so nothing older can
     change an answer on those days. A stored close always fits a price
-    (``security_prices_close_positive``, NUMERIC(20,6))."""
+    (``security_prices_close_positive``, NUMERIC(24,10))."""
     wanted = sorted(set(symbols))
     points: dict[str, list[core.PricePoint]] = defaultdict(list)
     if not wanted:

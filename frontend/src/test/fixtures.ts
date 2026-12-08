@@ -128,7 +128,8 @@ export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schem
 });
 
 /** A transfer_link suggestion a manual confirm proposed (#271): the pair,
- * the payee scope, nothing narrowed yet, one confirmed pair as evidence. */
+ * the payee scope, nothing narrowed yet, one confirmed pair as evidence and
+ * what the rule would link now (decision 234). */
 export const transferLinkSuggestion = (
   over: Partial<Schemas["SuggestionOut"]> = {},
 ): Schemas["SuggestionOut"] => ({
@@ -156,6 +157,7 @@ export const transferLinkSuggestion = (
     last: "2026-05-04",
     amount_range: { low: "250.00", high: "250.00" },
     cadence: null,
+    projected_links: 4,
   },
   snooze_until: null,
   seen_count: 1,
@@ -227,6 +229,36 @@ export const ruleOut = (over: Partial<Schemas["RuleOut"]> = {}): Schemas["RuleOu
   payee_scope: "ZEPHYR BKG SVC SENT",
   securities_trade: false,
   target_closed: false,
+  ...over,
+});
+
+/** What POST /matching/link-preview answers (decision 241): a drafted rule
+ * for Checking <-> the card scoped to a payee, not repeating by default. */
+export const linkPreview = (
+  over: Partial<Schemas["LinkPreviewOut"]> = {},
+): Schemas["LinkPreviewOut"] => ({
+  rule: {
+    sentence:
+      'Link transfers between Checking and Example Card when a side\'s payee is "EXAMPLE GYM" or an alias, of any amount, up to 5 days apart, from 2026-10-14',
+    fields: {
+      pair_account_a: "a-1",
+      pair_account_b: "a-3",
+      payee_scope_id: "p-1",
+      match_field: null,
+      match_mode: null,
+      match_text: null,
+      amount_exact: null,
+      window_days: null,
+      effective_from: "2026-10-14",
+    },
+  },
+  covered_by: null,
+  repeats: false,
+  reason: { linked_before: 0, would_link: 0 },
+  start: "2026-10-14",
+  earlier: 0,
+  later: 0,
+  automatic: true,
   ...over,
 });
 
@@ -336,6 +368,7 @@ export const configOut = (
     sync_schedule: { preset: "daily", hour: 6, minute: 30 },
     auto_match: "when_certain",
     transfer_window_days: 5,
+    entry_match_days: 5,
     ai_provider: "none",
     ai_model: null,
     ai_base_url: "https://api.example.com/v1",
@@ -355,6 +388,7 @@ export const configOut = (
     oidc_auto_provision: false,
     price_provider: "none",
     price_fallback_provider: "none",
+    price_crypto_provider: "none",
     price_stale_days: 7,
     feed_stale_days: 4,
     timezone: "UTC",
@@ -437,6 +471,8 @@ export const balanceHistoryOut = (
   path: "assets.checking",
   currency: "USD",
   range: "1y",
+  // A long history: every window is offered (#1208).
+  ranges: ["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"],
   start: "2026-11-01",
   end: "2026-11-03",
   method: "postings",
@@ -498,6 +534,7 @@ export const holdingLine = (
   no_price: false,
   unpriceable: false,
   value_out_of_range: false,
+  kind: "security",
   ...over,
 });
 
@@ -623,15 +660,15 @@ export const budgetStatus = (
  * order, with its words, level, suggestion kinds and old link keys (copied
  * from the server's table for the tests, never read by the app). */
 const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], string, string[], string[]][] = [
-  ["late_bills", "Late bills", "problem", "Past their date with no bank transaction yet. Check the account before acting.", [], ["late_bills"]],
+  ["late_bills", "Late bills", "problem", "Planned payments, deposits and transfers past their date with nothing recorded for them yet. Find the payment or say what happened.", [], ["late_bills"]],
+  ["unmatched_entries", "Unmatched entries", "problem", "Entries you recorded that no bank transaction has matched, 2 days past the entry match window. Find the transaction or correct the entry.", [], []],
   ["reconciliation_adjustments", "Reconciliation adjustments", "problem", "A reconcile posted a difference nobody has explained or accepted.", [], []],
   ["bank_connections", "Bank connections", "problem", "A bank login needs you: sign in again at SimpleFIN Bridge.", [], []],
   ["rules_to_closed_accounts", "Rules to closed accounts", "problem", "An active rule sends rows to an account that is closed, so it files nothing. Reopen the account or change the rule.", [], []],
   ["payment_variations", "Payment variations", "decide", "A scheduled payment came in different from the plan.", ["match"], ["match"]],
   ["possible_transfers", "Possible transfers", "decide", "Bank transactions that may be one movement between your accounts, or the other side of a split's account line.", ["transfer_pair", "split_backing"], ["transfer_pair", "split_backing"]],
-  ["split_entries", "Split entries to merge", "decide", "Split lines counted before their account's bank row came. Merge the row with them, or keep one whose row never comes.", [], []],
+  ["split_entries", "Split entries to merge", "decide", "A bank row that equals several split lines counted before it came. Review them and merge the row with the lines it covers.", [], []],
   ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.", [], []],
-  ["agent_proposals", "Agent proposals", "decide", "Transactions an agent proposed, pending in their account's register.", [], []],
   ["recommended_schedules", "Recommended scheduled transactions", "recommended", "Repeating payments Purser found, to add to your forecast.", ["schedule"], ["schedule"]],
   ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "transfer_link", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
   ["uncategorized_other", "Other uncategorized transactions", "recommended", "Transactions with no category that need no review, such as imported history. Categorize them for complete reports.", [], []],
@@ -748,7 +785,8 @@ export const splitBackingSuggestion = (
 
 /** GET /merges for one destination account (#1042): two split entries from
  * paychecks waiting on a synthetic 401(k), and one bank row that settles
- * both together. Never paired by the server. */
+ * both together. No supported combination unless a test passes one
+ * (`combinationOut`). */
 export const splitEntriesOut = (over: Partial<Schemas["SplitEntriesOut"]> = {}): Schemas["SplitEntriesOut"] => ({
   account_id: "acct-401k",
   account: "assets.retirement",
@@ -762,7 +800,7 @@ export const splitEntriesOut = (over: Partial<Schemas["SplitEntriesOut"]> = {}):
       amount: "400.0000",
       memo: null,
       waiting_days: 3,
-      long_waiting: false,
+      no_counterpart: false,
     },
     {
       transaction_id: "tx-bonus-1",
@@ -772,7 +810,7 @@ export const splitEntriesOut = (over: Partial<Schemas["SplitEntriesOut"]> = {}):
       amount: "200.0000",
       memo: null,
       waiting_days: 3,
-      long_waiting: false,
+      no_counterpart: false,
     },
   ],
   rows: [
@@ -784,8 +822,25 @@ export const splitEntriesOut = (over: Partial<Schemas["SplitEntriesOut"]> = {}):
       description: "EXAMPLE PLAN CONTRIBUTION",
     },
   ],
+  combinations: [],
   undone: [],
+  reconcile_count: 0,
   oldest: "2026-11-14",
+  ...over,
+});
+
+/** A supported combination (#1186, decision 227): the bank row above and
+ * the two entries that sum exactly to it, one dated two days before the row
+ * and one the day after. */
+export const combinationOut = (over: Partial<Schemas["CombinationOut"]> = {}): Schemas["CombinationOut"] => ({
+  row: splitEntriesOut().rows[0],
+  entries: [
+    { transaction_id: "tx-pay-1", line: 1, date: "2026-11-14", payee: "EXAMPLE PAYROLL", memo: null, amount: "400.0000", days_from_row: -2 },
+    { transaction_id: "tx-bonus-1", line: 2, date: "2026-11-17", payee: null, memo: "Bonus", amount: "200.0000", days_from_row: 1 },
+  ],
+  total: "600.0000",
+  difference: "0.0000",
+  same_payee: true,
   ...over,
 });
 
@@ -815,5 +870,27 @@ export const mergeOut = (over: Partial<Schemas["MergeOut"]> = {}): Schemas["Merg
       description: "EXAMPLE PLAN CONTRIBUTION",
     },
   ],
+  ...over,
+});
+
+/** The Overview's net worth history (#1208): a year of history, every
+ * window up to 1Y offered, opened at 1Y. */
+export const netWorthHistoryOut = (
+  over: Partial<Schemas["NetWorthHistoryOut"]> = {},
+): Schemas["NetWorthHistoryOut"] => ({
+  range: "1y",
+  start: "2025-11-17",
+  end: "2026-11-17",
+  interval_days: 1,
+  history_start: "2024-06-09",
+  ranges: ["1m", "3m", "6m", "ytd", "1y", "all"],
+  points: [
+    { date: "2025-11-17", net_worth: "1000.1000" },
+    { date: "2026-05-17", net_worth: "900.0000" },
+    { date: "2026-11-17", net_worth: "1120.3000" },
+  ],
+  current: "1120.3000",
+  change: "120.2000",
+  change_pct: "12.02",
   ...over,
 });

@@ -70,7 +70,8 @@ a messaging app, one message per item):
 3. When the user picks one, call the action's `tool` with its `arguments`
    unchanged, after adding a value for every name in `needs`: a category path
    (from `describe`) for "Set category", the bank row's id as `posted_id` for
-   "Mark paid".
+   "Find payment", the `amount` and `date` actually paid for "Mark paid", the
+   new `date` for "Change expected date".
 4. Offer the item's `url` as "Open in Purser" for anything without a button:
    editing a draft first, activating a draft rule, undo, sending an
    automatic confirmation back to review.
@@ -83,13 +84,29 @@ of these", act on exactly the items they meant, one call each.
 
 Problems:
 
-- **Late bills** (`late_bills`): past their date with no bank row yet (a
-  purchase entered by hand after the fact is listed only 7 days past it, its
-  bank row having had time to arrive). Check the account before acting: it may
-  simply be late. "Mark paid"
-  (`match(expected_id, posted_id)`) needs the bank row that paid it, from
-  `search_transactions` on that account; "Skip" (`skip_instance`) is "not
-  this month" and is offered only for a schedule's occurrence.
+- **Late bills** (`late_bills`): planned payments, deposits and transfers
+  past their date with nothing recorded for them yet. The first action
+  follows the account. With a bank feed it is "Find payment" ("Find
+  deposit", "Find transfer"): `payment_candidates(transaction_id)` lists the
+  bank rows that could have paid it, best first; when the right one is not
+  there, call it again with `days` = the answer's `wider_days`. Show the
+  user the row's payee, date and amount beside the bill's, and on their say
+  call `match(expected_id, posted_id)`: it settles the bill however late the
+  row or different its amount. With no bank feed it is "Mark paid" ("Mark
+  received", "Record transfer"): ask what was paid and when, then
+  `settle_expected(transaction_id, amount, date)`. "Change expected date"
+  (`reschedule_expected(transaction_id, date)`) moves this one payment and
+  leaves the series; "Skip this payment" is "not this month" for an
+  occurrence of a series, "Cancel planned payment" drops a one-time one;
+  "Remind me tomorrow" (`remind_tomorrow`) only takes it off this list until
+  the next day. A bill settled since you read the list is refused, saying
+  what settled it: tell the user and read the list again.
+- **Unmatched entries** (`unmatched_entries`): a purchase the user recorded
+  after the fact that no bank row has matched, listed only 7 days past it
+  (the household's entry match window, 5 days unless changed, plus 2).
+  Nothing is owed. "Find transaction" works like "Find payment": a tip or a typo
+  usually explains why the amounts differ. To correct the entry itself,
+  offer its `url`.
 - **Reconciliation adjustments** (`reconciliation_adjustments`): the
   difference a reconcile posted that nobody has explained. Its buttons are
   "Set category" (recategorize it to what it really was; a split is made in
@@ -132,8 +149,9 @@ To decide:
     subscription, say) charged at a new amount: after confirming it,
     `update_schedule(schedule_id, amount=...)` sets the new price when the
     user says it changed.
-- **Possible transfers** (`possible_transfers`): two bank rows that may be one
-  movement between the user's accounts. Accepting confirms them as one
+- **Possible transfers** (`possible_transfers`): two rows (bank rows, or one
+  the user entered by hand) that may be one movement between the user's
+  accounts. Accepting confirms them as one
   transfer; rejecting means "not a transfer".
 - **Uncategorized transactions** (`uncategorized`): bank-sync rows with no
   category. `count` is all of them; `counted` is only those dated within the
@@ -162,9 +180,13 @@ To decide:
   applying it to history (Purser UI) makes payee memory read the old names
   together, but past rows keep their names, so a categorize rule for them
   needs the same `prefix` or `contains` predicate.
-- **Agent proposals** (`agent_proposals`): transactions an agent proposed,
-  pending in their account's register. No items and no buttons: give each
-  account's `url` from `accounts`, which opens those rows in its register.
+- **Split entries to merge** (`split_entries`): one item per account whose
+  bank row equals several split lines counted before it came. Each of its
+  `combinations` is the evidence for one merge: the bank `row`, the
+  `entries` dated within its window that sum exactly to it (`total`,
+  `difference` 0) and whether they share a payee (`same_payee`). Show it
+  and merge only when the user agrees (the splits-and-paychecks skill);
+  Purser never merges one itself.
 - A type whose key is a suggestion kind not listed here (a newer Purser):
   give its headlines and `url`s; it has no buttons.
 
@@ -180,11 +202,22 @@ Recommendations (optional; offer, never press):
 - **Recommended scheduled transactions** (`recommended_schedules`, kind
   `schedule`): a pattern Purser found, or a schedule an agent proposed.
   Accepting adds it to the forecast.
-- **Category rules** (`category_rules`) holds three kinds, in this order:
+- **Category rules** (`category_rules`) holds two kinds, in this order:
   `split` (a new row from a payee the user split before; accept it as
   offered, or with changed lines, the splits-and-paychecks skill), then
-  `transfer_link` and `trade_rule` (accepting creates a draft rule that does
-  nothing until a person activates it in the Purser UI; say so).
+  `trade_rule` (accepting creates a draft rule that does nothing until a
+  person activates it in the Purser UI; say so). Its
+  `evidence_summary.projected_matches` is how many rows the rule would mark
+  now: quote it.
+- Linking a `transfer_pair` card (or matching a `split_backing` one) may
+  answer `repeats: true` with a drafted rule: the user has linked this
+  before. Ask whether to link it automatically from now on; with a yes,
+  `confirm_transfer` / `decide_suggestion` take `create_rule=true` (check
+  `preview_link_rule` first to ask before the link).
+- When the user wants none of either type's cards, `dismiss_recommendation`
+  (`kind` the type's key, `decision` `reject`, `confirm_count` the group's
+  `count`) rejects every open one for good, with no undo. Tell them the
+  count and that it cannot be taken back, and call it only when they agree.
 - **Other uncategorized transactions** (`uncategorized_other`): one item
   saying how many transactions have no category without needing review
   (`rows`, usually imported history), from `oldest_date` to `newest_date`.

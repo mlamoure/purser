@@ -117,3 +117,28 @@ describe("HoldingsCard helpers", () => {
     expect(sortLines(lines, "market_value", false).map((l) => l.symbol)).toEqual(["A", "C", "B"]);
   });
 });
+
+describe("HoldingsCard, crypto (#1211)", () => {
+  it("marks a coin and shows its quantity and its price without a long tail", async () => {
+    mockApi({
+      "GET /accounts/{account_id}/holdings/summary": ok(
+        holdingsSummaryOut({
+          lines: [
+            holdingLine({ symbol: "AAAA", quantity: "10.0000000000", price: "150.1234000000", market_value: "1501.2340" }),
+            holdingLine({ symbol: "BAT", kind: "crypto", quantity: "1234.1234567800", price: "0.2134500000", market_value: "263.4300" }),
+          ],
+        }),
+      ),
+    });
+    renderWithProviders(<HoldingsCard accountId="a-1" currency="USD" />);
+    const coin = (await screen.findByText("BAT")).closest("tr")!;
+    expect(within(coin).getByText("crypto")).toBeInTheDocument();
+    expect(within(coin).getByText("1234.12345678")).toBeInTheDocument();
+    expect(within(coin).getByText("$0.21345")).toBeInTheDocument();
+    // A stock's price keeps its two places; its count loses the zeros.
+    const stock = screen.getByText("AAAA").closest("tr")!;
+    expect(within(stock).queryByText("crypto")).not.toBeInTheDocument();
+    expect(within(stock).getByText("10")).toBeInTheDocument();
+    expect(within(stock).getByText("$150.12")).toBeInTheDocument();
+  });
+});

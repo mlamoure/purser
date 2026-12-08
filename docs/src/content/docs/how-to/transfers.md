@@ -52,6 +52,12 @@ Every auto-merge is **logged, evented, badged, and reversible**: it writes an
 audit row, emits a `transfer.auto_linked` event whose `signal` names what
 linked it — `rule:<rule id>`, `name` or `schedule:<schedule id>`, the first
 that applies — shows a badge in the register, and can be undone with unlink.
+A register names a transfer by its other account, from the side you are
+looking at: "Transfer to Savings" in the account the money left, "Transfer
+from Checking" in the one it reached, with the row's payee or description on
+the line under it. The Transactions page and the Overview's recent
+transactions list a transfer once, under the account the money left, by the
+same name.
 The auto path acts on **posted rows only**; pending pairs stay confirm-first
 until they post. To have every pair wait for you instead, choose **Recommend
 (needs approval)** under Settings -> General -> **When a bank row arrives for
@@ -144,9 +150,10 @@ You meet candidates in two places:
   days**, becomes a `transfer_pair` card under **Possible transfers** in Needs
   attention (and in MCP
   `list_suggestions`), and Purser emits one `transfer.candidate` event for
-  it. A pair with a side still pending waits until both post. **Link as transfer**
-  merges the pair; **Not a transfer** remembers that it is not one; snooze
-  hides it for 30 days. See the [suggestions inbox](../../how-to/suggestions/).
+  it. A pair with a bank row still pending waits until it posts (a pending
+  transfer you typed yourself does not hold its card back). **Link as transfer**
+  opens the link's options (its rule, below) and merges the pair; **Not a
+  transfer** remembers that it is not one; snooze hides it for 30 days. See the [suggestions inbox](../../how-to/suggestions/).
 - **The register.** Every candidate, however old, shows **Link transfer**
   in its rows' category cell, and **Not a transfer** beside it. Over the API the
   list is `GET /matching/transfer-candidates`: the whole history by default,
@@ -158,16 +165,54 @@ To merge a pair yourself, use the card, the register's Link transfer, or
 `confirm_transfer` (MCP) / `POST /matching/confirm-transfer`. Or leave it as
 two categorized rows.
 
+### Rows you entered by hand
+
+A row you (or an agent) typed in is a candidate too: a cash wallet or payment
+app you keep by hand, where you record "+50.00 from Checking" and Checking's
+bank row "-50.00 ONLINE PMT 8812" arrives from the feed. The same rules apply
+(exact opposite amount, two accounts, the transfer window, then up to 7 days),
+on any account, with or without a bank feed, pending, posted, or an entry
+still waiting for its bank row (a "Manual entry"). Two entries that both still
+wait for their banks are never offered as a pair: neither bank has reported
+the money yet. Once an entry's own bank row has arrived, that bank row stands
+for it, and the entry itself is no longer offered.
+
+- **Right after you save it**, the register shows "Looks like a transfer from
+  Checking on Dec 7, 2026" on the new row, with **Link transfer**. The answer
+  to `POST /transactions` and `PATCH /transactions/{id}` (and MCP
+  `create_transaction` / `update_transaction`) lists the row's
+  `transfer_candidates`, nearest first; `confirm_transfer` links one.
+- The nightly matching job and the pass after each sync file its card, as for
+  bank rows. The card does not wait for a row you entered to post.
+- **Transfer to** finds a row you entered on the other account, from either
+  side, instead of recording a second side next to it.
+
+Purser does not link a row you entered on its own, whatever its text says, and
+an AI or rule `[account]` answer never pairs with it (the pair is a card
+instead). The one exception is an active **transfer rule** you made for the two
+accounts: it links a posted row you entered, as it links bank rows, when the
+pair is the only fit both ways and the household option is "Match on its own
+when certain". Its start date bounds what it reaches; unlink undoes a link.
+
+Once linked, a row you entered on an account with a bank feed keeps waiting
+for that account's own bank row: when it arrives, it joins the transfer
+instead of counting the money again. A second row you enter is never joined
+into a side a row already filled. On an account with no feed that side never
+gets a bank row, so a rule that links a repeating pair may offer this
+period's row as a card while last period's transfer is still within the
+window.
+
 ### Link two rows by hand
 
 `confirm_transfer` links any two one-sided rows of opposite amounts on two
 accounts, whatever their dates. In the register, choose **Transfer to X** as
-a row's category: when X has a row of the opposite amount within the transfer
-window, the two are merged as before. When it has none there but has such rows
-farther away, the register lists up to five of them, nearest first: **Link**
-one, or choose **None** to record the row as a transfer to X on its own. The
-list is `GET /matching/transfer-partners?transaction_id=...&account=...`, a
-plain read.
+a row's category: when X has rows of the opposite amount, whatever their
+dates, the register lists up to five of them, nearest first and the nearest
+picked: **Link** it, with its rule's options, or choose **None** to record the
+row as a transfer to X on its own. When X has no such row, the row becomes a
+transfer to X at once (joining a transfer already waiting for it on X, with no
+rule offered). The list is
+`GET /matching/transfer-partners?transaction_id=...&account=...`, a plain read.
 
 ### Not a transfer
 
@@ -203,44 +248,72 @@ It needs **write** scope, like deciding a card. Repeating it changes nothing
 (`already_rejected: true`). To link a rejected pair after all, confirm it
 explicitly; like an unlink, a rejection binds only the automatic paths.
 
-## From a confirm to a rule
+## Link these automatically from now on
 
-A confirm merges that one pair and teaches Purser nothing hidden. What it does
-instead is visible: it proposes a `transfer_link` rule for the two accounts,
-scoped to the payee on the rows, as a suggestion in the
-[suggestions inbox](../../how-to/suggestions/). The confirm's response carries its
-`suggestion_id`. Confirm another pair between the same accounts with the same
-payee, in either direction, and the same suggestion is refreshed, with each
-pair you confirmed listed as its evidence.
+Every action that links two existing rows offers to link their like on its
+own from now on: **Link as transfer** (the register, an inbox card, Needs
+attention), **Transfer to X** when it pairs with a row X already has,
+**Match to the split entry** on a split's card, and a merge of one split
+entry with one bank row (a merge of several offers no rule: those are never
+settled on their own).
+Before you link, the dialog shows the `transfer_link` rule it would make, as
+a sentence: the two accounts (in either direction), the payee on the rows,
+the window the pair needed, and the pair's date as its start. Tick **Link
+these automatically from now on** and the rule is created, active, with the
+link.
 
-Nothing links because of the suggestion until you decide it:
+- **Who.** The payee of the rows: between two bank rows the paying side's,
+  else the other's; beside a row you entered by hand the bank row's, the text
+  that recurs; for a split, the split's payee. When the payee carries a
+  reference number that changes with every payment
+  (`ALEX EXAMPLE IAT **********0817`), the rule takes the start of the payee
+  instead, the words before the number, so every spelling is one rule (see
+  [A pair scoped to the start of a payee](../../how-to/rules/#a-pair-scoped-to-the-start-of-a-payee)).
+  Rows with no payee draft a rule for the whole pair, never ticked for you.
+- **On by default when it repeats.** The box is ticked, and the dialog says
+  why, when the rule would link another pair of your history now, or the
+  payee was on another link between the same two accounts within the last
+  400 days ("You've linked this 3 times"). The first link of a new monthly
+  transfer is unticked; so is a pair an **active** transfer schedule covers
+  (the schedule links those payments as they arrive).
+- **Going forward.** The rule starts on the linked pair's date. The dialog
+  says how many later pairs it also covers; the next sync links them (or,
+  under the matching option **Recommend**, offers them as cards).
+  **Also link the N earlier ones** (unticked by default, shown only when
+  there are earlier ones) starts the rule with no date and links at once
+  every pair it covers now, the later ones too; the count you confirm is
+  that total, and the link is refused (nothing written) if it changed
+  meanwhile.
+- **A rule already covers it.** When a rule for the two accounts already
+  covers the payee, the dialog names it instead (active, paused or a draft),
+  with **Edit**, and no second rule is made.
+- **Adjust...** links with the rule and opens it in **Settings -> Rules**,
+  where every part of it can be changed.
 
-- **Accept** creates the rule as a draft and tells you how many past pairs it
-  would link. Activating it asks you to confirm that count — the same
-  confirmation as any [pair rule](../../how-to/rules/#activating-a-pair-rule). Once
-  active, pairs between those accounts where one side carries the payee (or
-  an alias of it) link on their own, past and future.
-- **Edit and accept** narrows or widens the draft first: an exact amount, a
-  date window of 0 to 14 days, or a start date.
-- **Reject** is remembered: that pair and payee are never proposed again, or,
-  with "never for this pair", that account pair with any payee.
-- **Snooze** brings it back after 30 days.
+Over the API, `POST /matching/link-preview` with the rows' `transaction_ids`
+answers what the dialog shows (the rule, `covered_by`, `repeats` and why,
+`earlier` — every pair it would link now, the later ones included — `later`,
+and `automatic`, the household option); MCP `preview_link_rule` the same. The link calls
+(`POST /matching/confirm-transfer`, accepting a `transfer_pair` or
+`split_backing` card with `POST /suggestions/{id}/decide`, `POST /merges`, and
+MCP `confirm_transfer`, `decide_suggestion`, `merge_split_entries`) take
+`create_rule`, and `link_earlier` with `confirm_links` = N. Their answer names
+the rule (`rule_id`) or, when none was made and the pattern repeats,
+`repeats: true` with the drafted rule as a sentence, so an agent can ask you.
 
-Unlinking a pair you confirmed undoes that merge and nothing else. The
-suggestion stays in the inbox for you to decide, and no rule exists until you
-accept one, so the next pair from the same payee stays a confirm-first
-candidate.
-
-A split loan payment proposes no rule, since its unequal sides could never
-link automatically, and neither does a pair whose rows carry no payee: one
-confirm is not evidence about every transfer between two accounts.
+Unlinking a pair undoes that link and nothing else: a rule exists only when
+you asked for one, and an unlinked pair is never linked again on its own.
+A split loan payment offers no rule: its unequal sides could never link on
+their own. Under the household's matching option **Recommend**, a rule's pairs
+are offered as cards rather than linked on their own; the links you confirm a
+count for are made either way.
 
 ## Declared pairs and their window
 
 When two of your accounts transfer to each other regularly but the bank text
 carries no signal, declare the pair with a `transfer_link`
-[rule](../../how-to/rules/#declaring-a-transfer-pair) — or accept the one a confirm
-proposed. For that pair the name signal is no longer needed, and the rule can
+[rule](../../how-to/rules/#declaring-a-transfer-pair) — or tick **Link these
+automatically from now on** as you link one. For that pair the name signal is no longer needed, and the rule can
 also set the pair's own date window with `window_days` (0 to 14 days; the
 household's transfer window when unset). A card autopay whose
 two sides post 9 days apart links once its pair rule has `window_days` of 9 or
@@ -249,8 +322,9 @@ more, while every pair you have not declared keeps the household's window.
 A wider window never takes a row from a closer pair already in your ledger:
 each pass links everything within the household's window first, exactly as it would without
 the rule, and pairs the declared accounts farther apart only among the rows
-left without a partner. Activating the rule asks you to confirm how many
-historical pairs it will link, counted with its window.
+left without a partner. Activating the rule, or a change to it, asks you to
+confirm how many pairs it will link now, counted with its window, and links
+them at once.
 
 ## Confirm a split loan payment
 
@@ -317,8 +391,11 @@ in place. One conversion is refused: an `expected` row that no schedule made
 (a transaction [entered by hand](../../explanation/matching/#manual-entry)
 that waits for the bank, say) cannot become a transfer when only one of the
 two accounts has a bank feed, because the other account would never get its
-side. Wait for the bank's row on the account with the feed and convert that
-row instead. Set a plain category back to undo
+side. Record the transfer as **pending** instead (the register's form does
+this for you): it counts on both accounts at once, and the bank's row on the
+account with the feed joins it when it arrives, on its own when it is the
+only row of that amount inside the one-off entry window. Competing rows appear as a card
+under **Possible transfers**. Set a plain category back to undo
 it, naming in `account` the side that keeps the row. A conversion must be the
 **only** change in the call, and a transfer carrying linked bank rows must be
 unlinked first.
@@ -329,9 +406,53 @@ An expected or pending transfer takes a new amount in place: send `amount`
 with `account` naming the side it is read from, and both legs move (a schedule
 instance defaults to its schedule's account). The direction never changes — an
 amount whose sign would reverse the transfer is refused. A transfer carrying
-linked bank rows, a split loan payment and a posted transfer are not edited
-this way: unlink them so their bank rows come back as separate transactions
-(convert a posted transfer without bank rows back to a category instead).
+linked bank rows and a split loan payment are not edited
+this way: unlink them so their bank rows come back as separate transactions.
+
+## Edit a transfer you entered yourself
+
+A transfer you or an agent typed, with no bank row behind either side, can be
+edited from either account's register: its amount, date, payee and
+description. Both sides change together, so the two registers never disagree.
+In the register, choose **More actions → Edit transaction…** on the row. While
+the transfer is expected or pending a small form changes it in place (the
+amount is this account's side, negative for money out); once it is posted the
+same action opens the reviewed edit, whose preview shows the change to both
+accounts' balances before you save.
+A read tells you which transfers these are: `transfer_editable` is `true` on
+the row (`GET /transactions`, `GET /transactions/{id}`).
+
+- **Expected or pending**: `PATCH /transactions/{id}`, with `account` naming
+  the side an `amount` is for. The row changes in place. The MCP tool
+  `update_transaction` does the same for the amount, payee and description.
+- **Posted**: a posted row is never changed in place, so the edit is a
+  reviewed correction. Send the change to
+  `POST /transactions/{id}/edit-preview`, again with `account` naming the side
+  an `amount` is for. The preview lists the transfer and the change to each of
+  the two accounts. Send the same body to
+  `POST /transactions/{id}/edit-apply` with the preview's `preview_token` and
+  a fresh UUID `retry_key`. Purser writes a reversal of the transfer and a
+  replacement between the same two accounts; the answer names the replacement
+  and an `edit_id`, and `POST /transactions/edits/{edit_id}/undo` takes the
+  edit back. A changed payee or description alone needs no preview: `PATCH`
+  takes it.
+
+For example, a 100.00 transfer from checking to savings that should have been
+125.00, corrected from the savings side:
+
+```json
+{ "account": "assets.savings", "amount": "125.00" }
+```
+
+The preview answers with a change of `-25.00` on `assets.checking` and
+`25.00` on `assets.savings`. In the reviewed correction the sign of `amount`
+is yours to choose: `-125.00` on the savings side would turn the transfer
+around, and the preview's account changes show that before you apply it.
+
+A transfer that carries bank rows keeps its own rules: unlink it first, or
+use the same preview, which names the link it would release and applies only
+with `remove_matches: true`. A bank row you converted into a transfer is
+converted back to a category to correct it.
 
 ## Absorb and unlink
 

@@ -151,18 +151,26 @@ function ConnectionsRow({ section }: { section: SettingsSection }) {
   return <Row section={section} detail={detail} state={state} />;
 }
 
-/** Categories: the active rules (and drafts waiting for a look), and
- * whether AI categorization is on. Each part shows once it loads. */
+/** Categories: whether AI categorization is on. */
 function CategoriesRow({ section }: { section: SettingsSection }) {
-  const rules = useQuery(rulesQuery);
   const ai = useQuery(categorizeStatusQuery);
+  return (
+    <Row
+      section={section}
+      state={ai.data ? { text: ai.data.configured ? "AI on" : "AI off", tone: "quiet" } : null}
+    />
+  );
+}
+
+/** Rules: the active ones, and drafts waiting for a look. */
+function RulesRow({ section }: { section: SettingsSection }) {
+  const rules = useQuery(rulesQuery);
   const parts: string[] = [];
   if (rules.data) {
     parts.push(plural(rules.data.filter((r) => r.state === "active").length, "rule"));
     const drafts = rules.data.filter((r) => r.state === "draft").length;
     if (drafts > 0) parts.push(`${plural(drafts, "draft")} to review`);
   }
-  if (ai.data) parts.push(ai.data.configured ? "AI on" : "AI off");
   return <Row section={section} state={parts.length ? { text: parts.join(" · "), tone: "quiet" } : null} />;
 }
 
@@ -244,6 +252,7 @@ function AuditRow({ section }: { section: SettingsSection }) {
 const ROWS: Record<string, (props: { section: SettingsSection }) => ReactNode> = {
   connections: ConnectionsRow,
   categories: CategoriesRow,
+  rules: RulesRow,
   "market-data": MarketDataRow,
   agents: AgentsRow,
   general: GeneralRow,

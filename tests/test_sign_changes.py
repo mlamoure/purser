@@ -479,7 +479,12 @@ class TestMergedOriginals:
 
         first = split(pay_id, [plan_id])
         first_record = self._merge_record(plan_id)
-        second = split(split(first, []), [self._merge_record(plan_id)])
+        merge_id = harness.client.get(f"/transactions/{first_record}").json()["merge"]["merge_id"]
+        released = harness.client.delete(f"/merges/{merge_id}")
+        assert released.status_code == 200, released.text
+        from tests.test_splits import _head
+
+        second = split(_head(first), [self._merge_record(plan_id)])
         assert second != first and self._merge_record(plan_id) != first_record
         with db.get_sessionmaker()() as session:
             from purser.schedules import chain_heads

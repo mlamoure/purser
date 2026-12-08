@@ -22,6 +22,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import DbSession
+from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import Budget
 
@@ -194,9 +195,9 @@ class BudgetLinesIn(BaseModel):
 
 
 class BudgetMonthlyEquivalentOut(BaseModel):
-    income: Decimal
-    expense: Decimal
-    net: Decimal
+    income: PlainDecimal
+    expense: PlainDecimal
+    net: PlainDecimal
 
 
 class BudgetOut(BaseModel):
@@ -223,8 +224,8 @@ class BudgetOut(BaseModel):
 class BudgetLineVersionOut(BaseModel):
     effective_from: date
     period: Period
-    amount: Decimal | None = Field(description="null: the line ends from effective_from.")
-    month_amounts: list[Decimal | None] | None
+    amount: PlainDecimal | None = Field(description="null: the line ends from effective_from.")
+    month_amounts: list[PlainDecimal | None] | None
 
 
 class BudgetLineOut(BudgetLineVersionOut):
@@ -241,8 +242,8 @@ class BudgetLineOut(BudgetLineVersionOut):
 class BudgetWarningOut(BaseModel):
     code: Literal["over_allocated"]
     category: str
-    budget: Decimal
-    allocated: Decimal
+    budget: PlainDecimal
+    allocated: PlainDecimal
     message: str
 
 
@@ -264,7 +265,7 @@ class BudgetLineChangeOut(BaseModel):
 
     category: str
     period: Period
-    amount: Decimal | None = Field(
+    amount: PlainDecimal | None = Field(
         description="The target now set from effective_from; null when the line ended or was "
         "removed."
     )
@@ -291,9 +292,9 @@ class BudgetHeaderOut(BaseModel):
 
 
 class BudgetAmountsOut(BaseModel):
-    budget: Decimal
-    actual: Decimal
-    variance: Decimal = Field(description="budget less actual.")
+    budget: PlainDecimal
+    actual: PlainDecimal
+    variance: PlainDecimal = Field(description="budget less actual.")
 
 
 class BudgetYtdOut(BudgetAmountsOut):
@@ -332,27 +333,27 @@ class BudgetStatusLineOut(BaseModel):
         "the subtree's activity outside them is unbudgeted. null when it covers the window.",
     )
     covered_to: date | None = Field(default=None, description="The last day it covers.")
-    budget: Decimal
-    actual: Decimal = Field(
+    budget: PlainDecimal
+    actual: PlainDecimal = Field(
         description="Category-leg postings in the subtree, pending and posted, dated in the "
         "window on days the line covers, less carved-out subtrees: spending positive for an "
         "expense line, money received for an income line."
     )
-    variance: Decimal
-    expected_to_date: Decimal | None = Field(
+    variance: PlainDecimal
+    expected_to_date: PlainDecimal | None = Field(
         description="Paced periods: the budget for the elapsed part of the period (today included)."
     )
-    vs_expected: Decimal | None = Field(
+    vs_expected: PlainDecimal | None = Field(
         description="actual less expected_to_date: positive means spent (or received) more "
         "than an even pace would have by today."
     )
-    scheduled_remaining: Decimal | None = Field(
+    scheduled_remaining: PlainDecimal | None = Field(
         description="Paced periods: this period's occurrences still to come of active "
         "schedules in the subtree, as the forecast counts them."
     )
-    left: Decimal = Field(description="budget less actual less scheduled_remaining.")
+    left: PlainDecimal = Field(description="budget less actual less scheduled_remaining.")
     days_remaining: int | None
-    per_day: Decimal | None = Field(
+    per_day: PlainDecimal | None = Field(
         description="Month view only: left over days_remaining (monthly lines)."
     )
     state: State = Field(
@@ -369,22 +370,22 @@ class BudgetStatusLineOut(BaseModel):
 
 
 class BudgetTotalsSideOut(BaseModel):
-    budget: Decimal
-    actual: Decimal
-    variance: Decimal
-    scheduled_remaining: Decimal | None
-    left: Decimal
+    budget: PlainDecimal
+    actual: PlainDecimal
+    variance: PlainDecimal
+    scheduled_remaining: PlainDecimal | None
+    left: PlainDecimal
 
 
 class BudgetExpenseTotalsOut(BudgetTotalsSideOut):
     days_remaining: int | None
-    per_day: Decimal | None
-    actual_with_unbudgeted: Decimal | None = None
+    per_day: PlainDecimal | None
+    actual_with_unbudgeted: PlainDecimal | None = None
 
 
 class BudgetNetOut(BaseModel):
-    budget: Decimal
-    actual: Decimal
+    budget: PlainDecimal
+    actual: PlainDecimal
 
 
 class BudgetTotalsOut(BaseModel):
@@ -395,11 +396,11 @@ class BudgetTotalsOut(BaseModel):
 
 class BudgetUnbudgetedCategoryOut(BaseModel):
     category: str
-    actual: Decimal
+    actual: PlainDecimal
 
 
 class BudgetUnbudgetedOut(BaseModel):
-    total: Decimal = Field(description="Expense activity outside every line's subtree.")
+    total: PlainDecimal = Field(description="Expense activity outside every line's subtree.")
     categories: list[BudgetUnbudgetedCategoryOut]
     category_count: int
     truncated: bool
@@ -419,13 +420,13 @@ class BudgetCoveringLineOut(BaseModel):
     category_id: uuid.UUID
     kind: Kind
     period: Period
-    budget: Decimal = Field(
+    budget: PlainDecimal = Field(
         description="The covering line's own budget: a target for the whole line, not for "
         "the filtered subtree."
     )
-    actual: Decimal = Field(description="Its activity inside the filtered subtree.")
-    line_actual: Decimal = Field(description="Its actual over the whole line.")
-    left: Decimal = Field(description="The whole line's left.")
+    actual: PlainDecimal = Field(description="Its activity inside the filtered subtree.")
+    line_actual: PlainDecimal = Field(description="Its actual over the whole line.")
+    left: PlainDecimal = Field(description="The whole line's left.")
     state: State = Field(description="The whole line's state.")
 
 
@@ -467,14 +468,16 @@ class BudgetStatusOut(BaseModel):
 
 class BudgetHistoryPointOut(BaseModel):
     month: str
-    budget: Decimal
-    actual: Decimal = Field(description="0.00 in a month the line has no target (not covered).")
+    budget: PlainDecimal
+    actual: PlainDecimal = Field(
+        description="0.00 in a month the line has no target (not covered)."
+    )
     covered: bool = Field(default=True, description="The line has a target that month.")
 
 
 class BudgetHistoryAmountsOut(BaseModel):
-    budget: Decimal
-    actual: Decimal
+    budget: PlainDecimal
+    actual: PlainDecimal
 
 
 class BudgetHistoryMonthOut(BaseModel):
@@ -500,7 +503,7 @@ class BudgetHistoryOut(BaseModel):
 
 class BudgetSuggestedOut(BaseModel):
     period: Period
-    amount: Decimal
+    amount: PlainDecimal
     basis: str = Field(
         description="median_month, scheduled_monthly_equivalent, trailing_12_months, or "
         "annualized_from_N_months (a yearly figure from fewer than twelve complete months).",
@@ -517,17 +520,17 @@ class BudgetSuggestionRowOut(BaseModel):
     parent: str | None
     rollup: bool = Field(description="Its figures include child categories listed too.")
     months_active: int
-    total: Decimal
-    mean: Decimal
-    median: Decimal
-    low: Decimal
-    high: Decimal
-    trailing_12_total: Decimal = Field(
+    total: PlainDecimal
+    mean: PlainDecimal
+    median: PlainDecimal
+    low: PlainDecimal
+    high: PlainDecimal
+    trailing_12_total: PlainDecimal = Field(
         description="The last twelve complete months, whatever the lookback (fewer when "
         "history is shorter: trailing_months)."
     )
     trailing_months: int = Field(default=12, description="Months trailing_12_total covers.")
-    scheduled_monthly: Decimal = Field(
+    scheduled_monthly: PlainDecimal = Field(
         description="Active schedules in the subtree as a monthly figure (as list_recurring)."
     )
     suggested: BudgetSuggestedOut | None

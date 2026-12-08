@@ -301,6 +301,58 @@ in names (`(1234)`, `*1234`) are removed. Agents use the MCP tool
 attention (`not_connected`, `stale Nd`, an error code). An ignored account is
 not reported as `not_connected`.
 
+## Sync now
+
+A sync started by hand has the same outcome as a scheduled one. It answers
+as soon as the new bank rows are in. Then, without anyone asking, the
+matching pass settles bills, paychecks and transfers against those rows, and
+the categorization pass (rules, payee memory, then the configured model)
+files them. On a ledger with years of history matching can take a minute,
+so neither holds the page or the agent waiting. After a sync that brought
+something new, the page reads its data again 30 seconds, 2 minutes and 5
+minutes later, so settled bills and new categories appear without a
+reload.
+
+- **On an account page**, **Sync now** sits beside the "synced … ago" line of
+  an open account a live connection feeds. It syncs the account's
+  connection: with SimpleFIN that is every account the connection delivers,
+  with Plaid every account at that bank login, and a hint says which.
+- **On the Accounts page and the Overview**, one **Sync now** syncs every live
+  connection, with one request.
+- **Under Settings -> Connections**, each connection's card keeps its own
+  **Sync now**, its outage-repair note and its fetch count.
+- While a sync runs the button reads **Syncing…**, for as long as the bank
+  takes to answer and the new rows take to import.
+- After a sync a line says what came in. On an account page it speaks of
+  that account: "3 new transactions", or "No new transactions · Bank last
+  reported Nov 16, 2026". A sync fetches what SimpleFIN already holds; it
+  cannot make a bank report, so a second press usually finds nothing. On the
+  Accounts page and the Overview the line counts every account and says how
+  many connections synced ("4 new transactions · 2 connections synced"); a
+  connection that failed is named with its provider's message, and the
+  others still count. When the provider reported something with the sync (a
+  bank that needs a new login, say), the line adds "SimpleFIN reported with
+  the latest sync: see Connections".
+- Once a connection's requests for the day are used, its **Sync now** is
+  switched off and its hint says when the next request is available. On the
+  Accounts page and the Overview that happens only once every connection
+  has used its requests.
+
+Members (read + write) may sync from every one of these places, as from
+**Settings -> Connections**.
+
+Through the API, `POST /connections/{id}/sync` syncs one connection and
+`POST /connections/sync` syncs every connection that is not removed, one
+after another (a failure of one never stops the rest), answering one entry
+per connection. Each answer lists, for every account the connection feeds,
+the new rows (`imported`) and when its bank last reported (`balance_date`).
+`GET /connections` gives `next_fetch_at`, when a request is available again
+once the day's limit is used, and `one_login`, whether the connection is one
+bank login. Agents call `trigger_sync`, with `account` to sync the connection
+that feeds one account. Every one of these answers once the import is done;
+matching and categorization follow shortly after, so a bill the new rows pay
+may still read as open in the answer itself.
+
 ## Sync schedule and the fetch budget
 
 The schedule is a runtime setting (not an environment variable), on the
@@ -311,7 +363,9 @@ matching job. SimpleFIN
 Bridge allows **24 fetches per day**; the hourly preset sits exactly at that
 budget, and the per-connection guard fails soft beyond it. Each run starts
 at a random point in the 10 minutes after its slot, as SimpleFIN asks apps to
-spread their fetches. Agents should call
+spread their fetches. **Sync now** and `trigger_sync` share the same 24 a
+day; beyond them a sync is refused with the same words until the oldest
+request of the last 24 hours leaves the window. Agents should call
 `trigger_sync` when the user wants fresh data, not on every question.
 
 A sync whose time passes while the machine is asleep or Purser is stopped is
@@ -329,8 +383,9 @@ Changing the household time zone keeps the clock time and moves the sync to
 the new zone. The interval presets run on fixed UTC times.
 
 Members (read + write) see each connection's summary, its banks and accounts,
-**Sync now** and, under **Maintenance and schedule**, **Fetch older history**
-and **Re-fetch a date range**. Bank balances, the comparison with Purser,
+**Sync now** (here, on the account pages, the Accounts page and the Overview)
+and, under **Maintenance and schedule**, **Fetch older history** and
+**Re-fetch a date range**. Bank balances, the comparison with Purser,
 **Map** and **Ignore**, adding a connection and the schedule are admin-only.
 The schedule, older history, re-fetching, the comparison basis and adding a
 connection all sit under **Maintenance and schedule** at the foot of the page.

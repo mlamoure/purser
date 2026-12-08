@@ -5,6 +5,7 @@ import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { meQuery } from "../../lib/me";
 import { accountOut, configOut, plaidStatusOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
+import { hoverTip } from "../../test/tooltip";
 import Connections from "./Connections";
 
 type DiscoveredOut = components["schemas"]["DiscoveredOut"];
@@ -627,6 +628,23 @@ describe("A Plaid connection (#688)", () => {
   it("keeps the fetch budget on a SimpleFIN connection", async () => {
     setup([]);
     expect(await screen.findByText(/1 of 24 fetches used today/)).toBeInTheDocument();
+  });
+
+  it("says what Sync now covers, and switches it off with when the next request is available (#1203)", async () => {
+    setup([], { ...CONNECTION, fetches_today: 24, next_fetch_at: "2099-01-02T15:30:00Z" });
+    expect(await screen.findByText(/24 of 24 fetches used today/)).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "Sync now" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect((await hoverTip(button)).textContent).toBe(
+      "Today's requests are used. Next request available Jan 2, 2099, 3:30 PM.",
+    );
+  });
+
+  it("names the connection a Sync now covers while requests remain (#1203)", async () => {
+    setup([], { ...CONNECTION, provider: "plaid", one_login: true, supports_refetch: false });
+    const button = await screen.findByRole("button", { name: "Sync now" });
+    expect(button).not.toHaveAttribute("aria-disabled");
+    expect((await hoverTip(button)).textContent).toBe("Syncs every account at this bank login");
   });
 });
 

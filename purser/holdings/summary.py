@@ -56,6 +56,7 @@ class SummaryLine:
     no_price: bool
     unpriceable: bool
     value_out_of_range: bool
+    kind: str = "security"  # the symbol's type: security | crypto (#1211)
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,9 @@ def summarize(session: Session, account: Account) -> HoldingsSummary:
             )
         }
 
+    from purser.holdings.service import symbol_kinds
+
+    kinds = symbol_kinds(session, {h.symbol for h in rows})
     reported = networth.reported_balances(session, [account.id])[account.id]
     cash = reported.postings
     market = sum((h.market_value for h in rows if h.market_value is not None), Decimal(0))
@@ -141,6 +145,7 @@ def summarize(session: Session, account: Account) -> HoldingsSummary:
                 no_price=h.market_value is None and not out_of_range and not h.unpriceable,
                 unpriceable=h.unpriceable,
                 value_out_of_range=out_of_range,
+                kind=kinds.get(h.symbol, "security"),
             )
         )
     lines.sort(key=lambda line: (-(line.market_value or Decimal(0)), line.symbol))
