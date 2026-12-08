@@ -1,0 +1,39 @@
+---
+// The example conversation in the hero. The questions, figures and tool names
+// are the ones in docs/public/screenshots/conversation.png, which was captured
+// from an agent connected to Purser's built-in demo data: change them together.
+---
+
+<figure class="lp-chat">
+	<div class="lp-chat-thread">
+		<p class="lp-ask">What's our net worth?</p>
+		<div class="lp-answer">
+			<p>
+				<strong>$182,028.02</strong> as of Nov 30: $488,700.03 in assets and $306,672.01 in
+				liabilities.
+			</p>
+			<p class="lp-receipt">Purser · net_worth</p>
+		</div>
+		<p class="lp-ask">Will checking stay above $500 for the next month?</p>
+		<div class="lp-answer">
+			<p>
+				<strong>Yes.</strong> Its lowest projected balance over the next 30 days is $6,692.43, and
+				it ends the period at $8,893.38. That counts 7 expected transactions.
+			</p>
+			<p class="lp-receipt">Purser · forecast_balance</p>
+		</div>
+		<p class="lp-ask">Does anything need a decision from me?</p>
+		<div class="lp-answer">
+			<p>1 problem to settle and 1 recommendation:</p>
+			<ul>
+				<li>A $4.17 reconciliation adjustment on Checking to accept or categorize.</li>
+				<li>Spotify has charged $11.99 monthly 4 times since Jul 24. Add it to your forecast?</li>
+			</ul>
+			<p class="lp-receipt">Purser · needs_attention · list_suggestions</p>
+		</div>
+	</div>
+	<figcaption>
+		An example on Purser's built-in demo data. The figures are the ones Purser's tools returned;
+		your agent words the answers its own way.
+	</figcaption>
+</figure>

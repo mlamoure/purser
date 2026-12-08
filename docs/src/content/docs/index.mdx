@@ -3,24 +3,258 @@ title: Purser
 description: The privately hosted finance back-end, designed for use by your personal AI Agent.
 template: splash
 hero:
-  tagline: The privately hosted finance back-end, designed for use by your personal AI Agent.
+  title: Ask your agent about your money. Get exact answers.
+  tagline: Purser is the privately hosted finance back-end, designed for use by your personal AI agent. It syncs your banks, tracks bills, forecasts cash flow, keeps budgets and values investments, all on your own hardware.
+  actions:
+    - text: Get started
+      link: '#get-started'
+      variant: primary
+    - text: Quickstart
+      link: ./tutorials/quickstart/
+      variant: secondary
+    - text: Source on GitHub
+      link: https://github.com/mlamoure/purser
+      variant: minimal
+      icon: external
 ---
 
-Purser is mostly headless. Your AI agent handles day-to-day work through MCP
-or REST; the Purser UI covers setup, access and looking at your records.
-Purser stores your
-financial records, performs calculations and supplies context to your agent.
-You choose what to share.
+import Section from '../../components/landing/Section.astro';
+import Block from '../../components/landing/Block.astro';
+import Shot from '../../components/landing/Shot.astro';
+import Feature from '../../components/landing/Feature.astro';
+import AuditRows from '../../components/landing/AuditRows.astro';
 
-Purser is an AI enablement engine, not an AI. No AI subscription is required.
-An optional model integration for categorization is off by default;
-see [API-first design](./explanation/api-first/).
+<Section kind="statement">
+
+## Purser does the arithmetic. Your agent does the talking.
+
+Purser is not an AI and needs no AI subscription. Your agent reaches it over
+MCP or REST and uses whichever model you choose. An optional integration can
+call a model you configure to categorize transactions; it is off by default.
+
+</Section>
+
+<Section kind="asks">
+
+## What you can ask your agent
+
+<Block kind="asks">
+
+- How much did we spend on groceries last month, compared with the month before?
+- What's our net worth, and how has it changed this year?
+- Will checking stay above $500 until the end of the month?
+- Which bills haven't come in yet?
+- Help me set up a monthly budget from last year's spending.
+- Am I on budget this month, counting the bills still to come?
+- Here's my card statement email. Set the payment to the statement balance.
+- Anything new or unusual since yesterday?
+- What in Purser needs a decision from me?
+
+</Block>
+
+</Section>
+
+<Section kind="features">
+
+## What Purser does
+
+<Feature src="screenshots/account.png" alt="A brokerage account: its balance history over the past year, then its holdings with shares, price, value, unrealized gain and each holding's share of the account">
+
+### Accounts and imports
+
+- [Bank sync](./how-to/simplefin/) for checking, savings, credit cards and brokerage accounts.
+- [QIF and CSV imports](./how-to/import-qif-csv/) with a preview and duplicate detection.
+- [Quicken for Mac import](./how-to/move-from-quicken-mac/) that reads the data file directly.
+- [Investments](./how-to/manual-holdings/) priced daily, with [tax lots and equity awards](./how-to/lots-and-awards/).
+- [Property, loans and other assets](./how-to/hand-valued-assets/) you value yourself.
+
+</Feature>
+
+<Feature flip src="screenshots/register.png" alt="The checking account's register: its balance over the past three months and its forecast for the next 30 days above its transactions, with search and filters">
+
+### Ledger
+
+- [Balanced entries](./explanation/ledger/) that keep the original bank records.
+- [Reconciliation](./how-to/reconcile-an-account/) against your statements.
+- [Transfers](./how-to/transfers/) between your own accounts, left out of spending totals.
+- [Categories, rules](./how-to/rules/) and [search](./how-to/search-transactions/) across every account.
+
+</Feature>
+
+<Feature src="screenshots/budgets.png" alt="Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red">
+
+### Bills, forecasts and budgets
+
+- [Recurring bills and income](./how-to/schedules-and-bills/), detected or entered, and confirmed automatically within limits you set.
+- Late bills and price changes are flagged, and card payments follow the statement balance.
+- [Cash-flow forecasts](./explanation/forecasting/) that warn when a balance will fall below your floor.
+- [Budgets](./how-to/budgets/) by month or year, built with your agent from your spending history.
+
+</Feature>
+
+<Feature flip src="screenshots/needs-attention.png" alt="The Needs attention page: chips that filter by type, then a late bill and a reconciliation adjustment marked as problems, a payment that came in different from its schedule, and a recurring charge Purser detected">
+
+### Working with your agent
+
+- [One answer for what needs your attention](./how-to/decide-from-a-chat/), with the decisions ready to make in the conversation.
+- [Events](./how-to/watch-for-events/) such as a late bill or a projected shortfall, by polling or signed webhook.
+- [Ask me before](./how-to/ask-before-writes/): an optional confirmation before consequential writes.
+- [Skills served by Purser](./how-to/agent-skills/), so your agent's instructions match the version you run.
+
+</Feature>
+
+</Section>
+
+<Section kind="ui">
+
+## The Purser UI
+
+Day-to-day work happens through your agent. The web UI is for setup, access
+and looking at your records, in a light or dark appearance. These screenshots
+use synthetic demonstration data.
+
+<Shot src="screenshots/dashboard.png" dark="screenshots/dashboard-dark.png" ratio="16 / 9" alt="The Overview beside the sidebar with every account and its balance. The page shows net worth with its chart over the past year, assets and liabilities, and the Needs attention card with one problem">
+
+**Overview.** Net worth over time, what needs your attention, this month's spending and what is coming up.
+
+</Shot>
+
+<Block kind="gallery">
+
+<Shot crop ratio="4 / 3" src="screenshots/transactions.png" alt="The Transactions page: every account's transactions, newest first, with a search box and filters by account, category, status and dates">
+
+**Transactions.** Every account in one list, with search and filters.
+
+</Shot>
+
+<Shot crop ratio="4 / 3" src="screenshots/spending.png" alt="The Spending page for this month: income, spending and what was left over, spending month by month as a bar chart, and where it went by category">
+
+**Spending.** Where the month's money went, by category or by payee.
+
+</Shot>
+
+<Shot crop ratio="4 / 3" src="screenshots/schedules.png" alt="Bills and income: the checking account's scheduled transactions with how often each repeats, amount, next due date and status">
+
+**Bills & income.** The bills, paychecks and transfers behind each forecast.
+
+</Shot>
+
+<Shot crop ratio="4 / 3" src="screenshots/tokens.png" alt="Settings, Agents and API: where agents connect, creating a token with its scopes, and the list of API tokens">
+
+**Access.** Scoped agent tokens, sign-ins and events.
+
+</Shot>
+
+</Block>
+
+</Section>
+
+<Section kind="fits">
+
+## How it fits together
+
+Purser and your records stay on your own machine. Your agent talks to Purser
+with a scoped token. Purser fetches bank data itself, over HTTPS.
+
+<Shot src="architecture.svg" ratio="960 / 500" alt="How Purser fits together. You ask your AI agent a question. The agent asks Purser, which runs on your own computer or server. Purser returns exact figures, worked out from your financial records, which are stored on the same machine and encrypted, with no cloud account. The agent answers you. Separately, Purser can sync transactions from your banks through SimpleFIN Bridge." />
+
+<Block kind="points">
+
+- **Privately hosted.** Your records stay on your server, with sensitive fields encrypted at rest. There is no Purser cloud account.
+- **Scoped access.** Give an agent read access, or read and write. Tokens and configuration need a separate admin scope.
+- **Exact answers.** Purser computes totals, balances, net worth and forecasts, so the agent never adds up rows itself.
+- **An audit log.** What each agent was given and what it changed. Corrections keep the original entry.
+
+</Block>
+
+More: [Security model](./explanation/security/) and [Encryption at rest](./explanation/encryption-at-rest/).
+
+</Section>
+
+<Section kind="privacy">
+
+<Block kind="split">
+
+<Block kind="split-text">
+
+## Privacy: your agent asks only for what it needs
+
+What your agent reads may reach its model provider. So on any call, it can ask
+Purser to leave out the payee names, descriptions or individual amounts the
+question doesn't need. Totals and balances stay exact.
+
+It is a privacy aid, not an access control: token scopes decide what an agent
+can read. The audit log marks every call **Privacy used** or **Identifiable**.
+
+[How privacy works, with examples](./explanation/privacy-and-agents/)
+
+</Block>
+
+<AuditRows />
+
+</Block>
+
+</Section>
+
+<Section kind="fit">
+
+## Is Purser for you?
+
+<Block kind="columns">
+
+<Block kind="yes">
+
+### A good fit if you
+
+- already use an AI agent and want answers from real records, not a pasted export;
+- want your financial data on your own hardware, with no cloud account;
+- can run Docker or Kubernetes, or have an agent that can;
+- are coming from Quicken or a spreadsheet and want to bring your history along.
+
+</Block>
+
+<Block kind="no">
+
+### Probably not if you
+
+- want a budgeting app you click through every day;
+- want a mobile app.
+
+Bank sync is optional and uses [SimpleFIN Bridge](https://bridge.simplefin.org/),
+a separate paid service; check that it covers your banks. Without it you can
+import files or enter transactions.
+
+</Block>
+
+</Block>
+
+</Section>
+
+<Section kind="start">
 
 ## Get started
 
-- [Quickstart](./tutorials/quickstart/) — install Purser and connect your agent.
+Give your agent this instruction and it installs Purser for you:
 
-## Reference
+```text wrap
+Set up Purser for me by following https://mlamoure.github.io/purser/tutorials/ai-setup/
+```
 
-- [REST API](./reference/rest-api/) — endpoints, authentication and schemas.
-- [MCP tools](./reference/mcp-tools/) — tools available to your agent.
+You stay in charge of the parts that matter: you create the admin account,
+store your encryption key, connect your bank and create the agent's access
+token. Purser runs with Docker on Linux (amd64 or arm64) and on Macs with
+Apple Silicon, or on Kubernetes.
+
+<Block kind="links">
+
+- [Quickstart](./tutorials/quickstart/) to install it by hand.
+- [Helm chart](./how-to/kubernetes-helm/) for Kubernetes.
+- [Connect an agent](./how-to/connect-an-agent/) and give it [Purser's skills](./how-to/agent-skills/).
+- [MCP tools](./reference/mcp-tools/) and the [REST API](./reference/rest-api/).
+
+</Block>
+
+Questions, bugs and ideas are welcome in [GitHub Issues](https://github.com/mlamoure/purser/issues).
+Purser uses the PolyForm Noncommercial License 1.0.0: individuals can self-host it for household finances.
+
+</Section>

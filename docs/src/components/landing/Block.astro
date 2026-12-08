@@ -1,0 +1,10 @@
+---
+// A styled wrapper around Markdown children (a list shown as question bubbles,
+// a grid of points, two columns). The styles are in src/styles/landing.css.
+interface Props {
+	kind: string;
+}
+const { kind } = Astro.props;
+---
+
+<div class={`lp-${kind}`}><slot /></div>

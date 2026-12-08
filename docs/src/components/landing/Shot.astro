@@ -1,0 +1,32 @@
+---
+// A framed screenshot from docs/public, linked to the full-size image. `src`
+// is relative to the site root, so it works at the root and under a base path.
+// `crop` shows the page without the app's sidebar, so the content stays
+// legible at small sizes; `dark` names the same view in the dark appearance.
+interface Props {
+	src: string;
+	dark?: string;
+	alt: string;
+	crop?: boolean;
+	ratio?: string;
+	eager?: boolean;
+}
+const { src, dark, alt, crop = false, ratio = '16 / 10', eager = false } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const url = (path: string) => `${base}/${path}`;
+const hasCaption = Astro.slots.has('default');
+---
+
+<figure class:list={['lp-shot', { 'lp-shot-crop': crop }]}>
+	<a class="lp-shot-frame" href={url(src)} style={`aspect-ratio: ${ratio}`}>
+		<img
+			src={url(src)}
+			alt={alt}
+			loading={eager ? 'eager' : 'lazy'}
+			decoding="async"
+			class:list={{ 'dark:sl-hidden': Boolean(dark) }}
+		/>
+		{dark && <img src={url(dark)} alt={alt} loading="lazy" decoding="async" class="light:sl-hidden" />}
+	</a>
+	{hasCaption && <figcaption><slot /></figcaption>}
+</figure>

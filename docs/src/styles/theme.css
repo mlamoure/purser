@@ -1,0 +1,13 @@
+/* Purser's green as the docs site's accent, in place of Starlight's default
+   blue, so links and buttons match the product (issue #1200). */
+:root {
+	--sl-color-accent-low: #12301f;
+	--sl-color-accent: #0b8a50;
+	--sl-color-accent-high: #8fdcb4;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #dcefe4;
+	--sl-color-accent: #046c3d;
+	--sl-color-accent-high: #0b3d25;
+}

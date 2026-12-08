@@ -1,0 +1,16 @@
+---
+// A feature group: its Markdown text beside a screenshot of the same thing.
+import Shot from './Shot.astro';
+
+interface Props {
+	src: string;
+	alt: string;
+	flip?: boolean;
+}
+const { src, alt, flip = false } = Astro.props;
+---
+
+<div class:list={['lp-feature', { 'lp-feature-flip': flip }]}>
+	<div class="lp-feature-text"><slot /></div>
+	<Shot src={src} alt={alt} crop ratio="4 / 3" />
+</div>

@@ -1,0 +1,10 @@
+---
+// One band of the home page. The heading and text are Markdown children, so
+// the page's Markdown copy for agents (index.md.txt) keeps them.
+interface Props {
+	kind?: string;
+}
+const { kind = 'plain' } = Astro.props;
+---
+
+<section class:list={['lp-section', `lp-section-${kind}`]}><slot /></section>

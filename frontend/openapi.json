@@ -30860,7 +30860,7 @@
     },
     "summary": "The privately hosted finance back-end, designed for use by your personal AI Agent.",
     "title": "Purser",
-    "version": "2026.12.2"
+    "version": "2026.12.3"
   },
   "openapi": "3.1.0",
   "paths": {

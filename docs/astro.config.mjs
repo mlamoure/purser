@@ -22,6 +22,10 @@ export default defineConfig({
       title: 'Purser',
       description: 'The privately hosted finance back-end, designed for use by your personal AI Agent.',
       favicon: '/favicon.svg',
+      // Purser's green as the site accent, and the home page's layout (#1200).
+      customCss: ['./src/styles/theme.css', './src/styles/landing.css'],
+      // The home page's hero: the headline beside an example conversation.
+      components: { Hero: './src/components/Hero.astro' },
       social: [
         { icon: 'github', label: 'Source on GitHub', href: 'https://github.com/mlamoure/purser' },
       ],

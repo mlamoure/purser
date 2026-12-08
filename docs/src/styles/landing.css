@@ -1,0 +1,602 @@
+/* The home page (issue #1200). Every rule is scoped to an `lp-` class that
+   only src/components/Hero.astro and src/components/landing/ emit, so no
+   other docs page is affected. Colours follow Starlight's light/dark switch
+   and are the product's own (the app and docs/public/architecture.svg). */
+
+:root {
+	--lp-ink: #e8ecea;
+	--lp-soft: #a3aeaa;
+	--lp-green: #6fd3a2;
+	--lp-on-tint: #c9f0dc;
+	--lp-tint: #1d3a2b;
+	--lp-panel: #14251c;
+	--lp-edge: #313c37;
+	--lp-card: #1b2226;
+	--lp-amber-bg: #3d3110;
+	--lp-amber-ink: #f3d382;
+	--lp-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 18px 40px -18px rgb(0 0 0 / 0.6);
+}
+
+:root[data-theme='light'] {
+	--lp-ink: #1a1d21;
+	--lp-soft: #56606a;
+	--lp-green: #046c3d;
+	--lp-on-tint: #0b3d25;
+	--lp-tint: #dcefe4;
+	--lp-panel: #eef6f1;
+	--lp-edge: #d5dbd7;
+	--lp-card: #ffffff;
+	--lp-amber-bg: #fbefc9;
+	--lp-amber-ink: #7a4b00;
+	--lp-shadow: 0 1px 2px rgb(16 40 28 / 0.06), 0 18px 40px -18px rgb(16 40 28 / 0.28);
+}
+
+/* ---------- Hero ---------- */
+
+.lp-hero {
+	display: grid;
+	gap: 2.5rem;
+	align-items: center;
+	padding-block: clamp(1.5rem, 5vw, 4.5rem) clamp(2rem, 5vw, 4rem);
+}
+
+.lp-hero h1 {
+	font-size: clamp(2.25rem, 1.2rem + 3.4vw, 3.25rem);
+	font-weight: 700;
+	line-height: 1.05;
+	letter-spacing: -0.03em;
+	color: var(--lp-ink);
+	text-wrap: balance;
+}
+
+.lp-hero h1 span {
+	display: block;
+}
+
+.lp-hero-tagline {
+	margin-top: 1.25rem;
+	max-width: 34rem;
+	font-size: clamp(1.0625rem, 0.95rem + 0.5vw, 1.25rem);
+	line-height: 1.55;
+	color: var(--lp-soft);
+}
+
+.lp-hero-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem 1.5rem;
+	align-items: center;
+	margin-top: 2rem;
+}
+
+@media (min-width: 60rem) {
+	.lp-hero {
+		grid-template-columns: minmax(0, 12fr) minmax(0, 10fr);
+		gap: 3.5rem;
+	}
+}
+
+/* The example conversation */
+
+.lp-chat {
+	margin: 0;
+}
+
+.lp-chat-thread {
+	display: flex;
+	flex-direction: column;
+	gap: 0.875rem;
+	padding: clamp(1.125rem, 3vw, 1.75rem);
+	background: var(--lp-card);
+	border: 1px solid var(--lp-edge);
+	border-radius: 1.25rem;
+	box-shadow: var(--lp-shadow);
+	font-size: 0.9375rem;
+	line-height: 1.5;
+	color: var(--lp-ink);
+}
+
+.lp-chat-thread p,
+.lp-chat-thread ul {
+	margin: 0;
+}
+
+.lp-ask {
+	align-self: flex-end;
+	max-width: 85%;
+	padding: 0.5rem 0.9375rem;
+	background: var(--lp-tint);
+	color: var(--lp-on-tint);
+	border-radius: 1.125rem 1.125rem 0.25rem 1.125rem;
+}
+
+.lp-answer {
+	display: grid;
+	gap: 0.375rem;
+	max-width: 92%;
+}
+
+.lp-answer strong {
+	font-weight: 700;
+	font-variant-numeric: tabular-nums;
+}
+
+.lp-answer ul {
+	padding-inline-start: 1.125rem;
+}
+
+.lp-receipt {
+	font-family: var(--sl-font-mono);
+	font-size: 0.75rem;
+	color: var(--lp-soft);
+}
+
+.lp-chat figcaption {
+	margin-top: 0.875rem;
+	padding-inline: 0.25rem;
+	font-size: 0.8125rem;
+	line-height: 1.5;
+	color: var(--lp-soft);
+}
+
+/* The page's one piece of motion: the conversation plays in once. */
+@media (prefers-reduced-motion: no-preference) {
+	.lp-chat-thread > * {
+		animation: lp-say 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+	}
+	.lp-chat-thread > :nth-child(1) { animation-delay: 0.25s; }
+	.lp-chat-thread > :nth-child(2) { animation-delay: 0.85s; }
+	.lp-chat-thread > :nth-child(3) { animation-delay: 1.75s; }
+	.lp-chat-thread > :nth-child(4) { animation-delay: 2.35s; }
+	.lp-chat-thread > :nth-child(5) { animation-delay: 3.25s; }
+	.lp-chat-thread > :nth-child(6) { animation-delay: 3.85s; }
+}
+
+@keyframes lp-say {
+	from {
+		opacity: 0;
+		transform: translateY(0.5rem);
+	}
+}
+
+/* ---------- Sections ---------- */
+
+.lp-section {
+	padding-block: clamp(2.75rem, 6vw, 5rem);
+	color: var(--lp-ink);
+}
+
+.sl-markdown-content .lp-section + .lp-section {
+	margin-top: 0;
+	border-top: 1px solid var(--lp-edge);
+}
+
+.sl-markdown-content .lp-section h2 {
+	margin: 0;
+	font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem);
+	font-weight: 700;
+	line-height: 1.1;
+	letter-spacing: -0.025em;
+	color: var(--lp-ink);
+	text-wrap: balance;
+}
+
+.sl-markdown-content .lp-section h3 {
+	margin: 0;
+	font-size: 1.375rem;
+	font-weight: 700;
+	line-height: 1.2;
+	letter-spacing: -0.015em;
+	color: var(--lp-ink);
+}
+
+.sl-markdown-content .lp-section > p {
+	max-width: 42rem;
+	margin-top: 1.125rem;
+	font-size: 1.125rem;
+	line-height: 1.6;
+	color: var(--lp-soft);
+}
+
+/* Starlight wraps each Markdown heading with its anchor link. */
+.sl-markdown-content .lp-section .sl-heading-wrapper {
+	margin: 0;
+}
+
+/* Statement */
+
+.sl-markdown-content .lp-section-statement h2 {
+	max-width: 22ch;
+	font-size: clamp(2rem, 1.2rem + 3.2vw, 3.25rem);
+}
+
+/* What you can ask: the list as the questions' chat bubbles */
+
+.sl-markdown-content .lp-asks ul {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem;
+	margin: 2rem 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.sl-markdown-content .lp-asks li {
+	margin: 0;
+	padding: 0.625rem 1.125rem;
+	background: var(--lp-tint);
+	color: var(--lp-on-tint);
+	border-radius: 1.25rem 1.25rem 0.3rem 1.25rem;
+	font-size: 1.0625rem;
+	line-height: 1.4;
+}
+
+/* Features: text beside a screenshot, sides alternating */
+
+.sl-markdown-content .lp-feature {
+	display: grid;
+	gap: 1.75rem;
+	align-items: center;
+	margin-top: clamp(2.5rem, 5vw, 4rem);
+}
+
+.sl-markdown-content .lp-feature-text ul,
+.sl-markdown-content .lp-yes ul,
+.sl-markdown-content .lp-no ul,
+.sl-markdown-content .lp-links ul {
+	margin: 1.125rem 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.sl-markdown-content .lp-feature-text li,
+.sl-markdown-content .lp-links li {
+	margin: 0;
+	padding-block: 0.75rem;
+	border-top: 1px solid var(--lp-edge);
+	line-height: 1.5;
+	color: var(--lp-soft);
+}
+
+.sl-markdown-content .lp-feature-text li a,
+.sl-markdown-content .lp-links li a {
+	font-weight: 600;
+	text-decoration-thickness: 1px;
+	text-underline-offset: 0.2em;
+}
+
+@media (min-width: 50rem) {
+	.sl-markdown-content .lp-feature {
+		grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+		gap: 3.5rem;
+	}
+	.sl-markdown-content .lp-feature-flip .lp-feature-text {
+		order: 2;
+	}
+	.sl-markdown-content .lp-feature-flip {
+		grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+	}
+}
+
+/* Screenshots */
+
+.sl-markdown-content .lp-shot {
+	margin: 0;
+}
+
+.sl-markdown-content .lp-section > .lp-shot {
+	margin-top: 2.25rem;
+}
+
+.lp-shot-frame {
+	display: block;
+	overflow: hidden;
+	background: var(--lp-card);
+	border: 1px solid var(--lp-edge);
+	border-radius: 0.875rem;
+	box-shadow: var(--lp-shadow);
+}
+
+.sl-markdown-content .lp-shot-frame img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	max-width: none;
+	margin: 0;
+	object-fit: cover;
+	object-position: left top;
+}
+
+/* The app's sidebar is the left 21% of each capture: leave it out. */
+.sl-markdown-content .lp-shot-crop .lp-shot-frame img {
+	width: 126.6%;
+	margin-inline-start: -26.6%;
+}
+
+.sl-markdown-content .lp-shot figcaption {
+	margin-top: 0.75rem;
+	font-size: 0.9375rem;
+	line-height: 1.5;
+	color: var(--lp-soft);
+}
+
+.sl-markdown-content .lp-shot figcaption p {
+	margin: 0;
+}
+
+.sl-markdown-content .lp-shot figcaption strong {
+	color: var(--lp-ink);
+}
+
+.sl-markdown-content .lp-gallery {
+	display: grid;
+	gap: 1.75rem 1.25rem;
+	margin-top: 2.5rem;
+}
+
+@media (min-width: 36rem) {
+	.sl-markdown-content .lp-gallery {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.sl-markdown-content .lp-gallery > * {
+	margin: 0;
+}
+
+@media (min-width: 50rem) {
+	.sl-markdown-content .lp-gallery {
+		gap: 2.5rem 2rem;
+	}
+}
+
+/* How it fits together: four points under the diagram */
+
+.sl-markdown-content .lp-points ul {
+	display: grid;
+	gap: 1.5rem 2rem;
+	margin: 2.25rem 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.sl-markdown-content .lp-points li {
+	margin: 0;
+	padding-top: 0.875rem;
+	border-top: 2px solid var(--lp-green);
+	font-size: 0.9375rem;
+	line-height: 1.55;
+	color: var(--lp-soft);
+}
+
+.sl-markdown-content .lp-points li strong {
+	display: block;
+	margin-bottom: 0.25rem;
+	font-size: 1.0625rem;
+	color: var(--lp-ink);
+}
+
+@media (min-width: 40rem) {
+	.sl-markdown-content .lp-points ul {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+@media (min-width: 60rem) {
+	.sl-markdown-content .lp-points ul {
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+	}
+}
+
+/* Privacy: text beside two audit log entries */
+
+.sl-markdown-content .lp-split {
+	display: grid;
+	gap: 2rem;
+	align-items: center;
+}
+
+.sl-markdown-content .lp-split > * {
+	margin: 0;
+}
+
+.sl-markdown-content .lp-split-text p {
+	margin-top: 1.125rem;
+	font-size: 1.0625rem;
+	line-height: 1.6;
+	color: var(--lp-soft);
+}
+
+.sl-markdown-content .lp-split-text p strong {
+	color: var(--lp-ink);
+}
+
+@media (min-width: 55rem) {
+	.sl-markdown-content .lp-split {
+		grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+		gap: 4rem;
+	}
+}
+
+.sl-markdown-content .lp-audit {
+	padding: 1.25rem;
+	background: var(--lp-card);
+	border: 1px solid var(--lp-edge);
+	border-radius: 1.25rem;
+	box-shadow: var(--lp-shadow);
+	font-size: 0.875rem;
+	line-height: 1.45;
+}
+
+.sl-markdown-content .lp-audit p {
+	margin: 0;
+}
+
+.sl-markdown-content .lp-audit-title {
+	padding: 0.125rem 0.25rem 0.875rem;
+	font-size: 1rem;
+	font-weight: 700;
+	color: var(--lp-ink);
+}
+
+.sl-markdown-content .lp-audit-row {
+	display: flex;
+	gap: 1rem;
+	align-items: flex-start;
+	justify-content: space-between;
+	margin: 0;
+	padding: 0.875rem 1rem;
+	border: 1px solid var(--lp-edge);
+	border-radius: 0.75rem;
+}
+
+.sl-markdown-content .lp-audit-row + .lp-audit-row {
+	margin-top: 0.625rem;
+}
+
+.lp-audit-who {
+	font-weight: 600;
+	color: var(--lp-ink);
+}
+
+.lp-audit-who span {
+	margin-inline-start: 0.375rem;
+	font-size: 0.75rem;
+	font-weight: 400;
+	color: var(--lp-soft);
+}
+
+.lp-audit-what {
+	font-weight: 600;
+	color: var(--lp-ink);
+}
+
+.lp-audit-shared {
+	color: var(--lp-soft);
+}
+
+.lp-badge {
+	flex: none;
+	padding: 0.125rem 0.625rem;
+	border-radius: 999px;
+	font-size: 0.75rem;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.lp-badge-private {
+	background: var(--lp-tint);
+	color: var(--lp-on-tint);
+}
+
+.lp-badge-identifiable {
+	background: var(--lp-amber-bg);
+	color: var(--lp-amber-ink);
+}
+
+/* Is Purser for you? */
+
+.sl-markdown-content .lp-columns {
+	display: grid;
+	gap: 1.25rem;
+	margin-top: 2.25rem;
+}
+
+.sl-markdown-content .lp-columns > * {
+	margin: 0;
+	padding: clamp(1.25rem, 3vw, 2rem);
+	border: 1px solid var(--lp-edge);
+	border-radius: 1.25rem;
+}
+
+.sl-markdown-content .lp-yes {
+	background: var(--lp-panel);
+	border-color: transparent;
+}
+
+.sl-markdown-content .lp-yes li,
+.sl-markdown-content .lp-no li {
+	position: relative;
+	margin: 0;
+	padding: 0.375rem 0 0.375rem 1.75rem;
+	line-height: 1.5;
+}
+
+.sl-markdown-content .lp-yes li::before,
+.sl-markdown-content .lp-no li::before {
+	position: absolute;
+	inset-inline-start: 0;
+	font-weight: 700;
+}
+
+.sl-markdown-content .lp-yes li::before {
+	content: '\2713';
+	color: var(--lp-green);
+}
+
+.sl-markdown-content .lp-no li::before {
+	content: '\2013';
+	color: var(--lp-soft);
+}
+
+.sl-markdown-content .lp-no p {
+	margin-top: 1.25rem;
+	padding-top: 1.25rem;
+	border-top: 1px solid var(--lp-edge);
+	font-size: 0.9375rem;
+	line-height: 1.55;
+	color: var(--lp-soft);
+}
+
+@media (min-width: 50rem) {
+	.sl-markdown-content .lp-columns {
+		grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+	}
+}
+
+/* Get started: the closing panel */
+
+.sl-markdown-content .lp-section.lp-section-start {
+	margin-block: clamp(1rem, 3vw, 2rem) 2rem;
+	padding: clamp(1.75rem, 5vw, 4rem);
+	background: var(--lp-panel);
+	border: 0;
+	border-radius: 1.5rem;
+}
+
+.sl-markdown-content .lp-section-start > p {
+	color: var(--lp-ink);
+}
+
+.sl-markdown-content .lp-section-start .expressive-code {
+	margin-top: 1.5rem;
+	box-shadow: var(--lp-shadow);
+}
+
+.sl-markdown-content .lp-section-start .expressive-code pre {
+	padding-block: 0.5rem;
+	font-size: 1rem;
+}
+
+.sl-markdown-content .lp-links ul {
+	display: grid;
+	gap: 0 2rem;
+	margin-top: 2rem;
+}
+
+.sl-markdown-content .lp-section-start .lp-links li {
+	border-color: color-mix(in srgb, var(--lp-green) 25%, transparent);
+	color: var(--lp-ink);
+}
+
+@media (min-width: 50rem) {
+	.sl-markdown-content .lp-links ul {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+.sl-markdown-content .lp-section-start > p:last-child {
+	margin-top: 2rem;
+	font-size: 0.9375rem;
+	color: var(--lp-soft);
+}

@@ -1,0 +1,34 @@
+---
+// Two entries as the audit log shows them (docs/public/screenshots/audit.png,
+// demo data): the same agent read with details withheld, then with them.
+const rows = [
+	{
+		shared: 'Categories, Dates, Merchant references',
+		badge: 'Privacy used',
+		kind: 'private',
+	},
+	{
+		shared: 'Balances, Categories, Dates, Individual amounts, Merchant names',
+		badge: 'Identifiable',
+		kind: 'identifiable',
+	},
+];
+---
+
+<div class="lp-audit" role="img" aria-label="Two audit log entries for the same agent. One read of 20 transactions returned categories, dates and merchant references, and is marked Privacy used. The other returned balances, categories, dates, individual amounts and merchant names, and is marked Identifiable.">
+	<p class="lp-audit-title">Audit log</p>
+	{
+		rows.map((row) => (
+			<div class="lp-audit-row">
+				<div>
+					<p class="lp-audit-who">
+						Budget Assistant <span>Integration</span>
+					</p>
+					<p class="lp-audit-what">Transactions</p>
+					<p class="lp-audit-shared">20 items · {row.shared}</p>
+				</div>
+				<span class:list={['lp-badge', `lp-badge-${row.kind}`]}>{row.badge}</span>
+			</div>
+		))
+	}
+</div>
